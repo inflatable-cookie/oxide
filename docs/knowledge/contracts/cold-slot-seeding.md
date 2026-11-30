@@ -289,6 +289,10 @@ Each is checked read-only. Any failure is a skip, and the command builds cold.
    the command and is held until it exits.
 9. **Publication.** On success, print the summary line and run Cargo.
 
+The recipient custody check and the opportunistic donor shared hold each make
+one Barge hold attempt. A successful shared recipient probe refuses the seed;
+a busy donor is skipped and can be retried by a later command.
+
 ### 6.3 Donor predicate and lock order
 
 A donor is eligible only when all of these hold, judged from the ledger and

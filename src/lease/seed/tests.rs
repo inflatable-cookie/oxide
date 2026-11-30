@@ -1236,8 +1236,11 @@ fn the_real_seed_keeps_a_shared_donor_and_exclusive_recipient_hold() {
                 .to_path_buf(),
         ));
     });
+    assert!(super::super::pool::recipient_probe_is_single_attempt());
+    super::super::pool::RECIPIENT_PROBES.with(|count| count.set(0));
     let outcome = seed(&rig.pool, &donor.request(&recipient)).expect("seed");
     assert!(matches!(outcome, SeedOutcome::Seeded(_)), "{outcome:?}");
+    assert_eq!(super::super::pool::RECIPIENT_PROBES.with(Cell::get), 1);
     assert!(HOLD_CHECK_DONE.with(Cell::get));
     reset_hooks();
     let storage = crate::storage::Storage::open(&rig.control()).expect("storage account");

@@ -1,1 +1,1 @@
-Retry transient lock contention caused by descriptors inherited during process spawn.
+Retry transient spawn-inherited lock contention, while keeping seeding custody probes single-attempt.

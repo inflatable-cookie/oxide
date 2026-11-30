@@ -13,7 +13,7 @@ storage invariants still apply.
 
 `barge` is a Git dependency pinned by a full 40-hex revision in `Cargo.toml` and
 `Cargo.lock`, never a branch or tag. The current pin is Barge main
-`9cdeec644c20d4e93c2bf86f7533b9f5e6004568`. Only test builds request Barge's
+`4a2c1f921f0dda3d36715380d33294800055a31d`. Only test builds request Barge's
 `testing` feature.
 
 Barge reads no Oxide format and knows nothing about Oxide. Oxide writes no Barge

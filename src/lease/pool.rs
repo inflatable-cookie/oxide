@@ -75,6 +75,8 @@ pub(super) use injected::{
 pub(super) use lock::{fail_next_trash_sweep, last_settle_held_no_pool_lock};
 pub(super) use open::seed_record_matches;
 pub(super) use seed_view::{open_seed, open_seed_writer, SeedPoolView, SeedSlotView};
+#[cfg(test)]
+pub(in crate::lease) use seed_view::{recipient_probe_is_single_attempt, RECIPIENT_PROBES};
 
 /// Where a refused entry sits, for [`LeaseError::UnexpectedEntry`].
 const POOL_PLACE: &str = "pool directory";
