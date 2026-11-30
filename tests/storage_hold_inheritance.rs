@@ -108,7 +108,7 @@ fn a_child_keeps_the_inherited_hold_across_exec_and_eviction_waits_for_it() {
     };
     drop(hold);
     assert!(
-        area.try_hold(&root.id, Mode::Exclusive)
+        area.try_hold_once(&root.id, Mode::Exclusive)
             .expect("try")
             .is_none(),
         "the child keeps the inherited hold"
@@ -120,7 +120,7 @@ fn a_child_keeps_the_inherited_hold_across_exec_and_eviction_waits_for_it() {
     let status = child.release().expect("the child was reaped");
     assert_eq!(status, 0, "cat exits cleanly once its input ends");
     assert!(
-        area.try_hold(&root.id, Mode::Exclusive)
+        area.try_hold_once(&root.id, Mode::Exclusive)
             .expect("try")
             .is_some(),
         "the root is eligible once the child exits"

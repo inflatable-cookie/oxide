@@ -50,6 +50,21 @@ pub(in crate::lease) struct SeedPoolOpen {
     storage: Option<crate::storage::PoolStorage>,
 }
 
+// Barge's single-attempt API preserves the probe's conservative custody check
+// without retrying the recipient's expected exclusive hold.
+type HoldProbe = fn(&barge::Area, &str, barge::Mode) -> barge::Result<Option<barge::Hold>>;
+const RECIPIENT_PROBE: HoldProbe = barge::Area::try_hold_once;
+
+#[cfg(test)]
+thread_local! {
+    pub(in crate::lease) static RECIPIENT_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(in crate::lease) fn recipient_probe_is_single_attempt() -> bool {
+    std::ptr::fn_addr_eq(RECIPIENT_PROBE, barge::Area::try_hold_once as HoldProbe)
+}
+
 impl SeedPoolOpen {
     /// Share the donor's Barge hold for every payload read and clone. The
     /// recipient's exclusive hold belongs to the caller's live lease and is
@@ -77,8 +92,9 @@ impl SeedPoolOpen {
             .map_err(LeaseError::Io)?;
         // A shared probe conflicts only with an exclusive holder. A free or
         // merely shared lock cannot protect this recipient's writes.
-        if recipient_area
-            .try_hold(recipient_root, barge::Mode::Shared)
+        #[cfg(test)]
+        RECIPIENT_PROBES.with(|count| count.set(count.get() + 1));
+        if RECIPIENT_PROBE(&recipient_area, recipient_root, barge::Mode::Shared)
             .map_err(|error| LeaseError::Io(error.to_string()))?
             .is_some()
         {
@@ -98,7 +114,7 @@ impl SeedPoolOpen {
         storage
             .area_for(project)
             .map_err(LeaseError::Io)?
-            .try_hold(root, barge::Mode::Shared)
+            .try_hold_once(root, barge::Mode::Shared)
             .map_err(|error| LeaseError::Io(error.to_string()))
     }
 
