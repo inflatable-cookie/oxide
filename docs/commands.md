@@ -72,7 +72,8 @@ oxide test --platform any --run-result result.json
 
 - A platform is `os-arch` (`linux-x86_64`, `darwin-arm64`), `os-any` (`linux-any`) or `any`. `--platform` wins over `OXIDE_PLATFORM`.
 - If Barge places the run on this host, it runs as usual. On a machine, it takes no local slot, streams the output here, and exits with the command's code.
-- Your uncommitted and untracked files go too; ignored files, submodules and Git LFS do not (the last two refuse). Local paths and most environment variables are never sent.
+- Your uncommitted and untracked files go too; ignored files, submodules and Git LFS do not (the last two refuse).
+- Path options such as `--manifest-path` and nextest's `--config-file` are rewritten for the machine. Any other absolute or outside-the-checkout path refuses, and most environment variables are never sent.
 - `--admission-budget` bounds the wait for a free machine and its preparation; `--execution-budget` bounds the run.
 - **75** means the machine failed and this host cannot stand in. **76** means the result is unknown: check `barge run status` before running it again.
 - `--run-result <path>`, or `OXIDE_RUN_RESULT`, writes the result as JSON, for local runs too.

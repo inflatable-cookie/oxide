@@ -2,7 +2,7 @@
 //! and map its outcome to this command's exit code.
 
 use super::command::{self, Caller};
-use super::{constraint, record, Host};
+use super::{constraint, record, Host, SESSION_ENDED};
 use crate::budget;
 use crate::cli::Invocation;
 use barge::run::{LogRef, MachineLease, RunOutcome, RunRequest, RunResult, RunStage};
@@ -13,7 +13,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The machine failed before giving a result and this host cannot stand in.
@@ -149,12 +149,22 @@ impl Drop for Held<'_> {
     }
 }
 
+/// Why Oxide cancelled a run.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Stop {
+    /// The outer command's deadline passed.
+    Deadline,
+    Signal,
+    SessionEnded,
+    /// The admission window closed before the command started.
+    Admission,
+}
+
 /// What was observed while the machine worked.
 struct Observed {
     /// When the command was first seen running.
     running: Option<Instant>,
-    /// The admission window closed first, and cancelled the run.
-    admission_stopped: bool,
+    stop: Option<Stop>,
     streamed: Sha256,
     streamed_bytes: usize,
 }
@@ -190,19 +200,30 @@ pub(super) fn run(
     )?;
     request.command = command.argv;
     request.env = command.env;
-    if host
-        .admission
-        .is_some_and(|deadline| Instant::now() >= deadline)
-    {
+    // Taken now: preparing and waiting have already used part of an inherited
+    // deadline, and the machine must not get that part again.
+    let windows = host.windows;
+    let now = Instant::now();
+    let passed = |deadline: Option<Instant>| deadline.is_some_and(|deadline| now >= deadline);
+    if passed(windows.admission) || passed(windows.inherited) {
         let lease = held.give_back();
         return Ok(Ended::Exit(crate::runner::stop_for_admission(lease)));
     }
+    let inherited = windows
+        .inherited
+        .map(|deadline| deadline.saturating_duration_since(now));
+    request.budget = windows
+        .execution
+        .into_iter()
+        .chain(inherited)
+        .min()
+        .unwrap_or(Duration::from_millis(budget::MAX_DURATION_MS))
+        .max(Duration::from_millis(1));
 
-    let interrupted = host.interrupted;
     let (result, observed) = watched(host, transport, &held.lease, request, &machine);
     let lease_state = held.give_back();
 
-    let result = match result {
+    let mut result = match result {
         Ok(result) => result,
         Err(error) => {
             let _ = writeln!(
@@ -226,11 +247,16 @@ pub(super) fn run(
     };
     complete_output(host, transport, &result, &observed, &machine);
 
-    let signalled = interrupted().is_some();
-    let mut code = exit_code(&result.outcome);
+    let signalled = (host.interrupted)().is_some();
     if let RunOutcome::Infrastructure { stage, reason } = &result.outcome {
         let stands_in = request.platform.matches(&constraint::host());
-        let fall_back = stands_in && !signalled && !observed.admission_stopped;
+        let still_wanted = observed.stop.is_none()
+            && !signalled
+            && !(host.outer_ended)()
+            && windows
+                .inherited
+                .is_none_or(|deadline| Instant::now() < deadline);
+        let fall_back = stands_in && still_wanted;
         let _ = writeln!(
             host.stderr,
             "oxide: the remote run on {machine} failed at {}: {}{}",
@@ -245,18 +271,42 @@ pub(super) fn run(
         if fall_back {
             return Ok(Ended::FallBack);
         }
-        if signalled {
-            code = EXIT_CANCELLED;
+    }
+    // An ending our own cancel caused is reported as what caused it. A command
+    // that finished first keeps its own result.
+    let unfinished = matches!(
+        result.outcome,
+        RunOutcome::Cancelled | RunOutcome::Infrastructure { .. }
+    );
+    let started_in_time = observed
+        .running
+        .is_some_and(|running| windows.inherited.is_none_or(|deadline| running < deadline));
+    let mut admission = false;
+    let code = match observed.stop {
+        Some(Stop::SessionEnded) if unfinished => {
+            budget::finished(
+                budget::Outcome::InternalError,
+                None,
+                observed.running,
+                budget::Drain::Gapped,
+                lease_state,
+                1,
+            );
+            return Err(format!("{SESSION_ENDED}, so the remote run was cancelled"));
         }
-    }
-    let admission = observed.admission_stopped
-        && matches!(
-            result.outcome,
-            RunOutcome::Cancelled | RunOutcome::Infrastructure { .. }
-        );
-    if admission {
-        code = budget::Origin::Admission.exit_code();
-    }
+        Some(Stop::Deadline) if unfinished && started_in_time => {
+            result.outcome = RunOutcome::BudgetExpired;
+            exit_code(&result.outcome)
+        }
+        Some(Stop::Deadline | Stop::Admission) if unfinished => {
+            admission = true;
+            budget::Origin::Admission.exit_code()
+        }
+        _ if signalled && matches!(result.outcome, RunOutcome::Infrastructure { .. }) => {
+            EXIT_CANCELLED
+        }
+        _ => exit_code(&result.outcome),
+    };
 
     let written = run
         .run_result
@@ -285,7 +335,8 @@ pub(super) fn run(
 }
 
 /// Run the request, forwarding output as it arrives. A second thread cancels
-/// on a signal, or when the admission window closes before the command starts.
+/// at an inherited deadline, on a signal, when the outer session ends, or when
+/// the admission window closes before the command starts.
 fn watched(
     host: &mut Host<'_>,
     transport: &dyn Transport,
@@ -293,27 +344,37 @@ fn watched(
     request: &RunRequest,
     machine: &str,
 ) -> (Result<RunResult, String>, Observed) {
-    let interrupted = host.interrupted;
-    let admission = host.admission;
-    let cancelled = AtomicBool::new(interrupted().is_some());
+    let (interrupted, outer_ended, windows) = (host.interrupted, host.outer_ended, host.windows);
+    let reason = move |started: bool| {
+        let now = Instant::now();
+        if windows.inherited.is_some_and(|deadline| now >= deadline) {
+            Some(Stop::Deadline)
+        } else if interrupted().is_some() {
+            Some(Stop::Signal)
+        } else if outer_ended() {
+            Some(Stop::SessionEnded)
+        } else if !started && windows.admission.is_some_and(|deadline| now >= deadline) {
+            Some(Stop::Admission)
+        } else {
+            None
+        }
+    };
+    let stop = OnceLock::new();
+    let cancelled = AtomicBool::new(false);
+    if let Some(reason) = reason(false) {
+        let _ = stop.set(reason);
+        cancelled.store(true, Ordering::SeqCst);
+    }
     let child_started = AtomicBool::new(false);
-    let admission_stopped = AtomicBool::new(false);
     let mut running = None;
     let mut streamed = Sha256::new();
     let mut streamed_bytes = 0;
     let result = std::thread::scope(|scope| {
         let (done, wait) = mpsc::channel::<()>();
-        let (cancelled_flag, started_flag, stopped_flag) =
-            (&cancelled, &child_started, &admission_stopped);
+        let (cancelled_flag, started_flag, stop_cell) = (&cancelled, &child_started, &stop);
         scope.spawn(move || loop {
-            if interrupted().is_some() {
-                cancelled_flag.store(true, Ordering::SeqCst);
-                return;
-            }
-            if admission.is_some_and(|deadline| Instant::now() >= deadline)
-                && !started_flag.load(Ordering::SeqCst)
-            {
-                stopped_flag.store(true, Ordering::SeqCst);
+            if let Some(reason) = reason(started_flag.load(Ordering::SeqCst)) {
+                let _ = stop_cell.set(reason);
                 cancelled_flag.store(true, Ordering::SeqCst);
                 return;
             }
@@ -353,7 +414,7 @@ fn watched(
     });
     let observed = Observed {
         running,
-        admission_stopped: admission_stopped.load(Ordering::SeqCst),
+        stop: stop.get().copied(),
         streamed,
         streamed_bytes,
     };

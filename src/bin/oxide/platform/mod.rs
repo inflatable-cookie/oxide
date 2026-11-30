@@ -7,6 +7,7 @@
 
 mod command;
 pub(crate) mod constraint;
+mod paths;
 mod record;
 mod remote;
 mod source;
@@ -16,6 +17,7 @@ mod tests;
 pub(crate) use record::LocalRecord;
 
 use crate::cli::{self, Invocation};
+use crate::session_broker::{JoinedSession, SessionWatch};
 use crate::{budget, process, wrapper};
 use barge::run::{
     Capabilities, DenyReason, DisplayUnavailable, Fallback, PlatformConstraint, Resolution,
@@ -32,6 +34,7 @@ pub(crate) const RUN_RESULT_ENV: &str = "OXIDE_RUN_RESULT";
 /// How long one wait for a machine lasts before signals and the admission
 /// window are checked again.
 const WAIT_SLICE: Duration = Duration::from_millis(200);
+const SESSION_ENDED: &str = "the outer Oxide session ended";
 
 /// What a verification command asked for.
 #[derive(Debug)]
@@ -103,15 +106,37 @@ pub(crate) fn select(
     )
 }
 
+/// The command's time limits as placement starts.
+#[derive(Clone, Copy, Debug, Default)]
+struct Windows {
+    /// When admission closes; an inherited deadline already caps it.
+    admission: Option<Instant>,
+    /// The command's own execution budget, which starts with the command.
+    execution: Option<Duration>,
+    /// An outer command's absolute deadline, which nothing restarts.
+    inherited: Option<Instant>,
+}
+
+impl Windows {
+    fn current() -> Self {
+        Self {
+            admission: budget::admission_deadline(),
+            execution: budget::execution_option(),
+            inherited: budget::outer_deadline(),
+        }
+    }
+}
+
 /// The caller's side of a platform run, injectable for tests.
 struct Host<'a> {
     /// The canonical working directory.
     cwd: PathBuf,
     environment: Vec<(OsString, OsString)>,
     bypass_wrapper: bool,
-    admission: Option<Instant>,
-    execution: Option<Duration>,
+    windows: Windows,
     interrupted: &'a (dyn Fn() -> Option<i32> + Sync),
+    /// Whether the outer session this command joined has ended.
+    outer_ended: &'a (dyn Fn() -> bool + Sync),
     /// `None` in a build without the `remote-runs` feature.
     transport: Option<&'a dyn remote::Transport>,
     stdout: &'a mut dyn Write,
@@ -119,17 +144,23 @@ struct Host<'a> {
 }
 
 /// Resolve and, for a machine, run a verification command.
-pub(crate) fn run(invocation: &Invocation, selection: Selection) -> Result<Dispatch, String> {
+pub(crate) fn run(
+    invocation: &Invocation,
+    selection: Selection,
+    joined: Option<&JoinedSession>,
+) -> Result<Dispatch, String> {
     let cwd = std::env::current_dir()
         .and_then(std::fs::canonicalize)
         .map_err(|error| format!("cannot read the current directory: {error}"))?;
+    let watch = joined.map(JoinedSession::watch).transpose()?;
+    let outer_ended = || watch.as_ref().is_some_and(SessionWatch::ended);
     let mut host = Host {
         cwd,
         environment: std::env::vars_os().collect(),
         bypass_wrapper: wrapper::Policy::from_env().bypasses(),
-        admission: budget::admission_deadline(),
-        execution: budget::execution_limit(),
+        windows: Windows::current(),
         interrupted: &process::received_signal,
+        outer_ended: &outer_ended,
         transport: remote::transport(),
         stdout: &mut std::io::stdout(),
         stderr: &mut std::io::stderr(),
@@ -170,7 +201,8 @@ fn dispatch(
     // The checkout is the one holding the workspace the command names.
     let directory = invocation
         .manifest_path
-        .as_ref()
+        .clone()
+        .or_else(|| paths::short_manifest(&invocation.command, &invocation.cargo_args))
         .and_then(|manifest| host.cwd.join(manifest).parent().map(Path::to_path_buf))
         .unwrap_or_else(|| host.cwd.clone());
     let Some((text, constraint)) = selection.platform else {
@@ -190,14 +222,12 @@ fn dispatch(
             bundle: None,
             patch: snapshot.patch.as_ref().map(|patch| patch.path.clone()),
         },
-        // Placement reads neither; a machine's command is built once one is
-        // held, so a local placement is never limited by what can be sent.
+        // Placement reads none of these three; a machine's command and the
+        // time it has left are set once one is held, so a local placement is
+        // never limited by what can be sent.
         command: Vec::new(),
         env: Default::default(),
-        budget: host
-            .execution
-            .unwrap_or(Duration::from_millis(budget::MAX_DURATION_MS))
-            .max(Duration::from_millis(1)),
+        budget: Duration::from_millis(budget::MAX_DURATION_MS),
         fallback: Fallback::LocalAllowed,
         container_project: None,
         owner: RunOwner::Checkout(root.clone()),
@@ -328,7 +358,11 @@ fn resolve(
         if let Some(signal) = (host.interrupted)() {
             return Ok(Resolved::Interrupted(signal));
         }
+        if (host.outer_ended)() {
+            return Err(format!("{SESSION_ENDED} while waiting for a machine"));
+        }
         let left = host
+            .windows
             .admission
             .map(|deadline| deadline.saturating_duration_since(Instant::now()));
         if left.is_some_and(|left| left.is_zero()) {

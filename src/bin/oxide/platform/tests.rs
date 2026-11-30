@@ -326,9 +326,9 @@ impl Ran {
 
 struct Setup<'a> {
     transport: Option<&'a Fake>,
-    admission: Option<Duration>,
-    execution: Option<Duration>,
+    windows: Windows,
     interrupted: &'a (dyn Fn() -> Option<i32> + Sync),
+    outer_ended: &'a (dyn Fn() -> bool + Sync),
     environment: Vec<(OsString, OsString)>,
 }
 
@@ -336,9 +336,9 @@ impl<'a> Setup<'a> {
     fn new(transport: &'a Fake) -> Self {
         Self {
             transport: Some(transport),
-            admission: None,
-            execution: None,
+            windows: Windows::default(),
             interrupted: &|| None,
+            outer_ended: &|| false,
             environment: Vec::new(),
         }
     }
@@ -351,9 +351,9 @@ impl<'a> Setup<'a> {
                 cwd: fixture.repo.clone(),
                 environment: self.environment,
                 bypass_wrapper: true,
-                admission: self.admission.map(|window| Instant::now() + window),
-                execution: self.execution,
+                windows: self.windows,
                 interrupted: self.interrupted,
+                outer_ended: self.outer_ended,
                 transport: self.transport.map(|fake| fake as &dyn Transport),
                 stdout: &mut stdout,
                 stderr: &mut stderr,
@@ -759,6 +759,242 @@ fn the_remote_command_holds_no_local_path() {
     assert!(error.contains("inside the checkout"), "{error}");
 }
 
+/// The machine starts at the root, so every path Cargo or nextest would
+/// resolve from a subdirectory has to name the same file from there.
+#[test]
+fn subdirectory_paths_keep_their_meaning_at_the_root() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "member/Cargo.toml",
+        "[package]\nname = \"member\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write("member/.config/nextest.toml", "");
+    fixture.write(".config/nextest.toml", "");
+    fixture.write("member/spec.json", "{}");
+    let nextest = |rest: &[&str], variables: &[(&str, &str)]| {
+        let mut given = vec!["run"];
+        given.extend_from_slice(rest);
+        build_in(
+            &fixture,
+            "member",
+            &invocation("nextest", &given),
+            variables,
+        )
+    };
+    // The value that follows `flag` in the command the machine runs.
+    let sent = |rest: &[&str], flag: &str| {
+        let argv = nextest(rest, &[]).unwrap().argv;
+        let at = argv.iter().position(|argument| argument == flag).unwrap();
+        argv[at + 1].clone()
+    };
+    for flag in [
+        "--archive-file",
+        "--binaries-metadata",
+        "--build-dir-remap",
+        "--cargo-metadata",
+        "--config-file",
+        "--extract-to",
+        "--target-dir-remap",
+        "--user-config-file",
+        "--workspace-remap",
+        "--lockfile-path",
+    ] {
+        let value = ".config/nextest.toml";
+        let expected = "member/.config/nextest.toml";
+        assert_eq!(sent(&[flag, value], flag), expected, "{flag}");
+        let inline = format!("{flag}={value}");
+        assert_eq!(sent(&[&inline], flag), expected, "{inline}");
+    }
+    // Existing or not, above or below, relative or absolute.
+    assert_eq!(
+        sent(&["--extract-to", "out/new"], "--extract-to"),
+        "member/out/new"
+    );
+    assert_eq!(
+        sent(
+            &["--config-file", "../.config/nextest.toml"],
+            "--config-file"
+        ),
+        ".config/nextest.toml"
+    );
+    assert_eq!(sent(&["--workspace-remap", ".."], "--workspace-remap"), ".");
+    let absolute = fixture.repo.join("member/spec.json").display().to_string();
+    assert_eq!(
+        sent(&["--config-file", &absolute], "--config-file"),
+        "member/spec.json"
+    );
+    assert_eq!(
+        sent(&["--user-config-file", "none"], "--user-config-file"),
+        "none"
+    );
+    // Cargo's short `-m`, which nextest does not take.
+    for command in ["check", "clippy", "test"] {
+        for short in [
+            &["-m", "../Cargo.toml"][..],
+            &["-m../Cargo.toml"],
+            &["-m=../Cargo.toml"],
+            &["-qm", "../Cargo.toml"],
+        ] {
+            let argv = build_in(&fixture, "member", &invocation(command, short), &[])
+                .unwrap()
+                .argv;
+            let manifests: Vec<_> = argv
+                .iter()
+                .enumerate()
+                .filter(|(_, argument)| *argument == "--manifest-path")
+                .map(|(at, _)| argv[at + 1].as_str())
+                .collect();
+            assert_eq!(manifests, ["Cargo.toml"], "{short:?}: {argv:?}");
+        }
+    }
+    assert_eq!(
+        sent(&["--target", "spec.json"], "--target"),
+        "member/spec.json"
+    );
+    assert_eq!(
+        sent(&["--target", "x86_64-unknown-linux-gnu"], "--target"),
+        "x86_64-unknown-linux-gnu"
+    );
+    let command = nextest(&[], &[("CARGO_BUILD_TARGET", "spec.json")]).unwrap();
+    assert_eq!(command.env["CARGO_BUILD_TARGET"], "member/spec.json");
+
+    // A path that leaves the checkout cannot be rewritten.
+    for rest in [
+        &["--archive-file", "../../archive.tar.zst"][..],
+        &["--extract-to=/opt/extract"],
+        &["--manifest-path", "/srv/other/Cargo.toml"],
+    ] {
+        let error = nextest(rest, &[]).unwrap_err();
+        assert!(error.contains("inside the checkout"), "{rest:?}: {error}");
+    }
+    for rerun in [
+        &["--rerun", "latest"][..],
+        &["--rerun=latest"],
+        &["-Rlatest"],
+    ] {
+        let error = nextest(rerun, &[]).unwrap_err();
+        assert!(error.contains("--rerun"), "{rerun:?}: {error}");
+    }
+    // A `--config` key that could hold a relative path cannot be rewritten.
+    for config in [
+        "paths=['vendor']",
+        "source.vendor.directory='vendor'",
+        "target.x86_64-unknown-linux-gnu.linker='cc.sh'",
+        "patch.crates-io.app.path='app'",
+        "env.DATA.value='data'",
+    ] {
+        let error = nextest(&["--config", config], &[]).unwrap_err();
+        assert!(
+            error.contains("from below the checkout root"),
+            "{config}: {error}"
+        );
+        // At the root the same relative value means the same thing there.
+        build_in(
+            &fixture,
+            "",
+            &invocation("check", &["--config", config]),
+            &[],
+        )
+        .unwrap();
+    }
+    for config in [
+        "profile.dev.debug=0",
+        "build.jobs=4",
+        "net.offline=true",
+        "term.verbose=true",
+        "build.rustflags=['-Dwarnings']",
+        "target.x86_64-unknown-linux-gnu.rustflags=['-Dwarnings']",
+    ] {
+        assert_eq!(sent(&["--config", config], "--config"), config);
+    }
+}
+
+#[test]
+fn any_path_only_this_host_has_is_refused() {
+    let fixture = Fixture::new();
+    for (name, value) in [
+        ("RUSTFLAGS", "-L/usr/lib/llvm-18/lib"),
+        ("RUSTFLAGS", "-L native=/opt/sdk/lib"),
+        ("RUSTFLAGS", "-C linker=/opt/toolchain/bin/clang"),
+        ("RUSTFLAGS", "-Clink-arg=-Wl,-rpath,/nix/store/abc/lib"),
+        ("RUSTFLAGS", "-C link-arg=--sysroot=/srv/sysroot"),
+        ("RUSTFLAGS", "-Clink-args=-isystem/usr/include"),
+        ("RUSTFLAGS", "--remap-path-prefix /home/ci=."),
+        ("RUSTFLAGS", "-L../sibling/lib"),
+        ("RUSTFLAGS", "@/etc/rustc-args"),
+        ("CARGO_ENCODED_RUSTFLAGS", "-L\u{1f}/mnt/libs"),
+        ("RUSTDOCFLAGS", "--html-in-header ~/header.html"),
+        ("RUSTDOCFLAGS", "--html-in-header ~builder/header.html"),
+        ("RUSTDOCFLAGS", "--index-page=file:///srv/index.md"),
+        ("CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO", "/tmp"),
+        ("RUSTUP_TOOLCHAIN", "/opt/rust/custom"),
+        ("CARGO_BUILD_TARGET", "/opt/specs/board.json"),
+    ] {
+        let error =
+            build_in(&fixture, "", &invocation("check", &[]), &[(name, value)]).unwrap_err();
+        assert!(
+            error.contains("local path") && error.contains(name),
+            "{name}={value}: {error}"
+        );
+    }
+    for rest in [
+        &[
+            "--config",
+            "target.x86_64-unknown-linux-gnu.linker=\"/usr/bin/mold\"",
+        ][..],
+        &["--config=build.rustflags=['-L', '/usr/local/lib']"],
+        &["--config", "source.mirror.local-registry='/srv/registry'"],
+        &["--config", "paths=['../sibling']"],
+        &["--config", "registries.mine.index='file:///srv/index'"],
+        &["--target", "/opt/specs/board.json"],
+        &["--package", "path+file:///srv/crate#1.0.0"],
+        &["--", "--logfile=/var/log/test.log"],
+    ] {
+        let error = build_in(&fixture, "", &invocation("test", rest), &[]).unwrap_err();
+        assert!(
+            error.contains("local path") || error.contains("inside the checkout"),
+            "{rest:?}: {error}"
+        );
+    }
+    // Nothing here names a place on this host.
+    let variables = [
+        (
+            "RUSTFLAGS",
+            "-D warnings -Lnative=vendor/lib --cfg feature=\"a/b\"",
+        ),
+        (
+            "RUSTDOCFLAGS",
+            "--extern-html-root-url serde=https://docs.rs/serde",
+        ),
+        (
+            "CARGO_ENCODED_RUSTFLAGS",
+            "-Dwarnings\u{1f}-Cdebug-assertions",
+        ),
+    ];
+    for (command, rest) in [
+        (
+            "check",
+            &["--features", "dep/feature", "-Fother/feature"][..],
+        ),
+        (
+            "check",
+            &[
+                "--config",
+                "registries.mine.index='sparse+https://example.test/i/'",
+            ],
+        ),
+        ("test", &["--", "module::test", "--skip", "range 1..2"]),
+        ("nextest", &["run", "-E", "test(/^parse/) & binary(/cli/)"]),
+        (
+            "nextest",
+            &["run", "-Etest(/x/)", "--filterset=binary(/y/)"],
+        ),
+    ] {
+        build_in(&fixture, "", &invocation(command, rest), &variables)
+            .unwrap_or_else(|error| panic!("{rest:?}: {error}"));
+    }
+}
+
 /// Apply the snapshot's patch to a fresh checkout of its base, as the machine
 /// does, and check that it produces the expected tree.
 fn reproduces(fixture: &Fixture, snapshot: &source::Snapshot) {
@@ -930,7 +1166,7 @@ fn a_remote_run_streams_records_summarises_and_returns_the_lease() {
             (Pipe::Stderr, b"to stderr\n"),
         ];
         let mut setup = Setup::new(&fake);
-        setup.execution = Some(Duration::from_secs(90));
+        setup.windows.execution = Some(Duration::from_secs(90));
         setup.environment = environment(&[("RUSTFLAGS", "-D warnings"), ("SECRET", "x")]);
 
         let ran = setup.run(
@@ -1183,10 +1419,142 @@ fn signals_and_the_admission_window_cancel_a_machine() {
     // Still preparing when the window closes: the admission deadline.
     let fake = Fake::new(Script::UntilCancelled { started: false });
     let mut setup = Setup::new(&fake);
-    setup.admission = Some(Duration::from_secs(5));
+    setup.windows.admission = Some(Instant::now() + Duration::from_secs(5));
     let ran = setup.run(&fixture, &check);
     assert_eq!(ran.code(), 124, "{}", ran.stderr);
     assert_eq!(fake.requests.borrow().len(), 1);
+    assert_eq!(fixture.leases(), 0);
+}
+
+/// A nested command's outer deadline is absolute: the time spent preparing
+/// and waiting for a machine comes out of what the machine gets.
+#[test]
+fn a_delayed_nested_run_gets_only_what_is_left_of_the_outer_deadline() {
+    let fixture = Fixture::new();
+    fixture.machine(FOREIGN);
+    let check = invocation("check", &["--platform", FOREIGN]);
+    for (own, longest) in [(None, 28_500), (Some(90), 28_500), (Some(2), 2_000)] {
+        budget::clear();
+        if let Some(own) = own {
+            budget::install(budget::Options {
+                execution: Some(Duration::from_secs(own)),
+                ..budget::Options::default()
+            })
+            .unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        budget::cap_to_outer(deadline).unwrap();
+        let windows = Windows::current();
+        assert_eq!(windows.inherited, Some(deadline));
+        assert_eq!(windows.admission, Some(deadline));
+        assert_eq!(windows.execution, own.map(Duration::from_secs));
+        let held = fixture.occupy();
+        let barge = fixture.barge.clone();
+        let id = held.id().to_owned();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            barge.machine_return(&id).unwrap();
+        });
+        let fake = Fake::exits(0);
+        let mut setup = Setup::new(&fake);
+        setup.windows = windows;
+        let ran = setup.run(&fixture, &check);
+        release.join().unwrap();
+        assert_eq!(ran.code(), 0, "{}", ran.stderr);
+        let sent = fake.requests.borrow()[0].0.budget;
+        assert!(
+            !sent.is_zero() && sent <= Duration::from_millis(longest),
+            "{own:?}: {sent:?}"
+        );
+        budget::clear();
+    }
+}
+
+#[test]
+fn the_outer_deadline_cancels_the_machine() {
+    // Before the command starts it is the admission deadline; once it is
+    // running, the execution budget.
+    for (started, code) in [(false, 124), (true, 125)] {
+        let fixture = Fixture::new();
+        fixture.machine(FOREIGN);
+        let record = fixture.root.join("result.json");
+        budget::clear();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        budget::cap_to_outer(deadline).unwrap();
+        let fake = Fake::new(Script::UntilCancelled { started });
+        let mut setup = Setup::new(&fake);
+        setup.windows = Windows::current();
+        let ran = setup.run(
+            &fixture,
+            &invocation(
+                "test",
+                &[
+                    "--platform",
+                    FOREIGN,
+                    "--run-result",
+                    record.to_str().unwrap(),
+                ],
+            ),
+        );
+        assert!(Instant::now() >= deadline);
+        assert_eq!(ran.code(), code, "{}", ran.stderr);
+        assert_eq!(fake.requests.borrow().len(), 1);
+        assert_eq!(
+            recorded(&record).outcome,
+            if started {
+                RunOutcome::BudgetExpired
+            } else {
+                RunOutcome::Cancelled
+            }
+        );
+        assert_eq!(fixture.leases(), 0);
+        budget::clear();
+    }
+    // A deadline already passed starts nothing on the machine.
+    let fixture = Fixture::new();
+    fixture.machine(FOREIGN);
+    let fake = Fake::exits(0);
+    let mut setup = Setup::new(&fake);
+    setup.windows.inherited = Some(Instant::now());
+    let ran = setup.run(&fixture, &invocation("check", &["--platform", FOREIGN]));
+    assert_eq!(ran.code(), 124, "{}", ran.stderr);
+    assert!(fake.requests.borrow().is_empty());
+    assert_eq!(fixture.leases(), 0);
+}
+
+#[test]
+fn an_ended_outer_session_cancels_the_machine() {
+    let fixture = Fixture::new();
+    let platform = host_platform();
+    fixture.machine(&platform);
+    let check = invocation("check", &["--platform", &platform]);
+    for script in [
+        Script::UntilCancelled { started: true },
+        Script::UntilCancelled { started: false },
+    ] {
+        let polls = AtomicUsize::new(0);
+        let ended = || polls.fetch_add(1, Ordering::SeqCst) >= 6;
+        let fake = Fake::new(script);
+        let mut setup = Setup::new(&fake);
+        setup.outer_ended = &ended;
+        let ran = setup.run(&fixture, &check);
+        let error = ran.result.unwrap_err();
+        assert!(error.contains("outer Oxide session ended"), "{error}");
+        assert_eq!(fake.requests.borrow().len(), 1);
+        assert_eq!(fixture.leases(), 0);
+    }
+    // A machine failure after the session ended starts nothing here.
+    let polls = AtomicUsize::new(0);
+    let ended = || polls.fetch_add(1, Ordering::SeqCst) >= 3;
+    let fake = Fake::fails();
+    let mut setup = Setup::new(&fake);
+    setup.outer_ended = &ended;
+    let ran = setup.run(&fixture, &check);
+    assert!(
+        !matches!(ran.result, Ok(Dispatch::Local(_))),
+        "{:?}",
+        ran.result
+    );
     assert_eq!(fixture.leases(), 0);
 }
 
@@ -1214,7 +1582,7 @@ fn a_full_machine_is_waited_for_within_admission() {
     // The window closes first.
     let fake = Fake::exits(0);
     let mut setup = Setup::new(&fake);
-    setup.admission = Some(Duration::from_secs(5));
+    setup.windows.admission = Some(Instant::now() + Duration::from_secs(5));
     let ran = setup.run(&fixture, &check);
     assert_eq!(ran.code(), 124, "{}", ran.stderr);
     assert_eq!(ran.stderr.matches(waiting).count(), 1, "{}", ran.stderr);

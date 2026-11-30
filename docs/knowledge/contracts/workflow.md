@@ -363,21 +363,33 @@ Submodules and Git LFS refuse any platform request before Barge is asked.
 - The argv is `cargo` with the arguments Oxide would use here. The profile
   recipe travels as `--config` values. The machine places build and target
   directories.
-- The machine starts at its checkout root. `--manifest-path` is sent relative
-  to the root, and a subdirectory adds the manifest Cargo would select there.
-  A run from outside the checkout refuses, as does one with `.cargo/config*` or
-  `rust-toolchain*` between the working directory and the root.
+- The machine starts at its checkout root. A run from outside the checkout
+  refuses, as does one with `.cargo/config*` or `rust-toolchain*` between the
+  working directory and the root. A subdirectory adds the manifest Cargo would
+  select there.
+- Path options are rewritten relative to the root, and refuse a path outside
+  the checkout: `--manifest-path` (and `-m`), a `--target` or
+  `CARGO_BUILD_TARGET` specification file, `--lockfile-path`, `--artifact-dir`,
+  `--out-dir`, and nextest's `--archive-file`, `--binaries-metadata`,
+  `--build-dir-remap`, `--cargo-metadata`, `--config-file`, `--extract-to`,
+  `--target-dir-remap`, `--user-config-file` (`none` stays) and
+  `--workspace-remap`.
+- A relative path in `--config` starts at the working directory. From a
+  subdirectory only `net.*`, `profile.*`, `term.*`, `build.jobs`,
+  `build.incremental` and the `rustflags` and `rustdocflags` keys are sent.
 - Only these caller variables are sent: `CARGO_BUILD_TARGET`,
   `CARGO_ENCODED_RUSTFLAGS`, `CARGO_INCREMENTAL`, `CARGO_PROFILE_*` (except
   those the recipe sets), `CARGO_TERM_COLOR`, `NEXTEST_PROFILE`,
   `RUSTDOCFLAGS`, `RUSTFLAGS`, `RUSTUP_TOOLCHAIN`, `RUST_BACKTRACE`,
   `RUST_LIB_BACKTRACE` and `RUST_TEST_THREADS`. The
   [wrapper bypass](#inherited-rustc-wrapper) adds `RUSTC_WRAPPER=""`.
-- An argument or sent value naming a local path refuses: the checkout root,
-  `HOME`, `CARGO_HOME`, `TMPDIR`, or anything under `/Users/`, `/Volumes/`,
-  `/private/` or `/var/folders/`.
+- Any other argument or sent value naming a local path refuses: an absolute
+  path anywhere (including after `-L` or `=`), `~/`, a `file:` URL, or a
+  relative path that climbs out with `..`. Other URLs pass, as do nextest
+  filtersets, where `/…/` is a regex. A path on the machine therefore cannot be
+  named either.
 - The caller's Cargo configuration files and rustup directory overrides do not
-  travel. `clippy --fix` refuses.
+  travel. `clippy --fix` and nextest `--rerun` refuse.
 
 Output streams live to stdout and stderr. If a confirmed result's log holds
 more than arrived live, the whole log follows on stderr. Ctrl-C or a
@@ -401,6 +413,12 @@ A command that exited non-zero is never run again. After exit 76, check
 `barge run status`; Oxide never repeats the command. The admission budget runs
 until the machine reports the command running. `--budget-events` records for a
 remote run are written when it ends.
+
+In a [nested session](session-broker.md) the outer deadline is absolute. The
+machine's run budget is the shorter of the command's own execution budget and
+what is left at dispatch, and Oxide cancels at the deadline: exit 124 before
+the command starts, 125 after. The outer session ending also cancels, and the
+command fails without a result or a local fallback.
 
 The summary is one line:
 `oxide: remote linux-x86_64 on bazzite slot 0, tree <short>, exited 0, 23.5s, wake 4.1s, log <location>, quick profile, build strategy`.

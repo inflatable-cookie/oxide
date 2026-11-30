@@ -4,6 +4,7 @@
 //! The machine starts it at the root of its own checkout and places build
 //! output itself.
 
+use super::paths::{self, Kind};
 use crate::cli::{self, Invocation, Profile};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -24,10 +25,7 @@ const ALLOWED: [&str; 11] = [
     "RUST_TEST_THREADS",
 ];
 const PROFILE_PREFIX: &str = "CARGO_PROFILE_";
-/// Prefixes that only mean something on the machine that asked.
-const LOCAL_PREFIXES: [&str; 4] = ["/Users/", "/Volumes/", "/private/", "/var/folders/"];
-/// Variables that name this machine's own directories.
-const LOCAL_VARIABLES: [&str; 3] = ["HOME", "CARGO_HOME", "TMPDIR"];
+const TARGET_VARIABLE: &str = "CARGO_BUILD_TARGET";
 
 /// What the caller's side knows.
 pub(super) struct Caller<'a> {
@@ -71,38 +69,40 @@ pub(super) fn build(invocation: &Invocation, caller: &Caller<'_>) -> Result<Remo
             "--platform cannot take clippy --fix: the fixes would stay on the machine".to_owned(),
         );
     }
+    if invocation.command == "nextest"
+        && options.iter().any(|argument| {
+            argument.starts_with("-R") || argument == "--rerun" || argument.starts_with("--rerun=")
+        })
+    {
+        return Err(
+            "--platform cannot take nextest --rerun: its recorded runs are on this host".to_owned(),
+        );
+    }
 
     let mut argv = vec!["cargo".to_owned()];
-    let mut manifest_given = false;
-    let mut options = options.iter();
-    while let Some(argument) = options.next() {
-        let manifest = if argument == "--manifest-path" {
-            Some(
-                options
-                    .next()
-                    .ok_or("--manifest-path requires a value")?
-                    .as_str(),
-            )
-        } else {
-            argument.strip_prefix("--manifest-path=")
-        };
-        match manifest {
-            Some(path) => {
-                manifest_given = true;
-                argv.push("--manifest-path".to_owned());
-                argv.push(in_checkout(caller, Path::new(path))?);
-            }
-            None => argv.push(argument.clone()),
-        }
-    }
+    let manifest_given = options_for_machine(
+        &invocation.command,
+        options,
+        caller,
+        !nested.as_os_str().is_empty(),
+        &mut argv,
+    )?;
     // Cargo picks the package from the working directory; the machine starts
     // at the root, so name the same manifest.
     if !manifest_given && !nested.as_os_str().is_empty() {
         let manifest = nearest_manifest(caller.root, caller.cwd)
             .ok_or("no Cargo.toml between this directory and the checkout root")?;
         if manifest.parent() != Some(caller.root) {
+            let manifest = manifest
+                .to_str()
+                .ok_or("--platform needs a UTF-8 manifest path")?;
             argv.push("--manifest-path".to_owned());
-            argv.push(in_checkout(caller, &manifest)?);
+            argv.push(paths::rebase(
+                caller.root,
+                caller.cwd,
+                "--manifest-path",
+                manifest,
+            )?);
         }
     }
 
@@ -120,17 +120,71 @@ pub(super) fn build(invocation: &Invocation, caller: &Caller<'_>) -> Result<Remo
         argv.push("--config".to_owned());
         argv.push(value.to_owned());
     }
-    argv.extend_from_slice(trailing);
+    for argument in trailing {
+        refuse_local_path("argument", argument, argument)?;
+        argv.push(argument.clone());
+    }
 
     let env = environment(invocation.profile, caller)?;
-    let local = local_markers(caller);
-    for argument in &argv {
-        refuse_local_path("argument", argument, argument, &local)?;
-    }
-    for (name, value) in &env {
-        refuse_local_path("variable", name, value, &local)?;
-    }
     Ok(RemoteCommand { argv, env })
+}
+
+/// Add Cargo's options as the machine must read them, and report whether they
+/// name a manifest.
+fn options_for_machine(
+    command: &str,
+    options: &[String],
+    caller: &Caller<'_>,
+    below_root: bool,
+    argv: &mut Vec<String>,
+) -> Result<bool, String> {
+    let mut manifest_given = false;
+    let mut options = options.iter();
+    while let Some(argument) = options.next() {
+        let Some((kind, flag, written)) = paths::option(command, argument) else {
+            refuse_local_path("argument", argument, argument)?;
+            argv.push(argument.clone());
+            continue;
+        };
+        let value = match written {
+            Some(value) => value,
+            None => options
+                .next()
+                .ok_or_else(|| format!("{flag} requires a value"))?,
+        };
+        match kind {
+            Kind::Manifest | Kind::Path => {
+                let flag = if kind == Kind::Manifest {
+                    manifest_given = true;
+                    "--manifest-path"
+                } else {
+                    flag
+                };
+                argv.push(flag.to_owned());
+                argv.push(paths::rebase(caller.root, caller.cwd, flag, value)?);
+            }
+            Kind::Target if paths::is_target_path(value) => {
+                argv.push(flag.to_owned());
+                argv.push(paths::rebase(caller.root, caller.cwd, flag, value)?);
+            }
+            Kind::Target | Kind::Config | Kind::Filterset => {
+                if kind != Kind::Filterset {
+                    refuse_local_path("argument", value, value)?;
+                }
+                if kind == Kind::Config && below_root && !paths::config_travels_from_below(value) {
+                    return Err(format!(
+                        "--platform cannot take --config {} from below the checkout root: it may name a path relative to this directory; run from the root",
+                        crate::config::bounded(value)
+                    ));
+                }
+                argv.push(argument.clone());
+                if written.is_none() {
+                    argv.push(value.to_owned());
+                }
+            }
+        }
+    }
+    Ok(manifest_given)
 }
 
 fn environment(profile: Profile, caller: &Caller<'_>) -> Result<BTreeMap<String, String>, String> {
@@ -159,7 +213,13 @@ fn environment(profile: Profile, caller: &Caller<'_>) -> Result<BTreeMap<String,
         let value = value
             .to_str()
             .ok_or_else(|| format!("--platform needs a UTF-8 value in {name}"))?;
-        env.insert(name.to_owned(), value.to_owned());
+        let value = if name == TARGET_VARIABLE && paths::is_target_path(value) {
+            paths::rebase(caller.root, caller.cwd, name, value)?
+        } else {
+            refuse_local_path("variable", name, value)?;
+            value.to_owned()
+        };
+        env.insert(name.to_owned(), value);
     }
     if caller.bypass_wrapper {
         env.insert("RUSTC_WRAPPER".to_owned(), String::new());
@@ -167,51 +227,14 @@ fn environment(profile: Profile, caller: &Caller<'_>) -> Result<BTreeMap<String,
     Ok(env)
 }
 
-fn local_markers(caller: &Caller<'_>) -> Vec<String> {
-    let mut markers: Vec<String> = LOCAL_PREFIXES.map(str::to_owned).to_vec();
-    let directories = caller
-        .environment
-        .iter()
-        .filter(|(name, _)| LOCAL_VARIABLES.iter().any(|local| name == local))
-        .map(|(_, value)| PathBuf::from(value))
-        .chain([caller.root.to_path_buf()]);
-    for directory in directories {
-        let text = directory.to_string_lossy().trim_end_matches('/').to_owned();
-        // `/` and `/tmp` name something on every machine.
-        if directory.is_absolute() && !text.is_empty() && text != "/tmp" {
-            markers.push(text);
-        }
-    }
-    markers
-}
-
-fn refuse_local_path(what: &str, name: &str, value: &str, local: &[String]) -> Result<(), String> {
-    if local.iter().any(|marker| value.contains(marker.as_str())) {
+fn refuse_local_path(what: &str, name: &str, value: &str) -> Result<(), String> {
+    if paths::names_local_path(value) {
         return Err(format!(
             "--platform cannot send the local path in {what} {}; use a path relative to the checkout",
             crate::config::bounded(name)
         ));
     }
     Ok(())
-}
-
-/// A path inside the checkout, relative to its root.
-fn in_checkout(caller: &Caller<'_>, path: &Path) -> Result<String, String> {
-    let resolved =
-        caller.cwd.join(path).canonicalize().map_err(|error| {
-            format!("cannot resolve --manifest-path {}: {error}", path.display())
-        })?;
-    resolved
-        .strip_prefix(caller.root)
-        .ok()
-        .and_then(Path::to_str)
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            format!(
-                "--platform needs a manifest inside the checkout; {} is not",
-                path.display()
-            )
-        })
 }
 
 fn nearest_manifest(root: &Path, cwd: &Path) -> Option<PathBuf> {

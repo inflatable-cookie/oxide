@@ -111,6 +111,22 @@ fn assert_refused(broker: &SessionBroker, bytes: &[u8]) {
 }
 
 #[test]
+fn a_session_watch_sees_the_outer_command_end() {
+    let broker = broker(None);
+    let (client, _) = join(&broker);
+    let session = JoinedSession {
+        client,
+        relay: None,
+        permit: RefCell::new(None),
+        deadline: None,
+    };
+    let watch = session.watch().unwrap();
+    assert!(!watch.ended());
+    drop(broker);
+    assert!(watch.ended());
+}
+
+#[test]
 fn rejects_an_incorrect_token_of_the_right_length() {
     let broker = broker(None);
     let mut wrong_token = broker.session.token.clone().into_bytes();

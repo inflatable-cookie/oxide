@@ -380,19 +380,14 @@ pub fn has_execution() -> bool {
     })
 }
 
-/// The execution window a command still to start may use: its own option,
-/// capped by an inherited outer deadline.
-pub fn execution_limit() -> Option<Duration> {
-    with(|state| {
-        let state = state?;
-        let outer = state
-            .outer_deadline
-            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
-        match (state.options.execution, outer) {
-            (Some(local), Some(outer)) => Some(local.min(outer)),
-            (local, outer) => local.or(outer),
-        }
-    })
+/// The command's own `--execution-budget`.
+pub fn execution_option() -> Option<Duration> {
+    with(|state| state.and_then(|state| state.options.execution))
+}
+
+/// The absolute deadline inherited from an outer command.
+pub fn outer_deadline() -> Option<Instant> {
+    with(|state| state.and_then(|state| state.outer_deadline))
 }
 
 pub(crate) fn has_events() -> bool {

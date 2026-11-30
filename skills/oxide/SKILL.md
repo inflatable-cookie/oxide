@@ -142,7 +142,8 @@ Remote exit codes are the command's own, plus 124 and 125 for the budgets and
 and this host cannot stand in. Exit 76 means the result is unknown: check
 `barge run status` and do not blindly repeat the command. Do not drop
 `--platform` to get past a refusal; report it. Refusals include submodules,
-Git LFS and local paths in arguments.
+Git LFS, and any absolute or outside-the-checkout path in arguments or flags
+such as `RUSTFLAGS`.
 
 ## Waits and refusals
 

@@ -85,7 +85,7 @@ fn run_session(
     // Placement comes before any pool effect: a remote run takes no slot and
     // no host build permit.
     let record = match platform {
-        Some(selection) => match platform::run(&invocation, selection)? {
+        Some(selection) => match platform::run(&invocation, selection, joined)? {
             platform::Dispatch::Exit(code) => return Ok(code),
             platform::Dispatch::Local(record) => record,
         },
