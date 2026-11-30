@@ -32,8 +32,9 @@ The unpublished root package uses Rust edition 2021 and declares
 names remain subject to [Q-005](questions.md#q-005--what-names-are-safe-to-publish).
 It contains a Unix-only local storage library, the unpublished `oxide` binary
 (the standalone lease binary was retired in oxide#102; the storage-inventory
-binary in oxide#340), and pins `sha2` 0.11.0 for
-persisted lease-token hashes. It pins `basic-toml` `=0.1.10` (oxide#095), the
+binary in oxide#340), and pins `sha2` `=0.11.3` for
+persisted lease-token hashes. It pins `longhorn-storage-layout` to Longhorn tag
+`v0.7.0` (oxide#385), which also locks `longhorn-core` 0.7.0. It pins `basic-toml` `=0.1.10` (oxide#095), the
 strict-profile exception in Tom's
 [2026-10-19 ruling](vision.md#product-workflow-direction), only to parse Cargo
 config for [`clean --cargo-cache`](contracts/workflow.md#cargo-home-hygiene)
