@@ -13,6 +13,17 @@ use std::time::{Duration, Instant};
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
+/// Admission bound for a nested command that must succeed. Its outcome does
+/// not depend on speed, but a fresh pool and each cold slot creation take
+/// seconds on a loaded runner, so a short bound made success race the clock.
+/// Only the 500 ms and 750 ms checks below are asserted to expire, and they
+/// expire because the test holds the host permit, not because of timing.
+const SUCCESS_ADMISSION: &str = "60s";
+
+/// Execution window for an outer `exec` that hosts the scenario. It covers
+/// first-use pool creation and every cold slot the scenario starts.
+const OUTER_WINDOW: &str = "120s";
+
 struct Fixture {
     scratch: Scratch,
     checkout: PathBuf,
@@ -61,6 +72,23 @@ impl Fixture {
             "{records:?}"
         );
         assert_eq!(state["tickets"].as_array().unwrap().len(), 0);
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        // A failed assertion must not leave shell loops polling a fixture that
+        // is about to be removed. Release every gate they wait on so they exit.
+        for gate in [
+            "outer.build",
+            "outer.done",
+            "second.build",
+            "other.done",
+            "first.done",
+            "second.done",
+        ] {
+            let _ = fs::write(self.scratch.path().join(gate), "");
+        }
     }
 }
 
@@ -125,7 +153,7 @@ fn idle_exec_yields_and_concurrent_nested_builds_share_one_permit() {
         .args([
             "exec",
             "--execution-budget",
-            "45s",
+            OUTER_WINDOW,
             "--",
             "/bin/sh",
             "-ec",
@@ -136,10 +164,10 @@ fn idle_exec_yields_and_concurrent_nested_builds_share_one_permit() {
                 test "$?" -eq 124
             fi
             touch "$GATES/deadline.done"
-            BUILD_GATE="$GATES/first" "$1" check --admission-budget 25s &
+            BUILD_GATE="$GATES/first" "$1" check --admission-budget 60s &
             first=$!
             while [ ! -f "$GATES/second.build" ]; do sleep 0.02; done
-            BUILD_GATE="$GATES/second" "$1" exec -- "$1" check --admission-budget 15s &
+            BUILD_GATE="$GATES/second" "$1" exec -- "$1" check --admission-budget 60s &
             second=$!
             wait "$first"
             touch "$GATES/first.returned"
@@ -164,7 +192,7 @@ fn idle_exec_yields_and_concurrent_nested_builds_share_one_permit() {
         .args([
             "check",
             "--admission-budget",
-            "8s",
+            SUCCESS_ADMISSION,
             "--execution-budget",
             "30s",
         ])
@@ -207,7 +235,7 @@ fn idle_exec_yields_and_concurrent_nested_builds_share_one_permit() {
     let admitted = fixture
         .command()
         .current_dir(&other)
-        .args(["check", "--admission-budget", "5s"])
+        .args(["check", "--admission-budget", SUCCESS_ADMISSION])
         .output()
         .unwrap();
     assert!(admitted.status.success(), "{}", stderr(&admitted));
@@ -226,12 +254,12 @@ fn a_crashed_nested_build_returns_its_borrow_while_exec_keeps_the_slot() {
         .args([
             "exec",
             "--execution-budget",
-            "45s",
+            OUTER_WINDOW,
             "--",
             "/bin/sh",
             "-ec",
             r#"
-            if CRASH_BUILD=1 "$1" check --admission-budget 10s; then exit 99; else
+            if CRASH_BUILD=1 "$1" check --admission-budget 60s; then exit 99; else
                 test "$?" -eq 137
             fi
             touch "$GATES/crash.done"
@@ -254,7 +282,7 @@ fn a_crashed_nested_build_returns_its_borrow_while_exec_keeps_the_slot() {
     let admitted = fixture
         .command()
         .current_dir(&other)
-        .args(["check", "--admission-budget", "5s"])
+        .args(["check", "--admission-budget", SUCCESS_ADMISSION])
         .output()
         .unwrap();
     assert!(admitted.status.success(), "{}", stderr(&admitted));
@@ -283,7 +311,14 @@ fn nested_execs_take_spare_slots_at_a_host_limit_of_one() {
     .unwrap();
     let output = fixture
         .command()
-        .args(["exec", "--execution-budget", "15s", "--", "/bin/sh", "-e"])
+        .args([
+            "exec",
+            "--execution-budget",
+            OUTER_WINDOW,
+            "--",
+            "/bin/sh",
+            "-e",
+        ])
         .arg(tool)
         .args([OXIDE, "2"])
         .output()
@@ -323,7 +358,7 @@ fn a_joined_slot_leaves_the_other_host_permit_available() {
         .args([
             "exec",
             "--execution-budget",
-            "15s",
+            OUTER_WINDOW,
             "--",
             "/bin/sh",
             "-ec",
@@ -336,7 +371,7 @@ fn a_joined_slot_leaves_the_other_host_permit_available() {
         trap 'touch member-done; wait "$member"' EXIT
         while [ ! -f member-ready ]; do sleep 0.02; done
         env -u OXIDE_SESSION_BROKER -u OXIDE_SESSION_TOKEN \
-            "$1" exec --admission-budget 3s -- /usr/bin/true
+            "$1" exec --admission-budget 60s -- /usr/bin/true
         "#,
             "outer",
             OXIDE,
