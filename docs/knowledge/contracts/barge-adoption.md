@@ -13,7 +13,7 @@ storage invariants still apply.
 
 `barge` and `barge-machine` are Git dependencies pinned to one full 40-hex
 revision in `Cargo.toml` and `Cargo.lock`, never a branch or tag. The current
-pin is Barge main `e1b98907fa92602c2d241636f740016245299b4a`. Only test builds
+pin is Barge main `ebe536150320cc57480aaeda67a0c4e98dd01fbd`. Only test builds
 request Barge's `testing` feature. `barge-machine` sits behind Oxide's
 default-on `remote-runs` feature; `--no-default-features` builds without it.
 
