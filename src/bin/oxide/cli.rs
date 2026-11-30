@@ -46,9 +46,14 @@ pub fn classify(command: &str) -> Class {
         // Dependency scanners and security tools (oxide#130): they forward to
         // the caller's Cargo unchanged, with no lease, pool setup, adoption or
         // build recipe. An unknown external command is still leased.
-        "deny" | "audit" | "outdated" | "machete" => Class::Plain,
+        command if is_exact_passthrough(command) => Class::Plain,
         _ => Class::Building,
     }
+}
+
+/// Dependency scanners and security tools Oxide forwards unchanged.
+pub(crate) fn is_exact_passthrough(command: &str) -> bool {
+    matches!(command, "deny" | "audit" | "outdated" | "machete")
 }
 
 /// Built-ins that compile and accept Cargo's `--profile`.
@@ -134,6 +139,20 @@ impl Profile {
         }
     }
 
+    /// [`Profile::dev_recipe`]'s settings as Cargo `--config` values, for a
+    /// command that runs where Oxide cannot set the environment (a platform
+    /// run).
+    pub fn config_recipe(self) -> &'static [&'static str] {
+        match self {
+            Self::Quick => &[r#"profile.dev.debug="line-tables-only""#],
+            Self::Debug => &[
+                r#"profile.dev.debug="full""#,
+                r#"profile.dev.build-override.debug="full""#,
+            ],
+            Self::Release => &[],
+        }
+    }
+
     /// Cargo's `dev` settings this profile sets (`Some`) or clears (`None`)
     /// in every leased child's environment. Child Cargo calls, including an
     /// external subcommand's `$CARGO`, inherit them; `test` inherits `dev`.
@@ -166,6 +185,97 @@ pub const LEGACY_PROFILE_ENVIRONMENT: [(&str, &str); 5] = [
     ("CARGO_PROFILE_OXIDE_DEBUG_BUILD_OVERRIDE_DEBUG", "full"),
 ];
 
+/// [`LEGACY_PROFILE_ENVIRONMENT`] as Cargo `--config` values.
+pub const LEGACY_PROFILE_CONFIG: [&str; 5] = [
+    r#"profile.oxide-quick.inherits="dev""#,
+    r#"profile.oxide-quick.debug="line-tables-only""#,
+    r#"profile.oxide-debug.inherits="dev""#,
+    r#"profile.oxide-debug.debug="full""#,
+    r#"profile.oxide-debug.build-override.debug="full""#,
+];
+
+pub(crate) const PLATFORM: &str = "--platform";
+pub(crate) const RUN_RESULT: &str = "--run-result";
+pub(crate) const PLATFORM_COMMANDS: &str = "check, clippy, test and nextest run";
+
+/// Whether a leased command only verifies, so it may run on another platform
+/// and record a run result. Everything else produces artifacts needed here.
+/// `cargo_args` start with the Cargo subcommand.
+pub(crate) fn verifies(command: &str, cargo_args: &[OsString]) -> bool {
+    match command {
+        "check" | "clippy" | "test" => true,
+        "nextest" => matches!(
+            cargo_args.get(1).and_then(|argument| argument.to_str()),
+            Some("run" | "r")
+        ),
+        _ => false,
+    }
+}
+
+/// The refusal for Oxide's platform flags on a command that cannot take them.
+fn platform_flag_refusal(flag: &str, command: &str) -> String {
+    format!(
+        "{flag} is for {PLATFORM_COMMANDS}; `oxide {command}` runs here because its output is needed locally"
+    )
+}
+
+/// An external or unknown subcommand owns its own flags, so only a `--platform`
+/// whose value is a platform constraint is Oxide's there (`cargo ndk
+/// --platform 21` stays the tool's).
+fn tool_platform_value(args: &[OsString]) -> bool {
+    flag_values(args, PLATFORM)
+        .iter()
+        .any(|value| crate::platform::constraint::parse(value).is_ok())
+}
+
+/// Refuse a platform request on a command Oxide passes to Cargo without a
+/// lease. Cargo takes no `--platform` itself.
+pub(crate) fn refuse_unleased_platform(command: &str, args: &[OsString]) -> Result<(), String> {
+    if tool_platform_value(args) {
+        return Err(platform_flag_refusal(PLATFORM, command));
+    }
+    Ok(())
+}
+
+/// Remove `--flag value` or `--flag=value` before any `--`, returning the
+/// value. A repeated or valueless flag is refused.
+pub(crate) fn take_value_flag(
+    args: &mut Vec<OsString>,
+    flag: &str,
+) -> Result<Option<OsString>, String> {
+    use std::os::unix::ffi::OsStrExt;
+    let prefix = format!("{flag}=");
+    let mut value = None;
+    let mut index = 0;
+    while index < args.len() && args[index] != "--" {
+        let found = if args[index] == flag {
+            // Another option is never the value: `--platform --help` must keep
+            // its `--help`.
+            let next = args
+                .get(index + 1)
+                .filter(|next| !next.as_encoded_bytes().starts_with(b"-"))
+                .cloned()
+                .ok_or_else(|| format!("{flag} requires a value"))?;
+            args.drain(index..index + 2);
+            next
+        } else if let Some(inline) = args[index].as_bytes().strip_prefix(prefix.as_bytes()) {
+            let inline = OsStr::from_bytes(inline).to_owned();
+            args.remove(index);
+            inline
+        } else {
+            index += 1;
+            continue;
+        };
+        if found.is_empty() {
+            return Err(format!("{flag} requires a value"));
+        }
+        if value.replace(found).is_some() {
+            return Err(format!("{flag} may be given only once"));
+        }
+    }
+    Ok(value)
+}
+
 /// A parsed leased command.
 #[derive(Debug, Eq, PartialEq)]
 pub struct Invocation {
@@ -196,6 +306,10 @@ pub struct Invocation {
     pub tool: Vec<OsString>,
     /// Opt-in per-command admission and execution budgets (oxide#140).
     pub budget: budget::Options,
+    /// `--platform` as given, on a command that only verifies (oxide#384).
+    pub platform: Option<String>,
+    /// `--run-result` as given, on the same commands.
+    pub run_result: Option<PathBuf>,
     /// `run` only: the caller's `-p`/`--package` selection, used to pick a
     /// binary once the budget clock exists.
     pub package: Option<String>,
@@ -287,6 +401,11 @@ pub fn parse_exec(args: &[OsString]) -> Result<Option<Invocation>, String> {
                 "{NO_DEP_DEBUG_QUICK_ONLY}; Cargo has no environment override that oxide exec could pass to the tool"
             ));
         }
+        for flag in [PLATFORM, RUN_RESULT] {
+            if text == flag || text.starts_with(&format!("{flag}=")) {
+                return Err(platform_flag_refusal(flag, "exec"));
+            }
+        }
         let mut value = |flag: &str| -> Result<Option<String>, String> {
             if text == flag {
                 return iter
@@ -356,12 +475,34 @@ pub fn parse_exec(args: &[OsString]) -> Result<Option<Invocation>, String> {
         tool,
         budget,
         package: None,
+        platform: None,
+        run_result: None,
     }))
 }
 
 /// Parse a leased command (`Modelled` or `Building`).
 pub fn parse_leased(command: &str, args: &[OsString]) -> Result<Invocation, String> {
-    let (budget, mut args) = budget::scan(args)?;
+    let mut args = args.to_vec();
+    // Oxide's platform flags come out first, wherever they sit before `--`, so
+    // the budget prefix keeps working around them.
+    let known = classify(command) == Class::Modelled || is_building_builtin(command);
+    let (platform, run_result) = if known || command == "nextest" || tool_platform_value(&args) {
+        (
+            take_value_flag(&mut args, PLATFORM)?,
+            take_value_flag(&mut args, RUN_RESULT)?,
+        )
+    } else {
+        (None, take_value_flag(&mut args, RUN_RESULT)?)
+    };
+    let platform = platform
+        .map(|value| {
+            value
+                .into_string()
+                .map_err(|_| format!("{PLATFORM} must be valid UTF-8"))
+        })
+        .transpose()?;
+    let run_result = run_result.map(PathBuf::from);
+    let (budget, mut args) = budget::scan(&args)?;
     let no_dep_debug = take_no_dep_debug(&mut args);
     let args = &args[..];
     refuse_storage_overrides(args)?;
@@ -385,6 +526,7 @@ pub fn parse_leased(command: &str, args: &[OsString]) -> Result<Invocation, Stri
         // The external subcommand still owns the remaining arguments.
         let mut cargo_args = vec![OsString::from(command)];
         cargo_args.extend_from_slice(args);
+        refuse_artifact_commands(command, &cargo_args, &platform, &run_result)?;
         return Ok(Invocation {
             command: command.to_owned(),
             profile: Profile::Quick,
@@ -400,9 +542,12 @@ pub fn parse_leased(command: &str, args: &[OsString]) -> Result<Invocation, Stri
             tool: Vec::new(),
             budget,
             package,
+            platform,
+            run_result,
         });
     }
 
+    refuse_artifact_commands(command, &[OsString::from(command)], &platform, &run_result)?;
     let run = command == "run";
     let mut selected = None;
     let mut release = false;
@@ -520,7 +665,29 @@ pub fn parse_leased(command: &str, args: &[OsString]) -> Result<Invocation, Stri
         tool: Vec::new(),
         budget,
         package,
+        platform,
+        run_result,
     })
+}
+
+fn refuse_artifact_commands(
+    command: &str,
+    cargo_args: &[OsString],
+    platform: &Option<String>,
+    run_result: &Option<PathBuf>,
+) -> Result<(), String> {
+    if verifies(command, cargo_args) {
+        return Ok(());
+    }
+    for (flag, given) in [
+        (PLATFORM, platform.is_some()),
+        (RUN_RESULT, run_result.is_some()),
+    ] {
+        if given {
+            return Err(platform_flag_refusal(flag, command));
+        }
+    }
+    Ok(())
 }
 
 /// Oxide owns storage placement: `--target-dir` and `--config` values that set

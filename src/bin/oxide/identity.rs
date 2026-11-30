@@ -259,7 +259,7 @@ impl Identity {
 
     /// The string the slot key digests. Its format must not change: existing
     /// pool records hold digests of it.
-    fn key(&self) -> String {
+    pub(crate) fn key(&self) -> String {
         match self {
             Self::Git { roots, prefix } => format!("git:{}:{prefix}", roots.join(",")),
             Self::Origin(origin) => format!("origin:{origin}"),
@@ -378,7 +378,7 @@ fn git(workspace: &Path, args: &[&str]) -> Option<String> {
 }
 
 /// Lowercase scheme and host, drop credentials, a trailing `/` and `.git`.
-fn normalize_origin(origin: &str) -> String {
+pub(crate) fn normalize_origin(origin: &str) -> String {
     let normalized = if let Some((scheme, rest)) = origin.split_once("://") {
         let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
         let host = authority.rsplit('@').next().unwrap_or(authority);

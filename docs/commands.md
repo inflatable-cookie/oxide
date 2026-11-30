@@ -60,6 +60,26 @@ host build permit and gets its own slot. Its admission and execution each use
 the tighter of their own budget and the outer execution time left. Help,
 passthrough and inspection commands do not join.
 
+## Platform runs
+
+`check`, `clippy`, `test` and `nextest run` can run on another platform or machine through [Barge](https://github.com/inflatable-cookie/barge):
+
+```sh
+oxide check --workspace --platform linux-x86_64
+OXIDE_PLATFORM=linux-any oxide test
+oxide test --platform any --run-result result.json
+```
+
+- A platform is `os-arch` (`linux-x86_64`, `darwin-arm64`), `os-any` (`linux-any`) or `any`. `--platform` wins over `OXIDE_PLATFORM`.
+- If Barge places the run on this host, it runs as usual. On a machine, it takes no local slot, streams the output here, and exits with the command's code.
+- Your uncommitted and untracked files go too; ignored files, submodules and Git LFS do not (the last two refuse). Local paths and most environment variables are never sent.
+- `--admission-budget` bounds the wait for a free machine and its preparation; `--execution-budget` bounds the run.
+- **75** means the machine failed and this host cannot stand in. **76** means the result is unknown: check `barge run status` before running it again.
+- `--run-result <path>`, or `OXIDE_RUN_RESULT`, writes the result as JSON, for local runs too.
+- `build`, `run`, `exec` and other commands refuse `--platform`, because their output is needed here.
+
+The full rules are in the [workflow contract](knowledge/contracts/workflow.md#platform-runs).
+
 ## `oxide exec`
 
 `exec` runs a tool that calls Cargo itself under Oxide's storage and profile rules:

@@ -1,0 +1,508 @@
+//! A run on a leased machine: stream its output, cancel it, return the lease
+//! and map its outcome to this command's exit code.
+
+use super::command::{self, Caller};
+use super::{constraint, record, Host};
+use crate::budget;
+use crate::cli::Invocation;
+use barge::run::{LogRef, MachineLease, RunOutcome, RunRequest, RunResult, RunStage};
+use barge::Barge;
+use sha2::{Digest, Sha256};
+use std::io::Write;
+use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
+use std::process::ExitStatus;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+/// The machine failed before giving a result and this host cannot stand in.
+pub(super) const EXIT_INFRASTRUCTURE: u8 = 75;
+/// The command may have run and its result is unknown.
+pub(super) const EXIT_UNCONFIRMED: u8 = 76;
+const EXIT_CANCELLED: u8 = 130;
+const WATCH: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(not(feature = "remote-runs"), allow(dead_code))]
+pub(super) enum Pipe {
+    Stdout,
+    Stderr,
+}
+
+/// Live progress of a remote run.
+#[derive(Debug)]
+#[cfg_attr(not(feature = "remote-runs"), allow(dead_code))]
+pub(super) enum Event<'a> {
+    Stage(RunStage),
+    Output(Pipe, &'a [u8]),
+}
+
+/// The calls into `barge-machine`, which offers no fake transport of its own.
+/// Every Oxide run can be cancelled, so the uncancellable `run_remote` has no
+/// caller.
+pub(super) trait Transport {
+    /// An error means the command may have run and its result is unknown.
+    fn run_remote_with_cancel(
+        &self,
+        lease: &MachineLease,
+        request: &RunRequest,
+        events: &mut dyn FnMut(Event<'_>),
+        cancelled: &AtomicBool,
+    ) -> Result<RunResult, String>;
+
+    fn fetch_log(&self, log: &LogRef) -> Result<Vec<u8>, String>;
+}
+
+#[cfg(feature = "remote-runs")]
+struct Machines;
+
+#[cfg(feature = "remote-runs")]
+impl Transport for Machines {
+    fn run_remote_with_cancel(
+        &self,
+        lease: &MachineLease,
+        request: &RunRequest,
+        events: &mut dyn FnMut(Event<'_>),
+        cancelled: &AtomicBool,
+    ) -> Result<RunResult, String> {
+        use barge_machine::{RunEvent, RunOutputStream};
+        barge_machine::run_remote_with_cancel(
+            lease,
+            request,
+            &mut |event| match event {
+                RunEvent::Stage(stage) => events(Event::Stage(stage)),
+                RunEvent::Output { stream, data } => {
+                    let pipe = match stream {
+                        RunOutputStream::Stdout => Pipe::Stdout,
+                        RunOutputStream::Stderr => Pipe::Stderr,
+                    };
+                    events(Event::Output(pipe, &data));
+                }
+                _ => {}
+            },
+            cancelled,
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    fn fetch_log(&self, log: &LogRef) -> Result<Vec<u8>, String> {
+        barge_machine::fetch_log(log).map_err(|error| error.to_string())
+    }
+}
+
+/// `None` when this build cannot run on another machine.
+pub(super) fn transport() -> Option<&'static dyn Transport> {
+    #[cfg(feature = "remote-runs")]
+    return Some(&Machines);
+    #[cfg(not(feature = "remote-runs"))]
+    None
+}
+
+/// What this command asked for.
+pub(super) struct Run<'a> {
+    pub(super) invocation: &'a Invocation,
+    pub(super) root: &'a Path,
+    pub(super) run_result: Option<&'a Path>,
+    pub(super) started: Instant,
+    /// Time spent waiting for a machine.
+    pub(super) waited: Option<Duration>,
+}
+
+pub(super) enum Ended {
+    Exit(u8),
+    /// The machine failed and this host matches the request.
+    FallBack,
+}
+
+/// A machine lease that goes back on every path, including a panic.
+struct Held<'a> {
+    barge: &'a Barge,
+    lease: MachineLease,
+    returned: bool,
+}
+
+impl Held<'_> {
+    /// Return the slot now and report what became of it.
+    fn give_back(&mut self) -> budget::Lease {
+        if self.returned {
+            return budget::Lease::Released;
+        }
+        self.returned = true;
+        match self.barge.machine_return(self.lease.id()) {
+            Ok(()) => budget::Lease::Released,
+            Err(error) => {
+                eprintln!(
+                    "oxide: WARNING: could not return machine lease {} on {}: {error}; see `barge run status`",
+                    self.lease.id(),
+                    self.lease.machine()
+                );
+                budget::Lease::Held
+            }
+        }
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.give_back();
+    }
+}
+
+/// What was observed while the machine worked.
+struct Observed {
+    /// When the command was first seen running.
+    running: Option<Instant>,
+    /// The admission window closed first, and cancelled the run.
+    admission_stopped: bool,
+    streamed: Sha256,
+    streamed_bytes: usize,
+}
+
+pub(super) fn run(
+    host: &mut Host<'_>,
+    barge: &Barge,
+    lease: MachineLease,
+    request: &mut RunRequest,
+    run: &Run<'_>,
+) -> Result<Ended, String> {
+    let machine = lease.machine().to_owned();
+    let slot = lease.slot();
+    let platform = constraint::shown(lease.platform());
+    let mut held = Held {
+        barge,
+        lease,
+        returned: false,
+    };
+    let Some(transport) = host.transport else {
+        return Err(format!(
+            "the platform resolves to the machine {machine}, but this oxide was built without the `remote-runs` feature; rebuild it with that feature, or run on a matching host"
+        ));
+    };
+    let command = command::build(
+        run.invocation,
+        &Caller {
+            root: run.root,
+            cwd: &host.cwd,
+            environment: &host.environment,
+            bypass_wrapper: host.bypass_wrapper,
+        },
+    )?;
+    request.command = command.argv;
+    request.env = command.env;
+    if host
+        .admission
+        .is_some_and(|deadline| Instant::now() >= deadline)
+    {
+        let lease = held.give_back();
+        return Ok(Ended::Exit(crate::runner::stop_for_admission(lease)));
+    }
+
+    let interrupted = host.interrupted;
+    let (result, observed) = watched(host, transport, &held.lease, request, &machine);
+    let lease_state = held.give_back();
+
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => {
+            let _ = writeln!(
+                host.stderr,
+                "oxide: the result of the remote run on {machine} (tree {}) is unconfirmed: {error}\noxide: check `barge run status` before running it again; Oxide does not repeat the command",
+                short(&request.source.tree)
+            );
+            if let Some(started) = observed.running {
+                budget::arm_execution(started, budget::Phase::PrimaryCargo);
+            }
+            budget::finished(
+                budget::Outcome::UnconfirmedClosure,
+                None,
+                observed.running,
+                budget::Drain::Gapped,
+                lease_state,
+                EXIT_UNCONFIRMED,
+            );
+            return Ok(Ended::Exit(EXIT_UNCONFIRMED));
+        }
+    };
+    complete_output(host, transport, &result, &observed, &machine);
+
+    let signalled = interrupted().is_some();
+    let mut code = exit_code(&result.outcome);
+    if let RunOutcome::Infrastructure { stage, reason } = &result.outcome {
+        let stands_in = request.platform.matches(&constraint::host());
+        let fall_back = stands_in && !signalled && !observed.admission_stopped;
+        let _ = writeln!(
+            host.stderr,
+            "oxide: the remote run on {machine} failed at {}: {}{}",
+            stage_name(*stage),
+            crate::config::bounded(reason),
+            if fall_back {
+                "; running locally instead"
+            } else {
+                ""
+            }
+        );
+        if fall_back {
+            return Ok(Ended::FallBack);
+        }
+        if signalled {
+            code = EXIT_CANCELLED;
+        }
+    }
+    let admission = observed.admission_stopped
+        && matches!(
+            result.outcome,
+            RunOutcome::Cancelled | RunOutcome::Infrastructure { .. }
+        );
+    if admission {
+        code = budget::Origin::Admission.exit_code();
+    }
+
+    let written = run
+        .run_result
+        .map_or(Ok(()), |path| record::write(path, &result));
+    let _ = writeln!(
+        host.stderr,
+        "{}",
+        summary(
+            run,
+            &request.source.tree,
+            &platform,
+            &machine,
+            slot,
+            &result
+        )
+    );
+    report_budget(&result.outcome, admission, code, &observed, lease_state);
+    match written {
+        Ok(()) => {}
+        Err(error) if code == 0 => return Err(error),
+        Err(error) => {
+            let _ = writeln!(host.stderr, "oxide: {error}");
+        }
+    }
+    Ok(Ended::Exit(code))
+}
+
+/// Run the request, forwarding output as it arrives. A second thread cancels
+/// on a signal, or when the admission window closes before the command starts.
+fn watched(
+    host: &mut Host<'_>,
+    transport: &dyn Transport,
+    lease: &MachineLease,
+    request: &RunRequest,
+    machine: &str,
+) -> (Result<RunResult, String>, Observed) {
+    let interrupted = host.interrupted;
+    let admission = host.admission;
+    let cancelled = AtomicBool::new(interrupted().is_some());
+    let child_started = AtomicBool::new(false);
+    let admission_stopped = AtomicBool::new(false);
+    let mut running = None;
+    let mut streamed = Sha256::new();
+    let mut streamed_bytes = 0;
+    let result = std::thread::scope(|scope| {
+        let (done, wait) = mpsc::channel::<()>();
+        let (cancelled_flag, started_flag, stopped_flag) =
+            (&cancelled, &child_started, &admission_stopped);
+        scope.spawn(move || loop {
+            if interrupted().is_some() {
+                cancelled_flag.store(true, Ordering::SeqCst);
+                return;
+            }
+            if admission.is_some_and(|deadline| Instant::now() >= deadline)
+                && !started_flag.load(Ordering::SeqCst)
+            {
+                stopped_flag.store(true, Ordering::SeqCst);
+                cancelled_flag.store(true, Ordering::SeqCst);
+                return;
+            }
+            if wait.recv_timeout(WATCH) != Err(mpsc::RecvTimeoutError::Timeout) {
+                return;
+            }
+        });
+        let result = transport.run_remote_with_cancel(
+            lease,
+            request,
+            &mut |event| match event {
+                Event::Stage(RunStage::Waking) => {
+                    let _ = writeln!(host.stderr, "oxide: waking {machine}");
+                }
+                Event::Stage(RunStage::Running) => {
+                    running.get_or_insert_with(Instant::now);
+                    child_started.store(true, Ordering::SeqCst);
+                }
+                Event::Stage(_) => {}
+                Event::Output(pipe, data) => {
+                    running.get_or_insert_with(Instant::now);
+                    child_started.store(true, Ordering::SeqCst);
+                    streamed.update(data);
+                    streamed_bytes += data.len();
+                    let sink = match pipe {
+                        Pipe::Stdout => &mut host.stdout,
+                        Pipe::Stderr => &mut host.stderr,
+                    };
+                    // A closed pipe loses output, never the command's result.
+                    let _ = sink.write_all(data).and_then(|()| sink.flush());
+                }
+            },
+            &cancelled,
+        );
+        drop(done);
+        result
+    });
+    let observed = Observed {
+        running,
+        admission_stopped: admission_stopped.load(Ordering::SeqCst),
+        streamed,
+        streamed_bytes,
+    };
+    (result, observed)
+}
+
+/// A result can be confirmed after its stream broke. When the retained log
+/// holds more than arrived live, print it whole.
+fn complete_output(
+    host: &mut Host<'_>,
+    transport: &dyn Transport,
+    result: &RunResult,
+    observed: &Observed,
+    machine: &str,
+) {
+    if result.log.location.is_empty() || result.log.digest == digest(observed.streamed.clone()) {
+        return;
+    }
+    // The two pipes can reach the log in another order, which changes the
+    // digest without losing a byte; only a longer log is missing output.
+    match transport.fetch_log(&result.log) {
+        Ok(log) if log.len() > observed.streamed_bytes => {
+            let _ = writeln!(
+                host.stderr,
+                "oxide: the live output from {machine} was incomplete; the full remote log follows"
+            );
+            let _ = host.stderr.write_all(&log);
+        }
+        Ok(_) => {}
+        Err(error) => {
+            let _ = writeln!(
+                host.stderr,
+                "oxide: could not check the live output against the remote log: {error}"
+            );
+        }
+    }
+}
+
+fn digest(streamed: Sha256) -> String {
+    let mut digest = String::from("sha256:");
+    for byte in streamed.finalize() {
+        digest.push_str(&format!("{byte:02x}"));
+    }
+    digest
+}
+
+/// The command's own code is never replaced, and never becomes success.
+pub(super) fn exit_code(outcome: &RunOutcome) -> u8 {
+    match outcome {
+        RunOutcome::Exited { code } => u8::try_from(*code).unwrap_or(1),
+        RunOutcome::Signalled { signal } => {
+            128_u8.saturating_add(u8::try_from(*signal).unwrap_or(0))
+        }
+        RunOutcome::Cancelled => EXIT_CANCELLED,
+        RunOutcome::BudgetExpired => budget::Origin::Execution.exit_code(),
+        RunOutcome::Infrastructure { .. } => EXIT_INFRASTRUCTURE,
+    }
+}
+
+fn stage_name(stage: RunStage) -> &'static str {
+    match stage {
+        RunStage::Connecting => "Connecting",
+        RunStage::Waking => "Waking",
+        RunStage::Syncing => "Syncing",
+        RunStage::Toolchain => "Toolchain",
+        RunStage::Running => "Running",
+    }
+}
+
+fn short(tree: &str) -> &str {
+    tree.get(..12).unwrap_or(tree)
+}
+
+fn summary(
+    run: &Run<'_>,
+    tree: &str,
+    platform: &str,
+    machine: &str,
+    slot: u32,
+    result: &RunResult,
+) -> String {
+    let outcome = match &result.outcome {
+        RunOutcome::Exited { code } => format!("exited {code}"),
+        RunOutcome::Signalled { signal } => format!("signalled {signal}"),
+        RunOutcome::Cancelled => "cancelled".to_owned(),
+        RunOutcome::BudgetExpired => "budget expired".to_owned(),
+        RunOutcome::Infrastructure { stage, .. } => format!("failed at {}", stage_name(*stage)),
+    };
+    let wake = result.waking_ms.map_or_else(String::new, |ms| {
+        format!(", wake {:.1}s", Duration::from_millis(ms).as_secs_f64())
+    });
+    let log = match result.log.location.as_str() {
+        "" => "none",
+        location => location,
+    };
+    let waited = run.waited.map_or_else(String::new, |waited| {
+        format!(", waited {:.1}s", waited.as_secs_f64())
+    });
+    format!(
+        "oxide: remote {platform} on {machine} slot {slot}, tree {}, {outcome}, {:.1}s{wake}, log {log}, {} profile, {} strategy{waited}",
+        short(tree),
+        run.started.elapsed().as_secs_f64(),
+        run.invocation.profile.label(),
+        crate::runner::summary_strategy(run.invocation),
+    )
+}
+
+/// The typed budget records, written once the outcome is known so that a local
+/// fallback still arms its own clock.
+fn report_budget(
+    outcome: &RunOutcome,
+    admission: bool,
+    code: u8,
+    observed: &Observed,
+    lease: budget::Lease,
+) {
+    if let Some(started) = observed.running {
+        budget::arm_execution(started, budget::Phase::PrimaryCargo);
+    }
+    let (kind, stop) = match outcome {
+        _ if admission => (
+            budget::Outcome::AdmissionDeadline,
+            Some(budget::Origin::Admission),
+        ),
+        RunOutcome::BudgetExpired => (
+            budget::Outcome::ExecutionDeadline,
+            Some(budget::Origin::Execution),
+        ),
+        RunOutcome::Exited { .. } => (budget::Outcome::ChildExit, None),
+        RunOutcome::Signalled { .. } | RunOutcome::Cancelled => {
+            (budget::Outcome::ChildSignal, None)
+        }
+        RunOutcome::Infrastructure { .. } => (budget::Outcome::SpawnFailure, None),
+    };
+    if let Some(origin) = stop {
+        budget::latch(origin);
+        budget::report_stop(origin);
+    }
+    let status = match outcome {
+        RunOutcome::Exited { code } => Some(ExitStatus::from_raw((code & 0xff) << 8)),
+        RunOutcome::Signalled { signal } => Some(ExitStatus::from_raw(signal & 0x7f)),
+        _ => None,
+    };
+    budget::finished(
+        kind,
+        status,
+        observed.running,
+        budget::Drain::Complete,
+        lease,
+        code,
+    );
+}

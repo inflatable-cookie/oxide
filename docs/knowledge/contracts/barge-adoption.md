@@ -11,10 +11,15 @@ storage invariants still apply.
 
 ## The pinned library
 
-`barge` is a Git dependency pinned by a full 40-hex revision in `Cargo.toml` and
-`Cargo.lock`, never a branch or tag. The current pin is Barge main
-`4a2c1f921f0dda3d36715380d33294800055a31d`. Only test builds request Barge's
-`testing` feature.
+`barge` and `barge-machine` are Git dependencies pinned to one full 40-hex
+revision in `Cargo.toml` and `Cargo.lock`, never a branch or tag. The current
+pin is Barge main `e1b98907fa92602c2d241636f740016245299b4a`. Only test builds
+request Barge's `testing` feature. `barge-machine` sits behind Oxide's
+default-on `remote-runs` feature; `--no-default-features` builds without it.
+
+[Platform runs](workflow.md#platform-runs) use Barge's own account
+(`BARGE_STATE_DIR`, else Barge's default) for targets, machines and leases,
+separate from the private pool accounts below.
 
 Barge reads no Oxide format and knows nothing about Oxide. Oxide writes no Barge
 marker and no Barge document except through the library.
