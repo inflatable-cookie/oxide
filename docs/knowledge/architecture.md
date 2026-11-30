@@ -17,6 +17,11 @@ state, compatibility, freshness, recipes/profiles, seeding, output member
 links and exec. There is one storage authority; Oxide's owned-delete,
 descriptor census and output-prune eligibility/journal engines are removed.
 
+**Barge resolves and executes remote runs.** Oxide builds the request (source
+tree, command, allowlisted environment and budgets) and maps the result to its
+exit code and record ([platform runs](contracts/workflow.md#platform-runs)).
+Machines and targets are Barge's; a remote run touches no local pool.
+
 A compatible idle slot retains its root path and bytes. The command carries
 its exclusive Barge hold through Oxide's actual child-launch route. Optional
 same-volume seeding also retains a shared donor hold. Selected output roots

@@ -766,6 +766,17 @@ pub(super) enum BorrowStop {
     Failed(String),
 }
 
+/// A second handle on a joined session's socket, for another thread to watch.
+pub(super) struct SessionWatch(UnixStream);
+
+impl SessionWatch {
+    /// Whether the outer command closed the session, as
+    /// [`JoinedSession::check_live`] judges it.
+    pub(super) fn ended(&self) -> bool {
+        socket_ready(&self.0, Duration::ZERO).unwrap_or(true)
+    }
+}
+
 /// A command's authenticated membership and conservative local deadline.
 pub(super) struct JoinedSession {
     client: SessionClient,
@@ -881,6 +892,15 @@ impl JoinedSession {
                 .map_or(Ok(()), SessionClient::check_live)
         });
         check.map_err(|error| format!("the outer Oxide session: {error}"))
+    }
+
+    pub(super) fn watch(&self) -> Result<SessionWatch, String> {
+        self.client
+            .reader
+            .get_ref()
+            .try_clone()
+            .map(SessionWatch)
+            .map_err(|error| format!("cannot watch the outer Oxide session: {error}"))
     }
 
     pub(super) fn release(self) -> io::Result<()> {

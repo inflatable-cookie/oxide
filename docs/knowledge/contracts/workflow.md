@@ -321,6 +321,117 @@ oxide exec --execution-budget 300s -- npm run tauri build
    `OXIDE_TRACE_RELEASE=1` adds phase lines on
    stderr for closeout diagnosis.
 
+## Platform runs
+
+`check`, `clippy`, `test` and `nextest run` can verify on another platform or
+machine. `--platform <constraint>` asks for it, as does `OXIDE_PLATFORM`; the
+flag wins. With neither, behaviour is unchanged. Barge resolves the placement
+and executes a remote run; Oxide builds the request and maps the result
+([`platform/`](../../../src/bin/oxide/platform/mod.rs)).
+
+- A constraint is `os-arch` (`linux-x86_64`, `darwin-arm64`), `os-any`
+  (`linux-any`) or `any`. `darwin` means macOS. Barge applies the
+  `arm64`/`aarch64` and `amd64`/`x86_64` equivalences.
+- Other commands need their output here: they refuse the flags, and a leased
+  one ignores the variables with a note. An external subcommand keeps a
+  `--platform` whose value is not a constraint.
+- The request's owner is the Git work-tree root. Local fallback is allowed.
+  Its run budget is the execution budget, or seven days without one.
+- While every matching machine is full, Oxide waits, even if this host also
+  matches. The admission budget bounds the wait (exit 124); without one it is
+  unbounded and Ctrl-C cancels. Positions print like slot waits.
+
+| Placement | What Oxide does |
+| --- | --- |
+| This host | Runs as usual, with a local slot, admission and seeding. |
+| A machine | Runs there. No local slot is leased and no host build permit is taken. |
+| A local container | Returns the lease and refuses; not supported yet. |
+| Denied | Refuses with Barge's reason. |
+
+A build without the default `remote-runs` feature refuses a machine placement.
+
+### Source
+
+The base is HEAD. The expected tree adds tracked changes and untracked,
+non-ignored files, written through a private copy of the index: the caller's
+index is untouched, though `git add` writes loose objects. A dirty tree sends
+a binary patch; Barge bundles the missing history from the checkout.
+Submodules and Git LFS refuse any platform request before Barge is asked.
+
+### The remote command
+
+- The argv is `cargo` with the arguments Oxide would use here. The profile
+  recipe travels as `--config` values. The machine places build and target
+  directories.
+- The machine starts at its checkout root. A run from outside the checkout
+  refuses, as does one with `.cargo/config*` or `rust-toolchain*` between the
+  working directory and the root. A subdirectory adds the manifest Cargo would
+  select there.
+- Path options are rewritten relative to the root, and refuse a path outside
+  the checkout: `--manifest-path` (and `-m`), a `--target` or
+  `CARGO_BUILD_TARGET` specification file, `--lockfile-path`, `--artifact-dir`,
+  `--out-dir`, and nextest's `--archive-file`, `--binaries-metadata`,
+  `--build-dir-remap`, `--cargo-metadata`, `--config-file`, `--extract-to`,
+  `--target-dir-remap`, `--user-config-file` (`none` stays) and
+  `--workspace-remap`.
+- A relative path in `--config` starts at the working directory. From a
+  subdirectory only `net.*`, `profile.*`, `term.*`, `build.jobs`,
+  `build.incremental` and the `rustflags` and `rustdocflags` keys are sent.
+- Only these caller variables are sent: `CARGO_BUILD_TARGET`,
+  `CARGO_ENCODED_RUSTFLAGS`, `CARGO_INCREMENTAL`, `CARGO_PROFILE_*` (except
+  those the recipe sets), `CARGO_TERM_COLOR`, `NEXTEST_PROFILE`,
+  `RUSTDOCFLAGS`, `RUSTFLAGS`, `RUSTUP_TOOLCHAIN`, `RUST_BACKTRACE`,
+  `RUST_LIB_BACKTRACE` and `RUST_TEST_THREADS`. The
+  [wrapper bypass](#inherited-rustc-wrapper) adds `RUSTC_WRAPPER=""`.
+- Any other argument or sent value naming a local path refuses: an absolute
+  path anywhere (including after `-L` or `=`), `~/`, a `file:` URL, or a
+  relative path that climbs out with `..`. Other URLs pass, as do nextest
+  filtersets, where `/…/` is a regex. A path on the machine therefore cannot be
+  named either.
+- The caller's Cargo configuration files and rustup directory overrides do not
+  travel. `clippy --fix` and nextest `--rerun` refuse.
+
+Output streams live to stdout and stderr. If a confirmed result's log holds
+more than arrived live, the whole log follows on stderr. Ctrl-C or a
+termination signal cancels. The machine lease is returned however the call
+ends.
+
+### Outcomes
+
+| Barge outcome | Oxide exit |
+| --- | --- |
+| `Exited { code }` | that code |
+| `Signalled { n }` | 128 + n |
+| `Cancelled` | 130 |
+| `BudgetExpired` | 125 (execution budget) |
+| Capacity wait or preparation outlasting admission | 124 (admission budget) |
+| `Infrastructure`, this host matches | runs here instead |
+| `Infrastructure` otherwise | 75, with the stage and reason |
+| Unconfirmed after start | 76 |
+
+A command that exited non-zero is never run again. After exit 76, check
+`barge run status`; Oxide never repeats the command. The admission budget runs
+until the machine reports the command running. `--budget-events` records for a
+remote run are written when it ends.
+
+In a [nested session](session-broker.md) the outer deadline is absolute. The
+machine's run budget is the shorter of the command's own execution budget and
+what is left at dispatch, and Oxide cancels at the deadline: exit 124 before
+the command starts, 125 after. The outer session ending also cancels, and the
+command fails without a result or a local fallback.
+
+The summary is one line:
+`oxide: remote linux-x86_64 on bazzite slot 0, tree <short>, exited 0, 23.5s, wake 4.1s, log <location>, quick profile, build strategy`.
+The wake time and any capacity wait appear only when there were some.
+
+### Run result
+
+`--run-result <path>`, or `OXIDE_RUN_RESULT`, writes Barge's `RunResult` JSON.
+A local run records machine `local`, its source tree and an empty log. Only a
+confirmed outcome is recorded: an earlier record at the path is removed at the
+start, and any other file there refuses. It needs a Git checkout with a
+commit. Leased children do not inherit the variable.
+
 ## Cross-checkout freshness
 
 Cargo 1.97.1 and 1.100.0 fingerprint local units by relative path and file mtime. It treats
@@ -1112,8 +1223,9 @@ proof ladders, reviewer-native sessions or qualification selectors exist.
 
 These are not current behaviour. Their designs are proposed only.
 
-- `linux-image-v1` storage, CI cache save and restore, and container or remote
+- `linux-image-v1` storage, CI cache save and restore, and container
   executors. Linux has no runtime proof of storage behaviour yet.
+- A per-project default platform, or running Oxide itself on a machine.
 - Alternative run strategies, such as ahead-of-time or JIT codegen or hot patching.
 - Per-project profile overrides or project files. Oxide reads none.
 - Interception of plain `cargo`, and an adaptive `rustc` wrapper for builds that

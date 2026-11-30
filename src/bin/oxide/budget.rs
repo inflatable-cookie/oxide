@@ -380,6 +380,16 @@ pub fn has_execution() -> bool {
     })
 }
 
+/// The command's own `--execution-budget`.
+pub fn execution_option() -> Option<Duration> {
+    with(|state| state.and_then(|state| state.options.execution))
+}
+
+/// The absolute deadline inherited from an outer command.
+pub fn outer_deadline() -> Option<Instant> {
+    with(|state| state.and_then(|state| state.outer_deadline))
+}
+
 pub(crate) fn has_events() -> bool {
     with(|state| state.is_some_and(|state| state.events.is_some()))
 }

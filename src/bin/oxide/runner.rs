@@ -8,9 +8,10 @@ use crate::store::{Acquired, Backend, Store};
 use crate::watchdog::Watchdog;
 use crate::{
     budget, capacity, cargo_prune, child_temp, cli, cold_seed_active,
-    cold_seed_qualification_notice, freshness, identity, incremental, outputs, process, removable,
-    seed_lock, seed_sources, seed_summary, store, wrapper, CARGO, MIB,
+    cold_seed_qualification_notice, freshness, identity, incremental, outputs, platform, process,
+    removable, seed_lock, seed_sources, seed_summary, store, wrapper, CARGO, MIB,
 };
+use barge::run::{RunOutcome, RunStage};
 use oxide_storage::lease::ReuseMeasurement;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
@@ -42,6 +43,8 @@ pub(crate) fn apply_storage(
 }
 
 pub(crate) fn run_invocation(invocation: Invocation) -> Result<u8, String> {
+    // A malformed platform request is refused before any effect.
+    let platform = platform::select(&invocation, |name| std::env::var_os(name))?;
     let budgeted = invocation.budget.any();
     if budgeted {
         budget::install(invocation.budget)?;
@@ -51,7 +54,7 @@ pub(crate) fn run_invocation(invocation: Invocation) -> Result<u8, String> {
     if let Some(deadline) = joined.as_ref().and_then(|session| session.deadline) {
         budget::cap_to_outer(deadline)?;
     }
-    let outcome = run_session(invocation, joined.as_ref(), budgeted);
+    let outcome = run_session(invocation, platform, joined.as_ref(), budgeted);
     if let Some(joined) = joined {
         // The slot is already released or retained according to writer
         // closure. EOF also clears membership if the acknowledgement is lost.
@@ -62,6 +65,7 @@ pub(crate) fn run_invocation(invocation: Invocation) -> Result<u8, String> {
 
 fn run_session(
     invocation: Invocation,
+    platform: Option<platform::Selection>,
     joined: Option<&JoinedSession>,
     budgeted: bool,
 ) -> Result<u8, String> {
@@ -78,8 +82,17 @@ fn run_session(
     if let Some(code) = crate::handoff::preflight(budgeted || joined.is_some()) {
         return Ok(code);
     }
+    // Placement comes before any pool effect: a remote run takes no slot and
+    // no host build permit.
+    let record = match platform {
+        Some(selection) => match platform::run(&invocation, selection, joined)? {
+            platform::Dispatch::Exit(code) => return Ok(code),
+            platform::Dispatch::Local(record) => record,
+        },
+        None => None,
+    };
     oxide_storage::lease::admission_cost::start_summary();
-    let outcome = run_invocation_inner(invocation, joined);
+    let outcome = run_invocation_inner(invocation, joined, record);
     if let Some(summary) = oxide_storage::lease::admission_cost::take_summary() {
         eprintln!("oxide: {summary}");
     }
@@ -205,6 +218,7 @@ struct SummaryContext<'a> {
 fn run_invocation_inner(
     mut invocation: Invocation,
     joined: Option<&JoinedSession>,
+    record: Option<Box<platform::LocalRecord>>,
 ) -> Result<u8, String> {
     let prepared = match prepare_invocation(&mut invocation)? {
         Step::Continue(prepared) => prepared,
@@ -339,7 +353,7 @@ fn run_invocation_inner(
             &mut execution.budget_stop,
         );
     }
-    finish_released_invocation(custody, &summary, execution)
+    finish_released_invocation(custody, &summary, execution, record)
 }
 
 fn prepare_invocation(invocation: &mut Invocation) -> Result<Step<PreparedInvocation>, String> {
@@ -678,7 +692,7 @@ fn seed_recipient(
     }))
 }
 
-fn cargo_build_command(invocation: &Invocation) -> Command {
+pub(crate) fn cargo_build_command(invocation: &Invocation) -> Command {
     let mut cargo = Command::new(CARGO);
     let args = &invocation.cargo_args;
     let separator = args
@@ -759,6 +773,11 @@ fn prepare_primary_command(
         }
     };
     chosen_temp.apply(&mut cargo);
+    // This command's result record is its own: a nested Oxide call must not
+    // write to the same file.
+    if cli::verifies(&invocation.command, &invocation.cargo_args) {
+        cargo.env_remove(platform::RUN_RESULT_ENV);
+    }
     // The owned directory is a lease property: release removes it after
     // positive writer closure, and a crash keeps it with the held slot.
     held.scratch = chosen_temp.owned();
@@ -1122,6 +1141,7 @@ fn finish_released_invocation(
     custody: ProgramCustody<'_>,
     summary: &SummaryContext<'_>,
     execution: PrimaryExecution<'_>,
+    record: Option<Box<platform::LocalRecord>>,
 ) -> Result<u8, String> {
     let stopped = execution
         .watchdog
@@ -1194,6 +1214,7 @@ fn finish_released_invocation(
         code = process::signal_exit_code(signal);
     }
     let code = budget::exit_code(code);
+    let recorded = record.map(|record| (record, recorded_outcome(status, stopped.is_some())));
     let released = release_and_emit(
         release,
         Terminal {
@@ -1223,6 +1244,14 @@ fn finish_released_invocation(
         return Err(format!(
             "releasing slot {slot} failed after Cargo ran: {released}"
         ));
+    }
+    if let Some((record, outcome)) = recorded {
+        if let Err(error) = record.finish(outcome, execution_started) {
+            if code == 0 {
+                return Err(error);
+            }
+            eprintln!("oxide: {error}");
+        }
     }
     // A latched budget stop (an expired window) ends the command the same way:
     // the program is never launched after it.
@@ -1309,7 +1338,7 @@ fn pick_run_target(invocation: &mut Invocation) -> Result<Option<u8>, String> {
 /// `lease` is what became of this command's slot: [`budget::Lease::Released`]
 /// when none was taken yet, and otherwise the state its release left behind,
 /// so the terminal record never claims a slot went back when it did not.
-fn stop_for_admission(lease: budget::Lease) -> u8 {
+pub(crate) fn stop_for_admission(lease: budget::Lease) -> u8 {
     budget::latch(budget::Origin::Admission);
     budget::report_stop(budget::Origin::Admission);
     budget::finished(
@@ -2025,9 +2054,31 @@ fn print_summary(ctx: &SummaryContext<'_>) {
     );
 }
 
+/// How a local run's `RunResult` states what happened.
+fn recorded_outcome(status: ExitStatus, reserve_stop: bool) -> RunOutcome {
+    use std::os::unix::process::ExitStatusExt;
+    if reserve_stop {
+        return RunOutcome::Infrastructure {
+            stage: RunStage::Running,
+            reason: "Oxide stopped the command for free space or a removed drive".to_owned(),
+        };
+    }
+    match budget::origin() {
+        Some(budget::Origin::Execution) => RunOutcome::BudgetExpired,
+        Some(budget::Origin::Admission) => RunOutcome::Cancelled,
+        None if process::received_signal().is_some() => RunOutcome::Cancelled,
+        None => match status.code() {
+            Some(code) => RunOutcome::Exited { code },
+            None => RunOutcome::Signalled {
+                signal: status.signal().unwrap_or_default(),
+            },
+        },
+    }
+}
+
 /// Describe whether a leased invocation only builds, runs built code, or is
 /// an external tool whose behavior Oxide cannot classify.
-fn summary_strategy(invocation: &Invocation) -> &'static str {
+pub(crate) fn summary_strategy(invocation: &Invocation) -> &'static str {
     let subcommand = invocation
         .cargo_args
         .get(1)
@@ -2900,6 +2951,8 @@ mod tests {
             tool: Vec::new(),
             budget: budget::Options::default(),
             package: None,
+            platform: None,
+            run_result: None,
         }
     }
 
@@ -3016,7 +3069,7 @@ mod tests {
                 target_entries_before: None,
             };
             assert_eq!(
-                finish_released_invocation(custody, &summary, execution).unwrap(),
+                finish_released_invocation(custody, &summary, execution, None).unwrap(),
                 0
             );
             let expected = if deferred { "held" } else { "released" };

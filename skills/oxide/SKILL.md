@@ -127,6 +127,24 @@ outcome); a lost stream makes the run unknown, never a typed success. Budgets
 do not cover kernel-blocking operations, a `setsid` escapee, or sleep time on
 macOS, and there is no deadline inheritance for nested `oxide` calls.
 
+## Platform runs
+
+`oxide check`, `clippy`, `test` and `nextest run` take
+`--platform <os-arch|os-any|any>` (or `OXIDE_PLATFORM`) to verify on a machine
+Barge knows, for example `--platform linux-x86_64`. A matching host runs as
+usual. A remote run sends the working tree (not ignored files), streams output
+and ends with `oxide: remote …`. Other commands refuse the flag.
+`--run-result <path>` (or `OXIDE_RUN_RESULT`) writes the result JSON for review
+evidence.
+
+Remote exit codes are the command's own, plus 124 and 125 for the budgets and
+130 for a cancel. Exit 75 with a `failed at …` line means the machine failed
+and this host cannot stand in. Exit 76 means the result is unknown: check
+`barge run status` and do not blindly repeat the command. Do not drop
+`--platform` to get past a refusal; report it. Refusals include submodules,
+Git LFS, and any absolute or outside-the-checkout path in arguments or flags
+such as `RUSTFLAGS`.
+
 ## Waits and refusals
 
 - `oxide: waiting for …` reports the current observed admission reason. A

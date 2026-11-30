@@ -42,6 +42,7 @@ mod incremental;
 mod launch;
 mod layout;
 mod outputs;
+mod platform;
 mod process;
 mod prune;
 mod removable;
@@ -79,6 +80,8 @@ oxide: Cargo with managed build storage and profiles
 
 USAGE:
     oxide <check|test|clippy|build|run> [budget options] [--profile quick|debug|release] [--no-dep-debug] [cargo args] [-- args]
+    oxide <check|test|clippy|nextest run> [--platform <os-arch|os-any|any>] [--run-result <path>] [cargo args]
+                                         verify on another platform through Barge, or record the result
     oxide <other cargo command> [args]   passed to Cargo; leased when it can build
     oxide exec [budget options] [--manifest-path <Cargo.toml>] [--profile quick|debug|release] [--output <member>]... -- <command> [args]
                                          run a tool that calls Cargo itself, leased
@@ -129,6 +132,13 @@ listing the Cargo workspaces it covers, and prints readiness; adoption does not
 create an Oxide config file.
 A whole-target clean refuses entries Cargo does not create in target/ unless
 --include-foreign is given; --dry-run prints every path it would remove.
+--platform (or OXIDE_PLATFORM) asks Barge for a machine: an exact os-arch
+(linux-x86_64, darwin-arm64), an OS (linux-any) or any. Machines and targets are
+Barge's registry and run-targets.json. A matching host runs locally. A remote
+run exits with the command's code, 124 (capacity wait or preparation outlasted
+the admission budget), 125 (execution budget), 130 (cancelled), 75 (the machine
+failed and this host does not match) or 76 (result unconfirmed: check
+`barge run status`). --run-result (or OXIDE_RUN_RESULT) writes the result JSON.
 OXIDE_POOL selects the pool; OXIDE_MAX_ACTIVE sets the host-wide active-build
 limit (1–32), ahead of [pool] max_active in the user config. An absent pool
 named by OXIDE_POOL refuses instead of being created silently; set
@@ -242,6 +252,16 @@ fn run(args: Vec<OsString>) -> Result<u8, String> {
         if matches!(class, Class::Modelled | Class::Building) {
             cli::take_no_dep_debug(&mut kept);
         }
+        // Oxide's platform flags are not Cargo's either, on the commands that
+        // take them; any other command keeps its arguments.
+        if matches!(command, "check" | "clippy" | "test" | "nextest") {
+            for flag in [cli::PLATFORM, cli::RUN_RESULT] {
+                let mut stripped = kept.clone();
+                if cli::take_value_flag(&mut stripped, flag).is_ok() {
+                    kept = stripped;
+                }
+            }
+        }
         let mut forwarded = Vec::with_capacity(kept.len() + 1);
         forwarded.push(first.clone());
         forwarded.extend(kept);
@@ -255,6 +275,11 @@ fn run(args: Vec<OsString>) -> Result<u8, String> {
             "--admission-budget, --execution-budget and --budget-events are for leased commands (check, build, test, clippy, run, doc, bench, exec and external subcommands)"
                 .to_owned(),
         );
+    }
+    if matches!(class, Class::Clean | Class::Init | Class::New)
+        || (class == Class::Plain && !cli::is_exact_passthrough(command))
+    {
+        cli::refuse_unleased_platform(command, rest)?;
     }
     // One pre-effect hand-off check (oxide#122), after help, version, list and
     // toolchain handling. Leased commands do this in the runner once their

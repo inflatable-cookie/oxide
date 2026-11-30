@@ -14,6 +14,9 @@ mod nested_sessions;
 #[path = "cli_papercuts/no_dep_debug.rs"]
 mod no_dep_debug;
 
+#[path = "cli_papercuts/platform_runs.rs"]
+mod platform_runs;
+
 use serde_json::{json, Value};
 use sha2::Digest;
 use std::ffi::{CStr, CString};
