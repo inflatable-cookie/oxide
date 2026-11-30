@@ -285,10 +285,13 @@ impl Pool {
                 barge_held.get_or_insert(slot.id);
                 continue;
             }
-            match storage
-                .try_hold_in(folder, root)
-                .map_err(LeaseError::Barge)?
-            {
+            let hold = if barge_held.is_some() {
+                storage.try_hold_once_in(folder, root)
+            } else {
+                storage.try_hold_in(folder, root)
+            }
+            .map_err(LeaseError::Barge)?;
+            match hold {
                 Some(hold) => {
                     return Ok(IdleCompatible::Ready {
                         slot_id: slot.id,

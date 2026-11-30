@@ -83,7 +83,7 @@ fn the_real_launch_keeps_the_lease_hold_until_the_child_exits() {
     let roots = area.all_roots().unwrap();
     let (_, info) = roots.first().expect("one slot root").clone();
     assert!(
-        area.try_hold_in(None, &info.id).unwrap().is_none(),
+        area.try_hold_once_in(None, &info.id).unwrap().is_none(),
         "the child keeps the inherited hold"
     );
     assert!(
@@ -108,7 +108,7 @@ fn the_real_launch_keeps_the_lease_hold_until_the_child_exits() {
         .unwrap();
     assert!(group.child.wait().unwrap().success(), "the child exited");
     assert!(
-        area.try_hold_in(None, &info.id).unwrap().is_some(),
+        area.try_hold_once_in(None, &info.id).unwrap().is_some(),
         "the root is eligible once the child exits"
     );
     area.evict_any(&info.id)

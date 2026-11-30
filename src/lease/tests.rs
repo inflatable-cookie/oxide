@@ -1991,6 +1991,16 @@ fn idle_reuse_skips_barge_held_slot_and_surfaces_barge_held_when_none_is_free() 
     assert_eq!(err.exit_code(), 2);
     assert!(err.to_string().contains("Barge hold"), "{err}");
 
+    let (result, retried, once) = crate::storage::with_failed_hold_snapshot(|| {
+        managed::lease(request(&pool, &project, &workspace, "snapshot-failure"))
+    });
+    assert_eq!(result.unwrap_err(), LeaseError::BargeHeld(1));
+    assert_eq!(
+        (retried, once),
+        (1, 1),
+        "failed snapshot retries only the first candidate"
+    );
+
     drop(external_hold_first);
     drop(external_hold_second);
 }

@@ -621,6 +621,8 @@ pub(crate) fn count_pool_walks<T>(action: impl FnOnce() -> T) -> (T, Vec<PoolWal
 #[cfg(test)]
 thread_local! {
     static HOLD_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HOLD_ONCE_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FAIL_HOLD_SNAPSHOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -629,6 +631,20 @@ pub(crate) fn count_hold_attempts<T>(action: impl FnOnce() -> T) -> (T, usize) {
     let result = action();
     let count = HOLD_ATTEMPTS.with(std::cell::Cell::get);
     (result, count)
+}
+
+#[cfg(test)]
+pub(crate) fn with_failed_hold_snapshot<T>(action: impl FnOnce() -> T) -> (T, usize, usize) {
+    HOLD_ATTEMPTS.with(|count| count.set(0));
+    HOLD_ONCE_ATTEMPTS.with(|count| count.set(0));
+    FAIL_HOLD_SNAPSHOT.with(|flag| flag.set(true));
+    let result = action();
+    FAIL_HOLD_SNAPSHOT.with(|flag| flag.set(false));
+    (
+        result,
+        HOLD_ATTEMPTS.with(std::cell::Cell::get),
+        HOLD_ONCE_ATTEMPTS.with(std::cell::Cell::get),
+    )
 }
 
 /// One pool's storage: its own Barge account, its volume and its
@@ -956,11 +972,29 @@ impl PoolStorage {
             .map_err(|error| format!("cannot test slot root {id}: {error}"))
     }
 
+    /// Try one exclusive hold attempt for a scan or a probe.
+    pub fn try_hold_once_in(
+        &self,
+        project_folder: Option<&str>,
+        id: &str,
+    ) -> Result<Option<Hold>, String> {
+        let area = self.area_for(project_folder)?;
+        #[cfg(test)]
+        HOLD_ONCE_ATTEMPTS.with(|count| count.set(count.get() + 1));
+        admission_cost::opaque_listing();
+        area.try_hold_once(id, Mode::Exclusive)
+            .map_err(|error| format!("cannot test slot root {id}: {error}"))
+    }
+
     /// Snapshot held root IDs with Barge's single-attempt listing probes.
     pub(crate) fn held_root_ids_in(
         &self,
         project_folder: Option<&str>,
     ) -> Result<std::collections::BTreeSet<String>, String> {
+        #[cfg(test)]
+        if FAIL_HOLD_SNAPSHOT.with(std::cell::Cell::get) {
+            return Err("injected hold snapshot failure".to_owned());
+        }
         let listing = self
             .area_for(project_folder)?
             .list_without_bytes()
