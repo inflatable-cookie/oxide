@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-30
+
+### Added
+- Run `check`, `clippy`, `test` and `nextest run` on another platform or machine with Barge using `--platform` or `OXIDE_PLATFORM`, and record results with `--run-result`.
+- Add `--no-dep-debug` to `quick` Cargo commands to omit dependency debug information while keeping workspace line tables.
+
+### Changed
+- Move Longhorn storage layout to v0.7.0 and take current exact pins for flate2, libc, serde_json and sha2.
+
+### Fixed
+- Label leased test and run tools as `build+execute` in the command summary.
+- Pin Barge to `4a2c1f92`, retry lock contention inherited from spawned processes, and keep seeding probes single-attempt.
+- Update Barge trash cleanup to handle owner-locked folders, and align Oxide's `sha2` pin with Barge.
+
 ## [0.3.0] - 2026-11-24
 
 ### Added
