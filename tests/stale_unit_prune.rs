@@ -1,9 +1,18 @@
-//! End-to-end CLI regression test for Cargo 1.100.0 layout v2 stale-unit
-//! pruning through the compiled `oxide` binary on a fresh `TMPDIR` fixture.
+//! End-to-end CLI wiring test for Cargo 1.100.0 layout v2 stale-unit pruning
+//! through the compiled `oxide` binary on a fresh `TMPDIR` fixture.
+//!
+//! This test asserts wiring only: the warm pass reaches Oxide's release closeout,
+//! the pruner visits this run's units and writes its closeout record, and active
+//! units stay warm. It does not assert deletion of stale units. Whether a unit is
+//! deleted depends on reads during the build window, and the host controls those
+//! reads. Deletion outcomes are asserted deterministically by the in-process
+//! tests in `src/bin/oxide/cargo_prune.rs` and
+//! `src/bin/oxide/store/prune_layout_v2_tests.rs`, through a test-only atime seam.
 
 #![cfg(unix)]
 
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -106,6 +115,7 @@ fn run_oxide(scratch: &Path, checkout: &Path, pool: &Path, args: &[&str]) -> Out
         .env("OXIDE_POOL_CAP", "1GiB")
         .env("OXIDE_SCRATCH_ROOT", scratch)
         .env("OXIDE_COLD_SEED", "0")
+        // Prints each closeout phase, so a pass that reached pruning is visible.
         .env("OXIDE_TRACE_RELEASE", "1")
         .env("RUSTUP_TOOLCHAIN", TOOLCHAIN)
         .env("TMPDIR", scratch)
@@ -158,11 +168,17 @@ fn now_ms() -> u64 {
 }
 
 /// Oxide's own closeout record for the slot (`oxide-managed/units/<slot>.json`).
-/// `updated_ms` is when the last pruning pass wrote it. Other fields are not
-/// needed here.
+/// `updated_ms` is when the last pruning pass wrote it. Each unit's
+/// `observed_mtime_ms` is the newest mtime that pass saw for the unit.
 #[derive(Debug, Deserialize)]
 struct ActivityRecord {
     updated_ms: u64,
+    units: BTreeMap<String, ActivityUnit>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ActivityUnit {
+    observed_mtime_ms: u64,
 }
 
 fn read_activity_record(pool: &Path) -> Option<ActivityRecord> {
@@ -177,7 +193,7 @@ fn read_activity_record(pool: &Path) -> Option<ActivityRecord> {
 }
 
 #[test]
-fn oxide_cli_prunes_stale_v2_units_and_keeps_active_units_warm() {
+fn oxide_cli_warm_pass_closes_out_and_keeps_active_units_warm() {
     if !toolchain_installed() {
         eprintln!("skipped: Cargo {TOOLCHAIN} is not installed");
         return;
@@ -234,62 +250,48 @@ fn oxide_cli_prunes_stale_v2_units_and_keeps_active_units_warm() {
         .collect();
     assert_eq!(active_units.len(), 2);
 
-    // 4. Warm build via `oxide` reuses active units as Fresh and prunes old
-    // unused ones. A read of a stale unit between arming and closeout counts as
-    // use, so Oxide keeps that unit, and a host reader can cause that on any
-    // runner. Each warm pass must therefore write Oxide's closeout record, or
-    // pruning was skipped and the test fails. At least one pass must delete a
-    // stale unit, which a skipped, deadline-stopped or broken pruner cannot
-    // show. Only units that still exist are re-backdated, so a unit deleted in
-    // an earlier attempt is not touched again. Each attempt re-ages what is left
-    // older than the last, so a record a kept pass wrote cannot make the units
-    // look recent.
-    let mut pruned_any = false;
-    let mut last_log = String::new();
-    for attempt in 0..3 {
-        // 3. Age all units and checkout sources to prove an old unused unit
-        // is pruned while an equally old active unit Cargo reuses as Fresh
-        // is kept warm.
-        let old = SystemTime::now() - Duration::from_secs(30 * 86_400 * (attempt + 1) as u64);
-        for unit in all_units.iter().filter(|unit| unit.exists()) {
-            backdate_tree(unit, old, old);
-        }
-        backdate_tree(&checkout.join("src"), old, old);
-        set_times(&checkout.join("Cargo.toml"), old, old);
-        let alive_before: Vec<PathBuf> = unused_units
-            .iter()
-            .filter(|unit| unit.exists())
-            .cloned()
-            .collect();
-        let pass_started = now_ms();
-        let out3 = run_oxide(
-            scratch.path(),
-            &checkout,
-            &pool,
-            &["build", "-v", "--offline"],
-        );
-        let stderr3 = String::from_utf8_lossy(&out3.stderr).into_owned();
-        assert!(out3.status.success(), "{stderr3}");
-        assert!(stderr3.contains("Fresh probe"), "{stderr3}");
-        assert!(!stderr3.contains("Compiling probe"), "{stderr3}");
-        let closed_out =
-            read_activity_record(&pool).is_some_and(|record| record.updated_ms >= pass_started);
-        assert!(
-            closed_out,
-            "warm pass {attempt} wrote no closeout record, so pruning was skipped:\n{stderr3}"
-        );
-        let pruned = alive_before.iter().filter(|unit| !unit.exists()).count();
-        pruned_any |= pruned > 0;
-        last_log = stderr3;
-        if unused_units.iter().all(|unit| !unit.exists()) {
-            break;
-        }
+    // 3. Age every unit and checkout source, then run the warm pass.
+    let old = SystemTime::now() - Duration::from_secs(30 * 86_400);
+    let old_ms = now_ms() - 30 * 86_400 * 1000;
+    for unit in &all_units {
+        backdate_tree(unit, old, old);
     }
-    // A stop at a deadline and a broken pruner both leave a pass that deleted
-    // nothing. A stop that recurs on every pass therefore fails here too.
+    backdate_tree(&checkout.join("src"), old, old);
+    set_times(&checkout.join("Cargo.toml"), old, old);
+
+    // 4. Warm build via `oxide` reuses active units as Fresh. Its release
+    // closeout must reach the pruner and write the closeout record for this pass.
+    let pass_started = now_ms();
+    let out3 = run_oxide(
+        scratch.path(),
+        &checkout,
+        &pool,
+        &["build", "-v", "--offline"],
+    );
+    let stderr3 = String::from_utf8_lossy(&out3.stderr).into_owned();
+    assert!(out3.status.success(), "{stderr3}");
+    assert!(stderr3.contains("Fresh probe"), "{stderr3}");
+    assert!(!stderr3.contains("Compiling probe"), "{stderr3}");
     assert!(
-        pruned_any,
-        "no closed warm pass pruned a stale unit in 3 attempts:\n{last_log}"
+        stderr3.contains("stale unit pruning finished in"),
+        "the release closeout did not reach pruning:\n{stderr3}"
+    );
+    let record = read_activity_record(&pool)
+        .filter(|record| record.updated_ms >= pass_started)
+        .unwrap_or_else(|| {
+            panic!(
+                "warm pass wrote no closeout record, so pruning was skipped (the slot's \
+                 mount may not report atime, or the pass did not close out):\n{stderr3}"
+            )
+        });
+    // The pass visited this run's backdated units: at least one unit's record
+    // carries the backdated mtime rather than the build's own.
+    assert!(
+        record
+            .units
+            .values()
+            .any(|unit| unit.observed_mtime_ms <= old_ms + 1000),
+        "the pruner recorded none of this run's units:\n{record:?}\n{stderr3}"
     );
     for unit in &active_units {
         assert!(unit.exists(), "active unit {} must remain", unit.display());
