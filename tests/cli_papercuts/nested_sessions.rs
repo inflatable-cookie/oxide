@@ -35,13 +35,14 @@ const TEARDOWN_BOUND: Duration = Duration::from_secs(150);
 
 /// Gates the scenario shells and the fake Cargo wait on. Teardown writes them
 /// all, so a waiting process proceeds to its end.
-const GATES: [&str; 6] = [
+const GATES: [&str; 7] = [
     "outer.build",
     "outer.done",
     "second.build",
     "other.done",
     "first.done",
     "second.done",
+    "release.held",
 ];
 
 struct Fixture {
@@ -357,6 +358,57 @@ fn a_crashed_nested_build_returns_its_borrow_while_exec_keeps_the_slot() {
     fixture.signal("outer.done");
     assert!(outer.finish().success());
     fixture.assert_idle_slots(3);
+}
+
+/// A build admitted under an admission budget, whose budget ends during its
+/// release wait, exits 124 with the admission message, releases its slot, and
+/// leaves no queue entry. Gate files order every step: the test takes the
+/// admission lock only once the wait has begun, and drops it only after the
+/// budget has ended, so no clock decides the outcome.
+#[test]
+fn an_admission_budget_ending_during_a_release_wait_exits_124_and_releases() {
+    let fixture = Fixture::new();
+    let stderr_path = fixture.scratch.path().join("check.stderr");
+    let stderr = fs::File::create(&stderr_path).unwrap();
+    let mut check = fixture.spawn(
+        &mut fixture
+            .command()
+            .env("OXIDE_TEST_RELEASE_GATE", fixture.scratch.path())
+            .stderr(std::process::Stdio::from(stderr))
+            .args(["check", "--admission-budget", SUCCESS_ADMISSION]),
+    );
+    fixture.await_gate("release.entered", &mut check);
+    // The admission lock is free: the command has not begun its release wait.
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .open(
+            fixture
+                .pool
+                .join(oxide_storage::lease::MANAGED_NAME)
+                .join("admission.lock"),
+        )
+        .unwrap();
+    // SAFETY: `lock` is a live descriptor owned by this test.
+    assert_eq!(
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    fixture.signal("release.held");
+    fixture.await_gate("release.expired", &mut check);
+    // The wait meets the ended window while the lock is still held. Keeping it
+    // held a moment makes that contention certain. Whether the release then
+    // completes does not depend on this pause: it waits for the lock either way.
+    thread::sleep(Duration::from_millis(200));
+    drop(lock);
+
+    let status = check.finish();
+    let message = fs::read_to_string(&stderr_path).unwrap();
+    assert_eq!(status.code(), Some(124), "{message}");
+    assert!(
+        message.contains("stopped by the admission budget"),
+        "{message}"
+    );
+    fixture.assert_idle_slots(1);
 }
 
 /// A failed assertion drops its handles while a scenario is still waiting.

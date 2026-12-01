@@ -322,6 +322,40 @@ pub(super) fn admission_wait_message(slot: Option<&str>) -> String {
     }
 }
 
+/// Debug builds only, for the release-wait regression. With
+/// `OXIDE_TEST_RELEASE_GATE=<dir>`, the first release wait in the process writes
+/// `release.entered`, waits for `release.held`, ends the admission window,
+/// writes `release.expired`, and then waits for the lock as usual. The test
+/// drives every step through files, so no clock decides the order.
+#[cfg(debug_assertions)]
+mod release_gate {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// Safety bound for a test that never writes `release.held`. It is not a
+    /// timing assumption: the test writes it.
+    const BOUND: Duration = Duration::from_secs(120);
+
+    pub(super) fn enter() {
+        static USED: AtomicBool = AtomicBool::new(false);
+        let Some(dir) = std::env::var_os("OXIDE_TEST_RELEASE_GATE") else {
+            return;
+        };
+        if USED.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let dir = PathBuf::from(dir);
+        let _ = std::fs::write(dir.join("release.entered"), "");
+        let until = Instant::now() + BOUND;
+        while !dir.join("release.held").exists() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        crate::budget::expire_admission_for_test();
+        let _ = std::fs::write(dir.join("release.expired"), "");
+    }
+}
+
 /// Wait for a release's admission lock. Only `bound` ends the wait without the
 /// lock: an admission budget never does, because a release runs after
 /// admission has decided. Every refusal names the bound it reached.
@@ -332,6 +366,8 @@ pub(super) fn wait_release_admission(
     notice: impl FnOnce(),
 ) -> Result<(), String> {
     let _timing = oxide_storage::timing::span(oxide_storage::timing::Phase::AdmissionLock);
+    #[cfg(debug_assertions)]
+    release_gate::enter();
     let started = Instant::now();
     let mut notice = Some(notice);
     loop {

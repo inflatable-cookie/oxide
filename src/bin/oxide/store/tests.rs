@@ -347,43 +347,6 @@ fn post_build_release_succeeds_under_contention_after_expired_admission_budget()
     fs::remove_dir_all(root).unwrap();
 }
 
-/// A budget that expires while a release waits for the admission lock must not
-/// fail the release: the release completes, and the stop that follows exits 124.
-/// The holder frees the lock only after the budget has run out, so the expiry
-/// always happens during the wait.
-#[test]
-fn release_completes_when_the_admission_budget_expires_during_its_wait() {
-    crate::budget::clear();
-    crate::budget::install(crate::budget::Options {
-        admission: Some(Duration::from_millis(100)),
-        execution: None,
-        events: None,
-    })
-    .unwrap();
-    assert!(!crate::budget::admission_expired());
-
-    let (root, store, key) = seed_fixture();
-    let held = seed_fixture_lease(&store, &key);
-    let lock_file = open_admission_file(store.control()).unwrap().unwrap();
-    flock_blocking(&lock_file).unwrap();
-    let releaser = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(400));
-        drop(lock_file);
-    });
-    let disposition = store
-        .release(held, None)
-        .expect("an admission budget that expires during the release wait must not fail it");
-    assert_eq!(disposition, ReleaseDisposition::Released);
-    assert!(
-        crate::budget::admission_expired(),
-        "the budget expired during the wait"
-    );
-    releaser.join().unwrap();
-
-    crate::budget::clear();
-    fs::remove_dir_all(root).unwrap();
-}
-
 /// A ledger as an earlier Oxide wrote it reads back, keeps its stored
 /// digests and serializes to the same bytes (oxide#103 sha2 0.11.0).
 #[test]
