@@ -51,7 +51,10 @@ pub(crate) mod tests;
 
 pub(crate) use oxide_storage::lease::control::*;
 
-pub(crate) use admission::{Acquired, ExecPermit, Lease, WaitAccounting, PROJECT_SLOT_CAP};
+pub(crate) use admission::{
+    Acquired, Admission, ExecPermit, HostPermit, Lease, PlacementCapacity, WaitAccounting,
+    PROJECT_SLOT_CAP,
+};
 pub(crate) use barrier::publication_guard;
 pub(crate) use barrier::{CheckoutCustody, CleanGuard, Cleaning};
 #[cfg(test)]

@@ -1517,7 +1517,7 @@ mod tests {
     use crate::cli::Profile;
     use crate::identity::SlotKey;
     use crate::store::tests::seed_fixture;
-    use crate::store::{Acquired, Store, WaitAccounting};
+    use crate::store::{Acquired, Admission, Store, WaitAccounting};
     use std::os::unix::fs::symlink;
     use std::path::PathBuf;
 
@@ -1595,7 +1595,14 @@ mod tests {
     fn acquire_slot(store: &Store, key: &SlotKey) -> Lease {
         let mut waits = WaitAccounting::default();
         match store
-            .acquire(key, Profile::Quick, false, None, &mut waits, None)
+            .acquire(
+                key,
+                Profile::Quick,
+                false,
+                None,
+                &mut waits,
+                Admission::Independent,
+            )
             .expect("acquire")
         {
             Acquired::Lease(lease) => lease,

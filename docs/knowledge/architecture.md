@@ -20,7 +20,8 @@ descriptor census and output-prune eligibility/journal engines are removed.
 **Barge resolves and executes remote runs.** Oxide builds the request (source
 tree, command, allowlisted environment and budgets) and maps the result to its
 exit code and record ([platform runs](contracts/workflow.md#platform-runs)).
-Machines and targets are Barge's; a remote run touches no local pool.
+Machines and targets are Barge's. A remote placement leases only a Barge
+machine slot.
 
 A compatible idle slot retains its root path and bytes. The command carries
 its exclusive Barge hold through Oxide's actual child-launch route. Optional

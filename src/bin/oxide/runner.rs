@@ -4,7 +4,7 @@ use crate::cli::{Invocation, Profile, LEGACY_PROFILE_ENVIRONMENT};
 use crate::freshness::{Gate, Refusal};
 use crate::identity::{RunPick, SlotKey};
 use crate::session_broker::{BorrowStop, JoinedSession, PermitMode, SessionBroker, SUPPORTED};
-use crate::store::{Acquired, Backend, Store};
+use crate::store::{Acquired, Admission, Backend, Store};
 use crate::watchdog::Watchdog;
 use crate::{
     budget, capacity, cargo_prune, child_temp, cli, cold_seed_active,
@@ -18,7 +18,7 @@ use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 pub(crate) fn apply_storage(
@@ -88,19 +88,17 @@ fn run_session(
     }) {
         return Ok(code);
     }
-    // Placement comes before any pool effect: a remote run takes no slot and
-    // no host build permit.
-    let record = match platform {
+    let (record, reserved) = match platform {
         Some(selection) => match timing::timed(Phase::Placement, || {
             platform::run(&invocation, selection, joined)
         })? {
             platform::Dispatch::Exit(code) => return Ok(code),
-            platform::Dispatch::Local(record) => record,
+            platform::Dispatch::Local(record, reserved) => (record, reserved),
         },
-        None => None,
+        None => (None, None),
     };
     oxide_storage::lease::admission_cost::start_summary();
-    let outcome = run_invocation_inner(invocation, joined, record);
+    let outcome = run_invocation_inner(invocation, joined, record, reserved);
     if let Some(summary) = oxide_storage::lease::admission_cost::take_summary() {
         eprintln!("oxide: {summary}");
     }
@@ -242,14 +240,20 @@ fn run_invocation_inner(
     mut invocation: Invocation,
     joined: Option<&JoinedSession>,
     record: Option<Box<platform::LocalRecord>>,
+    reserved: Option<Box<platform::ReservedLocal>>,
 ) -> Result<u8, String> {
-    let prepared = match prepare_invocation(&mut invocation)? {
+    let (selected, permit) = match reserved {
+        Some(reserved) => (Some(reserved.pool), Some(reserved.permit)),
+        None => (None, None),
+    };
+    let prepared = match prepare_invocation(&mut invocation, selected)? {
         Step::Continue(prepared) => prepared,
         Step::Exit(code) => return Ok(code),
     };
     let started = Instant::now();
     let mut waits = store::WaitAccounting::default();
     let mut grants = LeaseGrants::new();
+    grants.reserved = permit;
     let resolution = cli::resolution(&invocation.cargo_args);
     let label = exec_label(&invocation.tool);
     // The settle worker starts before the admission so trash an earlier
@@ -379,7 +383,10 @@ fn run_invocation_inner(
     finish_released_invocation(custody, &summary, execution, record, &mut trash)
 }
 
-fn prepare_invocation(invocation: &mut Invocation) -> Result<Step<PreparedInvocation>, String> {
+fn prepare_invocation(
+    invocation: &mut Invocation,
+    selected: Option<removable::Selected>,
+) -> Result<Step<PreparedInvocation>, String> {
     if let Some(reason) =
         cold_seed_qualification_notice(std::env::var_os("OXIDE_COLD_SEED").as_deref())
     {
@@ -410,8 +417,14 @@ fn prepare_invocation(invocation: &mut Invocation) -> Result<Step<PreparedInvoca
     if budget::admission_expired() {
         return Ok(Step::Exit(stop_for_admission(budget::Lease::Released)));
     }
-    let internal = prep!(timing::timed(Phase::StoreOpen, Store::open_or_create));
-    let output_control = internal.control().to_path_buf();
+    let internal = if selected.is_none() {
+        Some(prep!(timing::timed(
+            Phase::StoreOpen,
+            Store::open_or_create
+        )))
+    } else {
+        None
+    };
     if budget::admission_expired() {
         return Ok(Step::Exit(stop_for_admission(budget::Lease::Released)));
     }
@@ -429,9 +442,14 @@ fn prepare_invocation(invocation: &mut Invocation) -> Result<Step<PreparedInvoca
     // The intermediate pool is selected first: outputs select the external
     // root only when this command's slot comes from the removable pool, whose
     // watchdog supervises the drive's removal.
-    let selected = prep!(timing::timed(Phase::StoreOpen, || {
-        removable::select(internal)
-    }));
+    let selected = match (selected, internal) {
+        (Some(selected), _) => selected,
+        (None, Some(internal)) => prep!(timing::timed(Phase::StoreOpen, || {
+            removable::select(internal)
+        })),
+        (None, None) => unreachable!("a build has a selected or internal pool"),
+    };
+    let output_control = selected.store.owner_control().to_path_buf();
     if budget::admission_expired() {
         return Ok(Step::Exit(stop_for_admission(budget::Lease::Released)));
     }
@@ -1808,6 +1826,7 @@ enum Stop {
 struct LeaseGrants {
     remaining: u8,
     share: bool,
+    reserved: Option<Arc<store::HostPermit>>,
 }
 
 impl LeaseGrants {
@@ -1817,6 +1836,7 @@ impl LeaseGrants {
             // cold fallback (oxide#118, oxide#177).
             remaining: (store::PROJECT_SLOT_CAP + 1) as u8,
             share: true,
+            reserved: None,
         }
     }
 
@@ -1891,14 +1911,22 @@ fn lease_with_gate(
     // a new or evicted slot. At most one grant per project slot plus one cold
     // fallback (oxide#118, oxide#177).
     while grants.remaining > 0 {
-        let mut held = match request.store.acquire(
+        let reserved = grants.reserved.take();
+        let admission = match (request.joined, reserved.as_deref()) {
+            (_, Some(permit)) => Admission::Reserved(permit),
+            (Some(joined), None) => Admission::Joined(joined),
+            (None, None) => Admission::Independent,
+        };
+        let acquired = request.store.acquire(
             request.key,
             request.profile,
             grants.share,
             request.label,
             waits,
-            request.joined,
-        )? {
+            admission,
+        );
+        drop(reserved);
+        let mut held = match acquired? {
             Acquired::Lease(held) => held,
             Acquired::Interrupted(signal) => return Ok(Err(Stop::Signal(signal))),
             Acquired::AdmissionExpired => return Ok(Err(Stop::Admission)),

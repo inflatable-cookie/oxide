@@ -17,16 +17,19 @@ mod tests;
 pub(crate) use record::LocalRecord;
 
 use crate::cli::{self, Invocation};
+use crate::removable::{self, Selected};
 use crate::session_broker::{JoinedSession, SessionWatch};
+use crate::store::{HostPermit, PlacementCapacity, Store};
 use crate::{budget, process, wrapper};
 use barge::run::{
-    Capabilities, DenyReason, DisplayUnavailable, Fallback, PlatformConstraint, Resolution,
-    RunOwner, RunRequest, RunSource, Waiting,
+    Capabilities, DenyReason, DisplayUnavailable, Fallback, HostCapacity, PlatformConstraint,
+    Resolution, RunOwner, RunRequest, RunSource, Waiting,
 };
 use barge::Barge;
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const PLATFORM_ENV: &str = "OXIDE_PLATFORM";
@@ -47,10 +50,21 @@ pub(crate) struct Selection {
 /// Where the command goes next.
 #[derive(Debug)]
 pub(crate) enum Dispatch {
-    /// Run here exactly as usual, recording the result if one was asked for.
-    Local(Option<Box<LocalRecord>>),
+    /// Run here, carrying a permit if placement reserved one.
+    Local(Option<Box<LocalRecord>>, Option<Box<ReservedLocal>>),
     /// The command is finished.
     Exit(u8),
+}
+
+pub(super) struct ReservedLocal {
+    pub pool: Selected,
+    pub permit: Arc<HostPermit>,
+}
+
+impl std::fmt::Debug for ReservedLocal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReservedLocal").finish_non_exhaustive()
+    }
 }
 
 /// The flags win over the environment. On a command whose output is needed
@@ -138,10 +152,33 @@ struct Host<'a> {
     interrupted: &'a (dyn Fn() -> Option<i32> + Sync),
     /// Whether the outer session this command joined has ended.
     outer_ended: &'a (dyn Fn() -> bool + Sync),
+    /// Open the local pool only if Barge first tries to reserve host capacity.
+    /// Joined sessions use the outer session's permit route instead.
+    open_pool: Option<&'a dyn Fn() -> Result<Selected, String>>,
     /// `None` in a build without the `remote-runs` feature.
     transport: Option<&'a dyn remote::Transport>,
+    #[cfg(test)]
+    probe: Option<&'a dyn barge::run::RemoteStateProbe>,
+    #[cfg(test)]
+    admission_now: &'a dyn Fn() -> Instant,
     stdout: &'a mut dyn Write,
     stderr: &'a mut dyn Write,
+}
+
+impl Host<'_> {
+    fn admission_left(&self) -> Option<Duration> {
+        #[cfg(test)]
+        let now = (self.admission_now)();
+        #[cfg(not(test))]
+        let now = Instant::now();
+        self.windows
+            .admission
+            .map(|at| at.saturating_duration_since(now))
+    }
+
+    fn admission_expired(&self) -> bool {
+        self.admission_left().is_some_and(|left| left.is_zero())
+    }
 }
 
 /// Resolve and, for a machine, run a verification command.
@@ -155,6 +192,7 @@ pub(crate) fn run(
         .map_err(|error| format!("cannot read the current directory: {error}"))?;
     let watch = joined.map(JoinedSession::watch).transpose()?;
     let outer_ended = || watch.as_ref().is_some_and(SessionWatch::ended);
+    let open_pool = || removable::select(Store::open_or_create()?);
     let mut host = Host {
         cwd,
         environment: std::env::vars_os().collect(),
@@ -162,7 +200,12 @@ pub(crate) fn run(
         windows: Windows::current(),
         interrupted: &process::received_signal,
         outer_ended: &outer_ended,
+        open_pool: joined.is_none().then_some(&open_pool),
         transport: remote::transport(),
+        #[cfg(test)]
+        probe: None,
+        #[cfg(test)]
+        admission_now: &Instant::now,
         stdout: &mut std::io::stdout(),
         stderr: &mut std::io::stderr(),
     };
@@ -208,7 +251,7 @@ fn dispatch(
         .unwrap_or_else(|| host.cwd.clone());
     let Some((text, constraint)) = selection.platform else {
         let record = admitted!(local_record(selection.run_result, invocation, &directory));
-        return Ok(Dispatch::Local(record));
+        return Ok(Dispatch::Local(record, None));
     };
     let root = admitted!(source::root(&directory));
     let snapshot = admitted!(source::snapshot(&root, source::Purpose::Platform));
@@ -237,35 +280,41 @@ fn dispatch(
         outputs_max_bytes: None,
     };
     let mut waited = None;
-    let resolution = match resolve(host, &barge, &mut request, &mut waited)? {
-        Resolved::Placed(resolution) => resolution,
+    let (resolution, reserved) = match resolve(host, &barge, &request, &mut waited)? {
+        Resolved::Placed(resolution, reserved) => (resolution, reserved),
         Resolved::Interrupted(signal) => {
             return Ok(Dispatch::Exit(process::signal_exit_code(signal)))
         }
-        Resolved::Expired => {
+        Resolved::Expired(filtered) => {
+            if let Some((reason, why)) = filtered {
+                let _ = writeln!(host.stderr, "oxide: placement: {why}");
+                let _ = writeln!(host.stderr, "oxide: {}", denial(&reason));
+            }
             return Ok(Dispatch::Exit(crate::runner::stop_for_admission(
                 budget::Lease::Released,
-            )))
+            )));
         }
     };
+    let _ = writeln!(host.stderr, "oxide: placement: {}", resolution.why());
     let waited = waited.map(|since: Instant| since.elapsed());
     if let Some(waited) = waited {
-        let ending = match &resolution {
-            Resolution::Remote { .. } => "remote slot ready",
-            _ => "no remote slot",
+        let (capacity, ending) = match &resolution {
+            Resolution::Remote { .. } => ("remote", "remote slot ready"),
+            Resolution::LocalNative { .. } => ("placement", "host ready"),
+            _ => ("remote", "no remote slot"),
         };
         let _ = writeln!(
             host.stderr,
-            "oxide: waited {:.1}s (remote capacity); {ending}",
+            "oxide: waited {:.1}s ({capacity} capacity); {ending}",
             waited.as_secs_f64()
         );
     }
     match resolution {
-        Resolution::LocalNative => {
+        Resolution::LocalNative { .. } => {
             let record = admitted!(local_record(selection.run_result, invocation, &directory));
-            Ok(Dispatch::Local(record))
+            Ok(Dispatch::Local(record, reserved))
         }
-        Resolution::LocalContainer { lease } => {
+        Resolution::LocalContainer { lease, .. } => {
             barge.container_return(lease.id()).map_err(|error| {
                 format!(
                     "--platform {text} resolved to a local container, which Oxide does not support, and returning lease {} failed: {error}",
@@ -277,12 +326,12 @@ fn dispatch(
                 lease.profile()
             ))
         }
-        Resolution::Denied { reason } => Err(format!(
+        Resolution::Denied { reason, .. } => Err(format!(
             "Barge denied --platform {text}: {}. Machines and targets are Barge's: {}",
             denial(&reason),
             barge.state_dir().join("run-targets.json").display()
         )),
-        Resolution::Remote { lease } => {
+        Resolution::Remote { lease, .. } => {
             let run = remote::Run {
                 invocation,
                 root: &root,
@@ -296,11 +345,11 @@ fn dispatch(
                     // The local run reads the files as they are now.
                     let record =
                         admitted!(local_record(selection.run_result, invocation, &directory));
-                    Ok(Dispatch::Local(record))
+                    Ok(Dispatch::Local(record, None))
                 }
             }
         }
-        Resolution::LocalDisplay { lease } => {
+        Resolution::LocalDisplay { lease, .. } => {
             let _ = barge.machine_return(lease.id());
             Err(format!(
                 "--platform {text} resolved to a display, which no command asks for"
@@ -326,31 +375,32 @@ fn local_record(
 }
 
 enum Resolved {
-    Placed(Resolution),
+    Placed(Resolution, Option<Box<ReservedLocal>>),
     Interrupted(i32),
     /// The admission window closed while waiting for a machine.
-    Expired,
+    Expired(Option<(DenyReason, String)>),
 }
 
-/// Ask Barge in cancellable slices, allowing a matching host to take over.
+/// Ask Barge in cancellable slices. The same Oxide waiter lives across slices,
+/// and a slice's unreserved host floor leaves the combined wait in progress.
 fn resolve(
     host: &mut Host<'_>,
     barge: &Barge,
-    request: &mut RunRequest,
+    request: &RunRequest,
     waited: &mut Option<Instant>,
 ) -> Result<Resolved, String> {
+    let mut capacity = PlacementCapacity::default();
+    let mut pool = None;
+    let open_pool = host.open_pool.filter(|_| {
+        request.fallback == Fallback::LocalAllowed
+            && request.platform != PlatformConstraint::Local
+            && !request.needs.display
+            && request.platform.matches(&constraint::host())
+    });
+    // The first probe can choose a remote without opening any local pool.
+    let mut first = open_pool.is_some();
+    let mut filtered = None;
     let mut shown: Option<Waiting> = None;
-    let mut progress = |waiting: Waiting| {
-        waited.get_or_insert_with(Instant::now);
-        if shown.as_ref() != Some(&waiting) {
-            let _ = writeln!(
-                host.stderr,
-                "oxide: waiting for remote capacity on {} (position {}); Ctrl-C cancels",
-                waiting.machine_or_profile, waiting.position
-            );
-            shown = Some(waiting);
-        }
-    };
     loop {
         if let Some(signal) = (host.interrupted)() {
             return Ok(Resolved::Interrupted(signal));
@@ -358,24 +408,145 @@ fn resolve(
         if (host.outer_ended)() {
             return Err(format!("{SESSION_ENDED} while waiting for a machine"));
         }
-        let left = host
-            .windows
-            .admission
-            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let left = host.admission_left();
         if left.is_some_and(|left| left.is_zero()) {
-            return Ok(Resolved::Expired);
+            return Ok(Resolved::Expired(filtered));
         }
-        let slice = left.map_or(WAIT_SLICE, |left| left.min(WAIT_SLICE));
-        match barge
-            .run_resolve(request, Some(slice), &mut progress)
-            .map_err(|error| format!("Barge could not resolve the platform: {error}"))?
-        {
+        let slice = if std::mem::take(&mut first) {
+            Duration::ZERO
+        } else {
+            left.map_or(WAIT_SLICE, |left| left.min(WAIT_SLICE))
+        };
+        let gate = open_pool.map(|_| &capacity as &dyn HostCapacity);
+        #[cfg(test)]
+        let probe = host.probe;
+        #[cfg(not(test))]
+        let probe = None;
+        let poll_started = Instant::now();
+        let mut progress = |waiting: Waiting| {
+            waited.get_or_insert_with(Instant::now);
+            if shown.as_ref() != Some(&waiting) {
+                let target = &waiting.machine_or_profile;
+                let reason = if target == "host" {
+                    "host capacity".to_owned()
+                } else {
+                    format!("remote capacity on {target}")
+                };
+                let _ = writeln!(
+                    host.stderr,
+                    "oxide: waiting for {reason} (position {}); Ctrl-C cancels",
+                    waiting.position
+                );
+                shown = Some(waiting);
+            }
+        };
+        let mut resolution = resolve_slice(barge, request, slice, &mut progress, gate, probe)
+            .map_err(|error| format!("Barge could not resolve the platform: {error}"))?;
+        match &mut resolution {
             Resolution::Denied {
                 reason: DenyReason::MachinesFull,
-            } => continue,
-            resolution => return Ok(Resolved::Placed(resolution)),
+                ..
+            } => {
+                filtered = None;
+                continue;
+            }
+            Resolution::Denied {
+                reason: reason @ DenyReason::MachinesFiltered { .. },
+                why,
+                ..
+            } if request.fallback == Fallback::LocalAllowed => {
+                // Like a full slot, a live filter can clear on the next poll.
+                // Barge reports no queue position for a filtered-only wait.
+                waited.get_or_insert(poll_started);
+                if filtered.is_none() {
+                    let _ = writeln!(
+                        host.stderr,
+                        "oxide: waiting for a remote machine to qualify; Ctrl-C cancels"
+                    );
+                    shown = None;
+                }
+                filtered = Some((reason.clone(), std::mem::take(why)));
+                continue;
+            }
+            Resolution::LocalNative { reservation, .. } => {
+                // Barge may grant on its last poll. Honor Oxide's deadline
+                // and cancellation before handing a reservation to storage.
+                if let Some(signal) = (host.interrupted)() {
+                    return Ok(Resolved::Interrupted(signal));
+                }
+                if host.admission_expired() {
+                    return Ok(Resolved::Expired(None));
+                }
+                if (host.outer_ended)() {
+                    return Err(format!("{SESSION_ENDED} while waiting for placement"));
+                }
+                if let Some(reservation) = reservation.take() {
+                    let selected = pool.ok_or("the platform host pool was lost")?;
+                    let permit = capacity.adopt(reservation)?;
+                    return Ok(Resolved::Placed(
+                        resolution,
+                        Some(Box::new(ReservedLocal {
+                            pool: selected,
+                            permit,
+                        })),
+                    ));
+                }
+                if let Some(open) = open_pool {
+                    if let Some(error) = capacity.take_error() {
+                        return Err(error);
+                    }
+                    let prepared = if capacity.requested_pool() {
+                        open().map(Some)
+                    } else {
+                        capacity.recover().map(|()| None)
+                    };
+                    match prepared {
+                        Ok(Some(selected)) => {
+                            capacity.set_store(selected.store.clone());
+                            pool = Some(selected);
+                        }
+                        Ok(None) => {}
+                        Err(_) if host.admission_expired() => {
+                            return Ok(Resolved::Expired(None));
+                        }
+                        Err(error) => return Err(error),
+                    }
+                    continue;
+                }
+            }
+            _ => {}
         }
+        return Ok(Resolved::Placed(resolution, None));
     }
+}
+
+fn resolve_slice(
+    barge: &Barge,
+    request: &RunRequest,
+    slice: Duration,
+    progress: &mut dyn FnMut(Waiting),
+    capacity: Option<&dyn HostCapacity>,
+    probe: Option<&dyn barge::run::RemoteStateProbe>,
+) -> barge::Result<Resolution> {
+    if let Some(probe) = probe {
+        return barge.run_resolve_with_capacity(request, Some(slice), progress, probe, capacity);
+    }
+    #[cfg(feature = "remote-runs")]
+    return barge_machine::run_resolve_with_capacity(
+        barge,
+        request,
+        Some(slice),
+        progress,
+        capacity,
+    );
+    #[cfg(not(feature = "remote-runs"))]
+    barge.run_resolve_with_capacity(
+        request,
+        Some(slice),
+        progress,
+        &barge::run::NoRemoteStateProbe,
+        capacity,
+    )
 }
 
 fn denial(reason: &DenyReason) -> String {
@@ -391,6 +562,9 @@ fn denial(reason: &DenyReason) -> String {
         DenyReason::FallbackForbidden => "local fallback forbidden".to_owned(),
         DenyReason::MachinesFull => "matching remote machines are full".to_owned(),
         DenyReason::MachinesHeld => "matching remote machines are held".to_owned(),
+        DenyReason::MachinesFiltered { detail } => {
+            format!("matching remote machines were filtered ({detail})")
+        }
         DenyReason::ProfileFull {
             profile,
             active,

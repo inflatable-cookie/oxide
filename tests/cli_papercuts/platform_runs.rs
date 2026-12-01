@@ -120,6 +120,7 @@ fn a_local_placement_runs_here_and_records_the_result() {
             .env("RUSTUP_AUTO_INSTALL", "0")
             .env("OXIDE_POOL_CAP", "1GiB")
             .env("OXIDE_POOL_CREATE", "1")
+            .env("OXIDE_MAX_ACTIVE", "1")
             .env("BARGE_STATE_DIR", root.join("barge"))
             .envs(variables.iter().copied())
             .args(args);
@@ -128,11 +129,23 @@ fn a_local_placement_runs_here_and_records_the_result() {
     let read = || -> Value { serde_json::from_slice(&fs::read(&record).unwrap()).unwrap() };
 
     let output = invoke(
-        &["check", "--offline", "--platform", "any"],
+        &[
+            "check",
+            "--admission-budget",
+            "20s",
+            "--offline",
+            "--platform",
+            "any",
+        ],
         &[("OXIDE_RUN_RESULT", record.to_str().unwrap())],
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        stderr.matches("oxide: placement: host").count(),
+        1,
+        "{stderr}"
+    );
     assert!(
         stderr.contains("oxide: quick profile, build strategy"),
         "{stderr}"
@@ -160,12 +173,30 @@ fn a_local_placement_runs_here_and_records_the_result() {
         assert!(output.status.success(), "{args:?}: {stderr}");
         assert!(!stderr.contains("OXIDE_PLATFORM applies"), "{stderr}");
     }
+    let output = invoke(
+        &[
+            "check",
+            "--admission-budget",
+            "20s",
+            "--platform",
+            "local",
+            "--offline",
+        ],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 
     // A failing command keeps its code, here and in the record.
     fs::write(app.join("src/lib.rs"), "pub fn value() -> u8 { false }\n").unwrap();
     let output = invoke(
         &[
             "check",
+            "--admission-budget",
+            "20s",
             "--offline",
             "--run-result",
             record.to_str().unwrap(),

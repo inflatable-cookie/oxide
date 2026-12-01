@@ -419,19 +419,26 @@ and executes a remote run; Oxide builds the request and maps the result
   An external subcommand keeps a `--platform` whose value is not a constraint.
 - The request's owner is the Git work-tree root. Local fallback is allowed.
   Its run budget is the execution budget, or seven days without one.
-- Barge prefers an available matching machine. If all matching machines are
-  full and this host matches, it runs here immediately. Otherwise Oxide waits;
-  the admission budget bounds the wait (exit 124), and Ctrl-C cancels it.
-  Positions print like slot waits.
+- For an independent run, a qualifying remote slot wins the poll. When none
+  qualifies, a matching host can reserve an Oxide build permit in the usual
+  queue. Oxide waits for both until either qualifies and uses that same
+  reservation for local slot admission. Joined runs use their outer session's
+  permit route. [Barge's placement order and live-state filters](https://github.com/inflatable-cookie/barge/blob/d63d18e6e602d30b319202262bc25a2ba7f080f9/docs/knowledge/runs.md#resolution-order)
+- Oxide shows wait positions for the host or machine and prints Barge's
+  explanation once as `oxide: placement: …`. Ctrl-C cancels the wait. A
+  matching host remains Barge's fallback when its capacity wait ends. The
+  wait is unbounded without an admission budget, whose expiry ends admission
+  with exit 124.
 
 | Placement | What Oxide does |
 | --- | --- |
-| This host | Runs as usual, with a local slot, admission and seeding. |
+| This host | Takes a local slot, using the reservation when supplied, and runs with local seeding. |
 | A machine | Runs there. No local slot is leased and no host build permit is taken. |
 | A local container | Returns the lease and refuses; not supported yet. |
 | Denied | Refuses with Barge's reason. |
 
-A build without the default `remote-runs` feature refuses a machine placement.
+A build without the default `remote-runs` feature resolves without live
+remote state and refuses a machine placement.
 
 ### Source
 
