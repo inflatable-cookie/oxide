@@ -81,7 +81,9 @@ scoped to that session. A join with `inherited` uses the outer permit.
 gets a slot and before it binds outputs or starts Cargo. A nested `exec` can
 start its tool without borrowing and relays its descendants' requests
 upstream. An `exec` that inherits an already-active build permit passes that
-permit through to its children.
+permit through to its children. A nested build returns its grant once its slot
+is released, before it waits for an
+[evicted slot's trash](local-lease.md#deferred-eviction-oxide324).
 
 An independent `exec` yields its startup permit after it records the tool's
 process group. Its first pending borrow competes in the pool's normal host

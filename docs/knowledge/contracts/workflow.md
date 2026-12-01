@@ -302,10 +302,11 @@ oxide exec --execution-budget 300s -- npm run tauri build
 
 ### Phase timing
 
-`OXIDE_TIMING=1` makes a leased command print one extra stderr line when it
-ends (before a `run` replaces itself with the program). Without it, output is
-unchanged. Other commands print nothing. Nested commands inherit the variable
-and print their own lines; `pid` tells them apart.
+`OXIDE_TIMING=1` makes a command that can take a lease (modelled, building or
+`exec`) print one extra stderr line when it ends (before a `run` replaces itself
+with the program), including one that ran remotely or stopped before its lease.
+Without it, output is unchanged. Other commands print nothing. Nested commands
+inherit the variable and print their own lines; `pid` tells them apart.
 
 ```text
 oxide: timing {"v":1,"pid":…,"wall_ms":…,"phases_ms":{…},"attempts":{…},"lock_waits":{…}}
@@ -343,7 +344,7 @@ other threads counts only while the command waits for it.
 | `program` | A `run` program that keeps the lease. |
 | `seed_publish` | Publishing the seed catalog after the build, which holds admission. |
 | `prune` | [Stale-unit pruning](#stale-unit-pruning-layout-v2). |
-| `trash` | Barge eviction and reserve pruning, and waiting at exit for the trash sweep. |
+| `trash` | Barge eviction and reserve pruning, and waiting for the trash sweep once the slot is released. |
 | `flush` | The removable volume flush. |
 | `release` | Releasing the slot. |
 | `closeout` | Other work after the child, such as the summary. |
@@ -381,7 +382,9 @@ other threads counts only while the command waits for it.
    Reuse never skips tests.
 6. When the group is empty, record the compile origin, run bounded stale-unit
    pruning on warm layout-v2 slots after a clean build while still holding the
-   slot's exclusive Barge hold, release the lease and print
+   slot's exclusive Barge hold and release the lease. Only then wait, within a
+   bound, for any [evicted slot's trash](local-lease.md#deferred-eviction-oxide324),
+   so the slot and host permit are not held for it, and print
    one summary line: profile, strategy, slot, warm or cold, elapsed time, the
    pool's soft budget and backend. The strategy is `build+execute` for Cargo
    `run`, `test` and `bench`, `exec`, `nextest run`/`r`, `llvm-cov`'s default,

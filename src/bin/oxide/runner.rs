@@ -256,7 +256,7 @@ fn run_invocation_inner(
     // command could not finish is deleted outside the locks this command is
     // about to take, and a later kick picks up this admission's own evictions
     // (oxide#324). It never deletes under the pool lock.
-    let mut trash = TrashSettler::start(prepared.store.pool.clone());
+    let mut trash = TrashSettler::start(prepared.store.pool.clone(), joined);
     let request = LeaseRequest {
         store: &prepared.store,
         key: &prepared.key,
@@ -317,10 +317,6 @@ fn run_invocation_inner(
     }) {
         eprintln!("oxide: {note}");
     }
-    // The command's own deletion finishes before the summary, inside its
-    // bounded wait, so the pool is not left holding a tree this command could
-    // have removed (oxide#324).
-    trash.finish();
     let note = compose_summary_note(
         &prepared,
         &session.gate,
@@ -377,9 +373,10 @@ fn run_invocation_inner(
                 args: &invocation.program_args,
             },
             &mut execution.budget_stop,
+            &mut trash,
         );
     }
-    finish_released_invocation(custody, &summary, execution, record)
+    finish_released_invocation(custody, &summary, execution, record, &mut trash)
 }
 
 fn prepare_invocation(invocation: &mut Invocation) -> Result<Step<PreparedInvocation>, String> {
@@ -1193,6 +1190,7 @@ fn finish_released_invocation(
     summary: &SummaryContext<'_>,
     execution: PrimaryExecution<'_>,
     record: Option<Box<platform::LocalRecord>>,
+    trash: &mut TrashSettler<'_>,
 ) -> Result<u8, String> {
     let stopped = execution
         .watchdog
@@ -1213,6 +1211,12 @@ fn finish_released_invocation(
     // before the terminal event: the event is emitted below with the code this
     // command returns, and the release error travels after it.
     let release = custody.finish_and_release(successful, successful);
+    // The slot and its permit are back before the wait for an evicted slot's
+    // trash, which concerns another root and must not hold other builds
+    // (oxide#390). The command's own deletion still finishes before its summary,
+    // inside the bounded wait (oxide#324), and before a `run` replaces this
+    // process.
+    trash.finish();
     // A failed wait or a missing status is this command's own error, reported
     // after its terminal record rather than past it.
     let outcome = execution.outcome.and_then(|(status, executable, drained)| {
@@ -1572,6 +1576,7 @@ fn run_owned_program(
     custody: ProgramCustody<'_>,
     target: OwnedProgram<'_>,
     budget_stop: &mut process::Stop<'_>,
+    trash: &mut TrashSettler<'_>,
 ) -> Result<u8, String> {
     let program = timing::span(Phase::Program);
     let mut command = Command::new(target.program);
@@ -1718,6 +1723,9 @@ fn run_owned_program(
     // suppresses the terminal event: the code this command returns and the
     // event always agree, and the release's own error is preserved.
     let release = custody.finish_and_release(seed_successful, prune_successful);
+    // As for any other command, the wait for an evicted slot's trash follows
+    // the release.
+    trash.finish();
     if let Some(origin) = budget::origin() {
         budget::report_stop(origin);
     }
@@ -2192,15 +2200,22 @@ const TRASH_SETTLE_REPORT: Duration = Duration::from_secs(2);
 /// marker, the hold and the pin and renames into `.trash/`, then runs here,
 /// beside the writer. A command that exits mid-deletion leaves the durable
 /// record and the trash, and the next command resumes it.
-struct TrashSettler {
+///
+/// A command waits for the worker only once it has released its slot, and a
+/// nested one returns any borrowed host permit as that wait starts: the trash
+/// belongs to another root, so no other build waits for it (oxide#390).
+struct TrashSettler<'a> {
     worker: Option<std::thread::JoinHandle<()>>,
     kick: Option<std::sync::mpsc::Sender<()>>,
+    /// The outer session this command joined, whose borrowed permit goes back
+    /// before the wait.
+    joined: Option<&'a JoinedSession>,
 }
 
-impl TrashSettler {
+impl<'a> TrashSettler<'a> {
     /// Start the settle worker for this command's pool. It settles at once and
     /// again after every [`Self::kick`].
-    fn start(pool: PathBuf) -> Self {
+    fn start(pool: PathBuf, joined: Option<&'a JoinedSession>) -> Self {
         let (kick, waits) = std::sync::mpsc::channel();
         let worker = std::thread::Builder::new()
             .name("oxide-trash".to_owned())
@@ -2214,6 +2229,7 @@ impl TrashSettler {
         Self {
             worker,
             kick: Some(kick),
+            joined,
         }
     }
 
@@ -2240,6 +2256,9 @@ impl TrashSettler {
         // Ending the channel lets the worker leave its loop after the pass it
         // is running.
         self.kick.take();
+        if let Some(joined) = self.joined {
+            joined.return_permit();
+        }
         if self.worker.is_none() {
             return;
         }
@@ -2282,9 +2301,10 @@ impl TrashSettler {
     }
 }
 
-impl Drop for TrashSettler {
+impl Drop for TrashSettler<'_> {
     /// Every return path of a command joins its own deletion, never only the
-    /// happy one.
+    /// happy one. Earlier returns released the slot before they got here, or
+    /// keep it held because writer closure is unconfirmed.
     fn drop(&mut self) {
         self.finish();
     }
@@ -2327,13 +2347,28 @@ fn trash_interrupted_message(elapsed: Duration) -> String {
 /// One progress line while the trash of an evicted idle slot is deleted.
 fn trash_progress_message(seconds: u64) -> String {
     format!(
-        "oxide: still deleting an evicted idle slot's Barge trash outside the pool lock ({seconds}s; the build and every other command are not held)"
+        "oxide: still deleting an evicted idle slot's Barge trash outside the pool lock ({seconds}s; only this command is waiting for it)"
     )
+}
+
+/// Debug builds only: while the file `OXIDE_TEST_TRASH_HOLD` names exists, the
+/// settle worker waits before its pass, so a test can keep a deletion
+/// outstanding for as long as it needs.
+#[cfg(debug_assertions)]
+fn hold_trash_for_tests() {
+    let Some(hold) = std::env::var_os("OXIDE_TEST_TRASH_HOLD").map(PathBuf::from) else {
+        return;
+    };
+    while hold.exists() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// One settle pass: Barge evicts each root a command decided to retire and
 /// deletes its trash. A failure is reported; the record stays for a later pass.
 fn report_trash_settle(pool: &Path) {
+    #[cfg(debug_assertions)]
+    hold_trash_for_tests();
     match oxide_storage::lease::managed::settle_pending_evictions(pool) {
         Ok(messages) => {
             for message in messages {
@@ -2938,6 +2973,7 @@ mod tests {
                     .expect("a worker"),
             ),
             kick: None,
+            joined: None,
         };
         let started = Instant::now();
         settler.finish_while(|| true);
@@ -2982,6 +3018,7 @@ mod tests {
                     .expect("a worker"),
             ),
             kick: None,
+            joined: None,
         };
         let started = Instant::now();
         settler.finish_while(|| budget::origin().is_some());

@@ -20,6 +20,9 @@ mod platform_runs;
 #[path = "cli_papercuts/timing.rs"]
 mod timing;
 
+#[path = "cli_papercuts/trash_wait.rs"]
+mod trash_wait;
+
 use serde_json::{json, Value};
 use sha2::Digest;
 use std::ffi::{CStr, CString};
