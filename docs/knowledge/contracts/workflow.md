@@ -446,10 +446,14 @@ The base is HEAD. The expected tree adds tracked changes and untracked,
 non-ignored files, written through a private copy of the index: the caller's
 index is untouched, though `git add` writes loose objects. A dirty tree sends
 a binary patch. A full checkout bundles the missing history. A shallow checkout
-sends a bundle when the mirror has its boundary commits, or a `git archive` tree
-without `.git` otherwise. On the archive path, build scripts that invoke Git
-fail, and Barge puts a diagnostic at the top of the run log. `.gitattributes`
-rules that change archive contents can also make tree verification fail.
+sends a boundary bundle when the machine mirror has its boundary commits. If the
+machine has not seen that shallow checkout, Barge seeds its mirror from a
+compressed Git pack (up to its 512 MiB seed cap), leaving the slot with a real
+shallow `.git`; later runs send a boundary bundle. A gzip archive without
+`.git` remains the fallback for older daemons or oversized seeds that fit the
+upload limit. On the archive path, build scripts that invoke Git fail, and
+Barge puts a diagnostic at the top of the run log. `.gitattributes` rules that
+change archive contents can also make tree verification fail.
 Submodules and Git LFS refuse any platform request before Barge is asked.
 
 ### The remote command
@@ -525,7 +529,7 @@ The wake time and any capacity wait appear only when there were some.
 ### Run result
 
 `--run-result <path>`, or `OXIDE_RUN_RESULT`, writes Barge's `RunResult` JSON,
-including `source_mode` when Barge reports a bundle or archive.
+including `source_mode` when Barge reports a seed, bundle or archive.
 A local run records machine `local`, its source tree and an empty log. Only a
 confirmed outcome is recorded: an earlier record at the path is removed at the
 start, and any other file there refuses. It needs a Git checkout with a
