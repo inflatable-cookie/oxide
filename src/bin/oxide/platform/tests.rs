@@ -6,7 +6,7 @@ use super::remote::{self, Event, Pipe, Transport};
 use super::source::{self, Purpose};
 use super::*;
 use crate::cli::{parse_exec, parse_leased, Profile};
-use barge::run::{LogRef, MachineLease, Platform, RunOutcome, RunResult, RunStage};
+use barge::run::{LogRef, MachineLease, Platform, RunOutcome, RunResult, RunSourceMode, RunStage};
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -160,6 +160,7 @@ impl Fixture {
                 base: "0000000".to_owned(),
                 tree: "tree".to_owned(),
                 bundle: None,
+                archive: None,
                 patch: None,
             },
             command: Vec::new(),
@@ -199,6 +200,7 @@ enum Script {
 
 struct Fake {
     script: Script,
+    source_mode: Option<RunSourceMode>,
     output: Vec<(Pipe, &'static [u8])>,
     /// The retained log; `None` means exactly the live output.
     log: Option<&'static [u8]>,
@@ -210,6 +212,7 @@ impl Fake {
     fn new(script: Script) -> Self {
         Self {
             script,
+            source_mode: None,
             output: Vec::new(),
             log: None,
             requests: RefCell::default(),
@@ -303,6 +306,7 @@ impl Transport for Fake {
             },
             area: None,
             outputs: Vec::new(),
+            source_mode: self.source_mode,
         })
     }
 
@@ -1266,6 +1270,7 @@ fn a_remote_run_streams_records_summarises_and_returns_the_lease() {
         fixture.write("src/lib.rs", "pub fn one() -> u8 { 3 }\n");
         let record = fixture.root.join("result.json");
         let mut fake = Fake::new(Script::Finish(outcome.clone()));
+        fake.source_mode = Some(RunSourceMode::Archive);
         fake.output = vec![
             (Pipe::Stdout, b"to stdout\n"),
             (Pipe::Stderr, b"to stderr\n"),
@@ -1328,6 +1333,10 @@ fn a_remote_run_streams_records_summarises_and_returns_the_lease() {
         let written = recorded(&record);
         assert_eq!(written.machine, "fake");
         assert_eq!(written.outcome, outcome);
+        assert_eq!(written.source_mode, Some(RunSourceMode::Archive));
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+        assert_eq!(json["source_mode"], "archive");
         assert_eq!(&written.tree, tree);
         assert_eq!(written.command, request.command);
         assert_eq!(fake.fetched.get(), 0, "a complete stream needs no log");
@@ -1822,6 +1831,9 @@ fn a_record_replaces_only_an_earlier_record() {
     assert_eq!(written.patch_digest, Some(snapshot.patch.unwrap().digest));
     assert_eq!(written.command, ["cargo", "test"]);
     assert_eq!(written.outcome, RunOutcome::Exited { code: 101 });
+    assert_eq!(written.source_mode, None);
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(json.get("source_mode").is_none());
     assert!(written.finished_ms >= written.started_ms);
     record::clear(&path).unwrap();
     assert!(!path.exists());
