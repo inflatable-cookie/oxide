@@ -257,27 +257,6 @@ fn an_overlong_root_binds_in_a_private_fallback_and_leaves_the_root_empty() {
     fs::remove_dir(root).unwrap();
 }
 
-#[test]
-fn a_nested_child_joins_the_fallback_endpoint() {
-    let fixture = fixture_dir();
-    let root = overlong_root(&fixture);
-    fs::create_dir(&root).unwrap();
-    let mut broker = SessionBroker::bind(&root, PermitMode::Inherited, DenyBorrowing).unwrap();
-    broker.arm(None).unwrap();
-    let mut command = Command::new("oxide");
-    broker.apply(&mut command);
-    let inherited: std::collections::HashMap<_, _> = command.get_envs().collect();
-    let path = Path::new(inherited[OsStr::new(BROKER_ENV)].unwrap());
-    let token = inherited[OsStr::new(TOKEN_ENV)].unwrap().to_str().unwrap();
-    let (client, joined) = SessionClient::join(path, token).unwrap();
-    assert_eq!(joined.member_id, 1);
-    assert_eq!(broker.member_count(), 1);
-    client.release().unwrap();
-    assert_eq!(broker.member_count(), 0);
-    drop(broker);
-    fs::remove_dir(root).unwrap();
-}
-
 /// A writable, non-sticky directory that the fallback check must refuse.
 fn writable_shared_dir(fixture: &SocketDirectory) -> PathBuf {
     let shared = fixture.path.join("shared");
@@ -354,6 +333,26 @@ fn the_default_location_is_chosen_up_to_the_socket_bound() {
     assert!(socket_fits(Path::new(&at_bound), DEFAULT_PREFIX));
     let over = format!("{at_bound}a");
     assert!(!socket_fits(Path::new(&over), DEFAULT_PREFIX));
+}
+
+/// A real bind places the socket inside its root exactly when the derived path
+/// fits. The scratch root is the root here. At the normal short scratch depth
+/// it fits, so a regression that always chose the fallback fails this test. At
+/// a depth too deep for the bound, it checks the converse.
+#[test]
+fn a_root_whose_socket_fits_hosts_the_socket_inside_it() {
+    let fixture = fixture_dir();
+    let root = fixture.path.clone();
+    let fits = socket_fits(&root, DEFAULT_PREFIX);
+    let broker = SessionBroker::bind(&root, PermitMode::Inherited, DenyBorrowing).unwrap();
+    let directory = broker.directory.path.clone();
+    let inside = directory.starts_with(&root);
+    assert_eq!(
+        inside, fits,
+        "the default location is chosen exactly when the socket fits"
+    );
+    drop(broker);
+    assert!(!directory.exists());
 }
 
 /// Tests the ancestor check, `socket_root::verify`, on the root directly. It

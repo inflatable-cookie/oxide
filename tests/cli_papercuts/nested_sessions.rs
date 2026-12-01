@@ -543,6 +543,56 @@ fn a_joined_slot_leaves_the_other_host_permit_available() {
     fixture.assert_idle_slots(3);
 }
 
+/// A nested command spawned from a leased command whose temporary root is too
+/// deep for the socket path joins the outer session through the fallback
+/// directory. The root is built here, so the test holds at any scratch depth.
+/// The nested `exec` succeeds only when it joins, and the outer command records
+/// the endpoint it was given, which must sit outside the too-deep root.
+#[test]
+fn a_nested_child_at_a_long_root_joins_the_outer_session_through_the_fallback() {
+    let fixture = Fixture::new();
+    let long = fixture.scratch.path().join("long-root-".repeat(12));
+    fs::create_dir(&long).unwrap();
+    let record = fixture.scratch.path().join("broker-endpoint");
+    let output = fixture
+        .command()
+        .env("TMPDIR", &long)
+        .env("TMP", &long)
+        .env("TEMP", &long)
+        .env("RECORD", &record)
+        .args([
+            "exec",
+            "--execution-budget",
+            OUTER_WINDOW,
+            "--",
+            "/bin/sh",
+            "-ec",
+            r#"
+        printf '%s' "$OXIDE_SESSION_BROKER" > "$RECORD"
+        "$1" exec --admission-budget 60s -- /usr/bin/true
+        "#,
+            "outer",
+            OXIDE,
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        !stderr(&output).contains("cannot join"),
+        "{}",
+        stderr(&output)
+    );
+    let endpoint = PathBuf::from(fs::read_to_string(&record).unwrap());
+    assert!(
+        !endpoint.starts_with(&long),
+        "the socket should sit outside the too-deep root: {}",
+        endpoint.display()
+    );
+    assert_eq!(endpoint.file_name().unwrap(), "s");
+    // The outer command and its joined nested command each held a slot.
+    fixture.assert_idle_slots(2);
+}
+
 /// Supply a fixed remaining window without a competing outer signal. The
 /// conversation also proves the process releases on the original connection.
 fn with_broker(
