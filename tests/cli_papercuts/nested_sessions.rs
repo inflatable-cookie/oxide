@@ -3,7 +3,6 @@ use serde_json::Value;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
@@ -733,27 +732,19 @@ fn a_nested_command_that_joins_the_fallback_takes_the_outer_window() {
 /// The longest socket path the platform accepts, without the terminating NUL.
 const SOCKET_BOUND: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
 
-/// A private directory for a fake broker socket. It sits under the scratch root
-/// when the socket path fits there. Otherwise it is a fresh `0700` directory in
-/// the platform's private fallback, which is what the broker itself uses. The
-/// caller removes it.
-fn broker_dir(scratch: &Path) -> PathBuf {
-    let inside = scratch.join("broker");
-    if inside.join("s").as_os_str().len() <= SOCKET_BOUND {
-        fs::create_dir(&inside).unwrap();
-        return inside;
+/// Gate for the fake-broker tests. Their socket must sit under the task scratch
+/// root, because fixtures stay under the task TMPDIR. When that path is over the
+/// socket bound, the test returns early after a stderr note that names it, its
+/// length and the limit. Returns `true` when the caller must return.
+fn fake_broker_socket_too_long(test: &str, scratch: &Path) -> bool {
+    let length = scratch.join("broker").join("s").as_os_str().len();
+    if length <= SOCKET_BOUND {
+        return false;
     }
-    let base = if cfg!(target_os = "macos") {
-        "/private/tmp"
-    } else {
-        "/tmp"
-    };
-    let template = std::ffi::CString::new(format!("{base}/oxide-test-broker-XXXXXX")).unwrap();
-    let mut name = template.into_bytes_with_nul();
-    // SAFETY: the writable, NUL-terminated template ends in six X bytes.
-    assert!(!unsafe { libc::mkdtemp(name.as_mut_ptr().cast()) }.is_null());
-    name.pop();
-    PathBuf::from(std::ffi::OsStr::from_bytes(&name))
+    eprintln!(
+        "{test}: skipped; the fake broker socket under the task TMPDIR is {length} bytes, over the {SOCKET_BOUND}-byte limit"
+    );
+    true
 }
 
 /// Supply a fixed remaining window without a competing outer signal. The
@@ -763,7 +754,8 @@ fn with_broker(
     remaining_ms: u64,
     run: impl FnOnce(&mut Command) -> Output,
 ) -> Output {
-    let dir = broker_dir(fixture.scratch.path());
+    let dir = fixture.scratch.path().join("broker");
+    fs::create_dir(&dir).unwrap();
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
     let path = dir.join("s");
     let listener = UnixListener::bind(&path).unwrap();
@@ -821,6 +813,12 @@ fn with_broker(
 #[test]
 fn exhausted_outer_window_refuses_before_opening_a_pool() {
     let fixture = Fixture::new();
+    if fake_broker_socket_too_long(
+        "exhausted_outer_window_refuses_before_opening_a_pool",
+        fixture.scratch.path(),
+    ) {
+        return;
+    }
     let output = with_broker(&fixture, 0, |command| {
         command
             .args(["exec", "--admission-budget", "30s", "--", "/usr/bin/true"])
@@ -861,6 +859,12 @@ fn pass_budget_event_pipe(command: &mut Command, writer: std::io::PipeWriter) {
 fn execution_budget_uses_the_tighter_window() {
     const OUTER_MS: u64 = 60_000;
     let fixture = Fixture::new();
+    if fake_broker_socket_too_long(
+        "execution_budget_uses_the_tighter_window",
+        fixture.scratch.path(),
+    ) {
+        return;
+    }
     // First-use pool creation and its Time Machine exclusion belong to setup.
     let setup = fixture
         .command()
