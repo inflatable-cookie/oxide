@@ -534,7 +534,13 @@ fn only_verification_commands_take_the_platform_flags() {
             let mut given = args(rest);
             given.push(flag.into());
             let error = parse_leased(command, &given).unwrap_err();
-            assert!(error.contains("is needed locally"), "{command}: {error}");
+            let refusal =
+                if flag.starts_with("--platform") && matches!(command, "nextest" | "llvm-cov") {
+                    "external subcommand"
+                } else {
+                    "is needed locally"
+                };
+            assert!(error.contains(refusal), "{command}: {error}");
         }
         let error = parse_exec(&args(&[flag, "--", "make"])).unwrap_err();
         assert!(error.contains("is needed locally"), "{error}");
@@ -547,9 +553,11 @@ fn only_verification_commands_take_the_platform_flags() {
     // Platform constraints, including bare architecture names, belong to Oxide.
     // Non-constraints such as the NDK API level above stay with the tool.
     for value in ["darwin", "linux", "host", "local", "arm64", "x86_64"] {
+        let error = parse_leased("ndk", &args(&["--platform", value])).unwrap_err();
+        assert!(error.contains("--platform"), "{value}: {error}");
         assert!(
-            parse_leased("ndk", &args(&["--platform", value])).is_err(),
-            "{value}"
+            error.contains("external subcommand `ndk`"),
+            "{value}: {error}"
         );
     }
     let after = invocation("test", &["--", "--platform", "linux-any"]);
