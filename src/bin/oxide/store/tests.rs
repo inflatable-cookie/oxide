@@ -109,7 +109,14 @@ fn a_failed_attempt_leaves_no_dead_wait_ticket() {
     // before any admission work runs.
     let store = store.with_sibling(&root.join("paired-control"), true);
     let mut waits = WaitAccounting::default();
-    let refused = store.acquire(&key, Profile::Quick, false, None, &mut waits, None);
+    let refused = store.acquire(
+        &key,
+        Profile::Quick,
+        false,
+        None,
+        &mut waits,
+        Admission::Independent,
+    );
     let error = match refused {
         Err(error) => error,
         Ok(_) => panic!("the paired control has no admission lock to take"),
@@ -3506,6 +3513,11 @@ fn lease_fixture_with_budget(label: &str, budget: u64) -> (PathBuf, Store, SlotK
     ));
     fs::create_dir_all(&root).unwrap();
     let root = fs::canonicalize(&root).unwrap();
+    let (store, key) = init_lease_fixture(&root, budget, 16);
+    (root, store, key)
+}
+
+pub(crate) fn init_lease_fixture(root: &Path, budget: u64, max_active: usize) -> (Store, SlotKey) {
     let pool = root.join("pool");
     init_budget_pool(&pool, budget).unwrap();
     let store = Store {
@@ -3515,7 +3527,7 @@ fn lease_fixture_with_budget(label: &str, budget: u64) -> (PathBuf, Store, SlotK
         backend: Backend::DirectoryBudget,
         budget: Some(budget),
         recorded_budget: budget,
-        max_active: 16,
+        max_active,
         sibling: None,
     };
     store.ensure_control().unwrap();
@@ -3526,7 +3538,75 @@ fn lease_fixture_with_budget(label: &str, budget: u64) -> (PathBuf, Store, SlotK
         identity: "identity".to_owned(),
         compatibility: "quick-key".to_owned(),
     };
-    (root, store, key)
+    (store, key)
+}
+
+pub(crate) fn permit_snapshot(store: &Store) -> (usize, State) {
+    let state = store.load().unwrap();
+    let active = host_permit_count(&store.control, &state.records).unwrap();
+    (active, state)
+}
+
+#[test]
+fn placement_waits_behind_an_ordinary_waiter_and_drops_its_grant_on_unwind() {
+    use barge::run::HostCapacity;
+
+    let (root, mut store, key) = lease_fixture("placement-fifo");
+    store.max_active = 1;
+    let (earlier, _lock) = store.register_ticket().unwrap();
+    let mut capacity = PlacementCapacity::default();
+    capacity.set_store(store.clone());
+
+    assert!(capacity.try_reserve().is_none());
+    let (active, state) = permit_snapshot(&store);
+    assert_eq!(active, 0);
+    assert_eq!(state.tickets.len(), 2);
+    assert_eq!(state.tickets[0].id, earlier);
+
+    let held = store
+        .attempt(earlier, &key, Profile::Quick, Some(1), false, None)
+        .unwrap()
+        .unwrap();
+    store.remove_ticket(earlier).unwrap();
+    assert!(capacity.try_reserve().is_none());
+    store.release(held, None).unwrap();
+
+    let grant = capacity.try_reserve().expect("the host permit is free");
+    assert_eq!(permit_snapshot(&store).0, 1);
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _grant = grant;
+            panic!("simulated unwind after placement");
+        }))
+        .is_err()
+    );
+    let (active, state) = permit_snapshot(&store);
+    assert_eq!(active, 0);
+    assert!(state.tickets.is_empty());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn placement_respects_earlier_waiters_across_the_paired_pools() {
+    use barge::run::HostCapacity;
+
+    let (root, store, _) = lease_fixture("placement-fallback");
+    let (other_root, other, _) = lease_fixture("placement-removable");
+    let store = store.with_sibling(other.control(), false);
+    let (earlier, _earlier_lock) = other.register_ticket().unwrap();
+    let mut capacity = PlacementCapacity::default();
+    capacity.set_store(store.clone());
+    assert!(capacity.try_reserve().is_none());
+    let (later, _later_lock) = other.register_ticket().unwrap();
+    other.remove_ticket(earlier).unwrap();
+    let grant = capacity.try_reserve().expect("the later ticket can wait");
+    let paired = other.clone().with_sibling(store.control(), true);
+    assert_eq!(paired.sibling_active().unwrap(), 1);
+    drop(grant);
+    other.remove_ticket(later).unwrap();
+    assert_eq!(permit_snapshot(&store).0, 0);
+    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(other_root).unwrap();
 }
 
 #[test]
@@ -4367,7 +4447,14 @@ fn acquire_does_not_hol_block_unrelated_checkout_behind_barge_held_waiter() {
     // Unrelated checkout B calls `acquire()` and succeeds immediately without waiting on ticket A!
     let mut waits_b = WaitAccounting::default();
     let acquired_b = store
-        .acquire(&key_b, Profile::Quick, false, None, &mut waits_b, None)
+        .acquire(
+            &key_b,
+            Profile::Quick,
+            false,
+            None,
+            &mut waits_b,
+            Admission::Independent,
+        )
         .expect("acquire for checkout B");
     let lease_b = match acquired_b {
         Acquired::Lease(lease) => lease,

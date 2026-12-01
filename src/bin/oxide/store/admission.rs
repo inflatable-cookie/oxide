@@ -14,6 +14,7 @@ use crate::process;
 use crate::session_broker::{
     BorrowWait, JoinedSession, PermitController, PermitDenial, PermitGrant,
 };
+use barge::run::{HostCapacity, HostReservation};
 use oxide_storage::lease::managed::lease_measured;
 use oxide_storage::lease::{
     LeaseError, LeaseRequest, LedgerSlot, LedgerView, Profile as LeaseProfile, ReuseMeasurement,
@@ -21,6 +22,7 @@ use oxide_storage::lease::{
 };
 use oxide_storage::timing;
 use serde::{Deserialize, Serialize};
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::path::PathBuf;
@@ -512,6 +514,19 @@ pub(super) fn host_permit_count(
 ) -> Result<usize, String> {
     let mut count = 0;
     for record in records.iter().filter(|record| record.active()) {
+        // A placement reservation cannot have started a child. A free
+        // record lock ends its ownership even if removal had to be deferred.
+        if is_placement_permit(record)
+            && matches!(
+                probe_lock(
+                    &control.join("locks").join(format!("{}.lock", record.id)),
+                    false
+                )?,
+                Probe::Free(_)
+            )
+        {
+            continue;
+        }
         match exec_permit(control, record.id)? {
             Some(ExecPermit::Yielded) => {}
             Some(ExecPermit::Borrowed) => count += 1,
@@ -526,6 +541,119 @@ pub(super) fn host_permit_count(
         }
     }
     Ok(count)
+}
+
+const PLACEMENT_PERMIT: &str = "platform placement";
+
+fn is_placement_permit(record: &Record) -> bool {
+    record.identity == PLACEMENT_PERMIT && record.phase == Phase::Acquiring
+}
+
+/// One ticket from the ordinary host queue. On grant, a slotless acquiring
+/// record with the same ID counts against the ordinary host limit, including
+/// for older binaries and the other pool.
+struct PlacementTicket {
+    store: Store,
+    id: u64,
+    sibling_waiter_through: Option<u64>,
+    waiter: Option<File>,
+    reservation: Option<File>,
+}
+
+impl Drop for PlacementTicket {
+    fn drop(&mut self) {
+        let reserved = self.reservation.take().is_some();
+        self.waiter.take();
+        // The descriptors release first. Contention here leaves a dead
+        // ticket and a pre-launch record that normal admission can reap.
+        let _ = self.store.reap_placement(self.id, reserved);
+    }
+}
+
+pub(crate) struct HostPermit(PlacementTicket);
+
+struct BargeReservation {
+    _permit: Arc<HostPermit>,
+}
+
+impl HostReservation for BargeReservation {}
+
+/// Per-placement state survives the resolver's cancellable wait slices.
+#[derive(Default)]
+pub(crate) struct PlacementCapacity {
+    store: Option<Store>,
+    requested: Cell<bool>,
+    waiter: RefCell<Option<PlacementTicket>>,
+    grant: RefCell<Weak<HostPermit>>,
+    error: RefCell<Option<String>>,
+}
+
+impl PlacementCapacity {
+    pub(crate) fn requested_pool(&self) -> bool {
+        self.requested.get() && self.store.is_none()
+    }
+
+    pub(crate) fn set_store(&mut self, store: Store) {
+        self.store = Some(store);
+    }
+
+    pub(crate) fn take_error(&self) -> Option<String> {
+        self.error.borrow_mut().take()
+    }
+
+    /// Keep crash recovery outside Barge's non-blocking capacity callback.
+    pub(crate) fn recover(&self) -> Result<(), String> {
+        if let Some(store) = &self.store {
+            store.recover_placement_capacity()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn adopt(
+        &self,
+        reservation: Box<dyn HostReservation>,
+    ) -> Result<Arc<HostPermit>, String> {
+        let permit = self.grant.borrow().upgrade();
+        drop(reservation);
+        permit.ok_or_else(|| "the platform host reservation was lost".to_owned())
+    }
+}
+
+impl HostCapacity for PlacementCapacity {
+    fn try_reserve(&self) -> Option<Box<dyn HostReservation>> {
+        self.requested.set(true);
+        let store = self.store.as_ref()?;
+        if self.error.borrow().is_some() || crate::budget::admission_expired() {
+            return None;
+        }
+        let mut waiter = self.waiter.borrow_mut();
+        match store.try_reserve_placement(&mut waiter) {
+            Ok(Some(permit)) => {
+                let permit = Arc::new(permit);
+                *self.grant.borrow_mut() = Arc::downgrade(&permit);
+                Some(Box::new(BargeReservation { _permit: permit }))
+            }
+            Ok(None) => None,
+            Err(error) => {
+                *self.error.borrow_mut() = Some(error);
+                None
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Admission<'a> {
+    Independent,
+    Joined(&'a JoinedSession),
+    Reserved(&'a HostPermit),
+}
+
+#[derive(Clone, Copy)]
+enum Permit {
+    Independent(usize),
+    Inherited,
+    Reserved,
 }
 
 /// Counts once in host admission while any nested build has an open grant.
@@ -715,13 +843,21 @@ impl Store {
     /// Use the slot admission gates in the same order. A pending borrower
     /// must be free to notice disconnects even while another writer holds them.
     fn try_permit_admission(&self) -> Result<Option<(Option<File>, File)>, String> {
-        fn try_lock(control: &Path) -> Result<Option<File>, String> {
+        self.try_permit_locks(|file| {
+            oxide_storage::lock_retry::exclusive(file)
+                .map_err(|error| format!("cannot lock the control file: {error}"))
+        })
+    }
+
+    fn try_permit_locks(
+        &self,
+        lock: impl Fn(&File) -> Result<bool, String>,
+    ) -> Result<Option<(Option<File>, File)>, String> {
+        let try_lock = |control: &Path| -> Result<Option<File>, String> {
             let file = open_admission_file(control)?
                 .ok_or_else(|| format!("{} does not exist", control.display()))?;
-            Ok(oxide_storage::lock_retry::exclusive(&file)
-                .map_err(|error| format!("cannot lock the control file: {error}"))?
-                .then_some(file))
-        }
+            Ok(lock(&file)?.then_some(file))
+        };
 
         let internal = if let Some(sibling) = self.sibling.as_ref().filter(|s| s.barrier) {
             let Some(internal) = try_lock(&sibling.control)? else {
@@ -736,6 +872,175 @@ impl Store {
         };
         self.fence_admission_state()?;
         Ok(Some((internal, admission)))
+    }
+
+    fn try_reserve_placement(
+        &self,
+        pending: &mut Option<PlacementTicket>,
+    ) -> Result<Option<HostPermit>, String> {
+        let Some(_locks) = self.try_permit_locks(flock_nonblocking)? else {
+            return Ok(None);
+        };
+        // In internal fallback, slot admission normally needs only the
+        // internal gate. For the queue snapshot, also hold the removable
+        // gate, in the same internal-first order as the removable route.
+        let _removable = if let Some(sibling) = self.sibling.as_ref().filter(|s| !s.barrier) {
+            let file = open_admission_file(&sibling.control)?;
+            if let Some(file) = file.as_ref() {
+                if !flock_nonblocking(file)? {
+                    return Ok(None);
+                }
+            }
+            file
+        } else {
+            None
+        };
+        let sibling = self.checked_sibling_state()?;
+        let mut state = self.load()?;
+        let before = state.tickets.len() + state.cleans.len();
+        self.drop_dead_tickets(&mut state)?;
+        let ticket = match pending {
+            Some(ticket) => {
+                if before != state.tickets.len() + state.cleans.len() {
+                    self.save(&state)?;
+                }
+                ticket
+            }
+            None => {
+                self.check_waiter_pool()?;
+                let (id, lock) = self.enqueue_waiter(&mut state, false)?;
+                let ticket = pending.insert(PlacementTicket {
+                    store: self.clone(),
+                    id,
+                    sibling_waiter_through: sibling
+                        .as_ref()
+                        .and_then(|state| state.tickets.last())
+                        .map(|ticket| ticket.id),
+                    waiter: Some(lock),
+                    reservation: None,
+                });
+                self.save(&state)?;
+                ticket
+            }
+        };
+        if self.queue_position(&state, ticket.id)?.is_some()
+            || self.earlier_sibling_waiter(sibling.as_ref(), ticket.sibling_waiter_through)?
+            || self.host_limit(&state, self.max_active)?.is_some()
+        {
+            return Ok(None);
+        }
+        if state.records.len() >= MAX_RECORDS {
+            return Err("Oxide control state reached its record limit".to_owned());
+        }
+        self.check_waiter_pool()?;
+        let Probe::Free(lock) = probe_lock(&self.lock_path(ticket.id), true)? else {
+            return Err("a new Oxide host reservation lock is unexpectedly held".to_owned());
+        };
+        ticket.reservation = Some(lock);
+        state.records.push(Record {
+            id: ticket.id,
+            identity: PLACEMENT_PERMIT.to_owned(),
+            compatibility: PLACEMENT_PERMIT.to_owned(),
+            profile: Profile::Quick.label().to_owned(),
+            checkout: None,
+            phase: Phase::Acquiring,
+            process_group: None,
+            last_used: 0,
+            holder: Some(Holder {
+                pid: std::process::id(),
+                started_ms: process::started_ms(),
+                lease_holder: format!("oxide-{}-{}", std::process::id(), ticket.id),
+                command: Some(PLACEMENT_PERMIT.to_owned()),
+            }),
+            lease_id: None,
+            pending_recovery: None,
+            retired: None,
+            lost: None,
+            last_used_ms: None,
+        });
+        self.save(&state)?;
+        // The ticket now waits only for storage. The record, published
+        // above under the same gates, carries its host permit.
+        self.set_ticket_blocked(ticket.id, true)?;
+        Ok(pending.take().map(HostPermit))
+    }
+
+    fn earlier_sibling_waiter(
+        &self,
+        state: Option<&State>,
+        through: Option<u64>,
+    ) -> Result<bool, String> {
+        let (Some(state), Some(through), Some(sibling)) = (state, through, &self.sibling) else {
+            return Ok(false);
+        };
+        let store = self.view(&sibling.control);
+        for ticket in state
+            .tickets
+            .iter()
+            .take_while(|ticket| ticket.id <= through)
+        {
+            if !store.is_ticket_blocked(ticket.id)?
+                && matches!(
+                    probe_lock(&store.ticket_path(ticket.id), false)?,
+                    Probe::Held
+                )
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn recover_placement_capacity(&self) -> Result<(), String> {
+        let Some(_locks) = self.try_permit_locks(flock_nonblocking)? else {
+            return Ok(());
+        };
+        let mut state = self.load()?;
+        if self.host_limit(&state, self.max_active)?.is_none() {
+            return Ok(());
+        }
+        // The ordinary recovery path checks lease identity and writer
+        // closure. Only enter it when an unlocked record can free capacity.
+        for record in state.records.iter().filter(|record| record.active()) {
+            let recoverable = match record.phase {
+                Phase::Acquiring => true,
+                Phase::Running => record.process_group.is_some_and(process::group_empty),
+                _ => false,
+            };
+            if recoverable
+                && matches!(
+                    probe_lock(&self.lock_path(record.id), false)?,
+                    Probe::Free(_)
+                )
+            {
+                self.recover_settled(&mut state)?;
+                return self.save_changes(&state);
+            }
+        }
+        Ok(())
+    }
+
+    fn reap_placement(&self, id: u64, reserved: bool) -> Result<(), String> {
+        let Some(_locks) = self.try_permit_locks(flock_nonblocking)? else {
+            return Ok(());
+        };
+        let mut state = self.load()?;
+        self.drop_dead_tickets(&mut state)?;
+        if reserved {
+            state
+                .records
+                .retain(|record| record.id != id || !is_placement_permit(record));
+        }
+        self.save_changes(&state)?;
+        if reserved {
+            match fs::remove_file(self.lock_path(id)) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error.to_string());
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     fn reap_borrow_tickets(&self) -> Result<(), String> {
@@ -758,12 +1063,27 @@ impl Store {
         share: bool,
         label: Option<&str>,
         waits: &mut WaitAccounting,
-        joined: Option<&JoinedSession>,
+        admission: Admission<'_>,
     ) -> Result<Acquired, String> {
         let _timing = timing::span(timing::Phase::Lease);
         let max_active = self.max_active;
-        let independent_limit = joined.is_none().then_some(max_active);
-        let ticket = self.register_waiter(joined.is_some())?;
+        let ordinary;
+        let (ticket, mut permit, joined) = match admission {
+            Admission::Independent => {
+                ordinary = self.register_waiter(false)?;
+                (ordinary.0, Permit::Independent(max_active), None)
+            }
+            Admission::Joined(joined) => {
+                ordinary = self.register_waiter(true)?;
+                (ordinary.0, Permit::Inherited, Some(joined))
+            }
+            Admission::Reserved(HostPermit(reserved)) => {
+                if reserved.store.control != self.control {
+                    return Err("the platform host permit belongs to another pool".to_owned());
+                }
+                (reserved.id, Permit::Reserved, None)
+            }
+        };
         // The sleep behind the last blocked attempt. It ends when the next
         // attempt starts, exactly where the `waited` accounting ends it.
         let mut sleeping = None;
@@ -774,11 +1094,11 @@ impl Store {
             waits.stop(Instant::now());
             drop(sleeping.take());
             if crate::budget::admission_expired() {
-                self.remove_ticket(ticket.0)?;
+                self.remove_ticket(ticket)?;
                 return Ok(Acquired::AdmissionExpired);
             }
             if let Some(signal) = process::received_signal() {
-                self.remove_ticket(ticket.0)?;
+                self.remove_ticket(ticket)?;
                 return Ok(Acquired::Interrupted(signal));
             }
             let attempting = timing::span(timing::Phase::Lease);
@@ -786,7 +1106,7 @@ impl Store {
             let attempt = joined
                 .map_or(Ok(()), JoinedSession::check_live)
                 .and_then(|()| {
-                    self.attempt(ticket.0, key, profile, independent_limit, share, label)
+                    self.attempt_with_permit(ticket, key, profile, permit, share, label)
                 });
             let blocked = matches!(attempt, Ok(Err(_)));
             if blocked {
@@ -799,11 +1119,11 @@ impl Store {
                 // must not outlive it, or every later command queues behind a
                 // dead ticket (oxide#337).
                 Err(error) => {
-                    self.remove_ticket(ticket.0)?;
+                    self.remove_ticket(ticket)?;
                     return Err(error);
                 }
                 Ok(Ok(lease)) => {
-                    self.remove_ticket(ticket.0)?;
+                    self.remove_ticket(ticket)?;
                     if crate::budget::admission_expired() {
                         // The window closed while this attempt ran: the lease
                         // goes straight back and no child starts.
@@ -814,6 +1134,11 @@ impl Store {
                     return Ok(Acquired::Lease(lease));
                 }
                 Ok(Err(wait)) => {
+                    if matches!(permit, Permit::Reserved) {
+                        // Storage could not take over yet. Let other builds
+                        // have the permit while retaining this wait ticket.
+                        permit = Permit::Independent(max_active);
+                    }
                     sleeping = Some(timing::span(wait.timing_phase()));
                     waits.observe(&wait, max_active, Instant::now());
                     std::thread::sleep(crate::budget::clamp(WAIT_POLL));
@@ -851,6 +1176,7 @@ impl Store {
 
     /// One admission attempt inside this command's wait ticket: report the
     /// reason it must wait, or take the slot and return its lease.
+    #[cfg(test)]
     pub(super) fn attempt(
         &self,
         ticket: u64,
@@ -860,14 +1186,41 @@ impl Store {
         share: bool,
         label: Option<&str>,
     ) -> Result<Result<Lease, Wait>, String> {
+        let permit = independent_limit.map_or(Permit::Inherited, Permit::Independent);
+        self.attempt_with_permit(ticket, key, profile, permit, share, label)
+    }
+
+    fn attempt_with_permit(
+        &self,
+        ticket: u64,
+        key: &SlotKey,
+        profile: Profile,
+        permit: Permit,
+        share: bool,
+        label: Option<&str>,
+    ) -> Result<Result<Lease, Wait>, String> {
         // Internal admission first (removable store only), then this pool's.
         let (_barrier, cleaning) = self.sibling_barrier(&key.checkout)?;
         let _admission = self.admission()?;
         let mut state = self.load()?;
         self.drop_dead_tickets(&mut state)?;
-        if let Some(wait) =
-            self.waiting_reason(&mut state, ticket, key, independent_limit, cleaning)?
-        {
+        if matches!(permit, Permit::Reserved) {
+            self.check_waiter_pool()?;
+        }
+        let independent_limit = match permit {
+            Permit::Independent(limit) => Some(limit),
+            Permit::Inherited | Permit::Reserved => None,
+        };
+        let waiting = self.waiting_reason(&mut state, ticket, key, independent_limit, cleaning)?;
+        if matches!(permit, Permit::Reserved) {
+            let index = state
+                .records
+                .iter()
+                .position(|record| record.id == ticket && is_placement_permit(record))
+                .ok_or("the platform host permit record was lost")?;
+            state.records.remove(index);
+        }
+        if let Some(wait) = waiting {
             self.save_changes(&state)?;
             return Ok(Err(wait));
         }
@@ -879,7 +1232,7 @@ impl Store {
             return Ok(Err(wait));
         }
         let claimed = self.claim_record(&mut state, key, profile, ticket, label, &mut choice)?;
-        let inherited_permit = if independent_limit.is_none() {
+        let inherited_permit = if matches!(permit, Permit::Inherited) {
             let Probe::Free(marker) =
                 probe_lock(&permit_path(&self.control, claimed.record), true)?
             else {
@@ -889,7 +1242,12 @@ impl Store {
         } else {
             None
         };
+        // Publish the active slot record in the same write that removes
+        // the reservation. The host limit sees one permit through handoff.
         self.save(&state)?;
+        if matches!(permit, Permit::Reserved) {
+            let _ = fs::remove_file(self.lock_path(ticket));
+        }
         let folders = self.slot_folders(&state, key, &view);
         let request =
             self.lease_request(key, profile, &claimed, folders, choice.replace.as_ref())?;
