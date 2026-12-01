@@ -329,30 +329,67 @@ pub(super) fn admission_wait_message(slot: Option<&str>) -> String {
 /// drives every step through files, so no clock decides the order.
 #[cfg(debug_assertions)]
 mod release_gate {
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU8, Ordering};
     use std::time::{Duration, Instant};
 
-    /// Safety bound for a test that never writes `release.held`. It is not a
-    /// timing assumption: the test writes it.
+    /// Safety bound for a test that never writes its next gate. It is not a
+    /// timing assumption: the test writes every gate it waits on.
     const BOUND: Duration = Duration::from_secs(120);
 
-    pub(super) fn enter() {
-        static USED: AtomicBool = AtomicBool::new(false);
-        let Some(dir) = std::env::var_os("OXIDE_TEST_RELEASE_GATE") else {
-            return;
-        };
-        if USED.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let dir = PathBuf::from(dir);
-        let _ = std::fs::write(dir.join("release.entered"), "");
+    /// 1: entered, waiting for `held`; 2: contended, waiting for `expire`;
+    /// 3: budget ended, waiting for the next failed attempt; 4: done.
+    static PHASE: AtomicU8 = AtomicU8::new(0);
+
+    fn gate_dir() -> Option<PathBuf> {
+        std::env::var_os("OXIDE_TEST_RELEASE_GATE").map(PathBuf::from)
+    }
+
+    fn touch(dir: &Path, name: &str) {
+        let _ = std::fs::write(dir.join(name), "");
+    }
+
+    fn wait_for(path: &Path) {
         let until = Instant::now() + BOUND;
-        while !dir.join("release.held").exists() && Instant::now() < until {
+        while !path.exists() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(5));
         }
-        crate::budget::expire_admission_for_test();
-        let _ = std::fs::write(dir.join("release.expired"), "");
+    }
+
+    /// Before the first lock attempt: announce the wait, and hold until the
+    /// test holds the admission lock.
+    pub(super) fn enter() {
+        let Some(dir) = gate_dir() else { return };
+        if PHASE
+            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        touch(&dir, "release.entered");
+        wait_for(&dir.join("release.held"));
+    }
+
+    /// After each failed lock attempt. The first failure shows the test that
+    /// the wait is active against the held lock, and waits until the test ends
+    /// the budget. The next failure after that proves the wait saw the ended
+    /// budget while the lock was still held.
+    pub(super) fn after_failed_attempt() {
+        let Some(dir) = gate_dir() else { return };
+        match PHASE.load(Ordering::SeqCst) {
+            1 => {
+                PHASE.store(2, Ordering::SeqCst);
+                touch(&dir, "release.contended");
+                wait_for(&dir.join("release.expire"));
+                crate::budget::expire_admission_for_test();
+                PHASE.store(3, Ordering::SeqCst);
+            }
+            3 => {
+                PHASE.store(4, Ordering::SeqCst);
+                touch(&dir, "release.post-expiry");
+            }
+            _ => {}
+        }
     }
 }
 
@@ -374,6 +411,8 @@ pub(super) fn wait_release_admission(
         if flock_nonblocking(file)? {
             return Ok(());
         }
+        #[cfg(debug_assertions)]
+        release_gate::after_failed_attempt();
         let waited = started.elapsed();
         if waited >= bound {
             return Err(format!(

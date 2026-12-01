@@ -35,7 +35,7 @@ const TEARDOWN_BOUND: Duration = Duration::from_secs(150);
 
 /// Gates the scenario shells and the fake Cargo wait on. Teardown writes them
 /// all, so a waiting process proceeds to its end.
-const GATES: [&str; 7] = [
+const GATES: [&str; 8] = [
     "outer.build",
     "outer.done",
     "second.build",
@@ -43,6 +43,7 @@ const GATES: [&str; 7] = [
     "first.done",
     "second.done",
     "release.held",
+    "release.expire",
 ];
 
 struct Fixture {
@@ -394,11 +395,14 @@ fn an_admission_budget_ending_during_a_release_wait_exits_124_and_releases() {
         0
     );
     fixture.signal("release.held");
-    fixture.await_gate("release.expired", &mut check);
-    // The wait meets the ended window while the lock is still held. Keeping it
-    // held a moment makes that contention certain. Whether the release then
-    // completes does not depend on this pause: it waits for the lock either way.
-    thread::sleep(Duration::from_millis(200));
+    // The wait has tried the held lock and is waiting for it.
+    fixture.await_gate("release.contended", &mut check);
+    // End the budget while the lock is still held and the wait is active.
+    fixture.signal("release.expire");
+    // The wait has made a failed attempt after the budget ended, against the
+    // held lock. Only now does the test release the lock, so the wait cannot
+    // take a free lock without first seeing it held.
+    fixture.await_gate("release.post-expiry", &mut check);
     drop(lock);
 
     let status = check.finish();
