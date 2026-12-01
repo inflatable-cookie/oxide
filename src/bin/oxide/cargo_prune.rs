@@ -728,7 +728,11 @@ fn arm_one_file(fp_fd: &SafeDir, name: &CStr, mtime: SystemTime) -> bool {
     if target_atime < UNIX_EPOCH {
         return false;
     }
-    fp_fd.set_atime(name, target_atime).is_ok()
+    let armed = fp_fd.set_atime(name, target_atime).is_ok();
+    if armed {
+        seam_note_armed(fp_fd, name, target_atime);
+    }
+    armed
 }
 
 /// Two-phase verified deletion of one `<meta>` unit directory.
@@ -1178,9 +1182,11 @@ fn stat_mtime(st: &libc::stat) -> Option<SystemTime> {
 }
 
 /// Test-only access-time seam. The production build reads `st_atime` and probes
-/// the mount directly. Tests set this seam so whether the mount supports atime,
-/// and whether a unit was read since the cutoff, come from the test instead of
-/// the host's atime policy or readers that run during the test.
+/// the mount directly. In a seam scope every fingerprint file's atime is
+/// deterministic: a simulated read reads back as the time the test gave, an atime
+/// Oxide last armed reads back as that value, and anything else reads back as
+/// its mtime, meaning it has not been read since it was written. The real atime
+/// is never consulted, so a host reader cannot change the outcome.
 #[cfg(test)]
 pub(crate) mod seam {
     use std::cell::RefCell;
@@ -1190,10 +1196,13 @@ pub(crate) mod seam {
     use std::path::Path;
     use std::time::SystemTime;
 
+    type Inode = (u64, u64);
+
     #[derive(Default)]
     struct State {
-        supports: Option<bool>,
-        reads: BTreeMap<(u64, u64), SystemTime>,
+        active: bool,
+        reads: BTreeMap<Inode, SystemTime>,
+        armed: BTreeMap<Inode, SystemTime>,
     }
 
     thread_local! {
@@ -1203,12 +1212,12 @@ pub(crate) mod seam {
     /// Clears this thread's simulated state when dropped, so a test cannot leak it.
     pub(crate) struct Scope;
 
-    /// Starts a clean simulated scope in which the mount supports atime.
+    /// Starts a clean scope in which the mount supports atime and atime is simulated.
     pub(crate) fn scope() -> Scope {
         STATE.with(|state| {
             *state.borrow_mut() = State {
-                supports: Some(true),
-                reads: BTreeMap::new(),
+                active: true,
+                ..State::default()
             };
         });
         Scope
@@ -1231,18 +1240,43 @@ pub(crate) mod seam {
         });
     }
 
-    pub(super) fn supports() -> Option<bool> {
-        STATE.with(|state| state.borrow().supports)
+    pub(super) fn active() -> bool {
+        STATE.with(|state| state.borrow().active)
     }
 
-    pub(super) fn read_at(dev: u64, ino: u64) -> Option<SystemTime> {
-        STATE.with(|state| state.borrow().reads.get(&(dev, ino)).copied())
+    /// Records the atime Oxide armed on one fingerprint file.
+    pub(super) fn note_armed(dev: u64, ino: u64, at: SystemTime) {
+        STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            if state.active {
+                state.armed.insert((dev, ino), at);
+            }
+        });
+    }
+
+    /// The atime a scoped read returns for an inode whose mtime is `mtime`.
+    pub(super) fn read_at(dev: u64, ino: u64, mtime: SystemTime) -> Option<SystemTime> {
+        STATE.with(|state| {
+            let state = state.borrow();
+            if !state.active {
+                return None;
+            }
+            let key = (dev, ino);
+            Some(
+                state
+                    .reads
+                    .get(&key)
+                    .or_else(|| state.armed.get(&key))
+                    .copied()
+                    .unwrap_or(mtime),
+            )
+        })
     }
 }
 
 #[cfg(test)]
 fn seam_supports_atime() -> Option<bool> {
-    seam::supports()
+    seam::active().then_some(true)
 }
 
 #[cfg(not(test))]
@@ -1252,13 +1286,24 @@ fn seam_supports_atime() -> Option<bool> {
 
 #[cfg(test)]
 fn seam_read_atime(st: &libc::stat) -> Option<SystemTime> {
-    seam::read_at(st.st_dev as u64, st.st_ino as u64)
+    let mtime = from_sec_nsec(st.st_mtime, st.st_mtime_nsec)?;
+    seam::read_at(st.st_dev as u64, st.st_ino as u64, mtime)
 }
 
 #[cfg(not(test))]
 fn seam_read_atime(_st: &libc::stat) -> Option<SystemTime> {
     None
 }
+
+#[cfg(test)]
+fn seam_note_armed(fp_fd: &SafeDir, name: &CStr, at: SystemTime) {
+    if let Ok(st) = fp_fd.entry_stat(name) {
+        seam::note_armed(st.st_dev as u64, st.st_ino as u64, at);
+    }
+}
+
+#[cfg(not(test))]
+fn seam_note_armed(_fp_fd: &SafeDir, _name: &CStr, _at: SystemTime) {}
 
 fn stat_atime(st: &libc::stat) -> Option<SystemTime> {
     if let Some(atime) = seam_read_atime(st) {
@@ -1664,6 +1709,39 @@ mod tests {
             !unread.exists(),
             "an untouched, armed, stale unit must be pruned"
         );
+
+        store.release(held, None).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_host_read_of_an_unregistered_stale_unit_does_not_change_the_outcome() {
+        let _seam = seam::scope();
+        let (root, store, key) = seed_fixture();
+        let held = warm_lease(&store, &key);
+        let old = SystemTime::now() - Duration::from_secs(30 * 86_400);
+
+        let stale = write_unit(
+            &held.build_dir,
+            "debug",
+            "hostpkg",
+            "0123456789abcdef",
+            b"h",
+        );
+        backdate_tree(&stale, old, old);
+
+        let session = prepare_with(&held.build_dir, test_limits()).expect("pre-build session");
+        // A host reader reads every file of the stale unit. Nothing registers these
+        // reads with the seam, so they must not change the outcome.
+        for dir in ["fingerprint", "out"] {
+            for entry in fs::read_dir(stale.join(dir)).unwrap() {
+                let _ = fs::read(entry.unwrap().path()).unwrap();
+            }
+        }
+        let report = finish_with(&held, store.control(), Some(session), test_limits());
+
+        assert_eq!(report.pruned_units, 1, "a host read must not keep the unit");
+        assert!(!stale.exists());
 
         store.release(held, None).unwrap();
         fs::remove_dir_all(root).unwrap();

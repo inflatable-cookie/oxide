@@ -192,6 +192,24 @@ fn read_activity_record(pool: &Path) -> Option<ActivityRecord> {
     serde_json::from_slice(&fs::read(file).unwrap()).ok()
 }
 
+/// Whether this mount reports atime the way Oxide's own probe expects: a read
+/// after atime is set into the past moves it forward. Oxide skips pruning on a
+/// mount that does not, so the test branches on this fact rather than assuming it.
+fn host_reports_atime(dir: &Path) -> bool {
+    let probe = dir.join("atime-probe");
+    fs::write(&probe, b"x").unwrap();
+    let now = SystemTime::now();
+    set_times(
+        &probe,
+        now - Duration::from_secs(10),
+        now - Duration::from_secs(5),
+    );
+    let _ = fs::read(&probe).unwrap();
+    let observed = fs::metadata(&probe).unwrap().accessed().unwrap();
+    fs::remove_file(&probe).unwrap();
+    observed >= now - Duration::from_secs(2)
+}
+
 #[test]
 fn oxide_cli_warm_pass_closes_out_and_keeps_active_units_warm() {
     if !toolchain_installed() {
@@ -249,6 +267,7 @@ fn oxide_cli_warm_pass_closes_out_and_keeps_active_units_warm() {
         .cloned()
         .collect();
     assert_eq!(active_units.len(), 2);
+    let supported = host_reports_atime(scratch.path());
 
     // 3. Age every unit and checkout source, then run the warm pass.
     let old = SystemTime::now() - Duration::from_secs(30 * 86_400);
@@ -276,23 +295,33 @@ fn oxide_cli_warm_pass_closes_out_and_keeps_active_units_warm() {
         stderr3.contains("stale unit pruning finished in"),
         "the release closeout did not reach pruning:\n{stderr3}"
     );
-    let record = read_activity_record(&pool)
-        .filter(|record| record.updated_ms >= pass_started)
-        .unwrap_or_else(|| {
+    let record = read_activity_record(&pool).filter(|record| record.updated_ms >= pass_started);
+    if supported {
+        // A mount that reports atime must close out and visit this run's units.
+        let record = record.unwrap_or_else(|| {
             panic!(
-                "warm pass wrote no closeout record, so pruning was skipped (the slot's \
-                 mount may not report atime, or the pass did not close out):\n{stderr3}"
+                "this mount reports atime, so the warm pass must close out and write \
+                 its record, but none was written:\n{stderr3}"
             )
         });
-    // The pass visited this run's backdated units: at least one unit's record
-    // carries the backdated mtime rather than the build's own.
-    assert!(
-        record
-            .units
-            .values()
-            .any(|unit| unit.observed_mtime_ms <= old_ms + 1000),
-        "the pruner recorded none of this run's units:\n{record:?}\n{stderr3}"
-    );
+        assert!(
+            record
+                .units
+                .values()
+                .any(|unit| unit.observed_mtime_ms <= old_ms + 1000),
+            "the pruner recorded none of this run's units:\n{record:?}\n{stderr3}"
+        );
+    } else {
+        // A mount that does not report atime is skipped by contract: no record,
+        // and nothing deleted.
+        assert!(
+            record.is_none(),
+            "this mount does not report atime, so pruning must be skipped and write no record:\n{stderr3}"
+        );
+        for unit in &unused_units {
+            assert!(unit.exists(), "skipped pruning must delete nothing");
+        }
+    }
     for unit in &active_units {
         assert!(unit.exists(), "active unit {} must remain", unit.display());
     }
