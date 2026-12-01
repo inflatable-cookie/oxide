@@ -1654,8 +1654,10 @@ impl Store {
         Ok((id, file))
     }
 
+    /// Removing a queue entry is a release: it runs even when the admission
+    /// budget has already expired, so it takes the release lock.
     pub(super) fn remove_ticket(&self, id: u64) -> Result<(), String> {
-        let _admission = self.admission()?;
+        let _admission = self.release_admission()?;
         let mut state = self.load()?;
         self.remove_waiter(&mut state, id)
     }

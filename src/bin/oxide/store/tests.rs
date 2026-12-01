@@ -191,18 +191,11 @@ fn release_admission_notice_and_budget_are_bounded_and_truthful() {
     let waiter = OpenOptions::new().write(true).open(&path).unwrap();
     flock_blocking(&holder).unwrap();
     let calls = std::cell::Cell::new(0);
-    wait_release_admission(
-        &waiter,
-        Duration::ZERO,
-        Duration::from_secs(120),
-        || false,
-        || false,
-        || {
-            calls.set(calls.get() + 1);
-            // SAFETY: holder owns this fixture lock.
-            assert_eq!(unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_UN) }, 0);
-        },
-    )
+    wait_release_admission(&waiter, Duration::ZERO, Duration::from_secs(120), || {
+        calls.set(calls.get() + 1);
+        // SAFETY: holder owns this fixture lock.
+        assert_eq!(unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_UN) }, 0);
+    })
     .unwrap();
     assert_eq!(calls.get(), 1);
     // SAFETY: waiter owns this fixture lock.
@@ -211,37 +204,24 @@ fn release_admission_notice_and_budget_are_bounded_and_truthful() {
         &waiter,
         Duration::from_secs(5),
         Duration::from_secs(120),
-        || false,
-        || false,
         || panic!("uncontended notice"),
     )
     .unwrap();
     // SAFETY: waiter owns this fixture lock.
     assert_eq!(unsafe { libc::flock(waiter.as_raw_fd(), libc::LOCK_UN) }, 0);
     flock_blocking(&holder).unwrap();
-    assert_eq!(
-        wait_release_admission(
-            &waiter,
-            Duration::ZERO,
-            Duration::from_secs(120),
-            || true,
-            || true,
-            || panic!("expired notice")
-        )
-        .unwrap_err(),
-        "the admission budget expired while waiting for the admission lock"
+    // A release wait never ends on an admission budget: the lock bound is the
+    // only refusal, and it is the one named here.
+    let refusal = wait_release_admission(&waiter, Duration::ZERO, Duration::from_millis(60), || {})
+        .unwrap_err();
+    assert!(
+        refusal.starts_with("gave up waiting for the admission lock after "),
+        "{refusal}"
     );
     // An unbudgeted wait on a held lock ends at its bound, naming what it waited on.
     let started = Instant::now();
-    let refusal = wait_release_admission(
-        &waiter,
-        Duration::ZERO,
-        Duration::from_millis(60),
-        || false,
-        || false,
-        || {},
-    )
-    .unwrap_err();
+    let refusal = wait_release_admission(&waiter, Duration::ZERO, Duration::from_millis(60), || {})
+        .unwrap_err();
     assert!(
         refusal.starts_with("gave up waiting for the admission lock after "),
         "{refusal}"
@@ -277,8 +257,6 @@ fn release_admission_wait_is_bounded_when_the_holder_never_lets_go() {
         &waiter,
         Duration::from_millis(10),
         Duration::from_millis(80),
-        || false,
-        || false,
         || {},
     )
     .unwrap_err();
@@ -290,8 +268,8 @@ fn release_admission_wait_is_bounded_when_the_holder_never_lets_go() {
 }
 
 #[test]
-fn wait_release_admission_caps_to_bound_when_budget_exceeds_bound() {
-    let (root, _store, _key) = lease_fixture("release-admission-long-budget");
+fn release_wait_is_bounded_by_its_bound_alone() {
+    let (root, _store, _key) = lease_fixture("release-admission-bound-alone");
     let path = root.join("bound-lock");
     let holder = OpenOptions::new()
         .write(true)
@@ -301,17 +279,9 @@ fn wait_release_admission_caps_to_bound_when_budget_exceeds_bound() {
     let waiter = OpenOptions::new().write(true).open(&path).unwrap();
     flock_blocking(&holder).unwrap();
     let started = Instant::now();
-    // Simulate an active admission budget longer than the 120s lock bound:
-    // `expired` stays false, yet the wait must stop at `bound`.
-    let refusal = wait_release_admission(
-        &waiter,
-        Duration::ZERO,
-        Duration::from_millis(60),
-        || true,
-        || false,
-        || {},
-    )
-    .unwrap_err();
+    // The wait stops at its bound, the only limit a release has.
+    let refusal = wait_release_admission(&waiter, Duration::ZERO, Duration::from_millis(60), || {})
+        .unwrap_err();
     assert!(
         refusal.starts_with("gave up waiting for the admission lock after "),
         "{refusal}"
@@ -371,6 +341,43 @@ fn post_build_release_succeeds_under_contention_after_expired_admission_budget()
         .release(held, None)
         .expect("release with an already-expired budget must still wait on the bound");
     assert_eq!(disposition, ReleaseDisposition::Released);
+    releaser.join().unwrap();
+
+    crate::budget::clear();
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// A budget that expires while a release waits for the admission lock must not
+/// fail the release: the release completes, and the stop that follows exits 124.
+/// The holder frees the lock only after the budget has run out, so the expiry
+/// always happens during the wait.
+#[test]
+fn release_completes_when_the_admission_budget_expires_during_its_wait() {
+    crate::budget::clear();
+    crate::budget::install(crate::budget::Options {
+        admission: Some(Duration::from_millis(100)),
+        execution: None,
+        events: None,
+    })
+    .unwrap();
+    assert!(!crate::budget::admission_expired());
+
+    let (root, store, key) = seed_fixture();
+    let held = seed_fixture_lease(&store, &key);
+    let lock_file = open_admission_file(store.control()).unwrap().unwrap();
+    flock_blocking(&lock_file).unwrap();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        drop(lock_file);
+    });
+    let disposition = store
+        .release(held, None)
+        .expect("an admission budget that expires during the release wait must not fail it");
+    assert_eq!(disposition, ReleaseDisposition::Released);
+    assert!(
+        crate::budget::admission_expired(),
+        "the budget expired during the wait"
+    );
     releaser.join().unwrap();
 
     crate::budget::clear();

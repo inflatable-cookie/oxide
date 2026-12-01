@@ -290,15 +290,12 @@ pub(super) fn lock_admission_inner(
         return Err(format!("{} does not exist", control.display()));
     };
     if let Some(pool) = release_pool {
-        let wait_started = Instant::now();
-        let active_budget =
-            crate::budget::admission_deadline().is_some_and(|expires| expires > wait_started);
+        // A release runs after admission has decided, so the admission budget
+        // never bounds it. Only the lock bound does.
         wait_release_admission(
             &file,
             Duration::from_secs(5),
             crate::budget::UNBUDGETED_LOCK_BOUND,
-            || active_budget,
-            crate::budget::admission_expired,
             || {
                 let slot = snapshot(pool)
                     .ok()
@@ -325,12 +322,13 @@ pub(super) fn admission_wait_message(slot: Option<&str>) -> String {
     }
 }
 
+/// Wait for a release's admission lock. Only `bound` ends the wait without the
+/// lock: an admission budget never does, because a release runs after
+/// admission has decided. Every refusal names the bound it reached.
 pub(super) fn wait_release_admission(
     file: &File,
     notice_delay: Duration,
     bound: Duration,
-    budgeted: impl Fn() -> bool,
-    expired: impl Fn() -> bool,
     notice: impl FnOnce(),
 ) -> Result<(), String> {
     let _timing = oxide_storage::timing::span(oxide_storage::timing::Phase::AdmissionLock);
@@ -340,14 +338,6 @@ pub(super) fn wait_release_admission(
         if flock_nonblocking(file)? {
             return Ok(());
         }
-        if budgeted() && expired() {
-            return Err(
-                "the admission budget expired while waiting for the admission lock".to_owned(),
-            );
-        }
-        // Every release wait is capped at `bound` (120 s) even when an
-        // admission budget exceeds it, matching `pool_lock_deadline` and
-        // `bounded_lock` (oxide#325).
         let waited = started.elapsed();
         if waited >= bound {
             return Err(format!(
