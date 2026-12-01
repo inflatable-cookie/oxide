@@ -446,13 +446,36 @@ fn both_inputs_use_barges_grammar() {
             }
         }
     }
-    for value in ["x86_64", "invalid"] {
+    for (value, expected) in [
+        ("arm64", "any-arm64"),
+        ("aarch64", "any-arm64"),
+        ("x86_64", "any-x86_64"),
+        ("amd64", "any-x86_64"),
+    ] {
+        let expected = constraint::parse(expected).unwrap();
         let flag = invocation("check", &["--platform", value]);
-        assert!(select(&flag, |_| None).unwrap_err().contains("--platform"));
+        let selected = select(&flag, |_| None).unwrap().unwrap();
+        assert_eq!(selected.platform.unwrap().1, expected, "--platform {value}");
+    }
+    let from_environment = select(&plain, |name| {
+        (name == PLATFORM_ENV).then(|| OsString::from("x86_64"))
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        from_environment.platform.unwrap().1,
+        constraint::parse("any-x86_64").unwrap()
+    );
+
+    for value in ["unknown", "invalid"] {
+        let flag = invocation("check", &["--platform", value]);
+        let error = select(&flag, |_| None).unwrap_err();
+        assert!(error.contains("--platform"), "{error}");
         assert!(
             select(&plain, |name| (name == PLATFORM_ENV).then(|| value.into()))
                 .unwrap_err()
-                .contains("OXIDE_PLATFORM")
+                .contains("OXIDE_PLATFORM"),
+            "{value}"
         );
     }
 }
@@ -521,7 +544,9 @@ fn only_verification_commands_take_the_platform_flags() {
     let tool = invocation("ndk", &["--platform", "21", "build"]);
     assert_eq!(tool.platform, None);
     assert_eq!(tool.cargo_args, args(&["ndk", "--platform", "21", "build"]));
-    for value in ["darwin", "linux", "host", "local"] {
+    // Platform constraints, including bare architecture names, belong to Oxide.
+    // Non-constraints such as the NDK API level above stay with the tool.
+    for value in ["darwin", "linux", "host", "local", "arm64", "x86_64"] {
         assert!(
             parse_leased("ndk", &args(&["--platform", value])).is_err(),
             "{value}"
@@ -589,7 +614,7 @@ fn flags_win_over_variables_and_neither_changes_nothing() {
         assert!(select(&ineligible, variables).unwrap().is_none());
     }
     let error = select(&plain, |name| {
-        (name == PLATFORM_ENV).then(|| OsString::from("x86_64"))
+        (name == PLATFORM_ENV).then(|| OsString::from("unknown"))
     })
     .unwrap_err();
     assert!(error.starts_with("OXIDE_PLATFORM: "), "{error}");

@@ -409,9 +409,9 @@ and executes a remote run; Oxide builds the request and maps the result
 ([`platform/`](../../../src/bin/oxide/platform/mod.rs)).
 
 - Barge parses `os-arch`, `os-any`, `any-arch` and `any`. A bare
-  `linux`, `darwin` or `macos` means that OS on any architecture. `darwin`
-  and `macos` are aliases, as are `arm64`/`aarch64` and `amd64`/`x86_64`.
-  A bare architecture is invalid. `host`, `host-host`, `host-any` and
+  `linux`, `darwin` or `macos` means that OS on any architecture. A bare
+  `arm64`/`aarch64` means `any-arm64`; `amd64`/`x86_64` means `any-x86_64`.
+  `darwin` and `macos` are aliases. `host`, `host-host`, `host-any` and
   `any-host` fill in the host's values at parse time; `local` runs here as
   if no platform were set, without a Barge lease.
 - Other commands need their output here: they refuse the flags, and a leased
