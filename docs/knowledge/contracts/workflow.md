@@ -1156,15 +1156,15 @@ Oxide's own repository is the only adopter that installs the binary.
   command, path, size, time, SHA-256, build instance, and the build's
   `control_state_version` and `registration_version`, read by an effect-free probe.
   A build that cannot report them is refused before anything is installed.
-- **Initial install** (`effigy oxide:install`) refuses if any `oxide` is on `PATH`
+- **Initial install** (internal task `effigy oxide:install`) refuses if any `oxide` is on `PATH`
   or the destination exists.
-- **Reinstall** (`effigy oxide:reinstall`, the `--replace` mode) replaces only a
+- **Reinstall** (internal task `effigy oxide:reinstall`, the `--replace` mode) replaces only a
   regular, user-owned binary whose hash matches the newest receipt. It saves that
   binary beside its receipt as `<receipt>.binary`, mode `0700`, verified by hash.
   Swaps are serialised under the install lock. The destination is rechecked
   immediately before the atomic rename, and the old inode is kept until the new
   receipt is published.
-- **Canary** (`effigy oxide:canary -- --pin <commit>`) runs before a storage-affecting
+- **Canary** (internal task `effigy oxide:canary -- --pin <commit>`) runs before a storage-affecting
   pin is installed, after reviewed merge. It stages the same build, runs `status` and
   `pool describe --json`, then in a fresh dependency-free crate on the selected
   pool's scratch directory runs two offline `oxide check`s. The first must take a
@@ -1209,7 +1209,7 @@ Oxide's own repository is the only adopter that installs the binary.
 - **Required canary.** `--require-canary` on install or reinstall requires a PASS
   receipt for the same pin, less than one hour old. It is checked before the build
   and again under the install lock before the swap.
-- **Rollback** (`effigy oxide:rollback`) restores the prior binary named by the
+- **Rollback** (internal task `effigy oxide:rollback`) restores the prior binary named by the
   newest receipt. It verifies every hash, builds nothing, and writes an owner-only
   rollback receipt. Format differences then follow
   [persisted state](#persisted-state-versions-and-downgrade).
@@ -1309,8 +1309,9 @@ proof ladders, reviewer-native sessions or qualification selectors exist.
 - Each pull request adds one fragment, `changelog.d/<task-or-PR>-<slug>.<type>.md`,
   where the type is `added`, `changed`, `fixed`, `removed` or `security`. The
   `[Unreleased]` section of `CHANGELOG.md` stays empty.
-- `effigy changelog:check` runs inside `docs:check`. `effigy changelog:test` covers
-  the checker. `effigy changelog:fold --version <x.y.z> [--date YYYY-MM-DD]` folds
+- `effigy changelog:check` runs inside `docs:check`. The internal
+  `effigy changelog:test` task covers the checker. The internal
+  `effigy changelog:fold --version <x.y.z> [--date YYYY-MM-DD]` task folds
   fragments only during release preparation, under explicit release authority.
 - Release, tags and publication are governed by the [release contract](release.md).
 

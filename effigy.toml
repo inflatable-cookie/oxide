@@ -1,41 +1,96 @@
 [manifest]
-minimum_effigy_version = "0.14.0"
+minimum_effigy_version = "0.15.0"
 
-[tasks]
-# Ordinary Rust selectors run through the installed `oxide`. When `oxide` itself
-# is broken, use Effigy's machine-wide per-program fallback or cargo by hand.
-"rust:compile" = "oxide check --workspace --all-targets --locked"
-"rust:format" = "oxide fmt --all -- --check"
-# Release-profile compile of the binaries with warnings fatal.
-"rust:compile-release" = "RUSTFLAGS='-D warnings' oxide check --release --workspace --bins --locked"
-# Duplicate packages in the normal dependency closure for every target. Reads the
-# lock; builds nothing.
-"rust:tree-duplicates" = "oxide tree --locked --offline -e normal -d --target all"
-# Install lifecycle, planner-only after a reviewed merge. `oxide:install` refuses
-# an existing `oxide`; `oxide:reinstall` replaces only the binary matching the
-# newest receipt; `oxide:canary` runs the staged live-pool check.
-"oxide:canary" = "python3 scripts/oxide-install.py --canary {args}"
-"oxide:install" = "python3 scripts/oxide-install.py {args}"
-"oxide:reinstall" = "python3 scripts/oxide-install.py --replace {args}"
-"oxide:rollback" = "python3 scripts/oxide-install.py --rollback"
-# Synthetic fixtures for the installer's link, clobber and identity refusals and
-# the staged canary. Never builds or installs.
-"dogfood:scripts:test" = "python3 -B scripts/test_dogfood_scripts.py"
-"changelog:check" = "python3 scripts/changelog.py check"
-"changelog:fold" = "python3 scripts/changelog.py fold {args}"
-"changelog:test" = "bash scripts/changelog.test.sh"
-"docs:check" = [
+[tasks."rust:compile"]
+description = "Check all workspace targets with the locked dependency set."
+group = "Rust"
+run = "oxide check --workspace --all-targets --locked"
+
+[tasks."rust:format"]
+description = "Check Rust formatting across the workspace."
+group = "Rust"
+run = "oxide fmt --all -- --check"
+
+[tasks."rust:compile-release"]
+description = "Compile workspace binaries in release mode with warnings denied."
+group = "Rust"
+run = "RUSTFLAGS='-D warnings' oxide check --release --workspace --bins --locked"
+
+# Reads the lock; builds nothing.
+[tasks."rust:tree-duplicates"]
+description = "List duplicate packages in the normal dependency closure."
+group = "Rust"
+run = "oxide tree --locked --offline -e normal -d --target all"
+
+[tasks."oxide:canary"]
+visibility = "internal"
+description = "Run the staged live-pool canary for an Oxide pin."
+group = "Install"
+run = "python3 scripts/oxide-install.py --canary {args}"
+
+[tasks."oxide:install"]
+visibility = "internal"
+description = "Install Oxide after the reviewed merge and canary."
+group = "Install"
+run = "python3 scripts/oxide-install.py {args}"
+
+[tasks."oxide:reinstall"]
+visibility = "internal"
+description = "Replace the receipt-matched installed Oxide binary."
+group = "Install"
+run = "python3 scripts/oxide-install.py --replace {args}"
+
+[tasks."oxide:rollback"]
+visibility = "internal"
+description = "Restore the prior receipt-backed Oxide binary."
+group = "Install"
+run = "python3 scripts/oxide-install.py --rollback"
+
+# Synthetic fixtures for installer link, clobber, identity and staged-canary cases.
+# Never builds or installs.
+[tasks."dogfood:scripts:test"]
+description = "Exercise synthetic installer, pin, canary and wire-format cases."
+group = "Scripts"
+run = "python3 -B scripts/test_dogfood_scripts.py"
+
+[tasks."changelog:check"]
+description = "Check changelog fragments and the empty Unreleased section."
+group = "Docs"
+run = "python3 scripts/changelog.py check"
+
+[tasks."changelog:fold"]
+visibility = "internal"
+description = "Fold changelog fragments into a release section."
+group = "Release"
+run = "python3 scripts/changelog.py fold {args}"
+
+[tasks."changelog:test"]
+visibility = "internal"
+description = "Test the changelog checker."
+group = "Release"
+run = "bash scripts/changelog.test.sh"
+
+[tasks."docs:check"]
+description = "Check documentation links, changelog fragments and whitespace."
+group = "Docs"
+run = [
   "effigy skill run northstar-docs/check-links -- --frozen '^docs/knowledge/architecture[.]md$' --frozen '^docs/knowledge/evidence/'",
   "effigy changelog:check",
   "git diff --check HEAD",
 ]
-"rust:format-write" = "oxide fmt --all"
+
+[tasks."rust:format-write"]
+description = "Apply Rust formatting across the workspace."
+group = "Rust"
+run = "oxide fmt --all"
 
 # Covering ordinary suite: the full workspace unit and integration tests, serial,
 # with every fixture below the caller's task TMPDIR. Effigy owns heavy admission
 # and the run deadline. A failing or interrupted run keeps its fixture root and
 # names it, including when a signal ends the suite.
 [tasks."rust:barge-adoption"]
+description = "Run the serial workspace unit and integration suite."
+group = "Rust"
 admission = "heavy"
 run = '''adoption_root=$(mktemp -d "${TMPDIR:?}/qa.XXXXXX") || exit 2
 retain_fixtures() {
@@ -56,5 +111,7 @@ exit "$adoption_exit"'''
 # Compile all targets, including the Linux pool regression, for the installed
 # target. No linking or runtime claim.
 [tasks."rust:barge-adoption-linux"]
+description = "Compile all workspace targets for Linux without linking or running."
+group = "Rust"
 admission = "heavy"
 run = "oxide check --workspace --all-targets --locked --offline --target x86_64-unknown-linux-gnu"

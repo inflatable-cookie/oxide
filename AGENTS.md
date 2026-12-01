@@ -56,8 +56,8 @@ tasks` lists the live set.
 - `rust:tree-duplicates`: duplicate packages in the normal dependency closure.
 - `rust:barge-adoption`: the covering ordinary workspace unit and integration suite.
 - `docs:check`: links, changelog fragments and whitespace.
-- `changelog:check` / `changelog:fold` / `changelog:test`: changelog fragments; `fold` is release-only.
+- `changelog:check`: validate changelog fragments. `changelog:fold` and `changelog:test` are internal; `fold` is release-only.
 - `dogfood:scripts:test`: synthetic installer, pin, canary and wire-format cases.
-- `oxide:canary` / `oxide:install` / `oxide:reinstall` / `oxide:rollback`: planner-only, after reviewed merge.
+- `oxide:canary` / `oxide:install` / `oxide:reinstall` / `oxide:rollback`: internal planner tasks, after reviewed merge.
 
 Workflow and install contracts: [workflow](docs/knowledge/contracts/workflow.md).
