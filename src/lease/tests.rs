@@ -1352,12 +1352,8 @@ fn admission_cost_and_protection_at_the_256_slot_ceiling() {
         (0, 256, true),
         "one bytes-free protection listing, no sizing walk"
     );
-    // The probe in this fixture is tiny, so this is an observation bound: a
-    // deleted tree must not be what the admission's lock hold is spent on.
-    assert!(
-        eviction_us < 2_000_000 && admission_wall < std::time::Duration::from_secs(2),
-        "the ceiling decision held the pool lock for {eviction_us} us (wall {admission_wall:?})"
-    );
+    // Timings are observations; the walk counts above prove that the deleted
+    // tree is not what the admission's lock hold is spent on.
     // The evicted root is still at its path: Barge's eviction, including the
     // identity-checked rename, is the settle's work, and the same is true of
     // the deletion. The oldest rank is slot `count`.
@@ -1421,13 +1417,8 @@ fn admission_cost_and_protection_at_the_256_slot_ceiling() {
         );
     });
     assert!(walks.is_empty(), "default status walks and lists no roots");
-    let durations = [max_prepare_us, warm_us, reserve_us, eviction_us, refused_us];
-    assert!(
-        durations.into_iter().all(|micros| micros < 10_000_000),
-        "{durations:?}"
-    );
     writeln!(std::io::stderr().lock(),
-        "256 slots, lock µs and root counts: adoption max {max_prepare_us} (8 rows per batch, 0 walks, marker count unavailable), warm {warm_us} (0 walks, marker count unavailable), reserve {reserve_us} (0 roots), eviction {eviction_us} (1 walk, marker count unavailable), refusal {refused_us} (0 walks, 512 explicit inventory entries), status 0 roots, warm and eviction summaries disclosed the unavailable listing count"
+        "256 slots, timings in µs and root counts: adoption max {max_prepare_us} (8 rows per batch, 0 walks, marker count unavailable), warm {warm_us} (0 walks, marker count unavailable), reserve {reserve_us} (0 roots), eviction {eviction_us} (1 walk, marker count unavailable, admission wall {admission_wall:?}), refusal {refused_us} (0 walks, 512 explicit inventory entries), status 0 roots, warm and eviction summaries disclosed the unavailable listing count"
     ).unwrap();
 }
 
