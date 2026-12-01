@@ -731,9 +731,12 @@ once for its whole child tree:
   removed at release. Its marker is bound to the slot's incarnation. A later lease
   of the same slot reconciles it. Any other leftover is kept and reported.
 
-`TMPDIR`, `TMP` and `TEMP` are set to the chosen value for children only. A path
-over 91 bytes is refused before spawning, because Unix-domain sockets need short
-paths. The summary says `temp: inherited <path>` or `temp: oxide <path>`.
+`TMPDIR`, `TMP` and `TEMP` are set to the chosen value for children only. Oxide's
+own directory is refused before spawning when its path is over 91 bytes, because
+a Unix-domain socket inside it needs a short path. An inherited `TMPDIR` is kept
+at any length. A [session broker](session-broker.md#socket-path-length) then binds
+in a short private fallback when its socket path would be too long. The summary
+says `temp: inherited <path>` or `temp: oxide <path>`.
 
 ## Storage and space management
 
