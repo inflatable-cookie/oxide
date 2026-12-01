@@ -221,6 +221,7 @@ fn dispatch(
             base: snapshot.base.clone(),
             tree: snapshot.tree.clone(),
             bundle: None,
+            archive: None,
             patch: snapshot.patch.as_ref().map(|patch| patch.path.clone()),
         },
         // Placement reads none of these three; a machine's command and the
