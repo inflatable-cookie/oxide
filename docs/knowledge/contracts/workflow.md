@@ -320,7 +320,7 @@ other threads counts only while the command waits for it.
 | --- | --- |
 | `startup` | Process creation to `main`. Zero off macOS. After a hand-off it includes the older binary's time. |
 | `front_door` | Option checks, budgets and signal handlers. |
-| `session` | Joining and leaving an outer session, and setting up the child's [session broker](session-broker.md). |
+| `session` | Joining and leaving an outer session, and setting up and closing the child's [session broker](session-broker.md). |
 | `handoff` | The [installed-binary hand-off](#installed-binary-hand-off) check. |
 | `placement` | [Platform placement](#platform-runs), and a remote run. |
 | `store_open` | Config, pool open and drive selection, including the Time Machine check. |

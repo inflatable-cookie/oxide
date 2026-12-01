@@ -1067,6 +1067,8 @@ fn execute_primary_group<'session>(
         }
         Ok(result)
     });
+    // Closing the broker joins its thread and removes its socket directory.
+    timing::timed(Phase::Session, || drop(broker));
     Ok(Step::Continue((
         held,
         PrimaryExecution {
