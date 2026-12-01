@@ -1468,11 +1468,12 @@ fn host_limit_counts_internal_and_removable_activity_in_both_routes() {
     fs::remove_dir_all(root).unwrap();
 }
 
-/// Every waiter polls under admission. A poll that changes nothing must not
-/// replace the control document: each replacement holds admission through two
-/// full disk flushes, and every other command waits for it (oxide#390).
+/// An ordinary blocked poll takes admission once. If nothing changes, it
+/// leaves the control document in place: a replacement holds admission through
+/// two full disk flushes, and every other command waits for it (oxide#390).
 #[test]
-fn a_blocked_poll_replaces_the_state_only_when_it_changed() {
+fn a_blocked_poll_takes_admission_once_and_writes_only_when_state_changes() {
+    use oxide_storage::timing;
     use std::os::unix::fs::MetadataExt;
     let (root, internal, removable) = paired_controls("blocked-poll");
     let key = SlotKey {
@@ -1494,11 +1495,19 @@ fn a_blocked_poll_replaces_the_state_only_when_it_changed() {
     // A replacement is a new file, so an unchanged inode is no write.
     let inode = || fs::metadata(&document).unwrap().ino();
     let poll = |ticket| {
-        internal
-            .attempt(ticket, &key, Profile::Quick, Some(2), false, None)
-            .unwrap()
-            .err()
-            .expect("the poll waits")
+        timing::start();
+        let outcome = internal.attempt(ticket, &key, Profile::Quick, Some(2), false, None);
+        let line = timing::take_line().expect("the poll has a timing report");
+        let json = line
+            .strip_prefix("oxide: timing ")
+            .expect("the timing report has a JSON payload");
+        let report: serde_json::Value = serde_json::from_str(json).expect("valid timing JSON");
+        assert_eq!(
+            report["lock_waits"]["admission_lock"]["count"].as_u64(),
+            Some(1),
+            "one admission lock for the blocked poll of ticket {ticket}"
+        );
+        outcome.unwrap().err().expect("the poll waits")
     };
 
     // Settle the first write this build makes over the document, if any.
