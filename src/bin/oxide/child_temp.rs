@@ -866,9 +866,13 @@ mod tests {
             owned.path().metadata().expect("metadata").mode() & 0o777,
             0o700
         );
+        // `note` shows a long path bounded, so the expectation uses the same rendering.
         assert_eq!(
             chosen.note(),
-            format!("temp: oxide {}", owned.path().display())
+            format!(
+                "temp: oxide {}",
+                wrapper::shown(&owned.path().to_string_lossy())
+            )
         );
         let mut command = std::process::Command::new("true");
         command.env("TMP", "/elsewhere").env("TEMP", "/third");
@@ -1177,7 +1181,11 @@ mod tests {
             describe(Some(inherited.as_os_str()), device(&pool)),
             format!(
                 "temp: inherited {}",
-                fs::canonicalize(&inherited).expect("canonical").display()
+                wrapper::shown(
+                    &fs::canonicalize(&inherited)
+                        .expect("canonical")
+                        .to_string_lossy()
+                )
             )
         );
         assert_eq!(fs::read_dir(&inherited).expect("read").count(), 0);

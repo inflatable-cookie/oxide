@@ -6,6 +6,19 @@ fn scratch_root() -> PathBuf {
         .into()
 }
 
+/// A fixture directory that stays under the scratch root at any depth. It is
+/// never moved to a fallback, because fixtures stay under the task TMPDIR.
+fn fixture_dir() -> SocketDirectory {
+    let root = scratch_root().canonicalize().unwrap();
+    super::socket_root::verify(&root).unwrap();
+    SocketDirectory::make(&root, DEFAULT_PREFIX).unwrap()
+}
+
+/// A root whose derived socket path is over the bound at any scratch depth.
+fn overlong_root(fixture: &SocketDirectory) -> PathBuf {
+    fixture.path.join("long-root".repeat(15))
+}
+
 fn bound(mode: PermitMode, permits: impl PermitController) -> SessionBroker {
     SessionBroker::bind(&scratch_root(), mode, permits).unwrap()
 }
@@ -217,24 +230,137 @@ fn socket_directory_is_private_and_unarmed_drop_cleans_it() {
     assert!(!directory.exists());
 }
 
+/// An overlong root binds in a private fallback, and the root gets nothing.
+/// The fallback is the platform's real temporary directory, which the socket
+/// bound makes the only short place at any scratch depth.
 #[test]
-fn refuses_an_overlong_socket_path_before_creating_a_directory() {
-    let fixture = SocketDirectory::create(&scratch_root()).unwrap();
-    let root = fixture.path.join("long-root".repeat(15));
+fn an_overlong_root_binds_in_a_private_fallback_and_leaves_the_root_empty() {
+    let fixture = fixture_dir();
+    let root = overlong_root(&fixture);
     fs::create_dir(&root).unwrap();
-    let result = SessionBroker::bind(&root, PermitMode::Inherited, DenyBorrowing);
+    let broker = SessionBroker::bind(&root, PermitMode::Inherited, DenyBorrowing).unwrap();
+    let directory = broker.directory.path.clone();
+    assert!(!directory.starts_with(&root));
+    assert!(directory
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with(&fallback_prefix()));
+    assert_eq!(
+        fs::metadata(&directory).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert!(broker.directory.socket().as_os_str().len() <= MAX_SOCKET_PATH_BYTES);
     assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    drop(broker);
+    assert!(!directory.exists(), "the fallback is removed on exit");
     fs::remove_dir(root).unwrap();
-    assert_eq!(result.err().unwrap().kind(), io::ErrorKind::InvalidInput);
+}
+
+/// A writable, non-sticky directory that the fallback check must refuse.
+fn writable_shared_dir(fixture: &SocketDirectory) -> PathBuf {
+    let shared = fixture.path.join("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::set_permissions(&shared, Permissions::from_mode(0o770)).unwrap();
+    shared.canonicalize().unwrap()
+}
+
+#[test]
+fn an_unsafe_fallback_is_refused_and_the_error_names_both_paths() {
+    let fixture = fixture_dir();
+    let shared = writable_shared_dir(&fixture);
+    let root = overlong_root(&fixture);
+    fs::create_dir(&root).unwrap();
+
+    let error = SessionBroker::bind_with(
+        &root,
+        std::slice::from_ref(&shared),
+        PermitMode::Inherited,
+        DenyBorrowing,
+    )
+    .err()
+    .expect("a writable fallback should refuse binding");
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    let message = error.to_string();
+    assert!(message.contains(&shared.display().to_string()), "{message}");
+    let derived = root.join("ox.XXXXXX").join(SOCKET_NAME);
+    assert!(
+        message.contains(&derived.display().to_string()),
+        "{message}"
+    );
+    assert_eq!(fs::read_dir(&shared).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+
+    fs::set_permissions(&shared, Permissions::from_mode(0o700)).unwrap();
+    fs::remove_dir(shared).unwrap();
+    fs::remove_dir(root).unwrap();
+}
+
+/// A link is refused as a fallback even when it names a safe directory.
+#[test]
+fn a_link_as_the_fallback_is_refused_even_to_a_safe_directory() {
+    let fixture = fixture_dir();
+    let safe = fixture.path.join("safe");
+    fs::create_dir(&safe).unwrap();
+    fs::set_permissions(&safe, Permissions::from_mode(0o700)).unwrap();
+    let planted = fixture.path.join("planted");
+    std::os::unix::fs::symlink(&safe, &planted).unwrap();
+    let root = overlong_root(&fixture);
+    fs::create_dir(&root).unwrap();
+
+    let error = SessionBroker::bind_with(
+        &root,
+        std::slice::from_ref(&planted),
+        PermitMode::Inherited,
+        DenyBorrowing,
+    )
+    .err()
+    .expect("a link should refuse binding");
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert!(error.to_string().contains("symbolic link"), "{error}");
+    assert_eq!(fs::read_dir(&safe).unwrap().count(), 0);
+
+    fs::remove_file(planted).unwrap();
+    fs::remove_dir(safe).unwrap();
+    fs::remove_dir(root).unwrap();
+}
+
+/// The default location is kept exactly up to the socket bound. A parent of
+/// N bytes puts its socket at N + 12 bytes: `/ox.XXXXXX/s` adds 12.
+#[test]
+fn the_default_location_is_chosen_up_to_the_socket_bound() {
+    let at_bound = format!("/{}", "a".repeat(MAX_SOCKET_PATH_BYTES - 13));
+    assert!(socket_fits(Path::new(&at_bound), DEFAULT_PREFIX));
+    let over = format!("{at_bound}a");
+    assert!(!socket_fits(Path::new(&over), DEFAULT_PREFIX));
+}
+
+/// A real bind places the socket inside its root exactly when the derived path
+/// fits. The scratch root is the root here. At the normal short scratch depth
+/// it fits, so a regression that always chose the fallback fails this test. At
+/// a depth too deep for the bound, it checks the converse.
+#[test]
+fn a_root_whose_socket_fits_hosts_the_socket_inside_it() {
+    let fixture = fixture_dir();
+    let root = fixture.path.clone();
+    let fits = socket_fits(&root, DEFAULT_PREFIX);
+    let broker = SessionBroker::bind(&root, PermitMode::Inherited, DenyBorrowing).unwrap();
+    let directory = broker.directory.path.clone();
+    let inside = directory.starts_with(&root);
+    assert_eq!(
+        inside, fits,
+        "the default location is chosen exactly when the socket fits"
+    );
+    drop(broker);
+    assert!(!directory.exists());
 }
 
 /// Tests the ancestor check, `socket_root::verify`, on the root directly. It
 /// does not go through `bind`, so the result does not depend on how long the
-/// temporary root is. `bind` reaches this check before it creates any
-/// directory: `SocketDirectory::create` canonicalises the root, checks the
-/// socket path length, then calls `socket_root::verify`. An overlong socket
-/// path is refused by the length check, so this test cannot reach the check
-/// through `bind` under a long temporary root.
+/// temporary root is. `SocketDirectory::create` canonicalises the root and
+/// verifies it before it decides between the default and a fallback location,
+/// so `bind` refuses an unsafe root at any length. This test keeps the check
+/// direct and needs no fixture at a deep scratch root.
 #[test]
 fn refuses_a_private_root_beneath_a_writable_nonsticky_ancestor() {
     let base = scratch_root().join(format!("ancestor-{}", std::process::id()));
@@ -277,7 +403,7 @@ fn socket_path_accepts_the_platform_limit_and_refuses_one_more_byte() {
 #[cfg(target_os = "macos")]
 #[test]
 fn refuses_an_ancestor_with_an_acl_grant() {
-    let fixture = SocketDirectory::create(&scratch_root()).unwrap();
+    let fixture = fixture_dir();
     let root = fixture.path.join("temp");
     fs::create_dir(&root).unwrap();
     let output = Command::new("/bin/chmod")
@@ -348,7 +474,7 @@ fn set_access_acl(path: &Path, entries: &[(u16, u16, u32)]) {
 #[cfg(target_os = "linux")]
 #[test]
 fn refuses_an_ancestor_that_grants_write() {
-    let fixture = SocketDirectory::create(&scratch_root()).unwrap();
+    let fixture = fixture_dir();
     let root = fixture.path.join("temp");
     fs::create_dir(&root).unwrap();
     fs::set_permissions(&fixture.path, Permissions::from_mode(0o1770)).unwrap();
@@ -382,7 +508,7 @@ fn refuses_an_ancestor_that_grants_write() {
 #[cfg(target_os = "linux")]
 #[test]
 fn accepts_an_ancestor_that_grants_read_and_traverse() {
-    let fixture = SocketDirectory::create(&scratch_root()).unwrap();
+    let fixture = fixture_dir();
     let root = fixture.path.join("temp");
     fs::create_dir(&root).unwrap();
     set_access_acl(
@@ -406,7 +532,7 @@ fn accepts_an_ancestor_that_grants_read_and_traverse() {
 #[cfg(target_os = "linux")]
 #[test]
 fn refuses_a_private_leaf_with_an_untrusted_entry() {
-    let fixture = SocketDirectory::create(&scratch_root()).unwrap();
+    let fixture = fixture_dir();
     let leaf = fixture.path.join("leaf");
     fs::create_dir(&leaf).unwrap();
     fs::set_permissions(&leaf, Permissions::from_mode(0o700)).unwrap();

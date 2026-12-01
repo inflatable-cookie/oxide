@@ -500,10 +500,20 @@ fn nested_execs_take_spare_slots_at_a_host_limit_of_one() {
     assert_ne!(build_dirs[0], build_dirs[1]);
     assert_ne!(build_dirs[0], build_dirs[2]);
     assert_ne!(build_dirs[1], build_dirs[2]);
+    // A broker socket sits under the scratch root exactly when its derived path
+    // fits there. Otherwise the broker uses its private fallback.
+    let fits = fixture
+        .scratch
+        .path()
+        .join("ox.XXXXXX")
+        .join("s")
+        .as_os_str()
+        .len()
+        <= SOCKET_BOUND;
     for endpoint in [lines[1], lines[3], lines[5]] {
         let dir = Path::new(endpoint).parent().unwrap();
         assert!(
-            dir.starts_with(fixture.scratch.path()) && !dir.exists(),
+            dir.starts_with(fixture.scratch.path()) == fits && !dir.exists(),
             "{endpoint}"
         );
     }
@@ -541,6 +551,220 @@ fn a_joined_slot_leaves_the_other_host_permit_available() {
         .unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
     fixture.assert_idle_slots(3);
+}
+
+/// A nested command spawned from a leased command whose temporary root is too
+/// deep for the socket path runs and succeeds, and the outer command's
+/// advertised endpoint sits outside that root, in the fallback directory. The
+/// root is built here, so the test holds at any scratch depth. Success alone does
+/// not prove the nested exec joined: an independent exec can also succeed, since
+/// the outer exec yields its host permit. The join is proven by
+/// `a_nested_command_that_joins_the_fallback_takes_the_outer_window`.
+#[test]
+fn a_nested_child_at_a_long_root_joins_the_outer_session_through_the_fallback() {
+    let fixture = Fixture::new();
+    let long = fixture.scratch.path().join("long-root-".repeat(12));
+    fs::create_dir(&long).unwrap();
+    let record = fixture.scratch.path().join("broker-endpoint");
+    let output = fixture
+        .command()
+        .env("TMPDIR", &long)
+        .env("TMP", &long)
+        .env("TEMP", &long)
+        .env("RECORD", &record)
+        .args([
+            "exec",
+            "--execution-budget",
+            OUTER_WINDOW,
+            "--",
+            "/bin/sh",
+            "-ec",
+            r#"
+        printf '%s' "$OXIDE_SESSION_BROKER" > "$RECORD"
+        "$1" exec --admission-budget 60s -- /usr/bin/true
+        "#,
+            "outer",
+            OXIDE,
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        !stderr(&output).contains("cannot join"),
+        "{}",
+        stderr(&output)
+    );
+    let endpoint = PathBuf::from(fs::read_to_string(&record).unwrap());
+    assert!(
+        !endpoint.starts_with(&long),
+        "the socket should sit outside the too-deep root: {}",
+        endpoint.display()
+    );
+    assert_eq!(endpoint.file_name().unwrap(), "s");
+    // The outer command and its joined nested command each held a slot.
+    fixture.assert_idle_slots(2);
+}
+
+/// Wait for the outer command to record its advertised endpoint and token. It
+/// writes them with an atomic rename, so a read sees both lines or neither.
+fn await_endpoint(record: &Path, outer: &mut Running<'_>) -> (String, String) {
+    loop {
+        if let Ok(text) = fs::read_to_string(record) {
+            let mut lines = text.lines();
+            if let (Some(endpoint), Some(token)) = (lines.next(), lines.next()) {
+                return (endpoint.to_owned(), token.to_owned());
+            }
+        }
+        if let Some(status) = outer.exited() {
+            panic!("the outer command ended ({status}) before it recorded the endpoint");
+        }
+        thread::sleep(POLL);
+    }
+}
+
+/// Run one nested `exec` directly, with a 90 s execution budget and its budget
+/// events on a pipe. A session, when given, is advertised through the
+/// environment. Returns the output and the events the command wrote.
+fn nested_run(fixture: &Fixture, session: Option<(&str, &str)>) -> (Output, Vec<Value>) {
+    let (reader, writer) = std::io::pipe().unwrap();
+    let output = {
+        let mut command = fixture.command();
+        if let Some((endpoint, token)) = session {
+            command
+                .env("OXIDE_SESSION_BROKER", endpoint)
+                .env("OXIDE_SESSION_TOKEN", token);
+        }
+        command.args([
+            "exec",
+            "--admission-budget",
+            "90s",
+            "--execution-budget",
+            "90s",
+        ]);
+        pass_budget_event_pipe(&mut command, writer);
+        command
+            .args(["--", "/bin/sh", "-c", "exit 0"])
+            .output()
+            .unwrap()
+    };
+    let events = BufReader::new(reader)
+        .lines()
+        .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+        .collect();
+    (output, events)
+}
+
+/// The execution window the admitted child reported, in milliseconds.
+fn reported_window(output: &Output, events: &[Value]) -> u64 {
+    let [started, _] = events else {
+        panic!(
+            "expected start and finish records: {events:?}\n{}",
+            stderr(output)
+        );
+    };
+    assert_eq!(started["event"], "admitted_child_started");
+    started["execution_ms"].as_u64().unwrap()
+}
+
+/// A nested command that joins the outer session through the fallback endpoint
+/// takes its execution window from the outer deadline, so it reports at most the
+/// outer window. The same command run without the session reports its own 90 s.
+/// A wrong token is refused. The outer command runs at a root too deep for the
+/// socket, and the test holds it open until it is released.
+#[test]
+fn a_nested_command_that_joins_the_fallback_takes_the_outer_window() {
+    const OUTER_MS: u64 = 60_000;
+    const OWN_MS: u64 = 90_000;
+    let fixture = Fixture::new();
+    let long = fixture.scratch.path().join("long-root-".repeat(12));
+    fs::create_dir(&long).unwrap();
+    let record = fixture.scratch.path().join("endpoint");
+    let release = fixture.scratch.path().join("release");
+    let mut outer = fixture.spawn(
+        &mut fixture
+            .command()
+            .env("TMPDIR", &long)
+            .env("TMP", &long)
+            .env("TEMP", &long)
+            .env("RECORD", &record)
+            .env("RELEASE", &release)
+            .args([
+                "exec",
+                "--execution-budget",
+                "60s",
+                "--",
+                "/bin/sh",
+                "-ec",
+                r#"
+            printf '%s\n%s\n' "$OXIDE_SESSION_BROKER" "$OXIDE_SESSION_TOKEN" > "$RECORD.tmp"
+            mv "$RECORD.tmp" "$RECORD"
+            while [ ! -f "$RELEASE" ]; do sleep 0.02; done
+            "#,
+                "outer",
+                OXIDE,
+            ]),
+    );
+    let (endpoint, token) = await_endpoint(&record, &mut outer);
+    assert!(!Path::new(&endpoint).starts_with(&long));
+
+    let (output, events) = nested_run(&fixture, Some((&endpoint, &token)));
+    assert!(output.status.success(), "{}", stderr(&output));
+    let joined = reported_window(&output, &events);
+    assert!(
+        (1..=OUTER_MS).contains(&joined),
+        "a joined command reports the outer window, got {joined} ms"
+    );
+
+    let (output, _) = nested_run(&fixture, Some((&endpoint, &"f".repeat(64))));
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("cannot join the outer Oxide session"),
+        "{}",
+        stderr(&output)
+    );
+
+    let (output, events) = nested_run(&fixture, None);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(reported_window(&output, &events), OWN_MS);
+
+    fs::write(&release, "").unwrap();
+    assert!(outer.finish().success());
+}
+
+/// The longest socket path the platform accepts, without the terminating NUL.
+const SOCKET_BOUND: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
+
+/// Write one gate decision to the stderr of the test run. Libtest captures the
+/// test's own `eprint!` output and shows it only on failure. A child process
+/// inherits the real stderr instead, so the decision reaches the log of every
+/// run, passing or not.
+fn report_gate(test: &str, decision: &str) {
+    let _ = Command::new("/bin/sh")
+        .arg("-c")
+        .arg("printf '%s\\n' \"$1\" >&2")
+        .arg("gate")
+        .arg(format!("{test}: {decision}"))
+        .status();
+}
+
+/// Gate for the fake-broker tests. Their socket must sit under the task scratch
+/// root, because fixtures stay under the task TMPDIR. Each call reports whether
+/// the full body runs or is skipped, with the path length and the limit. Returns
+/// `true` when the caller must return early.
+fn fake_broker_socket_too_long(test: &str, scratch: &Path) -> bool {
+    let length = scratch.join("broker").join("s").as_os_str().len();
+    if length <= SOCKET_BOUND {
+        report_gate(
+            test,
+            &format!("runs; fake broker socket {length} bytes, limit {SOCKET_BOUND}"),
+        );
+        return false;
+    }
+    report_gate(
+        test,
+        &format!("skipped; fake broker socket {length} bytes, over the {SOCKET_BOUND}-byte limit"),
+    );
+    true
 }
 
 /// Supply a fixed remaining window without a competing outer signal. The
@@ -609,6 +833,12 @@ fn with_broker(
 #[test]
 fn exhausted_outer_window_refuses_before_opening_a_pool() {
     let fixture = Fixture::new();
+    if fake_broker_socket_too_long(
+        "exhausted_outer_window_refuses_before_opening_a_pool",
+        fixture.scratch.path(),
+    ) {
+        return;
+    }
     let output = with_broker(&fixture, 0, |command| {
         command
             .args(["exec", "--admission-budget", "30s", "--", "/usr/bin/true"])
@@ -649,6 +879,12 @@ fn pass_budget_event_pipe(command: &mut Command, writer: std::io::PipeWriter) {
 fn execution_budget_uses_the_tighter_window() {
     const OUTER_MS: u64 = 60_000;
     let fixture = Fixture::new();
+    if fake_broker_socket_too_long(
+        "execution_budget_uses_the_tighter_window",
+        fixture.scratch.path(),
+    ) {
+        return;
+    }
     // First-use pool creation and its Time Machine exclusion belong to setup.
     let setup = fixture
         .command()

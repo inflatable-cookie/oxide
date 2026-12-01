@@ -155,13 +155,69 @@ struct SocketDirectory {
 }
 
 impl SocketDirectory {
-    fn create(root: &Path) -> io::Result<Self> {
+    /// The default directory inside the caller's root. The root is verified
+    /// first, so an unsafe root still refuses. Only a derived socket path that
+    /// is too long moves the directory to a fallback base.
+    fn create(root: &Path, fallbacks: &[PathBuf]) -> io::Result<Self> {
         let root = root.canonicalize()?;
-        let template = root.join("ox.XXXXXX");
-        check_socket_path(&template.join(SOCKET_NAME))?;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         socket_root::verify(&root)?;
+        if socket_fits(&root, DEFAULT_PREFIX) {
+            return Self::make(&root, DEFAULT_PREFIX);
+        }
+        Self::fallback(&root, fallbacks)
+    }
 
+    /// The first base that yields a verified private directory whose socket
+    /// fits. A refusal names the derived path and every base it tried.
+    fn fallback(root: &Path, bases: &[PathBuf]) -> io::Result<Self> {
+        let mut refusals = Vec::new();
+        for base in bases {
+            match Self::in_fallback(base) {
+                Ok(directory) => return Ok(directory),
+                Err(error) => refusals.push(format!("{}: {error}", base.display())),
+            }
+        }
+        let derived = root
+            .join(format!("{DEFAULT_PREFIX}XXXXXX"))
+            .join(SOCKET_NAME);
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "session broker cannot bind {} ({} bytes, over the {MAX_SOCKET_PATH_BYTES}-byte limit) and no fallback is safe: {}",
+                derived.display(),
+                derived.as_os_str().len(),
+                refusals.join("; ")
+            ),
+        ))
+    }
+
+    /// One fallback base. A link at the base itself is refused. The canonical
+    /// base gets the same ancestor checks as the root.
+    fn in_fallback(base: &Path) -> io::Result<Self> {
+        if fs::symlink_metadata(base)?.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "is a symbolic link",
+            ));
+        }
+        let base = base.canonicalize()?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        socket_root::verify(&base)?;
+        let prefix = fallback_prefix();
+        if !socket_fits(&base, &prefix) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "its socket path would be too long",
+            ));
+        }
+        Self::make(&base, &prefix)
+    }
+
+    /// A fresh `0700` directory named `prefix` plus six random characters.
+    /// The caller checks that the socket path fits before it gets here.
+    fn make(parent: &Path, prefix: &str) -> io::Result<Self> {
+        let template = parent.join(format!("{prefix}XXXXXX"));
         let mut name = CString::new(template.as_os_str().as_bytes())
             .map_err(|_| wire::invalid("session broker directory contains NUL"))?
             .into_bytes_with_nul();
@@ -175,7 +231,7 @@ impl SocketDirectory {
         };
         fs::set_permissions(&directory.path, Permissions::from_mode(0o700))?;
         // Checked after the directory exists, so a default ACL inherited from
-        // the root is seen. Dropping `directory` on refusal removes it.
+        // the parent is seen. Dropping `directory` on refusal removes it.
         #[cfg(target_os = "linux")]
         socket_root::verify_private_leaf(&directory.path)?;
         Ok(directory)
@@ -184,6 +240,43 @@ impl SocketDirectory {
     fn socket(&self) -> PathBuf {
         self.path.join(SOCKET_NAME)
     }
+}
+
+/// Name prefix for the default directory inside the caller's root.
+const DEFAULT_PREFIX: &str = "ox.";
+
+/// Whether the socket under `parent/<prefix>XXXXXX` is within the bound.
+fn socket_fits(parent: &Path, prefix: &str) -> bool {
+    check_socket_path(&parent.join(format!("{prefix}XXXXXX")).join(SOCKET_NAME)).is_ok()
+}
+
+/// Name prefix for a fallback directory: `oxide-<uid>-`, so it is per user.
+fn fallback_prefix() -> String {
+    // SAFETY: geteuid takes no arguments and has no preconditions.
+    format!("oxide-{}-", unsafe { libc::geteuid() })
+}
+
+/// Places a socket directory may go when the caller's root makes the socket
+/// path too long, tried in order. `/tmp` is a link on macOS, and links are
+/// refused, so macOS names its real directory.
+#[cfg(target_os = "macos")]
+fn fallback_bases() -> Vec<PathBuf> {
+    vec![PathBuf::from("/private/tmp")]
+}
+
+#[cfg(target_os = "linux")]
+fn fallback_bases() -> Vec<PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .into_iter()
+        .chain([PathBuf::from("/tmp")])
+        .collect()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn fallback_bases() -> Vec<PathBuf> {
+    Vec::new()
 }
 
 impl Drop for SocketDirectory {
@@ -332,16 +425,27 @@ impl SessionBroker {
         Ok(broker)
     }
 
-    /// Bind inside a caller-selected temporary directory with trusted ancestors.
+    /// Bind inside a caller-selected temporary directory with trusted ancestors,
+    /// or in a private fallback when the derived socket path is too long.
     pub(super) fn bind(
         root: &Path,
+        permit_mode: PermitMode,
+        permits: impl PermitController,
+    ) -> io::Result<Self> {
+        Self::bind_with(root, &fallback_bases(), permit_mode, permits)
+    }
+
+    /// [`Self::bind`] with the fallback bases named, so a test can aim them at a fixture.
+    fn bind_with(
+        root: &Path,
+        fallbacks: &[PathBuf],
         permit_mode: PermitMode,
         permits: impl PermitController,
     ) -> io::Result<Self> {
         if !SUPPORTED {
             return Err(unsupported());
         }
-        let directory = SocketDirectory::create(root)?;
+        let directory = SocketDirectory::create(root, fallbacks)?;
         let listener = UnixListener::bind(directory.socket())?;
         listener.set_nonblocking(true)?;
         let session = Arc::new(Session {

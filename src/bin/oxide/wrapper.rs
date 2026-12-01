@@ -530,7 +530,7 @@ mod tests {
             named,
             Inherited::Named {
                 program: "near".to_owned(),
-                source: cwd.join(".cargo/config").display().to_string()
+                source: shown(&cwd.join(".cargo/config").display().to_string())
             }
         );
         let (_, named) = found(&root.join("work"));
@@ -538,7 +538,7 @@ mod tests {
             named,
             Inherited::Named {
                 program: "far".to_owned(),
-                source: home.join("config").display().to_string()
+                source: shown(&home.join("config").display().to_string())
             }
         );
         // The home is not read twice when an ancestor's `.cargo` is the home.
