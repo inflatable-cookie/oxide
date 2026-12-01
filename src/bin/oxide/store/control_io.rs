@@ -323,10 +323,12 @@ pub(super) fn admission_wait_message(slot: Option<&str>) -> String {
 }
 
 /// Debug builds only, for the release-wait regression. With
-/// `OXIDE_TEST_RELEASE_GATE=<dir>`, the first release wait in the process writes
-/// `release.entered`, waits for `release.held`, ends the admission window,
-/// writes `release.expired`, and then waits for the lock as usual. The test
-/// drives every step through files, so no clock decides the order.
+/// `OXIDE_TEST_RELEASE_GATE=<dir>`, the first release wait in the process
+/// writes `release.entered` and waits for `release.held`. After its first
+/// failed lock attempt it writes `release.contended` and waits for
+/// `release.expire`, then ends the admission window. The next failed attempt
+/// writes `release.post-expiry`. The test drives every step through files, so
+/// no clock decides the order.
 #[cfg(debug_assertions)]
 mod release_gate {
     use std::path::{Path, PathBuf};
