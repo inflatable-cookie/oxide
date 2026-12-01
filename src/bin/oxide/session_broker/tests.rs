@@ -228,29 +228,34 @@ fn refuses_an_overlong_socket_path_before_creating_a_directory() {
     assert_eq!(result.err().unwrap().kind(), io::ErrorKind::InvalidInput);
 }
 
+/// Tests the ancestor check, `socket_root::verify`, on the root directly. It
+/// does not go through `bind`, so the result does not depend on how long the
+/// temporary root is. `bind` reaches this check before it creates any
+/// directory: `SocketDirectory::create` canonicalises the root, checks the
+/// socket path length, then calls `socket_root::verify`. An overlong socket
+/// path is refused by the length check, so this test cannot reach the check
+/// through `bind` under a long temporary root.
 #[test]
 fn refuses_a_private_root_beneath_a_writable_nonsticky_ancestor() {
-    let fixture = SocketDirectory::create(&scratch_root()).unwrap();
-    let shared = fixture.path.join("shared");
+    let base = scratch_root().join(format!("ancestor-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let shared = base.join("shared");
     let root = shared.join("temp");
     fs::create_dir_all(&root).unwrap();
     fs::set_permissions(&root, Permissions::from_mode(0o700)).unwrap();
     fs::set_permissions(&shared, Permissions::from_mode(0o770)).unwrap();
+    // Canonical paths, so the message's path matches the one verify reports.
+    let root = root.canonicalize().unwrap();
+    let shared = shared.canonicalize().unwrap();
 
-    let result = SessionBroker::bind(&root, PermitMode::Inherited, DenyBorrowing);
-    let error = result
-        .err()
-        .expect("the writable ancestor should refuse binding");
+    let error = socket_root::verify(&root).expect_err("the writable ancestor should refuse");
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     assert!(error.to_string().contains(&shared.display().to_string()));
-    assert!(fs::read_dir(&root).unwrap().next().is_none());
 
     // A sticky parent protects entries owned by the trusted user.
     fs::set_permissions(&shared, Permissions::from_mode(0o1770)).unwrap();
-    let broker = SessionBroker::bind(&root, PermitMode::Inherited, DenyBorrowing).unwrap();
-    drop(broker);
-    fs::remove_dir(root).unwrap();
-    fs::remove_dir(shared).unwrap();
+    socket_root::verify(&root).unwrap();
+    fs::remove_dir_all(base).unwrap();
 }
 
 #[test]

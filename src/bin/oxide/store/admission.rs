@@ -670,17 +670,36 @@ impl ExecPermits {
     }
 }
 
+/// How long a command waits for a marker it owns when a read-only probe holds
+/// it. A held marker that stays held past this bound is still refused.
+const YIELD_MARKER_WAIT: Duration = Duration::from_secs(2);
+const YIELD_MARKER_POLL: Duration = Duration::from_millis(5);
+
+/// Take a marker lock this command owns. A read-only `oxide status` probe can
+/// hold the lock for an instant, so a held marker is refused only once it has
+/// stayed held past `wait`.
+fn take_marker(path: &std::path::Path, wait: Duration, poll: Duration) -> Result<File, String> {
+    let started = Instant::now();
+    loop {
+        match probe_lock(path, true)? {
+            Probe::Free(marker) => return Ok(marker),
+            Probe::Held if started.elapsed() < wait => std::thread::sleep(poll),
+            Probe::Held | Probe::Missing => {
+                return Err("the exec yield marker is unexpectedly held".to_owned())
+            }
+        }
+    }
+}
+
 impl Store {
     /// The exec tool has started and its group is recorded. Its slot and
     /// writer custody stay held while the separate host permit is yielded.
     pub(crate) fn yield_exec_permit(&self, lease: &mut Lease) -> Result<(), String> {
-        let Probe::Free(marker) = probe_lock(
+        let marker = take_marker(
             &exec_permit_path(&self.control, lease.record, "yielded"),
-            true,
-        )?
-        else {
-            return Err("the exec yield marker is unexpectedly held".to_owned());
-        };
+            YIELD_MARKER_WAIT,
+            YIELD_MARKER_POLL,
+        )?;
         lease.yielded_permit = Some(marker);
         Ok(())
     }
@@ -1635,8 +1654,10 @@ impl Store {
         Ok((id, file))
     }
 
+    /// Removing a queue entry is a release: it runs even when the admission
+    /// budget has already expired, so it takes the release lock.
     pub(super) fn remove_ticket(&self, id: u64) -> Result<(), String> {
-        let _admission = self.admission()?;
+        let _admission = self.release_admission()?;
         let mut state = self.load()?;
         self.remove_waiter(&mut state, id)
     }
@@ -1688,5 +1709,51 @@ impl Store {
         }
         state.cleans = live;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod marker_tests {
+    use super::*;
+
+    fn marker_path(name: &str) -> PathBuf {
+        let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = base.join(format!("oxide-marker-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir.join("yielded")
+    }
+
+    /// A read-only probe that holds the marker for an instant must not make
+    /// the owner's yield fail.
+    #[test]
+    fn a_marker_briefly_held_by_a_probe_is_still_taken() {
+        let path = marker_path("brief");
+        let Probe::Free(probe) = probe_lock(&path, true).unwrap() else {
+            panic!("a fresh marker is free");
+        };
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(probe);
+        });
+        let taken = take_marker(&path, Duration::from_secs(2), Duration::from_millis(5));
+        release.join().unwrap();
+        assert!(taken.is_ok(), "{:?}", taken.err());
+    }
+
+    /// A marker that stays held past the bound is still refused.
+    #[test]
+    fn a_marker_held_past_the_bound_is_refused() {
+        let path = marker_path("held");
+        let Probe::Free(_holder) = probe_lock(&path, true).unwrap() else {
+            panic!("a fresh marker is free");
+        };
+        let refused = take_marker(&path, Duration::from_millis(50), Duration::from_millis(5));
+        assert_eq!(
+            refused.err().as_deref(),
+            Some("the exec yield marker is unexpectedly held")
+        );
     }
 }

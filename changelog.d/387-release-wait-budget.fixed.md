@@ -1,0 +1,1 @@
+A command whose admission budget expires while it hands a slot back or removes its queue entry now exits 124 with its usual message, not 1. Those release waits ignore the admission budget and keep their 120 s bound.

@@ -282,6 +282,12 @@ oxide exec --execution-budget 300s -- npm run tauri build
 - `--admission-budget` covers everything before the child starts, including
   preparation, slot and permit waits, and the freshness gate. Expiry starts
   nothing and exits 124.
+- Release waits are not admission waits. Taking the admission lock to hand a
+  slot back, to unshare or discard it, or to remove a queue entry ignores the
+  admission budget and keeps its 120 s bound. An admission budget that expires
+  during such a wait does not fail the release, and the command still exits 124
+  with its existing message. A release that hits the 120 s bound is refused and
+  leaves the slot held for later recovery, as before.
 - `--execution-budget` starts when the child is observed to start. It covers
   compilation, Cargo locks, tests, output drain and closeout. Expiry stops the
   owned process group (TERM, a grace period, then KILL) and exits 125. A child's

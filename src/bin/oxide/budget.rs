@@ -421,6 +421,17 @@ pub fn admission_expired() -> bool {
     admission_deadline().is_some_and(|expires| Instant::now() >= expires)
 }
 
+/// Debug builds only, for the release-wait gate: end the admission window now,
+/// as if its time had run out.
+#[cfg(debug_assertions)]
+pub(crate) fn expire_admission_for_test() {
+    with(|state| {
+        if let Some(admission) = state.and_then(|state| state.admission.as_mut()) {
+            admission.expires = Instant::now();
+        }
+    });
+}
+
 /// Clamp an existing inner bound to the admission window that is left.
 pub fn clamp(limit: Duration) -> Duration {
     match admission_deadline() {

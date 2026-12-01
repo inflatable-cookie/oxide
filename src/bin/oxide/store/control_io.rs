@@ -290,15 +290,12 @@ pub(super) fn lock_admission_inner(
         return Err(format!("{} does not exist", control.display()));
     };
     if let Some(pool) = release_pool {
-        let wait_started = Instant::now();
-        let active_budget =
-            crate::budget::admission_deadline().is_some_and(|expires| expires > wait_started);
+        // A release runs after admission has decided, so the admission budget
+        // never bounds it. Only the lock bound does.
         wait_release_admission(
             &file,
             Duration::from_secs(5),
             crate::budget::UNBUDGETED_LOCK_BOUND,
-            || active_budget,
-            crate::budget::admission_expired,
             || {
                 let slot = snapshot(pool)
                     .ok()
@@ -325,29 +322,99 @@ pub(super) fn admission_wait_message(slot: Option<&str>) -> String {
     }
 }
 
+/// Debug builds only, for the release-wait regression. With
+/// `OXIDE_TEST_RELEASE_GATE=<dir>`, the first release wait in the process
+/// writes `release.entered` and waits for `release.held`. After its first
+/// failed lock attempt it writes `release.contended` and waits for
+/// `release.expire`, then ends the admission window. The next failed attempt
+/// writes `release.post-expiry`. The test drives every step through files, so
+/// no clock decides the order.
+#[cfg(debug_assertions)]
+mod release_gate {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// Safety bound for a test that never writes its next gate. It is not a
+    /// timing assumption: the test writes every gate it waits on.
+    const BOUND: Duration = Duration::from_secs(120);
+
+    /// 1: entered, waiting for `held`; 2: contended, waiting for `expire`;
+    /// 3: budget ended, waiting for the next failed attempt; 4: done.
+    static PHASE: AtomicU8 = AtomicU8::new(0);
+
+    fn gate_dir() -> Option<PathBuf> {
+        std::env::var_os("OXIDE_TEST_RELEASE_GATE").map(PathBuf::from)
+    }
+
+    fn touch(dir: &Path, name: &str) {
+        let _ = std::fs::write(dir.join(name), "");
+    }
+
+    fn wait_for(path: &Path) {
+        let until = Instant::now() + BOUND;
+        while !path.exists() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Before the first lock attempt: announce the wait, and hold until the
+    /// test holds the admission lock.
+    pub(super) fn enter() {
+        let Some(dir) = gate_dir() else { return };
+        if PHASE
+            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        touch(&dir, "release.entered");
+        wait_for(&dir.join("release.held"));
+    }
+
+    /// After each failed lock attempt. The first failure shows the test that
+    /// the wait is active against the held lock, and waits until the test ends
+    /// the budget. The next failure after that proves the wait saw the ended
+    /// budget while the lock was still held.
+    pub(super) fn after_failed_attempt() {
+        let Some(dir) = gate_dir() else { return };
+        match PHASE.load(Ordering::SeqCst) {
+            1 => {
+                PHASE.store(2, Ordering::SeqCst);
+                touch(&dir, "release.contended");
+                wait_for(&dir.join("release.expire"));
+                crate::budget::expire_admission_for_test();
+                PHASE.store(3, Ordering::SeqCst);
+            }
+            3 => {
+                PHASE.store(4, Ordering::SeqCst);
+                touch(&dir, "release.post-expiry");
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Wait for a release's admission lock. Only `bound` ends the wait without the
+/// lock: an admission budget never does, because a release runs after
+/// admission has decided. Every refusal names the bound it reached.
 pub(super) fn wait_release_admission(
     file: &File,
     notice_delay: Duration,
     bound: Duration,
-    budgeted: impl Fn() -> bool,
-    expired: impl Fn() -> bool,
     notice: impl FnOnce(),
 ) -> Result<(), String> {
     let _timing = oxide_storage::timing::span(oxide_storage::timing::Phase::AdmissionLock);
+    #[cfg(debug_assertions)]
+    release_gate::enter();
     let started = Instant::now();
     let mut notice = Some(notice);
     loop {
         if flock_nonblocking(file)? {
             return Ok(());
         }
-        if budgeted() && expired() {
-            return Err(
-                "the admission budget expired while waiting for the admission lock".to_owned(),
-            );
-        }
-        // Every release wait is capped at `bound` (120 s) even when an
-        // admission budget exceeds it, matching `pool_lock_deadline` and
-        // `bounded_lock` (oxide#325).
+        #[cfg(debug_assertions)]
+        release_gate::after_failed_attempt();
         let waited = started.elapsed();
         if waited >= bound {
             return Err(format!(
