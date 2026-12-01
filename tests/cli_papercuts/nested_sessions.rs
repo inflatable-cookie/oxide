@@ -554,10 +554,12 @@ fn a_joined_slot_leaves_the_other_host_permit_available() {
 }
 
 /// A nested command spawned from a leased command whose temporary root is too
-/// deep for the socket path joins the outer session through the fallback
-/// directory. The root is built here, so the test holds at any scratch depth.
-/// The nested `exec` succeeds only when it joins, and the outer command records
-/// the endpoint it was given, which must sit outside the too-deep root.
+/// deep for the socket path runs and succeeds, and the outer command's
+/// advertised endpoint sits outside that root, in the fallback directory. The
+/// root is built here, so the test holds at any scratch depth. Success alone does
+/// not prove the nested exec joined: an independent exec can also succeed, since
+/// the outer exec yields its host permit. The join is proven by
+/// `a_nested_command_that_joins_the_fallback_takes_the_outer_window`.
 #[test]
 fn a_nested_child_at_a_long_root_joins_the_outer_session_through_the_fallback() {
     let fixture = Fixture::new();
@@ -732,17 +734,35 @@ fn a_nested_command_that_joins_the_fallback_takes_the_outer_window() {
 /// The longest socket path the platform accepts, without the terminating NUL.
 const SOCKET_BOUND: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
 
+/// Write one gate decision to the stderr of the test run. Libtest captures the
+/// test's own `eprint!` output and shows it only on failure. A child process
+/// inherits the real stderr instead, so the decision reaches the log of every
+/// run, passing or not.
+fn report_gate(test: &str, decision: &str) {
+    let _ = Command::new("/bin/sh")
+        .arg("-c")
+        .arg("printf '%s\\n' \"$1\" >&2")
+        .arg("gate")
+        .arg(format!("{test}: {decision}"))
+        .status();
+}
+
 /// Gate for the fake-broker tests. Their socket must sit under the task scratch
-/// root, because fixtures stay under the task TMPDIR. When that path is over the
-/// socket bound, the test returns early after a stderr note that names it, its
-/// length and the limit. Returns `true` when the caller must return.
+/// root, because fixtures stay under the task TMPDIR. Each call reports whether
+/// the full body runs or is skipped, with the path length and the limit. Returns
+/// `true` when the caller must return early.
 fn fake_broker_socket_too_long(test: &str, scratch: &Path) -> bool {
     let length = scratch.join("broker").join("s").as_os_str().len();
     if length <= SOCKET_BOUND {
+        report_gate(
+            test,
+            &format!("runs; fake broker socket {length} bytes, limit {SOCKET_BOUND}"),
+        );
         return false;
     }
-    eprintln!(
-        "{test}: skipped; the fake broker socket under the task TMPDIR is {length} bytes, over the {SOCKET_BOUND}-byte limit"
+    report_gate(
+        test,
+        &format!("skipped; fake broker socket {length} bytes, over the {SOCKET_BOUND}-byte limit"),
     );
     true
 }
