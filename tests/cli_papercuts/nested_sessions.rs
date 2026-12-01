@@ -7,22 +7,42 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, ExitStatus, Output};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-/// Admission bound for a nested command that must succeed. Its outcome does
-/// not depend on speed, but a fresh pool and each cold slot creation take
-/// seconds on a loaded runner, so a short bound made success race the clock.
-/// Only the 500 ms and 750 ms checks below are asserted to expire, and they
-/// expire because the test holds the host permit, not because of timing.
+/// Admission bound for a nested command that must succeed. The scenarios never
+/// contend for these commands, so their outcome does not depend on speed. The
+/// bound only ends a command that a regression has stranded. It sits far above
+/// the cold setup seen on a loaded host (about 31 s), which the earlier 5-10 s
+/// bounds did not.
 const SUCCESS_ADMISSION: &str = "60s";
 
-/// Execution window for an outer `exec` that hosts the scenario. It covers
-/// first-use pool creation and every cold slot the scenario starts.
+/// Execution window for an outer `exec` that hosts a scenario. Each wait in a
+/// scenario ends when its process reaches the next step or exits, so this
+/// window is the only bound on the scenario. It covers first-use pool creation
+/// and every cold slot the scenario starts.
 const OUTER_WINDOW: &str = "120s";
+
+/// Poll interval for gate and status waits.
+const POLL: Duration = Duration::from_millis(20);
+
+/// Backstop for teardown only: how long a released process may take to exit
+/// before it is killed. The outer window already ends every scenario process.
+const TEARDOWN_BOUND: Duration = Duration::from_secs(150);
+
+/// Gates the scenario shells and the fake Cargo wait on. Teardown writes them
+/// all, so a waiting process proceeds to its end.
+const GATES: [&str; 6] = [
+    "outer.build",
+    "outer.done",
+    "second.build",
+    "other.done",
+    "first.done",
+    "second.done",
+];
 
 struct Fixture {
     scratch: Scratch,
@@ -73,26 +93,7 @@ impl Fixture {
         );
         assert_eq!(state["tickets"].as_array().unwrap().len(), 0);
     }
-}
 
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        // A failed assertion must not leave shell loops polling a fixture that
-        // is about to be removed. Release every gate they wait on so they exit.
-        for gate in [
-            "outer.build",
-            "outer.done",
-            "second.build",
-            "other.done",
-            "first.done",
-            "second.done",
-        ] {
-            let _ = fs::write(self.scratch.path().join(gate), "");
-        }
-    }
-}
-
-impl Fixture {
     fn install_blocking_cargo(&self) -> PathBuf {
         let other = self.scratch.path().join("other");
         fs::create_dir(&other).unwrap();
@@ -123,23 +124,96 @@ impl Fixture {
         String::from_utf8(output.stdout).unwrap()
     }
 
-    fn wait_for(&self, name: &str) {
-        eventually(|| self.scratch.path().join(name).exists(), name);
-    }
-
     fn signal(&self, name: &str) {
         fs::write(self.scratch.path().join(name), "").unwrap();
     }
+
+    /// Start a command owned by the test. Its handle is released and reaped
+    /// before the fixture is removed, even if an assertion panics first.
+    fn spawn(&self, command: &mut Command) -> Running<'_> {
+        let child = command.spawn().unwrap();
+        Running {
+            fixture: self,
+            child: Some(child),
+        }
+    }
+
+    /// Wait until `gate` exists. The wait ends early, and fails, if `process`
+    /// exits first. No test deadline depends on speed: the process's own
+    /// budgets bound how long it can run.
+    fn await_gate(&self, gate: &str, process: &mut Running<'_>) {
+        loop {
+            if self.scratch.path().join(gate).exists() {
+                return;
+            }
+            if let Some(status) = process.exited() {
+                panic!("{gate}: the process ended ({status}) before reaching it");
+            }
+            thread::sleep(POLL);
+        }
+    }
+
+    /// Wait until `oxide status` shows `expected`, bounded like [`Self::await_gate`].
+    fn await_status(&self, process: &mut Running<'_>, expected: &str) {
+        loop {
+            if self.status().contains(expected) {
+                return;
+            }
+            if let Some(status) = process.exited() {
+                panic!("{expected:?}: the process ended ({status}) before the status showed it");
+            }
+            thread::sleep(POLL);
+        }
+    }
+
+    /// Release every gate so waiting shells and fake Cargo runs can end.
+    fn release_gates(&self) {
+        for gate in GATES {
+            let _ = fs::write(self.scratch.path().join(gate), "");
+        }
+    }
 }
 
-fn eventually(mut predicate: impl FnMut() -> bool, description: &str) {
-    let until = Instant::now() + Duration::from_secs(30);
-    while !predicate() {
-        assert!(
-            Instant::now() < until,
-            "timed out waiting for {description}"
-        );
-        thread::sleep(Duration::from_millis(25));
+/// A process the test started. Dropping it before it ends releases its gates,
+/// waits for it, and kills it only if it is still alive after
+/// [`TEARDOWN_BOUND`]. The fixture is therefore never removed while a process
+/// it started is still running.
+struct Running<'a> {
+    fixture: &'a Fixture,
+    child: Option<Child>,
+}
+
+impl Running<'_> {
+    fn id(&self) -> u32 {
+        self.child.as_ref().unwrap().id()
+    }
+
+    fn exited(&mut self) -> Option<ExitStatus> {
+        self.child.as_mut().unwrap().try_wait().unwrap()
+    }
+
+    /// Wait for the process to end and return its status.
+    fn finish(mut self) -> ExitStatus {
+        self.child.take().unwrap().wait().unwrap()
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        if matches!(child.try_wait(), Ok(None)) {
+            self.fixture.release_gates();
+            let until = Instant::now() + TEARDOWN_BOUND;
+            while matches!(child.try_wait(), Ok(None)) && Instant::now() < until {
+                thread::sleep(POLL);
+            }
+            if matches!(child.try_wait(), Ok(None)) {
+                let _ = child.kill();
+            }
+        }
+        let _ = child.wait();
     }
 }
 
@@ -147,17 +221,18 @@ fn eventually(mut predicate: impl FnMut() -> bool, description: &str) {
 fn idle_exec_yields_and_concurrent_nested_builds_share_one_permit() {
     let fixture = Fixture::new();
     let other = fixture.install_blocking_cargo();
-    let mut outer = fixture
-        .command()
-        .env("GATES", fixture.scratch.path())
-        .args([
-            "exec",
-            "--execution-budget",
-            OUTER_WINDOW,
-            "--",
-            "/bin/sh",
-            "-ec",
-            r#"
+    let mut outer = fixture.spawn(
+        &mut fixture
+            .command()
+            .env("GATES", fixture.scratch.path())
+            .args([
+                "exec",
+                "--execution-budget",
+                OUTER_WINDOW,
+                "--",
+                "/bin/sh",
+                "-ec",
+                r#"
             touch "$GATES/outer.ready"
             while [ ! -f "$GATES/outer.build" ]; do sleep 0.02; done
             if "$1" check --admission-budget 500ms; then exit 99; else
@@ -175,49 +250,48 @@ fn idle_exec_yields_and_concurrent_nested_builds_share_one_permit() {
             touch "$GATES/second.returned"
             while [ ! -f "$GATES/outer.done" ]; do sleep 0.02; done
             "#,
-            "outer",
-            OXIDE,
-        ])
-        .spawn()
-        .unwrap();
+                "outer",
+                OXIDE,
+            ]),
+    );
     let idle = "held by exec /bin/sh (slot custody only; no host build permit)";
     let borrowed = "held by exec /bin/sh (host build permit borrowed)";
-    fixture.wait_for("outer.ready");
-    eventually(|| fixture.status().contains(idle), "the yielded exec slot");
+    fixture.await_gate("outer.ready", &mut outer);
+    fixture.await_status(&mut outer, idle);
 
-    let mut unrelated = fixture
-        .command()
-        .current_dir(&other)
-        .env("BUILD_GATE", fixture.scratch.path().join("other"))
-        .args([
-            "check",
-            "--admission-budget",
-            SUCCESS_ADMISSION,
-            "--execution-budget",
-            "30s",
-        ])
-        .spawn()
-        .unwrap();
-    fixture.wait_for("other.ready");
-    fixture.signal("outer.build");
-    fixture.wait_for("deadline.done");
-    let waiter = format!("recorded lease-ticket waiter PID {}", outer.id());
-    eventually(
-        || fixture.status().contains(&waiter),
-        "the exec permit ticket",
+    let mut unrelated = fixture.spawn(
+        &mut fixture
+            .command()
+            .current_dir(&other)
+            .env("BUILD_GATE", fixture.scratch.path().join("other"))
+            .args([
+                "check",
+                "--admission-budget",
+                SUCCESS_ADMISSION,
+                "--execution-budget",
+                "30s",
+            ]),
     );
+    fixture.await_gate("other.ready", &mut unrelated);
+    fixture.signal("outer.build");
+    // The 500 ms check must expire while `unrelated` holds the host permit. It
+    // exits 124 whatever cold setup costs, and then `deadline.done` is written.
+    fixture.await_gate("deadline.done", &mut outer);
+    let waiter = format!("recorded lease-ticket waiter PID {}", outer.id());
+    fixture.await_status(&mut outer, &waiter);
     assert!(!fixture.scratch.path().join("first.ready").exists());
     assert!(fixture.status().contains(idle));
 
     fixture.signal("other.done");
-    assert!(unrelated.wait().unwrap().success());
-    fixture.wait_for("first.ready");
+    assert!(unrelated.finish().success());
+    fixture.await_gate("first.ready", &mut outer);
     assert!(fixture.status().contains(borrowed));
     fixture.signal("second.build");
-    fixture.wait_for("second.ready");
+    fixture.await_gate("second.ready", &mut outer);
     fixture.signal("first.done");
-    fixture.wait_for("first.returned");
+    fixture.await_gate("first.returned", &mut outer);
     assert!(fixture.status().contains(borrowed));
+    // `second` still holds the shared borrow, so this command cannot admit.
     let blocked = fixture
         .command()
         .current_dir(&other)
@@ -227,11 +301,8 @@ fn idle_exec_yields_and_concurrent_nested_builds_share_one_permit() {
     assert_eq!(blocked.status.code(), Some(124), "{}", stderr(&blocked));
 
     fixture.signal("second.done");
-    fixture.wait_for("second.returned");
-    eventually(
-        || fixture.status().contains(idle),
-        "the returned build permit",
-    );
+    fixture.await_gate("second.returned", &mut outer);
+    fixture.await_status(&mut outer, idle);
     let admitted = fixture
         .command()
         .current_dir(&other)
@@ -240,7 +311,7 @@ fn idle_exec_yields_and_concurrent_nested_builds_share_one_permit() {
         .unwrap();
     assert!(admitted.status.success(), "{}", stderr(&admitted));
     fixture.signal("outer.done");
-    assert!(outer.wait().unwrap().success());
+    assert!(outer.finish().success());
     fixture.assert_idle_slots(5);
 }
 
@@ -248,36 +319,34 @@ fn idle_exec_yields_and_concurrent_nested_builds_share_one_permit() {
 fn a_crashed_nested_build_returns_its_borrow_while_exec_keeps_the_slot() {
     let fixture = Fixture::new();
     let other = fixture.install_blocking_cargo();
-    let mut outer = fixture
-        .command()
-        .env("GATES", fixture.scratch.path())
-        .args([
-            "exec",
-            "--execution-budget",
-            OUTER_WINDOW,
-            "--",
-            "/bin/sh",
-            "-ec",
-            r#"
-            if CRASH_BUILD=1 "$1" check --admission-budget 60s; then exit 99; else
+    let mut outer = fixture.spawn(
+        &mut fixture
+            .command()
+            .env("GATES", fixture.scratch.path())
+            .args([
+                "exec",
+                "--execution-budget",
+                OUTER_WINDOW,
+                "--",
+                "/bin/sh",
+                "-ec",
+                r#"
+            if CRASH_BUILD=1 "$1" check; then exit 99; else
                 test "$?" -eq 137
             fi
             touch "$GATES/crash.done"
             while [ ! -f "$GATES/outer.done" ]; do sleep 0.02; done
             "#,
-            "outer",
-            OXIDE,
-        ])
-        .spawn()
-        .unwrap();
-    fixture.wait_for("crash.done");
-    eventually(
-        || {
-            fixture
-                .status()
-                .contains("held by exec /bin/sh (slot custody only; no host build permit)")
-        },
-        "the crashed child's returned build permit",
+                "outer",
+                OXIDE,
+            ]),
+    );
+    // The nested build has no admission bound: it can only wait for cold
+    // setup and the host permit, and the outer window ends it otherwise.
+    fixture.await_gate("crash.done", &mut outer);
+    fixture.await_status(
+        &mut outer,
+        "held by exec /bin/sh (slot custody only; no host build permit)",
     );
     let admitted = fixture
         .command()
@@ -287,8 +356,45 @@ fn a_crashed_nested_build_returns_its_borrow_while_exec_keeps_the_slot() {
         .unwrap();
     assert!(admitted.status.success(), "{}", stderr(&admitted));
     fixture.signal("outer.done");
-    assert!(outer.wait().unwrap().success());
+    assert!(outer.finish().success());
     fixture.assert_idle_slots(3);
+}
+
+/// A failed assertion drops its handles while a scenario is still waiting.
+/// Teardown must release and reap the process before the fixture is removed.
+#[test]
+fn teardown_reaps_a_waiting_scenario_before_removing_its_fixture() {
+    let fixture = Fixture::new();
+    let pid = {
+        let mut outer = fixture.spawn(
+            &mut fixture
+                .command()
+                .env("GATES", fixture.scratch.path())
+                .args([
+                    "exec",
+                    "--execution-budget",
+                    OUTER_WINDOW,
+                    "--",
+                    "/bin/sh",
+                    "-ec",
+                    r#"
+            touch "$GATES/outer.ready"
+            while [ ! -f "$GATES/outer.done" ]; do sleep 0.02; done
+            "#,
+                ]),
+        );
+        fixture.await_gate("outer.ready", &mut outer);
+        outer.id()
+    };
+    // The drop above returned only after the process was reaped, so no such
+    // process remains.
+    // SAFETY: signal 0 only probes the pid; it sends nothing.
+    let probe = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    assert_eq!(probe, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
 }
 
 fn stderr(output: &Output) -> String {
