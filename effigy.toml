@@ -16,6 +16,7 @@ description = "Compile workspace binaries in release mode with warnings denied."
 group = "Rust"
 run = "RUSTFLAGS='-D warnings' oxide check --release --workspace --bins --locked"
 
+# Reads the lock; builds nothing.
 [tasks."rust:tree-duplicates"]
 description = "List duplicate packages in the normal dependency closure."
 group = "Rust"
@@ -45,6 +46,8 @@ description = "Restore the prior receipt-backed Oxide binary."
 group = "Install"
 run = "python3 scripts/oxide-install.py --rollback"
 
+# Synthetic fixtures for installer link, clobber, identity and staged-canary cases.
+# Never builds or installs.
 [tasks."dogfood:scripts:test"]
 description = "Exercise synthetic installer, pin, canary and wire-format cases."
 group = "Scripts"
