@@ -259,23 +259,22 @@ fn idle_exec_yields_and_concurrent_nested_builds_share_one_permit() {
     fixture.await_gate("outer.ready", &mut outer);
     fixture.await_status(&mut outer, idle);
 
+    // The holder has no execution budget. A budget would start when its fake
+    // Cargo child starts and could expire during the hold, releasing the permit
+    // before the test does. It ends when the test writes `other.done`, or when
+    // teardown releases its gate after a failed assertion.
     let mut unrelated = fixture.spawn(
         &mut fixture
             .command()
             .current_dir(&other)
             .env("BUILD_GATE", fixture.scratch.path().join("other"))
-            .args([
-                "check",
-                "--admission-budget",
-                SUCCESS_ADMISSION,
-                "--execution-budget",
-                "30s",
-            ]),
+            .args(["check", "--admission-budget", SUCCESS_ADMISSION]),
     );
     fixture.await_gate("other.ready", &mut unrelated);
     fixture.signal("outer.build");
-    // The 500 ms check must expire while `unrelated` holds the host permit. It
-    // exits 124 whatever cold setup costs, and then `deadline.done` is written.
+    // The 500 ms check must expire while `unrelated` holds the host permit. The
+    // holder stays alive until `other.done`, so the expiry does not depend on
+    // how long cold setup takes. Then `deadline.done` is written.
     fixture.await_gate("deadline.done", &mut outer);
     let waiter = format!("recorded lease-ticket waiter PID {}", outer.id());
     fixture.await_status(&mut outer, &waiter);
