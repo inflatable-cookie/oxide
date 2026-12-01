@@ -14,7 +14,10 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// A platform no host running these tests has.
-const FOREIGN: &str = "plan9-x86_64";
+#[cfg(target_os = "linux")]
+const FOREIGN: &str = "darwin-x86_64";
+#[cfg(not(target_os = "linux"))]
+const FOREIGN: &str = "linux-x86_64";
 const LOG: &str = "barge://fake/v1/runs/logs/0123";
 
 fn args(values: &[&str]) -> Vec<OsString> {
@@ -41,7 +44,7 @@ fn digest(bytes: &[u8]) -> String {
 }
 
 fn host_platform() -> String {
-    format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+    constraint::shown(&constraint::host())
 }
 
 /// A committed checkout and a private Barge account, removed on drop.
@@ -399,18 +402,79 @@ fn constraints_take_barges_forms_and_equivalences() {
     assert!(!matches("linux-any", "macos", "aarch64"));
     for text in [
         "",
-        "linux",
         "linux-",
         "-x86_64",
         "Linux-x86_64",
-        "any-x86_64",
-        "any-any",
         "linux x86_64",
         "21",
     ] {
         let error = constraint::parse(text).unwrap_err();
-        assert!(error.contains("is not a platform"), "{text}: {error}");
+        assert!(!error.is_empty(), "{text}");
     }
+}
+
+#[test]
+fn both_inputs_use_barges_grammar() {
+    let plain = invocation("check", &[]);
+    for value in [
+        "linux-x86_64",
+        "darwin-arm64",
+        "macos-aarch64",
+        "linux-any",
+        "any-x86_64",
+        "any-any",
+        "any",
+        "host",
+        "host-host",
+        "host-any",
+        "any-host",
+        "local",
+        "linux",
+        "darwin",
+        "macos",
+    ] {
+        let expected = constraint::parse(value).unwrap();
+        let flag = invocation("check", &["--platform", value]);
+        for selected in [
+            select(&flag, |_| None).unwrap(),
+            select(&plain, |name| (name == PLATFORM_ENV).then(|| value.into())).unwrap(),
+        ] {
+            if expected == PlatformConstraint::Local {
+                assert!(selected.is_none(), "{value}");
+            } else {
+                assert_eq!(selected.unwrap().platform.unwrap().1, expected, "{value}");
+            }
+        }
+    }
+    for value in ["x86_64", "invalid"] {
+        let flag = invocation("check", &["--platform", value]);
+        assert!(select(&flag, |_| None).unwrap_err().contains("--platform"));
+        assert!(
+            select(&plain, |name| (name == PLATFORM_ENV).then(|| value.into()))
+                .unwrap_err()
+                .contains("OXIDE_PLATFORM")
+        );
+    }
+}
+
+#[test]
+fn a_full_matching_machine_yields_to_the_host() {
+    let fixture = Fixture::new();
+    let platform = host_platform();
+    fixture.machine(&platform);
+    let held = fixture.occupy();
+    let fake = Fake::exits(0);
+    let started = Instant::now();
+    let ran = Setup::new(&fake).run(&fixture, &invocation("check", &["--platform", &platform]));
+    assert!(
+        matches!(ran.result, Ok(Dispatch::Local(None))),
+        "{:?}",
+        ran.result
+    );
+    assert!(started.elapsed() < WAIT_SLICE);
+    assert!(!ran.stderr.contains("waiting"), "{}", ran.stderr);
+    assert!(fake.requests.borrow().is_empty());
+    fixture.barge.machine_return(held.id()).unwrap();
 }
 
 #[test]
@@ -457,6 +521,12 @@ fn only_verification_commands_take_the_platform_flags() {
     let tool = invocation("ndk", &["--platform", "21", "build"]);
     assert_eq!(tool.platform, None);
     assert_eq!(tool.cargo_args, args(&["ndk", "--platform", "21", "build"]));
+    for value in ["darwin", "linux", "host", "local"] {
+        assert!(
+            parse_leased("ndk", &args(&["--platform", value])).is_err(),
+            "{value}"
+        );
+    }
     let after = invocation("test", &["--", "--platform", "linux-any"]);
     assert_eq!(after.platform, None);
     assert_eq!(
@@ -519,7 +589,7 @@ fn flags_win_over_variables_and_neither_changes_nothing() {
         assert!(select(&ineligible, variables).unwrap().is_none());
     }
     let error = select(&plain, |name| {
-        (name == PLATFORM_ENV).then(|| OsString::from("linux"))
+        (name == PLATFORM_ENV).then(|| OsString::from("x86_64"))
     })
     .unwrap_err();
     assert!(error.starts_with("OXIDE_PLATFORM: "), "{error}");

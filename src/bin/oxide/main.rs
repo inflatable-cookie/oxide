@@ -133,7 +133,7 @@ create an Oxide config file.
 A whole-target clean refuses entries Cargo does not create in target/ unless
 --include-foreign is given; --dry-run prints every path it would remove.
 --platform (or OXIDE_PLATFORM) asks Barge for a machine: an exact os-arch
-(linux-x86_64, darwin-arm64), an OS (linux-any) or any. Machines and targets are
+(linux-x86_64, darwin-arm64), an OS, any-arch, any, host or local. Machines and targets are
 Barge's registry and run-targets.json. A matching host runs locally. A remote
 run exits with the command's code, 124 (capacity wait or preparation outlasted
 the admission budget), 125 (execution budget), 130 (cancelled), 75 (the machine

@@ -62,7 +62,7 @@ pub(crate) fn select(
     let set = |name: &str| variable(name).filter(|value| !value.is_empty());
     if !cli::verifies(&invocation.command, &invocation.cargo_args) {
         for name in [PLATFORM_ENV, RUN_RESULT_ENV] {
-            if set(name).is_some() {
+            if set(name).is_some_and(|value| name != PLATFORM_ENV || value != "local") {
                 eprintln!(
                     "oxide: {name} applies to {}; this command runs as usual",
                     cli::PLATFORM_COMMANDS
@@ -88,7 +88,8 @@ pub(crate) fn select(
                 .map(|constraint| (value, constraint))
                 .map_err(|error| format!("{source}: {error}"))
         })
-        .transpose()?;
+        .transpose()?
+        .filter(|(_, constraint)| *constraint != PlatformConstraint::Local);
     let run_result = invocation
         .run_result
         .clone()
@@ -330,24 +331,19 @@ enum Resolved {
     Expired,
 }
 
-/// Ask Barge for a placement, waiting for a full machine as long as the
-/// admission window allows. Barge's wait cannot be cancelled, so it is asked
-/// for in short slices, remote only; every other answer is then decided with
-/// local placement allowed.
+/// Ask Barge in cancellable slices, allowing a matching host to take over.
 fn resolve(
     host: &mut Host<'_>,
     barge: &Barge,
     request: &mut RunRequest,
     waited: &mut Option<Instant>,
 ) -> Result<Resolved, String> {
-    let failed = |error: barge::Error| format!("Barge could not resolve the platform: {error}");
-    let stderr = &mut host.stderr;
     let mut shown: Option<Waiting> = None;
     let mut progress = |waiting: Waiting| {
         waited.get_or_insert_with(Instant::now);
         if shown.as_ref() != Some(&waiting) {
             let _ = writeln!(
-                stderr,
+                host.stderr,
                 "oxide: waiting for remote capacity on {} (position {}); Ctrl-C cancels",
                 waiting.machine_or_profile, waiting.position
             );
@@ -368,25 +364,10 @@ fn resolve(
         if left.is_some_and(|left| left.is_zero()) {
             return Ok(Resolved::Expired);
         }
-        request.fallback = Fallback::RemoteOnly;
         let slice = left.map_or(WAIT_SLICE, |left| left.min(WAIT_SLICE));
         match barge
             .run_resolve(request, Some(slice), &mut progress)
-            .map_err(failed)?
-        {
-            resolution @ Resolution::Remote { .. } => {
-                request.fallback = Fallback::LocalAllowed;
-                return Ok(Resolved::Placed(resolution));
-            }
-            Resolution::Denied {
-                reason: DenyReason::MachinesFull,
-            } => continue,
-            _ => {}
-        }
-        request.fallback = Fallback::LocalAllowed;
-        match barge
-            .run_resolve(request, None, &mut progress)
-            .map_err(failed)?
+            .map_err(|error| format!("Barge could not resolve the platform: {error}"))?
         {
             Resolution::Denied {
                 reason: DenyReason::MachinesFull,
