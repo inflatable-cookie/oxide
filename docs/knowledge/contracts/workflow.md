@@ -408,17 +408,21 @@ flag wins. With neither, behaviour is unchanged. Barge resolves the placement
 and executes a remote run; Oxide builds the request and maps the result
 ([`platform/`](../../../src/bin/oxide/platform/mod.rs)).
 
-- A constraint is `os-arch` (`linux-x86_64`, `darwin-arm64`), `os-any`
-  (`linux-any`) or `any`. `darwin` means macOS. Barge applies the
-  `arm64`/`aarch64` and `amd64`/`x86_64` equivalences.
+- Barge parses `os-arch`, `os-any`, `any-arch` and `any`. A bare
+  `linux`, `darwin` or `macos` means that OS on any architecture. `darwin`
+  and `macos` are aliases, as are `arm64`/`aarch64` and `amd64`/`x86_64`.
+  A bare architecture is invalid. `host`, `host-host`, `host-any` and
+  `any-host` fill in the host's values at parse time; `local` runs here as
+  if no platform were set, without a Barge lease.
 - Other commands need their output here: they refuse the flags, and a leased
-  one ignores the variables with a note. An external subcommand keeps a
-  `--platform` whose value is not a constraint.
+  one ignores the variables with a note, except that `local` needs no note.
+  An external subcommand keeps a `--platform` whose value is not a constraint.
 - The request's owner is the Git work-tree root. Local fallback is allowed.
   Its run budget is the execution budget, or seven days without one.
-- While every matching machine is full, Oxide waits, even if this host also
-  matches. The admission budget bounds the wait (exit 124); without one it is
-  unbounded and Ctrl-C cancels. Positions print like slot waits.
+- Barge prefers an available matching machine. If all matching machines are
+  full and this host matches, it runs here immediately. Otherwise Oxide waits;
+  the admission budget bounds the wait (exit 124), and Ctrl-C cancels it.
+  Positions print like slot waits.
 
 | Placement | What Oxide does |
 | --- | --- |
@@ -1321,7 +1325,8 @@ These are not current behaviour. Their designs are proposed only.
 
 - `linux-image-v1` storage, CI cache save and restore, and container
   executors. Linux has no runtime proof of storage behaviour yet.
-- A per-project default platform, or running Oxide itself on a machine.
+- A per-project default platform in Oxide, or running Oxide itself on a machine.
+  Effigy's selector `platform` field supplies a selector default.
 - Alternative run strategies, such as ahead-of-time or JIT codegen or hot patching.
 - Per-project profile overrides or project files. Oxide reads none.
 - Interception of plain `cargo`, and an adaptive `rustc` wrapper for builds that

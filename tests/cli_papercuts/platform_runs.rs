@@ -43,7 +43,6 @@ fn artifact_commands_refuse_a_platform_before_any_effect() {
         &["exec", "--platform", "linux-any", "--", "make"],
         &["nextest", "list", "--platform", "linux-any"],
         &["fmt", "--platform", "linux-any"],
-        &["check", "--platform", "linux"],
     ] {
         let output = private_env(scratch.path(), &bin, &pool)
             .current_dir(scratch.path())
@@ -154,6 +153,14 @@ fn a_local_placement_runs_here_and_records_the_result() {
         "{result}"
     );
 
+    // `local` follows the ordinary path, including for commands needing output here.
+    for args in [&["check", "--offline"][..], &["build", "--offline"]] {
+        let output = invoke(args, &[("OXIDE_PLATFORM", "local")]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{args:?}: {stderr}");
+        assert!(!stderr.contains("OXIDE_PLATFORM applies"), "{stderr}");
+    }
+
     // A failing command keeps its code, here and in the record.
     fs::write(app.join("src/lib.rs"), "pub fn value() -> u8 { false }\n").unwrap();
     let output = invoke(
@@ -180,7 +187,12 @@ fn a_local_placement_runs_here_and_records_the_result() {
         .starts_with("sha256:"));
 
     // Nothing here serves a foreign platform, so nothing runs.
-    let output = invoke(&["check", "--offline", "--platform", "plan9-x86_64"], &[]);
+    let foreign = if cfg!(target_os = "linux") {
+        "darwin-x86_64"
+    } else {
+        "linux-x86_64"
+    };
+    let output = invoke(&["check", "--offline", "--platform", foreign], &[]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("no matching platform"), "{stderr}");
