@@ -7,6 +7,7 @@
 use super::*;
 use crate::freshness::Built;
 use oxide_storage::lease::managed::{evict_idle_slot, release};
+use oxide_storage::timing;
 
 use super::control_io::lease_error;
 
@@ -32,6 +33,7 @@ impl Store {
         held: Lease,
         origin: Option<Built>,
     ) -> Result<ReleaseDisposition, String> {
+        let _timing = timing::span(timing::Phase::Release);
         let _admission =
             oxide_storage::release_trace::phase("admission lock", || self.release_admission())?;
         if !oxide_storage::release_trace::phase("temporary directory removal", || {
@@ -62,6 +64,7 @@ impl Store {
     /// The gate refused a slot taken from another checkout before Cargo ran:
     /// release it and give it back, origin unchanged.
     pub fn unshare(&self, held: Lease) -> Result<(), String> {
+        let _timing = timing::span(timing::Phase::Release);
         let _admission = self.admission()?;
         if !self.discard_scratch(&held) || !self.flush_before_idle(&held.slot_id, held.record)? {
             return Ok(());
@@ -111,6 +114,7 @@ impl Store {
     /// or its history cannot be read): release it before Cargo and evict it
     /// whole, so the command builds cold instead of reusing it unchecked.
     pub fn discard(&self, mut held: Lease) -> Result<(), String> {
+        let _timing = timing::span(timing::Phase::Release);
         let _admission = self.admission()?;
         // Barge refuses to evict a root that is still held. This command is
         // discarding its own generation, so its cooperative hold is dropped

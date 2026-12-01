@@ -11,6 +11,9 @@ pub mod lock_retry;
 /// Opt-in diagnostics for lease closeout.
 pub mod release_trace;
 
+/// Opt-in per-phase wall timing for one command.
+pub mod timing;
+
 /// Bounded read-only inventory of one explicitly selected target directory.
 #[cfg(unix)]
 pub mod inventory;

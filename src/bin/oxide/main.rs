@@ -176,7 +176,11 @@ fn main() -> ExitCode {
         return ExitCode::from(code);
     }
     process::started_ms();
+    if std::env::var_os("OXIDE_TIMING").as_deref() == Some(OsStr::new("1")) {
+        oxide_storage::timing::start();
+    }
     let result = run(std::env::args_os().skip(1).collect());
+    runner::print_timing();
     if store::writer_updated() {
         let refusal = oxide_storage::lease::LeaseError::WriterUpdated;
         eprintln!("oxide: {refusal}");

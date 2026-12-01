@@ -726,6 +726,9 @@ def canary_environment():
     environment = {key: value for key, value in os.environ.items()
                    if key not in excluded and not key.startswith(("OXIDE_TEST_", "OXIDE_PROOF_"))}
     environment["OXIDE_INTERNAL_HANDED_OFF"] = "1"
+    # Each check reports where its wall time went (the workflow contract's
+    # phase timing); the figure it is judged on is unchanged.
+    environment["OXIDE_TIMING"] = "1"
     return environment
 
 

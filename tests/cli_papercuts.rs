@@ -17,6 +17,9 @@ mod no_dep_debug;
 #[path = "cli_papercuts/platform_runs.rs"]
 mod platform_runs;
 
+#[path = "cli_papercuts/timing.rs"]
+mod timing;
+
 use serde_json::{json, Value};
 use sha2::Digest;
 use std::ffi::{CStr, CString};

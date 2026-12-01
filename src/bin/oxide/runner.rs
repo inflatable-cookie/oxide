@@ -13,6 +13,7 @@ use crate::{
 };
 use barge::run::{RunOutcome, RunStage};
 use oxide_storage::lease::ReuseMeasurement;
+use oxide_storage::timing::{self, Phase};
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -43,6 +44,8 @@ pub(crate) fn apply_storage(
 }
 
 pub(crate) fn run_invocation(invocation: Invocation) -> Result<u8, String> {
+    LEASED.set(true);
+    let front_door = timing::span(Phase::FrontDoor);
     // A malformed platform request is refused before any effect.
     let platform = platform::select(&invocation, |name| std::env::var_os(name))?;
     let budgeted = invocation.budget.any();
@@ -50,15 +53,16 @@ pub(crate) fn run_invocation(invocation: Invocation) -> Result<u8, String> {
         budget::install(invocation.budget)?;
     }
     process::install_signal_handlers()?;
-    let joined = JoinedSession::from_env()?;
+    let joined = timing::timed(Phase::Session, JoinedSession::from_env)?;
     if let Some(deadline) = joined.as_ref().and_then(|session| session.deadline) {
         budget::cap_to_outer(deadline)?;
     }
+    drop(front_door);
     let outcome = run_session(invocation, platform, joined.as_ref(), budgeted);
     if let Some(joined) = joined {
         // The slot is already released or retained according to writer
         // closure. EOF also clears membership if the acknowledgement is lost.
-        let _ = joined.release();
+        let _ = timing::timed(Phase::Session, || joined.release());
     }
     outcome
 }
@@ -79,13 +83,17 @@ fn run_session(
         joined.check_live()?;
     }
     // An exec hand-off would discard the membership and restart its clock.
-    if let Some(code) = crate::handoff::preflight(budgeted || joined.is_some()) {
+    if let Some(code) = timing::timed(Phase::Handoff, || {
+        crate::handoff::preflight(budgeted || joined.is_some())
+    }) {
         return Ok(code);
     }
     // Placement comes before any pool effect: a remote run takes no slot and
     // no host build permit.
     let record = match platform {
-        Some(selection) => match platform::run(&invocation, selection, joined)? {
+        Some(selection) => match timing::timed(Phase::Placement, || {
+            platform::run(&invocation, selection, joined)
+        })? {
             platform::Dispatch::Exit(code) => return Ok(code),
             platform::Dispatch::Local(record) => record,
         },
@@ -97,6 +105,18 @@ fn run_session(
         eprintln!("oxide: {summary}");
     }
     outcome
+}
+
+thread_local! {
+    static LEASED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Print this leased command's one opt-in timing line (`OXIDE_TIMING=1`), once.
+/// Any other command prints none.
+pub(crate) fn print_timing() {
+    if let Some(line) = timing::take_line().filter(|_| LEASED.get()) {
+        eprintln!("{line}");
+    }
 }
 
 /// Result of a single runner stage: either continue with state or exit early.
@@ -183,16 +203,19 @@ impl ProgramCustody<'_> {
         if let Some(producing) = self.production {
             // A catalog failure never changes the command's result or origin.
             oxide_storage::release_trace::phase("seed publication", || {
-                producing.publish(
-                    self.store,
-                    &self.held,
-                    seed_successful,
-                    self.origin.as_ref(),
-                    self.seed_profile,
-                )
+                timing::timed(Phase::SeedPublish, || {
+                    producing.publish(
+                        self.store,
+                        &self.held,
+                        seed_successful,
+                        self.origin.as_ref(),
+                        self.seed_profile,
+                    )
+                })
             });
         }
         oxide_storage::release_trace::phase("stale unit pruning", || {
+            let _timing = timing::span(Phase::Prune);
             let _ = cargo_prune::finish(
                 &self.held,
                 self.store.control(),
@@ -279,6 +302,7 @@ fn run_invocation_inner(
         Step::Continue(executed) => executed,
         Step::Exit(code) => return Ok(code),
     };
+    let _timing = timing::span(Phase::Closeout);
     let slot = held.slot_id.clone();
     let warm = held.reused;
     let measured = held.measured.clone();
@@ -305,7 +329,9 @@ fn run_invocation_inner(
         &primary.chosen_temp,
     );
     let origin = oxide_storage::release_trace::phase("freshness finish", || {
-        session.gate.finish(&prepared.key.checkout)
+        timing::timed(Phase::Freshness, || {
+            session.gate.finish(&prepared.key.checkout)
+        })
     });
     let seed_profile = if invocation.profile == Profile::Release
         || (invocation.command == "bench" && !invocation.explicit_profile)
@@ -379,19 +405,22 @@ fn prepare_invocation(invocation: &mut Invocation) -> Result<Step<PreparedInvoca
             }
         };
     }
-    if let Some(code) = prep!(pick_run_target(invocation)) {
+    if let Some(code) = prep!(timing::timed(Phase::Workspace, || {
+        pick_run_target(invocation)
+    })) {
         return Ok(Step::Exit(code));
     }
     if budget::admission_expired() {
         return Ok(Step::Exit(stop_for_admission(budget::Lease::Released)));
     }
-    let internal = prep!(Store::open_or_create());
+    let internal = prep!(timing::timed(Phase::StoreOpen, Store::open_or_create));
     let output_control = internal.control().to_path_buf();
     if budget::admission_expired() {
         return Ok(Step::Exit(stop_for_admission(budget::Lease::Released)));
     }
-    let checkout =
-        prep!({ identity::locate_workspace(CARGO, invocation.manifest_path.as_deref()) });
+    let checkout = prep!(timing::timed(Phase::Workspace, || {
+        identity::locate_workspace(CARGO, invocation.manifest_path.as_deref())
+    }));
     if budget::admission_expired() {
         return Ok(Step::Exit(stop_for_admission(budget::Lease::Released)));
     }
@@ -403,7 +432,9 @@ fn prepare_invocation(invocation: &mut Invocation) -> Result<Step<PreparedInvoca
     // The intermediate pool is selected first: outputs select the external
     // root only when this command's slot comes from the removable pool, whose
     // watchdog supervises the drive's removal.
-    let selected = prep!(removable::select(internal));
+    let selected = prep!(timing::timed(Phase::StoreOpen, || {
+        removable::select(internal)
+    }));
     if budget::admission_expired() {
         return Ok(Step::Exit(stop_for_admission(budget::Lease::Released)));
     }
@@ -417,6 +448,7 @@ fn prepare_invocation(invocation: &mut Invocation) -> Result<Step<PreparedInvoca
     // A fresh checkout on the selected permanent drive converts its target
     // before the destination is planned and keyed (oxide#121). Its barrier is
     // released before this command takes a slot.
+    let outputs_span = timing::span(Phase::Outputs);
     prep!(outputs::auto_adopt(&selected.store, &checkout, &selected));
     if budget::admission_expired() {
         return Ok(Step::Exit(stop_for_admission(budget::Lease::Released)));
@@ -468,6 +500,8 @@ fn prepare_invocation(invocation: &mut Invocation) -> Result<Step<PreparedInvoca
         pool_fallback.as_deref(),
     ));
     let destination = outputs::destination_facts(planned.as_ref());
+    drop(outputs_span);
+    let _timing = timing::span(Phase::Workspace);
     let incremental_key = prep!({ incremental::key_component(&checkout, invocation) });
     let key = prep!(SlotKey::resolve_in(
         &checkout,
@@ -536,6 +570,7 @@ fn acquire_and_bind(
     // for every other cooperative command in the checkout to close and blocks
     // new ones until the link is published. It binds exactly the destination
     // the slot was keyed for, or refuses.
+    let outputs_span = timing::span(Phase::Outputs);
     let binding = match outputs::bind_for_command(
         request.store,
         &request.key.checkout,
@@ -572,6 +607,7 @@ fn acquire_and_bind(
             Err(reason) => Err(reason),
         };
     }
+    drop(outputs_span);
     seed_recipient(
         request,
         bind_plan,
@@ -620,6 +656,7 @@ fn seed_recipient(
     // with `OXIDE_COLD_SEED=0` as the opt-out.
     let (mut held, mut gate, mut binding) = leased;
     let mut production = None;
+    let _timing = timing::span(Phase::Seeding);
     if cold_seed_active(std::env::var_os("OXIDE_COLD_SEED").as_deref()) {
         let seedable = match seed_sources::Production::prepare(
             invocation,
@@ -716,6 +753,7 @@ fn prepare_primary_command(
     mut held: store::Lease,
     waits: &store::WaitAccounting,
 ) -> Result<Step<(store::Lease, PreparedPrimary)>, String> {
+    let _timing = timing::span(Phase::ChildSetup);
     let config_args = if cli::reads_config_args(&invocation.command) {
         &invocation.cargo_args[..]
     } else {
@@ -797,7 +835,7 @@ fn prepare_primary_command(
             Err(reason) => Err(reason),
         };
     }
-    let prune_session = cargo_prune::prepare(&held);
+    let prune_session = timing::timed(Phase::Prune, || cargo_prune::prepare(&held));
     Ok(Step::Continue((
         held,
         PreparedPrimary {
@@ -817,6 +855,7 @@ fn execute_primary_group<'session>(
     primary: &mut PreparedPrimary,
     joined: Option<&'session JoinedSession>,
 ) -> Result<Step<(store::Lease, PrimaryExecution<'session>)>, String> {
+    let setup = timing::span(Phase::ChildSetup);
     // oxide#164: a tool's own directory that is not a profile member (the
     // nextest `target/nextest` or llvm-cov analogue) stays a real local
     // directory, and is reported once. This is a bounded observation of ONE
@@ -834,6 +873,7 @@ fn execute_primary_group<'session>(
     let mut budget_stop = process::Stop::with_session(joined);
     let relay = joined.and_then(JoinedSession::relay);
     let yields_permit = SUPPORTED && prepared.exec && (joined.is_none() || relay.is_some());
+    let session_span = timing::span(Phase::Session);
     let broker = budget_stop.check_session().and_then(|()| {
         let root = primary.chosen_temp.path();
         let command = &mut primary.cargo;
@@ -849,6 +889,7 @@ fn execute_primary_group<'session>(
         }
         .map(Some)
     });
+    drop(session_span);
     if budget::admission_expired() {
         drop(broker);
         drop(binding);
@@ -870,7 +911,10 @@ fn execute_primary_group<'session>(
         .store
         .mark_spawning(&held)
         .map_err(Unstarted::Record)
-        .and_then(|()| process::start_group(&mut primary.cargo).map_err(Unstarted::Spawn));
+        .and_then(|()| {
+            timing::timed(Phase::Spawn, || process::start_group(&mut primary.cargo))
+                .map_err(Unstarted::Spawn)
+        });
     let mut group = match started_group {
         Ok(group) => group,
         Err(error) => {
@@ -948,6 +992,8 @@ fn execute_primary_group<'session>(
         }
         Ok(())
     });
+    drop(setup);
+    let running = timing::span(Phase::Child);
     // Set only when the group could not be recorded and was stopped here: the
     // bounded stop's own verdict on closure replaces the waits below.
     let mut unrecorded_closed = None;
@@ -967,6 +1013,8 @@ fn execute_primary_group<'session>(
             Err(error)
         }
     };
+    drop(running);
+    let closing = timing::span(Phase::GroupClosure);
     // Release only after positive closure. A watchdog that cannot confirm
     // the stopped group closed leaves the lease held and the record naming
     // the group, so a later command recovers it once the group is empty.
@@ -983,6 +1031,7 @@ fn execute_primary_group<'session>(
             }
         }),
     };
+    drop(closing);
     let stopped = watchdog.as_ref().filter(|watchdog| watchdog.stopped());
     if let Some(watchdog) = stopped {
         report_stop(watchdog, group.id, closed, &prepared.store.payload);
@@ -1291,6 +1340,8 @@ fn finish_released_invocation(
             if let Some(signal) = process::received_signal() {
                 return Ok(process::signal_exit_code(signal));
             }
+            // This process is about to become the program.
+            print_timing();
             let error = std::os::unix::process::CommandExt::exec(&mut command);
             Err(format!(
                 "could not execute {}: {error}",
@@ -1520,6 +1571,7 @@ fn run_owned_program(
     target: OwnedProgram<'_>,
     budget_stop: &mut process::Stop<'_>,
 ) -> Result<u8, String> {
+    let program = timing::span(Phase::Program);
     let mut command = Command::new(target.program);
     command.args(target.args).env(
         "CARGO_MANIFEST_DIR",
@@ -1611,6 +1663,7 @@ fn run_owned_program(
     });
     drop(foreground);
     drop(broker);
+    drop(program);
     let stopped = watchdog.as_ref().filter(|watchdog| watchdog.stopped());
     if let Some(watchdog) = stopped {
         report_stop(watchdog, group.id, closed, &custody.store.payload);
@@ -1841,7 +1894,9 @@ fn lease_with_gate(
             Acquired::AdmissionExpired => return Ok(Err(Stop::Admission)),
         };
         grants.taken();
-        let refusal = freshness::prepare(&request.key.checkout, &held.prior, request.resolution);
+        let refusal = timing::timed(Phase::Freshness, || {
+            freshness::prepare(&request.key.checkout, &held.prior, request.resolution)
+        });
         // Taken just now, or left on this checkout's record by a command
         // that died before Cargo.
         let foreign = held.prior.foreign(&request.key.checkout);
@@ -1851,7 +1906,7 @@ fn lease_with_gate(
                 // Taking it before the checkout's output binding lock lets
                 // any current permit holder finish starting.
                 if let Some(joined) = request.joined.filter(|_| request.label.is_none()) {
-                    if let Err(stop) = joined.borrow() {
+                    if let Err(stop) = timing::timed(Phase::PermitBorrow, || joined.borrow()) {
                         let origin = held.prior.unchanged();
                         release_ok(request.store.release(held, origin))?;
                         return match stop {
@@ -2186,6 +2241,7 @@ impl TrashSettler {
         if self.worker.is_none() {
             return;
         }
+        let _timing = timing::span(Phase::Trash);
         let started = Instant::now();
         let bound = settle_bound(
             budget::clamp(TRASH_SETTLE_WAIT),

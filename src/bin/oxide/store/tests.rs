@@ -1491,6 +1491,58 @@ fn host_limit_counts_internal_and_removable_activity_in_both_routes() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// Every waiter polls under admission. A poll that changes nothing must not
+/// replace the control document: each replacement holds admission through two
+/// full disk flushes, and every other command waits for it (oxide#390).
+#[test]
+fn a_blocked_poll_replaces_the_state_only_when_it_changed() {
+    use std::os::unix::fs::MetadataExt;
+    let (root, internal, removable) = paired_controls("blocked-poll");
+    let key = SlotKey {
+        checkout: PathBuf::from("/checkout"),
+        identity: "identity".to_owned(),
+        compatibility: "quick-key".to_owned(),
+    };
+    // SAFETY: getpgrp has no preconditions.
+    let group = unsafe { libc::getpgrp() };
+    let mut active = State::default();
+    active.records = vec![
+        record(Phase::Running, Some(group), Some("v1.a.1.1.1")),
+        record(Phase::Running, Some(group), Some("v1.a.2.1.2")),
+    ];
+    removable.save(&active).unwrap();
+    let (first, _first) = internal.register_ticket().unwrap();
+    let (second, second_lock) = internal.register_ticket().unwrap();
+    let document = internal.control.join("state.json");
+    // A replacement is a new file, so an unchanged inode is no write.
+    let inode = || fs::metadata(&document).unwrap().ino();
+    let poll = |ticket| {
+        internal
+            .attempt(ticket, &key, Profile::Quick, Some(2), false, None)
+            .unwrap()
+            .err()
+            .expect("the poll waits")
+    };
+
+    // Settle the first write this build makes over the document, if any.
+    assert!(matches!(poll(first), Wait::HostLimit(2)));
+    let (recorded, bytes) = (inode(), fs::read(&document).unwrap());
+    for _ in 0..3 {
+        assert!(matches!(poll(first), Wait::HostLimit(2)));
+        assert!(matches!(poll(second), Wait::Queue(2)));
+    }
+    assert_eq!(inode(), recorded);
+    assert_eq!(fs::read(&document).unwrap(), bytes);
+
+    // A poll that reaps a dead waiter records that.
+    drop(second_lock);
+    assert!(matches!(poll(first), Wait::HostLimit(2)));
+    assert_ne!(inode(), recorded);
+    assert_eq!(internal.load().unwrap().tickets.len(), 1);
+    internal.remove_ticket(first).unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
 pub(super) fn lease(store: &Store, key: &SlotKey, label: Option<&str>) -> Result<Lease, Wait> {
     // Another test's `Command` spawn briefly duplicates every open
     // descriptor in the forked child before `exec` closes the
