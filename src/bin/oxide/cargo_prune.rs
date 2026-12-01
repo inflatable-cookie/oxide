@@ -728,7 +728,11 @@ fn arm_one_file(fp_fd: &SafeDir, name: &CStr, mtime: SystemTime) -> bool {
     if target_atime < UNIX_EPOCH {
         return false;
     }
-    fp_fd.set_atime(name, target_atime).is_ok()
+    let armed = fp_fd.set_atime(name, target_atime).is_ok();
+    if armed {
+        seam_note_armed(fp_fd, name, target_atime);
+    }
+    armed
 }
 
 /// Two-phase verified deletion of one `<meta>` unit directory.
@@ -981,6 +985,9 @@ fn reap_old_temps(dir_fd: &SafeDir) {
 /// Runtime kernel proof that reading a file with `atime < mtime` on `slot_dir`'s
 /// filesystem updates `atime` and that `NOATIME` is not set on the mount.
 pub(crate) fn supports_atime(slot_dir: &Path) -> bool {
+    if let Some(supported) = seam_supports_atime() {
+        return supported;
+    }
     if mount_has_noatime(slot_dir) {
         return false;
     }
@@ -1174,7 +1181,134 @@ fn stat_mtime(st: &libc::stat) -> Option<SystemTime> {
     from_sec_nsec(st.st_mtime, st.st_mtime_nsec)
 }
 
+/// Test-only access-time seam. The production build reads `st_atime` and probes
+/// the mount directly. In a seam scope every fingerprint file's atime is
+/// deterministic: a simulated read reads back as the time the test gave, an atime
+/// Oxide last armed reads back as that value, and anything else reads back as
+/// its mtime, meaning it has not been read since it was written. The real atime
+/// is never consulted, so a host reader cannot change the outcome.
+#[cfg(test)]
+pub(crate) mod seam {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+    use std::time::SystemTime;
+
+    type Inode = (u64, u64);
+
+    #[derive(Default)]
+    struct State {
+        active: bool,
+        reads: BTreeMap<Inode, SystemTime>,
+        armed: BTreeMap<Inode, SystemTime>,
+    }
+
+    thread_local! {
+        static STATE: RefCell<State> = RefCell::new(State::default());
+    }
+
+    /// Clears this thread's simulated state when dropped, so a test cannot leak it.
+    pub(crate) struct Scope;
+
+    /// Starts a clean scope in which the mount supports atime and atime is simulated.
+    pub(crate) fn scope() -> Scope {
+        STATE.with(|state| {
+            *state.borrow_mut() = State {
+                active: true,
+                ..State::default()
+            };
+        });
+        Scope
+    }
+
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            STATE.with(|state| *state.borrow_mut() = State::default());
+        }
+    }
+
+    /// Records that `path` was read at `at`, so its atime reads back as `at`.
+    pub(crate) fn simulate_read(path: &Path, at: SystemTime) {
+        let meta = fs::metadata(path).unwrap();
+        STATE.with(|state| {
+            state
+                .borrow_mut()
+                .reads
+                .insert((meta.dev(), meta.ino()), at);
+        });
+    }
+
+    pub(super) fn active() -> bool {
+        STATE.with(|state| state.borrow().active)
+    }
+
+    /// Records the atime Oxide armed on one fingerprint file.
+    pub(super) fn note_armed(dev: u64, ino: u64, at: SystemTime) {
+        STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            if state.active {
+                state.armed.insert((dev, ino), at);
+            }
+        });
+    }
+
+    /// The atime a scoped read returns for an inode whose mtime is `mtime`.
+    pub(super) fn read_at(dev: u64, ino: u64, mtime: SystemTime) -> Option<SystemTime> {
+        STATE.with(|state| {
+            let state = state.borrow();
+            if !state.active {
+                return None;
+            }
+            let key = (dev, ino);
+            Some(
+                state
+                    .reads
+                    .get(&key)
+                    .or_else(|| state.armed.get(&key))
+                    .copied()
+                    .unwrap_or(mtime),
+            )
+        })
+    }
+}
+
+#[cfg(test)]
+fn seam_supports_atime() -> Option<bool> {
+    seam::active().then_some(true)
+}
+
+#[cfg(not(test))]
+fn seam_supports_atime() -> Option<bool> {
+    None
+}
+
+#[cfg(test)]
+fn seam_read_atime(st: &libc::stat) -> Option<SystemTime> {
+    let mtime = from_sec_nsec(st.st_mtime, st.st_mtime_nsec)?;
+    seam::read_at(st.st_dev as u64, st.st_ino as u64, mtime)
+}
+
+#[cfg(not(test))]
+fn seam_read_atime(_st: &libc::stat) -> Option<SystemTime> {
+    None
+}
+
+#[cfg(test)]
+fn seam_note_armed(fp_fd: &SafeDir, name: &CStr, at: SystemTime) {
+    if let Ok(st) = fp_fd.entry_stat(name) {
+        seam::note_armed(st.st_dev as u64, st.st_ino as u64, at);
+    }
+}
+
+#[cfg(not(test))]
+fn seam_note_armed(_fp_fd: &SafeDir, _name: &CStr, _at: SystemTime) {}
+
 fn stat_atime(st: &libc::stat) -> Option<SystemTime> {
+    if let Some(atime) = seam_read_atime(st) {
+        return Some(atime);
+    }
     from_sec_nsec(st.st_atime, st.st_atime_nsec)
 }
 
@@ -1478,6 +1612,7 @@ mod tests {
 
     #[test]
     fn prunes_stale_unused_units_while_keeping_touched_and_recent_units() {
+        let _seam = seam::scope();
         let (root, store, key) = seed_fixture();
         let held = warm_lease(&store, &key);
         let old = SystemTime::now() - Duration::from_secs(30 * 86_400);
@@ -1514,9 +1649,10 @@ mod tests {
             .armed_units
             .contains("debug/curpkg/fedcba9876543210"));
 
-        // Simulate Cargo reading the active unit's fingerprint during the build.
+        // Cargo reads the active unit's fingerprint during the build. The seam
+        // records that read, so the outcome does not depend on host atime.
         let active_fp = active.join("fingerprint/lib-curpkg");
-        let _ = fs::read(&active_fp).unwrap();
+        seam::simulate_read(&active_fp, SystemTime::now());
         // Verify mtime was never altered by arming.
         let active_mtime = fs::symlink_metadata(&active_fp)
             .unwrap()
@@ -1540,7 +1676,80 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_unit_read_during_the_build_is_kept_while_its_sibling_is_pruned() {
+        let _seam = seam::scope();
+        let (root, store, key) = seed_fixture();
+        let held = warm_lease(&store, &key);
+        let old = SystemTime::now() - Duration::from_secs(30 * 86_400);
+
+        let read = write_unit(
+            &held.build_dir,
+            "debug",
+            "readpkg",
+            "0123456789abcdef",
+            b"r",
+        );
+        let unread = write_unit(
+            &held.build_dir,
+            "debug",
+            "idlepkg",
+            "fedcba9876543210",
+            b"u",
+        );
+        backdate_tree(&read, old, old);
+        backdate_tree(&unread, old, old);
+
+        let session = prepare_with(&held.build_dir, test_limits()).expect("pre-build session");
+        seam::simulate_read(&read.join("fingerprint/lib-readpkg"), SystemTime::now());
+        let report = finish_with(&held, store.control(), Some(session), test_limits());
+
+        assert_eq!(report.pruned_units, 1, "only the unread unit is pruned");
+        assert!(read.exists(), "a unit read since the cutoff must stay");
+        assert!(
+            !unread.exists(),
+            "an untouched, armed, stale unit must be pruned"
+        );
+
+        store.release(held, None).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_host_read_of_an_unregistered_stale_unit_does_not_change_the_outcome() {
+        let _seam = seam::scope();
+        let (root, store, key) = seed_fixture();
+        let held = warm_lease(&store, &key);
+        let old = SystemTime::now() - Duration::from_secs(30 * 86_400);
+
+        let stale = write_unit(
+            &held.build_dir,
+            "debug",
+            "hostpkg",
+            "0123456789abcdef",
+            b"h",
+        );
+        backdate_tree(&stale, old, old);
+
+        let session = prepare_with(&held.build_dir, test_limits()).expect("pre-build session");
+        // A host reader reads every file of the stale unit. Nothing registers these
+        // reads with the seam, so they must not change the outcome.
+        for dir in ["fingerprint", "out"] {
+            for entry in fs::read_dir(stale.join(dir)).unwrap() {
+                let _ = fs::read(entry.unwrap().path()).unwrap();
+            }
+        }
+        let report = finish_with(&held, store.control(), Some(session), test_limits());
+
+        assert_eq!(report.pruned_units, 1, "a host read must not keep the unit");
+        assert!(!stale.exists());
+
+        store.release(held, None).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn refuses_to_prune_without_exclusive_hold_or_when_build_failed() {
+        let _seam = seam::scope();
         let (root, store, key) = seed_fixture();
         let mut held = warm_lease(&store, &key);
         let old = SystemTime::now() - Duration::from_secs(30 * 86_400);
@@ -1574,6 +1783,7 @@ mod tests {
 
     #[test]
     fn leaves_layout_v1_slots_and_unknown_entries_completely_untouched() {
+        let _seam = seam::scope();
         let (root, store, key) = seed_fixture();
         let held = warm_lease(&store, &key);
         let outside = Fixture::new("prune-outside");
@@ -1653,6 +1863,7 @@ mod tests {
 
     #[test]
     fn bounds_deletion_count_and_entry_walk() {
+        let _seam = seam::scope();
         let (root, store, key) = seed_fixture();
         let held = warm_lease(&store, &key);
         let old = SystemTime::now() - Duration::from_secs(30 * 86_400);
