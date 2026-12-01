@@ -207,6 +207,7 @@ pub fn init_volume_pool(
 
 /// Retire one recorded idle slot by ID.
 pub fn evict_idle_slot(pool: &Path, slot_id: &str) -> Result<Vec<String>, LeaseError> {
+    let _timing = crate::timing::span(crate::timing::Phase::Trash);
     Pool::open(pool)?.evict_idle(slot_id)
 }
 
@@ -216,6 +217,7 @@ pub fn evict_held_slot(
     slot_id: &str,
     lease_id: &str,
 ) -> Result<Vec<String>, HeldEvictionFailure> {
+    let _timing = crate::timing::span(crate::timing::Phase::Trash);
     Pool::open_held_eviction(pool)
         .map_err(HeldEvictionFailure::PreCommit)?
         .evict_held(slot_id, lease_id)

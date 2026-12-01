@@ -1,0 +1,1 @@
+A command now releases its slot and host build permit before it waits for an evicted slot's trash deletion, so a large deletion no longer holds up other builds. The command still waits before it exits.

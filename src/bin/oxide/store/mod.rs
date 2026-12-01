@@ -81,9 +81,9 @@ use oxide_storage::lease::{
 };
 
 use self::control_io::{
-    check_writer_generation, create_pool, ensure_private_dir, free_bytes_for_creation, lease_error,
-    lock_admission_inner, prepare_front_door_pool, read_control_state_if_present, read_state,
-    verify_private_dir,
+    bounded_read, check_writer_generation, create_pool, ensure_private_dir,
+    free_bytes_for_creation, lease_error, lock_admission_inner, prepare_front_door_pool,
+    read_control_state_if_present, read_state, verify_private_dir,
 };
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -816,59 +816,87 @@ impl Store {
     }
 
     fn save(&self, state: &State) -> Result<(), String> {
-        // The numeric version advances only with the owned-outputs forward
-        // fence or its initialization record. An ordinary mutation of a pool
-        // that has not opted into owned outputs stays on the previous
-        // numeric version, so an older binary is not refused merely because a
-        // build ran (oxide#129). A legacy state is validated against the new
-        // fields and object caps first; an oversized legacy field refuses
-        // with the original file untouched.
-        let mut fenced = state.clone();
-        // Only the successor `oxide.outputs/3` fence advances the numeric
-        // version to 4. The published `/2` fence keeps version 3 so a state-3
-        // binary still runs a pool it understands, and the released `/1` fence
-        // advances nothing.
-        let recorded = fenced.recorded_accounting.is_some();
-        let one_use = fenced.one_use_workspaces.is_some();
-        let slot_ceiling = fenced.slot_ceiling.is_some();
-        let holding = fenced.holding.is_some();
-        let successor = fenced.owned_outputs.as_deref() == Some(OWNED_OUTPUTS_FENCE);
-        let previous = fenced.outputs_init.is_some()
-            || fenced.owned_outputs.as_deref() == Some(LEGACY_OWNED_OUTPUTS_FENCE);
-        fenced.version = if fenced.minimum_writer_generation.is_some() {
-            WRITER_STATE_VERSION
-        } else if holding {
-            // Version 9 is the whole-tree holding fence (oxide#190) and the
-            // hand-off trigger that must precede any ledger write recording a
-            // holding row.
-            HOLDING_STATE_VERSION
-        } else if slot_ceiling {
-            // Version 8 is the raised-ceiling fence (oxide#177) and the
-            // hand-off trigger that must precede the ledger's policy-4 write.
-            SLOT_CEILING_STATE_VERSION
-        } else if fenced.eviction_accounting.is_some() {
-            // Version 7 is the eviction-accounting fence (oxide#175) and the
-            // hand-off trigger that must precede the retained-record write.
-            EVICTION_ACCOUNTING_STATE_VERSION
-        } else if one_use {
-            ONE_USE_STATE_VERSION
-        } else if recorded {
-            // Version 5 is the recorded-accounting fence (oxide#146) and the
-            // hand-off trigger that must precede the ledger's policy-2 write.
-            RECORDED_ACCOUNTING_STATE_VERSION
-        } else if successor {
-            PREVIOUS_STATE_VERSION
-        } else if previous {
-            OLDER_STATE_VERSION
-        } else {
-            LEGACY_FIELDS_STATE_VERSION
-        };
-        validate_state(&fenced, false)?;
-        let bytes = serde_json::to_vec(&fenced).map_err(|error| error.to_string())?;
-        if bytes.len() as u64 > MAX_STATE_BYTES {
-            return Err("Oxide state reached its byte limit".to_owned());
+        let bytes = encoded_state(state)?;
+        self.publish_state(&bytes)
+    }
+
+    /// [`Store::save`] for a pass that may have changed nothing: the document
+    /// is replaced only when its bytes differ from the recorded ones.
+    ///
+    /// Every waiting command takes admission again each poll. Replacing an
+    /// identical document held the lock through two full disk flushes each
+    /// time, so a handful of waiters kept it busy and every other command
+    /// queued behind them for the lock (oxide#390). Call with admission held:
+    /// it excludes the other writers of this file.
+    fn save_changes(&self, state: &State) -> Result<(), String> {
+        let bytes = encoded_state(state)?;
+        let recorded = bounded_read(&self.control.join("state.json"), MAX_STATE_BYTES)?;
+        if recorded.as_deref() == Some(bytes.as_slice()) {
+            return Ok(());
         }
-        atomic_write_private(&self.control, "state.json", &bytes)
+        self.publish_state(&bytes)
+    }
+
+    fn publish_state(&self, bytes: &[u8]) -> Result<(), String> {
+        atomic_write_private(&self.control, "state.json", bytes)
             .map_err(|error| format!("cannot write Oxide state: {error}"))
     }
+}
+
+/// The bytes [`Store::save`] records for `state`: validated, bounded and
+/// carrying the lowest numeric version its fences allow.
+fn encoded_state(state: &State) -> Result<Vec<u8>, String> {
+    // The numeric version advances only with the owned-outputs forward
+    // fence or its initialization record. An ordinary mutation of a pool
+    // that has not opted into owned outputs stays on the previous
+    // numeric version, so an older binary is not refused merely because a
+    // build ran (oxide#129). A legacy state is validated against the new
+    // fields and object caps first; an oversized legacy field refuses
+    // with the original file untouched.
+    let mut fenced = state.clone();
+    // Only the successor `oxide.outputs/3` fence advances the numeric
+    // version to 4. The published `/2` fence keeps version 3 so a state-3
+    // binary still runs a pool it understands, and the released `/1` fence
+    // advances nothing.
+    let recorded = fenced.recorded_accounting.is_some();
+    let one_use = fenced.one_use_workspaces.is_some();
+    let slot_ceiling = fenced.slot_ceiling.is_some();
+    let holding = fenced.holding.is_some();
+    let successor = fenced.owned_outputs.as_deref() == Some(OWNED_OUTPUTS_FENCE);
+    let previous = fenced.outputs_init.is_some()
+        || fenced.owned_outputs.as_deref() == Some(LEGACY_OWNED_OUTPUTS_FENCE);
+    fenced.version = if fenced.minimum_writer_generation.is_some() {
+        WRITER_STATE_VERSION
+    } else if holding {
+        // Version 9 is the whole-tree holding fence (oxide#190) and the
+        // hand-off trigger that must precede any ledger write recording a
+        // holding row.
+        HOLDING_STATE_VERSION
+    } else if slot_ceiling {
+        // Version 8 is the raised-ceiling fence (oxide#177) and the
+        // hand-off trigger that must precede the ledger's policy-4 write.
+        SLOT_CEILING_STATE_VERSION
+    } else if fenced.eviction_accounting.is_some() {
+        // Version 7 is the eviction-accounting fence (oxide#175) and the
+        // hand-off trigger that must precede the retained-record write.
+        EVICTION_ACCOUNTING_STATE_VERSION
+    } else if one_use {
+        ONE_USE_STATE_VERSION
+    } else if recorded {
+        // Version 5 is the recorded-accounting fence (oxide#146) and the
+        // hand-off trigger that must precede the ledger's policy-2 write.
+        RECORDED_ACCOUNTING_STATE_VERSION
+    } else if successor {
+        PREVIOUS_STATE_VERSION
+    } else if previous {
+        OLDER_STATE_VERSION
+    } else {
+        LEGACY_FIELDS_STATE_VERSION
+    };
+    validate_state(&fenced, false)?;
+    let bytes = serde_json::to_vec(&fenced).map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > MAX_STATE_BYTES {
+        return Err("Oxide state reached its byte limit".to_owned());
+    }
+    Ok(bytes)
 }

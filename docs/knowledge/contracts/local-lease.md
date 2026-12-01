@@ -120,9 +120,16 @@ A sweep failure is reported and does not prevent settlement of other recorded
 roots. A record whose root is still present stays for a later pass; recovery
 never deletes it directly.
 
-The deciding command settles before it prints its summary, with the pool and
-admission locks released, inside a bounded exit wait that reports progress as it
-runs. A worker still deleting when that bound is reached, or when a signal has
+A command's settle pass runs beside its writer, with the pool and admission
+locks released. The command waits for it only after releasing its own slot
+(oxide#390). Its host permit is back by then, and a nested command returns its
+borrowed permit as the wait starts, so no other build waits for a deletion. A
+slot kept held for unconfirmed writer closure stays held.
+
+The wait is bounded and reports progress as it runs. It ends before the summary,
+and before a `run` replaces itself with the program. A `run` that keeps its slot
+through the program prints its summary first and waits after the program's
+release. A worker still deleting when the bound is reached, or when a signal has
 already ended the command, is detached: the durable record and the trash stay,
 and the next command resumes them. A signal never waits out the bound.
 

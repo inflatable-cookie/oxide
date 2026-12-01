@@ -19,6 +19,7 @@ use oxide_storage::lease::{
     LeaseError, LeaseRequest, LedgerSlot, LedgerView, Profile as LeaseProfile, ReuseMeasurement,
     SlotLayout, SlotOccupancy,
 };
+use oxide_storage::timing;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
@@ -74,6 +75,21 @@ pub(super) enum Wait {
 }
 
 impl Wait {
+    /// The timing phase a sleep behind this wait belongs to: the same split
+    /// the `waited` line reports.
+    fn timing_phase(&self) -> timing::Phase {
+        match self.category() {
+            WaitCategory::Queue => timing::Phase::Queue,
+            WaitCategory::HostLimit => timing::Phase::HostLimit,
+            WaitCategory::Checkout
+            | WaitCategory::Clean
+            | WaitCategory::ProjectCap
+            | WaitCategory::Uncertain
+            | WaitCategory::BargeHeld
+            | WaitCategory::Capacity => timing::Phase::OtherWait,
+        }
+    }
+
     pub(super) fn category(&self) -> WaitCategory {
         match self {
             Self::Queue(_) => WaitCategory::Queue,
@@ -707,7 +723,7 @@ impl Store {
         if let Some(_locks) = self.try_permit_admission()? {
             let mut state = self.load()?;
             self.drop_dead_tickets(&mut state)?;
-            self.save(&state)?;
+            self.save_changes(&state)?;
         }
         Ok(())
     }
@@ -725,14 +741,19 @@ impl Store {
         waits: &mut WaitAccounting,
         joined: Option<&JoinedSession>,
     ) -> Result<Acquired, String> {
+        let _timing = timing::span(timing::Phase::Lease);
         let max_active = self.max_active;
         let independent_limit = joined.is_none().then_some(max_active);
         let ticket = self.register_waiter(joined.is_some())?;
+        // The sleep behind the last blocked attempt. It ends when the next
+        // attempt starts, exactly where the `waited` accounting ends it.
+        let mut sleeping = None;
         loop {
             // End the polling interval before doing any admission work. A
             // slow attempt that finally grants must count as work, even
             // when the preceding attempt found the queue or host limit full.
             waits.stop(Instant::now());
+            drop(sleeping.take());
             if crate::budget::admission_expired() {
                 self.remove_ticket(ticket.0)?;
                 return Ok(Acquired::AdmissionExpired);
@@ -741,11 +762,19 @@ impl Store {
                 self.remove_ticket(ticket.0)?;
                 return Ok(Acquired::Interrupted(signal));
             }
+            let attempting = timing::span(timing::Phase::Lease);
+            let attempt_started = Instant::now();
             let attempt = joined
                 .map_or(Ok(()), JoinedSession::check_live)
                 .and_then(|()| {
                     self.attempt(ticket.0, key, profile, independent_limit, share, label)
                 });
+            let blocked = matches!(attempt, Ok(Err(_)));
+            if blocked {
+                attempting.rename(timing::Phase::AdmissionPoll);
+            }
+            timing::attempt(blocked, attempt_started.elapsed());
+            drop(attempting);
             match attempt {
                 // A failed attempt still ends this command's wait: the ticket
                 // must not outlive it, or every later command queues behind a
@@ -766,6 +795,7 @@ impl Store {
                     return Ok(Acquired::Lease(lease));
                 }
                 Ok(Err(wait)) => {
+                    sleeping = Some(timing::span(wait.timing_phase()));
                     waits.observe(&wait, max_active, Instant::now());
                     std::thread::sleep(crate::budget::clamp(WAIT_POLL));
                 }
@@ -819,14 +849,14 @@ impl Store {
         if let Some(wait) =
             self.waiting_reason(&mut state, ticket, key, independent_limit, cleaning)?
         {
-            self.save(&state)?;
+            self.save_changes(&state)?;
             return Ok(Err(wait));
         }
         let view = self.ledger()?;
         let mut choice = self.choose_slot(&mut state, key, share, &view)?;
         if let Some(wait) = choice.wait.take() {
             self.set_ticket_blocked(ticket, true)?;
-            self.save(&state)?;
+            self.save_changes(&state)?;
             return Ok(Err(wait));
         }
         let claimed = self.claim_record(&mut state, key, profile, ticket, label, &mut choice)?;

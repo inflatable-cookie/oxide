@@ -333,6 +333,7 @@ pub(super) fn wait_release_admission(
     expired: impl Fn() -> bool,
     notice: impl FnOnce(),
 ) -> Result<(), String> {
+    let _timing = oxide_storage::timing::span(oxide_storage::timing::Phase::AdmissionLock);
     let started = Instant::now();
     let mut notice = Some(notice);
     loop {

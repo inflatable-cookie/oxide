@@ -183,6 +183,7 @@ impl Store {
         if self.backend != Backend::ApfsVolume {
             return Ok(true);
         }
+        let _timing = oxide_storage::timing::span(oxide_storage::timing::Phase::Flush);
         let outcome = flush_volume(&self.pool);
         let mut state = self.load()?;
         let flushed = match &outcome {

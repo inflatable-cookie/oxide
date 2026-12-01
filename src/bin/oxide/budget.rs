@@ -16,6 +16,7 @@
 //! this module returns "unbudgeted", and child capture differs only in that
 //! the output cap and read-error refusal apply there too.
 
+use oxide_storage::timing;
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::os::unix::io::RawFd;
@@ -841,6 +842,7 @@ fn bounded_lock(
     admission: Option<Instant>,
     bound: Duration,
 ) -> Result<(), String> {
+    let _timing = timing::span(timing::Phase::AdmissionLock);
     let started = Instant::now();
     let default = started + bound;
     let (limit, budgeted) = match admission {

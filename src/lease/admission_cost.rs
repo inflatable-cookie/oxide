@@ -1,12 +1,12 @@
 //! Costs observed while the Oxide pool lock is held.
 
 use super::{
-    canonical_existing_dir, current_uid, persist_private_file, read_private_file_bounded,
-    MANAGED_NAME,
+    canonical_existing_dir, current_uid, random_hex, read_private_file_bounded, MANAGED_NAME,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
 use std::fs::{File, OpenOptions};
+use std::io::Write as _;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -237,6 +237,10 @@ pub(crate) fn in_phase<T>(phase: Phase, action: impl FnOnce() -> T) -> T {
     }
     let _restore =
         TRACE.with_borrow_mut(|trace| trace.as_mut().map(|trace| Restore(trace.switch(phase))));
+    // Eviction and reserve pruning are Barge deletion work in the command's
+    // own timing too.
+    let _timing = matches!(phase, Phase::Eviction | Phase::Reserve)
+        .then(|| crate::timing::span(crate::timing::Phase::Trash));
     action()
 }
 
@@ -261,19 +265,52 @@ pub(crate) fn opaque_listing() {
 }
 
 fn read(control: &Path) -> Result<Vec<Sample>, String> {
+    parse(&read_bytes(control)?)
+}
+
+/// The history file's bytes, empty when there is none. A file that is not this
+/// user's private regular file refuses.
+fn read_bytes(control: &Path) -> Result<Vec<u8>, String> {
     let path = control.join(HISTORY);
     match std::fs::symlink_metadata(&path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(b"[]".to_vec()),
         Err(error) => return Err(error.to_string()),
         Ok(_) => {}
     }
-    let bytes =
-        read_private_file_bounded(&path, HISTORY_BYTES).map_err(|error| error.to_string())?;
-    let history: Vec<Sample> = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    read_private_file_bounded(&path, HISTORY_BYTES).map_err(|error| error.to_string())
+}
+
+fn parse(bytes: &[u8]) -> Result<Vec<Sample>, String> {
+    let history: Vec<Sample> = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
     if history.len() > HISTORY_LEN {
         return Err("admission history exceeds its sample limit".into());
     }
     Ok(history)
+}
+
+/// Replace the history atomically without flushing it to disk.
+///
+/// Every observed pool open records a sample, usually while the command holds
+/// admission. A durable replacement costs two full disk flushes (about 100 ms
+/// each on a USB volume, far more under build load), which every other command
+/// then waited out for a figure only `oxide status` reads (oxide#390). A crash
+/// may leave the file empty or partial; the next sample starts it again.
+fn replace(control: &Path, bytes: &[u8]) -> Result<(), String> {
+    let temp = control.join(format!(
+        "{HISTORY}.tmp-{}",
+        random_hex(8).map_err(|error| error.to_string())?
+    ));
+    let result = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)
+        .and_then(|mut file| file.write_all(bytes))
+        .and_then(|()| std::fs::rename(&temp, control.join(HISTORY)));
+    result.map_err(|error| {
+        let _ = std::fs::remove_file(&temp);
+        error.to_string()
+    })
 }
 
 fn record(control: &Path, sample: Sample) -> Result<(), String> {
@@ -296,13 +333,16 @@ fn record(control: &Path, sample: Sample) -> Result<(), String> {
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
         return Err(std::io::Error::last_os_error().to_string());
     }
-    let mut history = read(control)?;
+    let mut history = parse(&read_bytes(control)?).unwrap_or_default();
     if history.len() == HISTORY_LEN {
         history.remove(0);
     }
     history.push(sample);
     let bytes = serde_json::to_vec(&history).map_err(|error| error.to_string())?;
-    persist_private_file(&control.join(HISTORY), &bytes).map_err(|error| error.to_string())
+    if bytes.len() as u64 > HISTORY_BYTES {
+        return Err("admission history exceeds its byte limit".into());
+    }
+    replace(control, &bytes)
 }
 
 /// Describe recent maxima using recorded data only.
@@ -340,4 +380,48 @@ pub(super) fn latest(pool: &Path) -> (u64, usize, usize, bool) {
         sample.listed(),
         sample.opaque_listing(),
     )
+}
+
+#[cfg(test)]
+mod replace_tests {
+    use super::*;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    /// The history is replaced without a disk flush, so a crash may leave it
+    /// empty or partial. The next sample starts it again, privately, instead
+    /// of failing for ever.
+    #[test]
+    fn a_partial_history_is_started_again_and_a_shared_one_still_refuses() {
+        let control = std::env::temp_dir().join(format!(
+            "oxide-admission-history-{}-{}",
+            std::process::id(),
+            random_hex(8).unwrap()
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&control)
+            .unwrap();
+        let control = std::fs::canonicalize(control).unwrap();
+        let path = control.join(HISTORY);
+        for partial in ["", "[{\"micros\":"] {
+            std::fs::write(&path, partial).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            record(&control, Sample::default()).unwrap();
+            assert_eq!(read(&control).unwrap().len(), 1);
+        }
+        record(&control, Sample::default()).unwrap();
+        assert_eq!(read(&control).unwrap().len(), 2);
+        let metadata = std::fs::metadata(&path).unwrap();
+        assert_eq!(metadata.mode() & 0o777, 0o600);
+        let mut names: Vec<_> = std::fs::read_dir(&control)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["admission-cost.json", "admission-cost.lock"]);
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        record(&control, Sample::default()).unwrap_err();
+        std::fs::remove_dir_all(&control).unwrap();
+    }
 }

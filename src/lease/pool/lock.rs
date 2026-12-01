@@ -143,6 +143,7 @@ fn wait_for_pool_lock(
     bound: &'static str,
     holder: impl Fn() -> String,
 ) -> Result<(), LeaseError> {
+    let _timing = crate::timing::span(crate::timing::Phase::PoolLock);
     let started = Instant::now();
     let mut noticed = false;
     loop {

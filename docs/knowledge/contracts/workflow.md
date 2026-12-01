@@ -256,6 +256,14 @@ digest and the receipt digest are reported under separate labels.
   are omitted. Ctrl-C cancels with exit 130. Do not kill a waiting command or
   fall back to `cargo`. Wait totals use a monotonic clock and are attributed to
   the last exclusive reason. They are approximate observations.
+- **What a wait covers:** a waiting command polls every 200 ms under the
+  admission lock. `waited` is only the sleep after each blocked poll, until the
+  next one starts. A poll's own lock wait and work are not in it, whether the
+  poll was blocked or granted ([phase timing](#phase-timing) shows them). A
+  nested command's wait for the outer host permit is not in it either.
+- **Idle polls write nothing:** a blocked poll replaces the control document
+  only when the poll changed it. Each replacement holds admission through two
+  disk flushes.
 - A command that waited prints `oxide: waited …; slot ready` after its final
   freshness check, before Cargo or the tool starts.
 
@@ -292,6 +300,69 @@ oxide exec --execution-budget 300s -- npm run tauri build
 - Accepted durations are whole milliseconds or seconds (`30s`, `1500ms`), at
   most seven days. Invalid or duplicate options refuse before any effect.
 
+### Phase timing
+
+`OXIDE_TIMING=1` makes a command that can take a lease (modelled, building or
+`exec`) print one extra stderr line when it ends (before a `run` replaces itself
+with the program), including one that ran remotely or stopped before its lease.
+Without it, output is unchanged. Other commands print nothing. Nested commands
+inherit the variable and print their own lines; `pid` tells them apart.
+
+```text
+oxide: timing {"v":1,"pid":…,"wall_ms":…,"phases_ms":{…},"attempts":{…},"lock_waits":{…}}
+```
+
+`wall_ms` runs from process creation (macOS; from the start of `main`
+elsewhere) to the line. Every phase is listed, and they add up to `wall_ms`:
+time belongs to the innermost phase open on the command's own thread. Work on
+other threads counts only while the command waits for it.
+
+| Phase | Time spent |
+| --- | --- |
+| `startup` | Process creation to `main`. Zero off macOS. After a hand-off it includes the older binary's time. |
+| `front_door` | Option checks, budgets and signal handlers. |
+| `session` | Joining and leaving an outer session, and setting up and closing the child's [session broker](session-broker.md). |
+| `handoff` | The [installed-binary hand-off](#installed-binary-hand-off) check. |
+| `placement` | [Platform placement](#platform-runs), and a remote run. |
+| `store_open` | Config, pool open and drive selection, including the Time Machine check. |
+| `workspace` | Cargo, `rustc` and Git queries that identify the slot. |
+| `outputs` | [Final output](#final-outputs) planning, reservation and binding. |
+| `queue` | Sleeping behind earlier waiting commands. |
+| `host_limit` | Sleeping on the host-wide active-build limit. |
+| `other_wait` | Sleeping on any other wait reason. |
+| `permit_borrow` | A nested command waiting for the outer host permit. |
+| `admission_lock` | Waiting for an admission, internal admission or checkout binding lock, during polls too. |
+| `pool_lock` | Waiting for the pool lock. |
+| `pool_open` | Opening the pool under its lock, with reconciliation. |
+| `admission_poll` | Work of blocked polls, without their lock waits and pool opens. |
+| `lease` | Taking the ticket, the granted poll, and slot lease and adoption. |
+| `freshness` | The [freshness gate](#cross-checkout-freshness), before and after Cargo. |
+| `seeding` | [Seed](cold-slot-seeding.md) preparation and the seed itself. The seed holds admission. |
+| `seed_lock` | Lock waits inside seeding and seed publication. |
+| `child_setup` | Child environment, temporary directory and the records written around the start. |
+| `spawn`, `child`, `group_closure` | Starting the child, until its leader exits, and until its group is empty. |
+| `program` | A `run` program that keeps the lease. |
+| `seed_publish` | Publishing the seed catalog after the build, which holds admission. |
+| `prune` | [Stale-unit pruning](#stale-unit-pruning-layout-v2). |
+| `trash` | Barge eviction and reserve pruning, and waiting for the trash sweep once the slot is released. |
+| `flush` | The removable volume flush. |
+| `release` | Releasing the slot. |
+| `closeout` | Other work after the child, such as the summary. |
+| `other` | Anything outside the phases above. Normally near zero. |
+
+- `attempts` counts polls (`total`, `blocked`). `blocked_ms` is the whole length
+  of the blocked ones, so it overlaps the lock and pool phases.
+- `lock_waits` gives, for `admission_lock`, `pool_lock` and `seed_lock`, the
+  number of acquisitions timed and the longest.
+- The summary's `waited` total is `queue + host_limit + other_wait`, and its
+  per-reason figures follow the same split. With budget events, `oxide:
+  admission queue wait <n> ns` is `queue + host_limit`.
+- The summary's `pool lock <n> ms` is how long the pool lock was **held**, not
+  the wait in `pool_lock`.
+- The budget events' `admission_elapsed_ms` starts when budgets are installed
+  (early in `front_door`) and, on the start record, ends when the child is
+  observed to start.
+
 ## What one command does (local executor)
 
 1. Resolve the workspace, identity, profile, recipe and toolchain. Help requests,
@@ -311,7 +382,9 @@ oxide exec --execution-budget 300s -- npm run tauri build
    Reuse never skips tests.
 6. When the group is empty, record the compile origin, run bounded stale-unit
    pruning on warm layout-v2 slots after a clean build while still holding the
-   slot's exclusive Barge hold, release the lease and print
+   slot's exclusive Barge hold and release the lease. Only then wait, within a
+   bound, for any [evicted slot's trash](local-lease.md#deferred-eviction-oxide324),
+   so the slot and host permit are not held for it, and print
    one summary line: profile, strategy, slot, warm or cold, elapsed time, the
    pool's soft budget and backend. The strategy is `build+execute` for Cargo
    `run`, `test` and `bench`, `exec`, `nextest run`/`r`, `llvm-cov`'s default,
@@ -970,6 +1043,9 @@ Privacy & Security, Developer Tools. It states that the cause is inferred.
 - `oxide status --measure` runs the bounded walks (the whole payload, each slot,
   the checkout's stray-output scan and the Cargo home) under one 60-second budget.
   It still writes nothing. A pending deletion makes coverage unknown.
+- The recent admission maxima come from `admission-cost.json`, a diagnostic
+  replaced atomically but not flushed to disk. After a crash it may be
+  unreadable; the next sample starts it again.
 - Status also reports the config file and its source, the effective host limit,
   Time Machine and Spotlight state, legacy and orphaned pools, the newest 16
   automatic recoveries, and the temporary-directory choice the next command would
@@ -1091,6 +1167,12 @@ Oxide's own repository is the only adopter that installs the binary.
   admission budget and a 60-second execution budget. The receipt records
   FAIL before the attempt, and PASS only after both checks and cleanup. The crate is
   removed only after writer closure is confirmed.
+- **Canary figures:** "admission excluding queue wait" is the start record's
+  `admission_elapsed_ms` less the `admission queue wait` line, so `queue` and
+  `host_limit` are the only [phases](#phase-timing) deducted. Lock waits,
+  including those between sleeps in the queue, count against the limit. Each
+  check runs with `OXIDE_TIMING=1`, so its timing line shows where the figure
+  went. An older staged binary prints none.
 - **Canary modes** (oxide#323). All modes share one receipt per pin:
   - *Live* (default): as above. It refuses when any staged capability differs
     from the installed receipt's: `control_state_version`,

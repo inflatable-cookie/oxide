@@ -370,6 +370,7 @@ impl Pool {
         reconcile: bool,
         observed_phase: Option<Phase>,
     ) -> Result<Self, LeaseError> {
+        let _timing = crate::timing::span(crate::timing::Phase::PoolOpen);
         let root = canonical_existing_dir(root, true)?;
         refuse_foreign_pool_entries(&root)?;
         refuse_retired_image_pool(&root)?;

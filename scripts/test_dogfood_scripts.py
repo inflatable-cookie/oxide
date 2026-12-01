@@ -402,6 +402,7 @@ elif args == ["__oxide-build-identity"]:
 else:
     assert os.environ.get("OXIDE_INTERNAL_HANDED_OFF") == "1"
     assert "OXIDE_SCRATCH_ROOT" not in os.environ
+    assert os.environ.get("OXIDE_TIMING") == "1"
     pool = os.environ.get("OXIDE_POOL", "")
     mode = CONFIG["mode"]
     # The first describe names the pool itself, so only commands that run
