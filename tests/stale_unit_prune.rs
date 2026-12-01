@@ -4,7 +4,6 @@
 #![cfg(unix)]
 
 use serde::Deserialize;
-use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -159,18 +158,11 @@ fn now_ms() -> u64 {
 }
 
 /// Oxide's own closeout record for the slot (`oxide-managed/units/<slot>.json`).
-/// `updated_ms` is when the last pruning pass wrote it. A unit's
-/// `last_active_ms` is that pass's `updated_ms` when the pass judged the unit
-/// used (read or written inside the prune window), otherwise an older time.
+/// `updated_ms` is when the last pruning pass wrote it. Other fields are not
+/// needed here.
 #[derive(Debug, Deserialize)]
 struct ActivityRecord {
     updated_ms: u64,
-    units: BTreeMap<String, ActivityUnit>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ActivityUnit {
-    last_active_ms: u64,
 }
 
 fn read_activity_record(pool: &Path) -> Option<ActivityRecord> {
@@ -182,14 +174,6 @@ fn read_activity_record(pool: &Path) -> Option<ActivityRecord> {
     let file = files.next()?;
     assert!(files.next().is_none(), "expected one slot activity record");
     serde_json::from_slice(&fs::read(file).unwrap()).ok()
-}
-
-/// Whether `record` shows `unit` as used at or after `since_ms`.
-fn recorded_use_since(record: &ActivityRecord, unit: &Path, since_ms: u64) -> bool {
-    let hash = unit.file_name().and_then(|name| name.to_str()).unwrap();
-    record.units.iter().any(|(key, entry)| {
-        key.rsplit('/').next() == Some(hash) && entry.last_active_ms >= since_ms
-    })
 }
 
 #[test]
@@ -251,26 +235,32 @@ fn oxide_cli_prunes_stale_v2_units_and_keeps_active_units_warm() {
     assert_eq!(active_units.len(), 2);
 
     // 4. Warm build via `oxide` reuses active units as Fresh and prunes old
-    // unused ones. Any read of a stale unit between arming and closeout is
-    // use, so Oxide keeps it; a host indexer or scanner can make that happen on
-    // any runner. The test therefore does not depend on whether the host
-    // reports atime. Each pass is checked against Oxide's own closeout record:
-    // a stale unit that survives a pass Oxide closed out must be one that pass
-    // recorded as used. Re-backdating (older on each attempt, so a record a
-    // kept pass wrote cannot keep the units looking recent) gives each attempt
-    // a fresh chance to delete. A pruner that never deletes an unused, aged
-    // unit fails in every attempt.
-    let mut unexplained = Vec::new();
+    // unused ones. A read of a stale unit between arming and closeout counts as
+    // use, so Oxide keeps that unit, and a host reader can cause that on any
+    // runner. Each warm pass must therefore write Oxide's closeout record, or
+    // pruning was skipped and the test fails. At least one pass must delete a
+    // stale unit, which a skipped, deadline-stopped or broken pruner cannot
+    // show. Only units that still exist are re-backdated, so a unit deleted in
+    // an earlier attempt is not touched again. Each attempt re-ages what is left
+    // older than the last, so a record a kept pass wrote cannot make the units
+    // look recent.
+    let mut pruned_any = false;
+    let mut last_log = String::new();
     for attempt in 0..3 {
         // 3. Age all units and checkout sources to prove an old unused unit
         // is pruned while an equally old active unit Cargo reuses as Fresh
         // is kept warm.
         let old = SystemTime::now() - Duration::from_secs(30 * 86_400 * (attempt + 1) as u64);
-        for unit in &all_units {
+        for unit in all_units.iter().filter(|unit| unit.exists()) {
             backdate_tree(unit, old, old);
         }
         backdate_tree(&checkout.join("src"), old, old);
         set_times(&checkout.join("Cargo.toml"), old, old);
+        let alive_before: Vec<PathBuf> = unused_units
+            .iter()
+            .filter(|unit| unit.exists())
+            .cloned()
+            .collect();
         let pass_started = now_ms();
         let out3 = run_oxide(
             scratch.path(),
@@ -278,34 +268,28 @@ fn oxide_cli_prunes_stale_v2_units_and_keeps_active_units_warm() {
             &pool,
             &["build", "-v", "--offline"],
         );
-        let stderr3 = String::from_utf8_lossy(&out3.stderr);
+        let stderr3 = String::from_utf8_lossy(&out3.stderr).into_owned();
         assert!(out3.status.success(), "{stderr3}");
         assert!(stderr3.contains("Fresh probe"), "{stderr3}");
         assert!(!stderr3.contains("Compiling probe"), "{stderr3}");
-        let record = read_activity_record(&pool);
-        let closed_out = record
-            .as_ref()
-            .is_some_and(|record| record.updated_ms >= pass_started);
-        let survivors: Vec<&PathBuf> = unused_units.iter().filter(|unit| unit.exists()).collect();
-        let unexplained_here = closed_out
-            && survivors.iter().any(|unit| {
-                !record
-                    .as_ref()
-                    .is_some_and(|record| recorded_use_since(record, unit, pass_started))
-            });
-        if unexplained_here {
-            unexplained.push(format!("attempt {attempt}: {record:?}\n{stderr3}"));
-        }
-        if survivors.is_empty() {
+        let closed_out =
+            read_activity_record(&pool).is_some_and(|record| record.updated_ms >= pass_started);
+        assert!(
+            closed_out,
+            "warm pass {attempt} wrote no closeout record, so pruning was skipped:\n{stderr3}"
+        );
+        let pruned = alive_before.iter().filter(|unit| !unit.exists()).count();
+        pruned_any |= pruned > 0;
+        last_log = stderr3;
+        if unused_units.iter().all(|unit| !unit.exists()) {
             break;
         }
     }
-    // One such pass can come from a deadline stop that the record does not show,
-    // so the test fails only when every attempt is unexplained.
+    // A stop at a deadline and a broken pruner both leave a pass that deleted
+    // nothing. A stop that recurs on every pass therefore fails here too.
     assert!(
-        unexplained.len() < 3,
-        "stale units survived three closed prune passes that recorded no use:\n{}",
-        unexplained.join("\n---\n")
+        pruned_any,
+        "no closed warm pass pruned a stale unit in 3 attempts:\n{last_log}"
     );
     for unit in &active_units {
         assert!(unit.exists(), "active unit {} must remain", unit.display());
