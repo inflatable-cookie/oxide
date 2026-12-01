@@ -257,7 +257,9 @@ impl Transport for Fake {
             Script::Finish(outcome) => outcome.clone(),
             Script::Unconfirmed => {
                 events(Event::Stage(RunStage::Running));
-                return Err("outcome of remote run 0123 is unconfirmed".to_owned());
+                return Err(
+                    "outcome of remote run 0123 is unconfirmed after connection loss".to_owned(),
+                );
             }
             Script::UntilCancelled { started } => {
                 if *started {
@@ -1395,6 +1397,7 @@ fn an_unconfirmed_result_is_reported_and_never_repeated() {
     );
     assert_eq!(ran.code(), 76);
     assert!(ran.stderr.contains("is unconfirmed"), "{}", ran.stderr);
+    assert!(ran.stderr.contains("connection loss"), "{}", ran.stderr);
     assert!(ran.stderr.contains("barge run status"), "{}", ran.stderr);
     assert_eq!(fake.requests.borrow().len(), 1);
     assert!(!record.exists());

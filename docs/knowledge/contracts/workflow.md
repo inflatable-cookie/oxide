@@ -391,10 +391,14 @@ Submodules and Git LFS refuse any platform request before Barge is asked.
 - The caller's Cargo configuration files and rustup directory overrides do not
   travel. `clippy --fix` and nextest `--rerun` refuse.
 
-Output streams live to stdout and stderr. If a confirmed result's log holds
-more than arrived live, the whole log follows on stderr. Ctrl-C or a
-termination signal cancels. The machine lease is returned however the call
-ends.
+Output streams live to stdout and stderr. Barge sends a keepalive after 15
+seconds of quiet; the client enforces a 60-second idle timeout for daemons that
+advertise keepalives. On timeout it tries cancellation when requested, then a
+short result fetch. If neither confirms the outcome, Oxide returns 76 with the
+unconfirmed-result guidance and never repeats the command. If a confirmed
+result's log holds more than arrived live, the whole log follows on stderr.
+Ctrl-C or a termination signal cancels. The machine lease is returned however
+the call ends.
 
 ### Outcomes
 
