@@ -2168,6 +2168,7 @@ mod plan_identity_tests {
 
     /// Restore owner write access under `path` so a fixture can be removed
     /// after a test deliberately made a tree undeletable.
+    #[cfg(target_os = "macos")]
     fn make_writable(path: &Path) {
         if fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) {
             fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
