@@ -70,7 +70,10 @@ OXIDE_PLATFORM=linux-any oxide test
 oxide test --platform any --run-result result.json
 ```
 
-- A platform is `os-arch` (`linux-x86_64`, `darwin-arm64`), `os-any` (`linux-any`) or `any`. `--platform` wins over `OXIDE_PLATFORM`.
+- Platform constraints include `os-arch` (`linux-x86_64`, `darwin-arm64`),
+  `os-any` (`linux-any`), `any-arch`, `any`, host forms, `local`, and bare
+  architectures: `arm64`/`aarch64` means `any-arm64`, while `amd64`/`x86_64`
+  means `any-x86_64`. `--platform` wins over `OXIDE_PLATFORM`.
 - If Barge places the run on this host, it runs as usual. On a machine, it takes no local slot, streams the output here, and exits with the command's code.
 - Your uncommitted and untracked files go too; ignored files, submodules and Git LFS do not (the last two refuse).
 - Path options such as `--manifest-path` and nextest's `--config-file` are rewritten for the machine. Any other absolute or outside-the-checkout path refuses, and most environment variables are never sent.

@@ -219,6 +219,12 @@ fn platform_flag_refusal(flag: &str, command: &str) -> String {
     )
 }
 
+fn external_platform_flag_refusal(flag: &str, command: &str) -> String {
+    format!(
+        "{flag} is an Oxide option for {PLATFORM_COMMANDS}; external subcommand `{command}` cannot take it"
+    )
+}
+
 /// An external or unknown subcommand owns its own flags, so only a `--platform`
 /// whose value is a platform constraint is Oxide's there (`cargo ndk
 /// --platform 21` stays the tool's).
@@ -684,6 +690,12 @@ fn refuse_artifact_commands(
         (RUN_RESULT, run_result.is_some()),
     ] {
         if given {
+            if flag == PLATFORM
+                && classify(command) == Class::Building
+                && !is_building_builtin(command)
+            {
+                return Err(external_platform_flag_refusal(flag, command));
+            }
             return Err(platform_flag_refusal(flag, command));
         }
     }
