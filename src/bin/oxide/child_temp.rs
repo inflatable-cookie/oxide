@@ -1181,7 +1181,11 @@ mod tests {
             describe(Some(inherited.as_os_str()), device(&pool)),
             format!(
                 "temp: inherited {}",
-                fs::canonicalize(&inherited).expect("canonical").display()
+                wrapper::shown(
+                    &fs::canonicalize(&inherited)
+                        .expect("canonical")
+                        .to_string_lossy()
+                )
             )
         );
         assert_eq!(fs::read_dir(&inherited).expect("read").count(), 0);

@@ -3,6 +3,7 @@ use serde_json::Value;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
@@ -500,10 +501,20 @@ fn nested_execs_take_spare_slots_at_a_host_limit_of_one() {
     assert_ne!(build_dirs[0], build_dirs[1]);
     assert_ne!(build_dirs[0], build_dirs[2]);
     assert_ne!(build_dirs[1], build_dirs[2]);
+    // A broker socket sits under the scratch root exactly when its derived path
+    // fits there. Otherwise the broker uses its private fallback.
+    let fits = fixture
+        .scratch
+        .path()
+        .join("ox.XXXXXX")
+        .join("s")
+        .as_os_str()
+        .len()
+        <= SOCKET_BOUND;
     for endpoint in [lines[1], lines[3], lines[5]] {
         let dir = Path::new(endpoint).parent().unwrap();
         assert!(
-            dir.starts_with(fixture.scratch.path()) && !dir.exists(),
+            dir.starts_with(fixture.scratch.path()) == fits && !dir.exists(),
             "{endpoint}"
         );
     }
@@ -593,6 +604,32 @@ fn a_nested_child_at_a_long_root_joins_the_outer_session_through_the_fallback() 
     fixture.assert_idle_slots(2);
 }
 
+/// The longest socket path the platform accepts, without the terminating NUL.
+const SOCKET_BOUND: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
+
+/// A private directory for a fake broker socket. It sits under the scratch root
+/// when the socket path fits there. Otherwise it is a fresh `0700` directory in
+/// the platform's private fallback, which is what the broker itself uses. The
+/// caller removes it.
+fn broker_dir(scratch: &Path) -> PathBuf {
+    let inside = scratch.join("broker");
+    if inside.join("s").as_os_str().len() <= SOCKET_BOUND {
+        fs::create_dir(&inside).unwrap();
+        return inside;
+    }
+    let base = if cfg!(target_os = "macos") {
+        "/private/tmp"
+    } else {
+        "/tmp"
+    };
+    let template = std::ffi::CString::new(format!("{base}/oxide-test-broker-XXXXXX")).unwrap();
+    let mut name = template.into_bytes_with_nul();
+    // SAFETY: the writable, NUL-terminated template ends in six X bytes.
+    assert!(!unsafe { libc::mkdtemp(name.as_mut_ptr().cast()) }.is_null());
+    name.pop();
+    PathBuf::from(std::ffi::OsStr::from_bytes(&name))
+}
+
 /// Supply a fixed remaining window without a competing outer signal. The
 /// conversation also proves the process releases on the original connection.
 fn with_broker(
@@ -600,8 +637,7 @@ fn with_broker(
     remaining_ms: u64,
     run: impl FnOnce(&mut Command) -> Output,
 ) -> Output {
-    let dir = fixture.scratch.path().join("broker");
-    fs::create_dir(&dir).unwrap();
+    let dir = broker_dir(fixture.scratch.path());
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
     let path = dir.join("s");
     let listener = UnixListener::bind(&path).unwrap();
