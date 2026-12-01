@@ -3093,6 +3093,15 @@ mod tests {
         budget::clear();
     }
 
+    /// A settler with no outstanding deletion.
+    fn idle_settler() -> TrashSettler<'static> {
+        TrashSettler {
+            worker: None,
+            kick: None,
+            joined: None,
+        }
+    }
+
     fn lease_with_deferred_scratch(store: &Store, key: &SlotKey) -> (store::Lease, PathBuf) {
         let mut held = store::tests::seed_fixture_lease(store, key);
         let slot_dir = held.build_dir.parent().expect("slot dir").to_path_buf();
@@ -3164,7 +3173,8 @@ mod tests {
                 target_entries_before: None,
             };
             assert_eq!(
-                finish_released_invocation(custody, &summary, execution, None).unwrap(),
+                finish_released_invocation(custody, &summary, execution, None, &mut idle_settler())
+                    .unwrap(),
                 0
             );
             let expected = if deferred { "held" } else { "released" };
@@ -3210,6 +3220,7 @@ mod tests {
                     args: &args,
                 },
                 &mut stop,
+                &mut idle_settler(),
             )
             .unwrap();
             assert_eq!(code, 0);
