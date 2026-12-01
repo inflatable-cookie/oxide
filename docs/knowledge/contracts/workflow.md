@@ -423,7 +423,7 @@ and executes a remote run; Oxide builds the request and maps the result
   qualifies, a matching host can reserve an Oxide build permit in the usual
   queue. Oxide waits for both until either qualifies and uses that same
   reservation for local slot admission. Joined runs use their outer session's
-  permit route. [Barge's placement order and live-state filters](https://github.com/inflatable-cookie/barge/blob/95eefe46a3cf0d52ce0c6adb0de437ce2f9db490/docs/knowledge/runs.md#resolution-order)
+  permit route. [Barge's placement order and live-state filters](https://github.com/inflatable-cookie/barge/blob/d63d18e6e602d30b319202262bc25a2ba7f080f9/docs/knowledge/runs.md#resolution-order)
 - Oxide shows wait positions for the host or machine and prints Barge's
   explanation once as `oxide: placement: …`. Ctrl-C cancels the wait. A
   matching host remains Barge's fallback when its capacity wait ends. The

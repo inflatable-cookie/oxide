@@ -391,9 +391,12 @@ fn resolve(
 ) -> Result<Resolved, String> {
     let mut capacity = PlacementCapacity::default();
     let mut pool = None;
-    let open_pool = host
-        .open_pool
-        .filter(|_| request.platform.matches(&constraint::host()));
+    let open_pool = host.open_pool.filter(|_| {
+        request.fallback == Fallback::LocalAllowed
+            && request.platform != PlatformConstraint::Local
+            && !request.needs.display
+            && request.platform.matches(&constraint::host())
+    });
     // The first probe can choose a remote without opening any local pool.
     let mut first = open_pool.is_some();
     let mut filtered = None;

@@ -366,6 +366,15 @@ impl<'a> Setup<'a> {
 
     fn run(self, fixture: &Fixture, invocation: &Invocation) -> Ran {
         let selection = select(invocation, |_| None).unwrap().unwrap();
+        self.run_selection(fixture, invocation, selection)
+    }
+
+    fn run_selection(
+        self,
+        fixture: &Fixture,
+        invocation: &Invocation,
+        selection: Selection,
+    ) -> Ran {
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         let result = {
             let mut host = Host {
@@ -530,6 +539,56 @@ impl RemoteStateProbe for AvailableMemory<'_> {
 }
 
 #[test]
+fn an_explicit_local_resolution_uses_ordinary_admission() {
+    let fixture = Fixture::new();
+    let (store, _) = init_lease_fixture(&fixture.root, 1 << 30, 1);
+    fixture.machine(&host_platform());
+    let fake = Fake::exits(0);
+    let opened = Cell::new(false);
+    let open = || {
+        opened.set(true);
+        removable::select(store.clone())
+    };
+    let start = Instant::now();
+    let deadline = start + WAIT_SLICE;
+    let polls = Cell::new(0);
+    let clock = || {
+        let poll = polls.get();
+        polls.set(poll + 1);
+        if poll >= 2 {
+            deadline
+        } else {
+            start
+        }
+    };
+    let mut setup = Setup::new(&fake);
+    setup.open_pool = Some(&open);
+    setup.windows.admission = Some(deadline);
+    setup.admission_now = &clock;
+
+    // The CLI normally handles `local` before dispatch. Exercise Barge's
+    // unreserved result with the ordinary pool-opening callback available.
+    let ran = setup.run_selection(
+        &fixture,
+        &invocation("check", &["--platform", "local"]),
+        Selection {
+            platform: Some(("local".to_owned(), PlatformConstraint::Local)),
+            run_result: None,
+        },
+    );
+    assert!(
+        matches!(ran.result, Ok(Dispatch::Local(None, None))),
+        "{:?}",
+        ran.result
+    );
+    assert!(!opened.get());
+    assert!(fake.requests.borrow().is_empty());
+    let (active, state) = permit_snapshot(&store);
+    assert_eq!(active, 0);
+    assert!(state.tickets.is_empty());
+}
+
+#[test]
 fn a_free_remote_wins_before_a_free_host_permit_and_explains_why() {
     let fixture = Fixture::new();
     let (store, _) = init_lease_fixture(&fixture.root, 1 << 30, 1);
@@ -583,7 +642,10 @@ fn a_full_matching_machine_yields_when_a_host_permit_frees() {
     let Ok(Dispatch::Local(None, Some(reserved))) = ran.result else {
         panic!("{:?}\n{}", ran.result, ran.stderr);
     };
-    assert!(ran.stderr.contains("waiting for remote capacity on fake"));
+    assert!(
+        held.lock().unwrap().is_none(),
+        "host freed after the waiter joined"
+    );
     assert_eq!(ran.stderr.matches("oxide: placement: host").count(), 1);
     assert!(fake.requests.borrow().is_empty());
     let (active, before) = permit_snapshot(&store);
@@ -632,7 +694,10 @@ fn a_remote_slot_freeing_first_ends_the_host_wait() {
     setup.interrupted = &free_remote;
     let ran = setup.run(&fixture, &invocation("check", &["--platform", &platform]));
     assert_eq!(ran.code(), 0);
-    assert!(ran.stderr.contains("waiting for remote capacity on fake"));
+    assert!(
+        remote.lock().unwrap().is_none(),
+        "remote freed after the host waiter joined"
+    );
     assert_eq!(fake.requests.borrow().len(), 1);
     assert_eq!(fixture.leases(), 0);
     let (active, state) = permit_snapshot(&store);

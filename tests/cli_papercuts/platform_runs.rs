@@ -173,6 +173,22 @@ fn a_local_placement_runs_here_and_records_the_result() {
         assert!(output.status.success(), "{args:?}: {stderr}");
         assert!(!stderr.contains("OXIDE_PLATFORM applies"), "{stderr}");
     }
+    let output = invoke(
+        &[
+            "check",
+            "--admission-budget",
+            "20s",
+            "--platform",
+            "local",
+            "--offline",
+        ],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 
     // A failing command keeps its code, here and in the record.
     fs::write(app.join("src/lib.rs"), "pub fn value() -> u8 { false }\n").unwrap();
