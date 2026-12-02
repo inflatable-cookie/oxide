@@ -5,6 +5,7 @@
 //! output itself.
 
 use super::paths::{self, Kind};
+use super::source;
 use crate::cli::{self, Invocation, Profile};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -165,8 +166,8 @@ pub(super) struct Caller<'a> {
     /// The local release, read only when the checkout pins none and the caller
     /// names none. An error says why no release can be named.
     pub(super) release: &'a dyn Fn() -> Result<String, String>,
-    /// Whether the uploaded tree holds a `Cargo.lock` at its root.
-    pub(super) lockfile: bool,
+    /// The uploaded tree, which decides which lockfile applies.
+    pub(super) uploaded: &'a source::Tree<'a>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -251,13 +252,14 @@ pub(super) fn build(
     let selector = exec.and_then(|exec| exec.toolchain.clone());
     let mut argv = vec!["cargo".to_owned()];
     argv.extend(selector.clone());
-    let mut manifest = options_for_machine(
+    let given = options_for_machine(
         name,
         options,
         caller,
         !nested.as_os_str().is_empty(),
         &mut argv,
     )?;
+    let mut manifest = given.manifest;
     // Cargo picks the package from the working directory; the machine starts
     // at the root, so name the same manifest.
     if manifest.is_none() && !nested.as_os_str().is_empty() {
@@ -273,14 +275,18 @@ pub(super) fn build(
             manifest = Some(rebased);
         }
     }
-    // The prepare phase fetches what this command resolves: the same
-    // toolchain selector and manifest, and the lock the uploaded tree holds.
+    // The prepare phase fetches what this command resolves: the same toolchain
+    // selector, manifest and `--config` values (a patch or source replacement
+    // changes what is fetched), and the lock Cargo uses for that manifest.
+    let selected = manifest.clone().unwrap_or_else(|| "Cargo.toml".to_owned());
+    let locked = lock_for(caller.uploaded, &selected)?;
     let mut prepare = vec!["cargo".to_owned()];
     prepare.extend(selector);
     prepare.push("fetch".to_owned());
-    if caller.lockfile {
+    if locked {
         prepare.push("--locked".to_owned());
     }
+    prepare.extend(given.config);
     if let Some(manifest) = manifest {
         prepare.push("--manifest-path".to_owned());
         prepare.push(manifest);
@@ -340,16 +346,26 @@ fn unpinned_toolchain(env: &mut BTreeMap<String, String>, caller: &Caller<'_>) -
     }
 }
 
-/// Add Cargo's options as the machine must read them, and return the manifest
-/// they name, rebased to the checkout root.
+/// What the caller's Cargo options name and that a fetch must also see.
+#[derive(Debug, Default)]
+struct Given {
+    /// The `--manifest-path`, rebased to the checkout root.
+    manifest: Option<String>,
+    /// The `--config` words, as the command receives them, without any
+    /// `net.offline` setting: prepare has network access by design.
+    config: Vec<String>,
+}
+
+/// Add Cargo's options as the machine must read them, and return what they name
+/// that the prepare phase needs.
 fn options_for_machine(
     command: &str,
     options: &[String],
     caller: &Caller<'_>,
     below_root: bool,
     argv: &mut Vec<String>,
-) -> Result<Option<String>, String> {
-    let mut manifest = None;
+) -> Result<Given, String> {
+    let mut given = Given::default();
     let mut options = options.iter();
     while let Some(argument) = options.next() {
         let Some((kind, flag, written)) = paths::option(command, argument) else {
@@ -373,7 +389,7 @@ fn options_for_machine(
                 let rebased = paths::rebase(caller.root, caller.cwd, flag, value)?;
                 argv.push(flag.to_owned());
                 if kind == Kind::Manifest {
-                    manifest = Some(rebased.clone());
+                    given.manifest = Some(rebased.clone());
                 }
                 argv.push(rebased);
             }
@@ -395,10 +411,46 @@ fn options_for_machine(
                 if written.is_none() {
                     argv.push(value.to_owned());
                 }
+                if kind == Kind::Config && !value.starts_with("net.offline") {
+                    given.config.push(argument.clone());
+                    if written.is_none() {
+                        given.config.push(value.to_owned());
+                    }
+                }
             }
         }
     }
-    Ok(manifest)
+    Ok(given)
+}
+
+/// Whether Cargo reads the lock for the manifest at `manifest` (relative to the
+/// root) from the uploaded tree. Cargo's workspace is the nearest enclosing
+/// manifest with a `[workspace]` table, or the package itself, and its lock sits
+/// beside that workspace root. An unrelated lock elsewhere does not count.
+fn lock_for(uploaded: &source::Tree<'_>, manifest: &str) -> Result<bool, String> {
+    let directory = Path::new(manifest).parent().unwrap_or(Path::new(""));
+    let mut workspace = directory;
+    for ancestor in directory.ancestors() {
+        let candidate = join(ancestor, "Cargo.toml")?;
+        if uploaded.holds(&candidate)?
+            && uploaded
+                .text(&candidate)?
+                .lines()
+                .any(|line| line.trim_start().starts_with("[workspace]"))
+        {
+            workspace = ancestor;
+            break;
+        }
+    }
+    uploaded.holds(&join(workspace, "Cargo.lock")?)
+}
+
+fn join(directory: &Path, name: &str) -> Result<String, String> {
+    directory
+        .join(name)
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "--platform needs a UTF-8 manifest path".to_owned())
 }
 
 fn environment(profile: Profile, caller: &Caller<'_>) -> Result<BTreeMap<String, String>, String> {

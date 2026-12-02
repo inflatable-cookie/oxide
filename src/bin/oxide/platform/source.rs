@@ -90,8 +90,35 @@ pub(super) fn root(directory: &Path) -> Result<PathBuf, String> {
 
 /// Whether the uploaded `tree` holds `name` at its root. A file the checkout
 /// ignores is not uploaded, so the machine does not see it either.
-pub(super) fn tree_holds(root: &Path, tree: &str, name: &str) -> Result<bool, String> {
-    Ok(!line(root, None, &["ls-tree", "--name-only", tree, "--", name])?.is_empty())
+/// The uploaded tree, read through Git: what the machine will see.
+pub(super) struct Tree<'a> {
+    root: &'a Path,
+    id: &'a str,
+}
+
+impl<'a> Tree<'a> {
+    pub(super) fn new(root: &'a Path, id: &'a str) -> Self {
+        Self { root, id }
+    }
+
+    /// Whether the tree holds `path` as an entry.
+    pub(super) fn holds(&self, path: &str) -> Result<bool, String> {
+        let listed = git(
+            self.root,
+            None,
+            &["ls-tree", "-z", "--name-only", self.id, "--", path],
+        )?;
+        Ok(listed
+            .split(|byte| *byte == 0)
+            .any(|name| name == path.as_bytes()))
+    }
+
+    /// The text of a file the tree holds.
+    pub(super) fn text(&self, path: &str) -> Result<String, String> {
+        let object = format!("{}:{path}", self.id);
+        String::from_utf8(git(self.root, None, &["show", &object])?)
+            .map_err(|_| format!("{path} in the source tree is not UTF-8"))
+    }
 }
 
 pub(super) fn snapshot(root: &Path, purpose: Purpose) -> Result<Snapshot, String> {

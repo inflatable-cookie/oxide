@@ -994,6 +994,8 @@ fn build_with(
     release: &dyn Fn() -> Result<String, String>,
 ) -> Result<RemoteCommand, String> {
     let variables = environment(variables);
+    let snapshot = source::snapshot(&fixture.repo, Purpose::Platform).unwrap();
+    let uploaded = source::Tree::new(&fixture.repo, &snapshot.tree);
     command::build(
         invocation,
         None,
@@ -1003,7 +1005,7 @@ fn build_with(
             environment: &variables,
             bypass_wrapper: true,
             release,
-            lockfile: false,
+            uploaded: &uploaded,
         },
     )
 }
@@ -1480,6 +1482,7 @@ fn the_remote_command_holds_no_local_path() {
     assert!(error.contains("member/.cargo/config.toml"), "{error}");
     let error = build_in(&fixture, "", &invocation("clippy", &["--fix"]), &[]).unwrap_err();
     assert!(error.contains("--fix"), "{error}");
+    let uploaded = source::Tree::new(&fixture.repo, "HEAD");
     let error = command::build(
         &invocation("check", &[]),
         None,
@@ -1489,7 +1492,7 @@ fn the_remote_command_holds_no_local_path() {
             environment: &[],
             bypass_wrapper: false,
             release: &unreadable("the local rustc version cannot be read"),
-            lockfile: false,
+            uploaded: &uploaded,
         },
     )
     .unwrap_err();
@@ -2448,6 +2451,88 @@ fn prepare_fetches_the_manifest_the_command_names() {
     assert_eq!(
         given.prepare,
         ["cargo", "fetch", "--manifest-path", "member/Cargo.toml"]
+    );
+}
+
+#[test]
+fn prepare_carries_the_commands_config_but_never_net_offline() {
+    let fixture = Fixture::new();
+    let patch = "patch.crates-io.dep.git=\"https://example.test/dep.git\"";
+    let built = build_in(
+        &fixture,
+        "",
+        &invocation("check", &["--config", patch, "--config=net.offline=true"]),
+        &[],
+    )
+    .unwrap();
+    // A patch changes what is fetched, so prepare sees it; the offline setting
+    // is the command's alone, since prepare has network access by design.
+    assert_eq!(built.prepare, ["cargo", "fetch", "--config", patch]);
+    assert!(built.argv.iter().any(|word| word.contains("net.offline")));
+}
+
+#[test]
+fn prepare_locks_to_the_lock_cargo_uses_for_the_selected_manifest() {
+    // An independent nested workspace: the root lock is unrelated to it.
+    let fixture = Fixture::new();
+    fixture.write("Cargo.lock", "version = 4\n");
+    fixture.write(
+        "nested/Cargo.toml",
+        "[workspace]\nmembers = []\n\n[package]\nname = \"nested\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write("nested/src/lib.rs", "");
+    let selected = |fixture: &Fixture| {
+        build_in(
+            fixture,
+            "",
+            &invocation("check", &["--manifest-path", "nested/Cargo.toml"]),
+            &[],
+        )
+        .unwrap()
+        .prepare
+    };
+    assert_eq!(
+        selected(&fixture),
+        ["cargo", "fetch", "--manifest-path", "nested/Cargo.toml"]
+    );
+
+    // Its own lock is the one Cargo reads, so the fetch locks to it.
+    fixture.write("nested/Cargo.lock", "version = 4\n");
+    assert_eq!(
+        selected(&fixture),
+        [
+            "cargo",
+            "fetch",
+            "--locked",
+            "--manifest-path",
+            "nested/Cargo.toml"
+        ]
+    );
+}
+
+#[test]
+fn a_workspace_member_locks_to_the_workspace_root_lock() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"member\"]\n\n[package]\nname = \"app\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write("Cargo.lock", "version = 4\n");
+    fixture.write(
+        "member/Cargo.toml",
+        "[package]\nname = \"member\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write("member/src/lib.rs", "");
+    let built = build_in(&fixture, "member", &invocation("check", &[]), &[]).unwrap();
+    assert_eq!(
+        built.prepare,
+        [
+            "cargo",
+            "fetch",
+            "--locked",
+            "--manifest-path",
+            "member/Cargo.toml"
+        ]
     );
 }
 

@@ -190,7 +190,7 @@ pub(super) fn run(
             "the platform resolves to the machine {machine}, but this oxide was built without the `remote-runs` feature; rebuild it with that feature, or run on a matching host"
         ));
     };
-    let lockfile = source::tree_holds(run.root, &request.source.tree, "Cargo.lock")?;
+    let uploaded = source::Tree::new(run.root, &request.source.tree);
     let command = command::build(
         run.invocation,
         run.exec,
@@ -200,7 +200,7 @@ pub(super) fn run(
             environment: &host.environment,
             bypass_wrapper: host.bypass_wrapper,
             release: host.local_release,
-            lockfile,
+            uploaded: &uploaded,
         },
     )?;
     request.command = command::launch(Phase::Command, &command.argv);

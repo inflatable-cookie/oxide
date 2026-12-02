@@ -479,11 +479,15 @@ both starting at the machine's checkout root.
   `CARGO_NET_GIT_FETCH_WITH_CLI=true`, so Barge's Git URL rewrite applies. The
   request's `env` map holds literal values only, so the paths expand on the
   machine.
-- The prepare argv is `cargo fetch`, with the same toolchain selector and
-  manifest as the command. It adds `--locked` exactly when the uploaded tree
-  holds a `Cargo.lock` at its root. Cargo is a rustup proxy, so prepare also
-  installs the toolchain that `RUSTUP_TOOLCHAIN` names or the checkout pins.
-  No separate toolchain step runs.
+- The prepare argv is `cargo fetch`, with the command's toolchain selector,
+  manifest and `--config` values, so a patch or source replacement applies.
+  `net.offline` is left out, because prepare has network access. It adds
+  `--locked` exactly when the lock Cargo reads for the selected manifest is in
+  the uploaded tree: the `Cargo.lock` beside the nearest enclosing `[workspace]`
+  manifest, or beside the package itself when there is none. An unrelated lock
+  elsewhere does not count. Cargo is a rustup proxy, so prepare also installs
+  the toolchain that `RUSTUP_TOOLCHAIN` names or the checkout pins. No separate
+  toolchain step runs.
 - The machine starts at its checkout root. A run from outside the checkout
   refuses, as does one with `.cargo/config*` or `rust-toolchain*` between the
   working directory and the root. A subdirectory adds the manifest Cargo would
