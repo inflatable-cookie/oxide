@@ -417,6 +417,13 @@ and executes a remote run; Oxide builds the request and maps the result
 - Other commands need their output here: they refuse the flags, and a leased
   one ignores the variables with a note, except that `local` needs no note.
   An external subcommand keeps a `--platform` whose value is not a constraint.
+  `oxide exec` accepts `--platform` before its `--` separator. Only direct
+  `cargo check`, `cargo clippy`, `cargo test` and `cargo nextest run` can go
+  remote. Use bare `cargo` with an optional `+toolchain`, or the Cargo
+  binary of an installed rustup distribution. The machine resolves the
+  distribution for its own host triple. Cargo options before the subcommand,
+  other Cargo commands and other tools keep running here with a note.
+  A host placement launches the original tool with ordinary `exec` custody.
 - The request's owner is the Git work-tree root. Local fallback is allowed.
   Its run budget is the execution budget, or seven days without one.
 - For an independent run, a qualifying remote slot wins the poll. When none
@@ -460,7 +467,9 @@ Submodules and Git LFS refuse any platform request before Barge is asked.
 
 - The argv is `cargo` with the arguments Oxide would use here. The profile
   recipe travels as `--config` values. The machine places build and target
-  directories.
+  directories. For remote `exec`, Cargo keeps the wrapped command's own
+  options and gets the same path checks and `--config` handling. Put any
+  Cargo manifest selection after `--` in the wrapped command.
 - The machine starts at its checkout root. A run from outside the checkout
   refuses, as does one with `.cargo/config*` or `rust-toolchain*` between the
   working directory and the root. A subdirectory adds the manifest Cargo would
@@ -481,6 +490,8 @@ Submodules and Git LFS refuse any platform request before Barge is asked.
   `RUSTDOCFLAGS`, `RUSTFLAGS`, `RUSTUP_TOOLCHAIN`, `RUST_BACKTRACE`,
   `RUST_LIB_BACKTRACE` and `RUST_TEST_THREADS`. The
   [wrapper bypass](#inherited-rustc-wrapper) adds `RUSTC_WRAPPER=""`.
+  This also applies to `exec`. Wrapper variables such as `CARGO_TARGET_DIR`
+  stay on the caller, so a wrapper expecting files there needs a local run.
 - Any other argument or sent value naming a local path refuses: an absolute
   path anywhere (including after `-L` or `=`), `~/`, a `file:` URL, or a
   relative path that climbs out with `..`. Other URLs pass, as do nextest

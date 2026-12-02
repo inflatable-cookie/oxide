@@ -282,6 +282,16 @@ pub(crate) fn take_value_flag(
     Ok(value)
 }
 
+fn take_platform(args: &mut Vec<OsString>) -> Result<Option<String>, String> {
+    take_value_flag(args, PLATFORM)?
+        .map(|value| {
+            value
+                .into_string()
+                .map_err(|_| format!("{PLATFORM} must be valid UTF-8"))
+        })
+        .transpose()
+}
+
 /// A parsed leased command.
 #[derive(Debug, Eq, PartialEq)]
 pub struct Invocation {
@@ -357,6 +367,7 @@ pub const EXEC_USAGE: &str = "\
 USAGE:
     oxide exec [--admission-budget <dur>] [--execution-budget <dur>]
                [--budget-events <fd>] [--manifest-path <Cargo.toml>]
+               [--platform <constraint>]
                [--profile quick|debug|release] [--output <member>]...
                -- <command> [args]
 
@@ -379,12 +390,19 @@ returned (128 + signal when a signal ended it). A terminal standard input is
 not passed: the tool reads end-of-file. Cooperative only: a tool that sets its
 own target or build directory, changes workspace or toolchain, or leaves its
 process group with setsid escapes Oxide's storage and closure.
+
+--platform (or OXIDE_PLATFORM) also allows direct cargo check, clippy, test
+and nextest run commands to run on a Barge machine. A remote run gets only
+the platform environment allowlist. The machine places build and target
+directories.
 ";
 
 /// Parse `oxide exec`. Oxide's options come before the mandatory `--`; the
 /// command after it is kept exactly. `Ok(None)` asks for help.
 pub fn parse_exec(args: &[OsString]) -> Result<Option<Invocation>, String> {
-    let (budget, args) = budget::scan(args)?;
+    let mut args = args.to_vec();
+    let platform = take_platform(&mut args)?;
+    let (budget, args) = budget::scan(&args)?;
     let args = &args[..];
     let mut profile = None;
     let mut manifest_path = None;
@@ -407,10 +425,8 @@ pub fn parse_exec(args: &[OsString]) -> Result<Option<Invocation>, String> {
                 "{NO_DEP_DEBUG_QUICK_ONLY}; Cargo has no environment override that oxide exec could pass to the tool"
             ));
         }
-        for flag in [PLATFORM, RUN_RESULT] {
-            if text == flag || text.starts_with(&format!("{flag}=")) {
-                return Err(platform_flag_refusal(flag, "exec"));
-            }
+        if text == RUN_RESULT || text.starts_with("--run-result=") {
+            return Err(platform_flag_refusal(RUN_RESULT, "exec"));
         }
         let mut value = |flag: &str| -> Result<Option<String>, String> {
             if text == flag {
@@ -481,7 +497,7 @@ pub fn parse_exec(args: &[OsString]) -> Result<Option<Invocation>, String> {
         tool,
         budget,
         package: None,
-        platform: None,
+        platform,
         run_result: None,
     }))
 }
@@ -494,19 +510,12 @@ pub fn parse_leased(command: &str, args: &[OsString]) -> Result<Invocation, Stri
     let known = classify(command) == Class::Modelled || is_building_builtin(command);
     let (platform, run_result) = if known || command == "nextest" || tool_platform_value(&args) {
         (
-            take_value_flag(&mut args, PLATFORM)?,
+            take_platform(&mut args)?,
             take_value_flag(&mut args, RUN_RESULT)?,
         )
     } else {
         (None, take_value_flag(&mut args, RUN_RESULT)?)
     };
-    let platform = platform
-        .map(|value| {
-            value
-                .into_string()
-                .map_err(|_| format!("{PLATFORM} must be valid UTF-8"))
-        })
-        .transpose()?;
     let run_result = run_result.map(PathBuf::from);
     let (budget, mut args) = budget::scan(&args)?;
     let no_dep_debug = take_no_dep_debug(&mut args);
@@ -756,7 +765,7 @@ pub fn refuse_storage_overrides(args: &[OsString]) -> Result<(), String> {
 ///
 /// The scan compares bytes, so one non-UTF-8 argument never hides a later
 /// match (a `--manifest-path` may name a path that is not UTF-8 at all).
-fn flag_value_os(args: &[OsString], flag: &str) -> Option<OsString> {
+pub(crate) fn flag_value_os(args: &[OsString], flag: &str) -> Option<OsString> {
     use std::os::unix::ffi::OsStrExt;
     let mut iter = args.iter();
     let prefix = format!("{flag}=");

@@ -7,7 +7,7 @@
 use super::paths::{self, Kind};
 use crate::cli::{self, Invocation, Profile};
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 /// The only caller variables sent, besides `CARGO_PROFILE_*`.
@@ -27,6 +27,128 @@ const ALLOWED: [&str; 11] = [
 const PROFILE_PREFIX: &str = "CARGO_PROFILE_";
 const TARGET_VARIABLE: &str = "CARGO_BUILD_TARGET";
 
+/// A wrapped verification command. The original exec argv stays available for
+/// host placement. The machine gets Cargo's subcommand and any rustup selector.
+#[derive(Debug)]
+pub(super) struct ExecCargo {
+    subcommand: usize,
+    toolchain: Option<String>,
+}
+
+impl ExecCargo {
+    pub(super) fn parse(
+        tool: &[OsString],
+        variable: &impl Fn(&str) -> Option<OsString>,
+    ) -> Option<Self> {
+        let (program, args) = tool.split_first()?;
+        let explicit = args.first()?.to_str()?.strip_prefix('+');
+        let (subcommand, toolchain) = match (program == "cargo", explicit) {
+            (true, None) => (1, None),
+            (true, Some(name)) if !name.is_empty() && name.bytes().all(toolchain_character) => {
+                (2, Some(format!("+{name}")))
+            }
+            (false, None) => (
+                1,
+                Some(format!("+{}", installed_toolchain(program, variable)?)),
+            ),
+            // The toolchain binary itself does not interpret `+toolchain`.
+            _ => return None,
+        };
+        let args = tool.get(subcommand..)?;
+        match args.first()?.to_str()? {
+            "check" | "clippy" | "test" => (),
+            "nextest" if args.get(1).is_some_and(|arg| arg == "run") => (),
+            _ => return None,
+        }
+        Some(Self {
+            subcommand,
+            toolchain,
+        })
+    }
+
+    fn args<'a>(&self, invocation: &'a Invocation) -> &'a [OsString] {
+        &invocation.tool[self.subcommand..]
+    }
+}
+
+fn toolchain_character(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
+}
+
+/// Recognize a rustup distribution's Cargo, preserving its channel or version
+/// while letting rustup on the machine fill in that machine's host triple.
+fn installed_toolchain(
+    program: &OsStr,
+    variable: &impl Fn(&str) -> Option<OsString>,
+) -> Option<String> {
+    let program = Path::new(program);
+    if program.file_name()? != "cargo" {
+        return None;
+    }
+    let toolchains = variable("RUSTUP_HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| variable("HOME").map(|home| PathBuf::from(home).join(".rustup")))?
+        .join("toolchains")
+        .canonicalize()
+        .ok()?;
+    let program = program.canonicalize().ok()?;
+    let path = program.strip_prefix(toolchains).ok()?;
+    let mut parts = path.iter();
+    let toolchain = parts.next()?.to_str()?;
+    if !parts.eq(["bin", "cargo"].map(OsStr::new)) || !program.is_file() {
+        return None;
+    }
+    let (distribution, arch) = toolchain
+        .strip_suffix("-apple-darwin")
+        .or_else(|| toolchain.strip_suffix("-unknown-linux-gnu"))
+        .or_else(|| toolchain.strip_suffix("-unknown-linux-musl"))?
+        .rsplit_once('-')?;
+    if !matches!(arch, "aarch64" | "x86_64" | "i686") {
+        return None;
+    }
+    let portable = match distribution.split_once('-') {
+        Some(("stable" | "beta" | "nightly", date)) => {
+            let parts: Vec<_> = date.split('-').map(str::as_bytes).collect();
+            matches!(parts.as_slice(), [year, month, day]
+                if [year.len(), month.len(), day.len()] == [4, 2, 2]
+                && parts.iter().all(|part| part.iter().all(u8::is_ascii_digit)))
+        }
+        Some(_) => false,
+        None => {
+            matches!(distribution, "stable" | "beta" | "nightly")
+                || (distribution.split('.').count() == 3
+                    && distribution.split('.').all(|part| {
+                        !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+                    }))
+        }
+    };
+    portable.then(|| distribution.to_owned())
+}
+
+/// Cargo arguments and workspace selection shared by the two entry points.
+pub(super) fn manifest(invocation: &Invocation, exec: Option<&ExecCargo>) -> Option<PathBuf> {
+    let (name, args) = cargo(invocation, exec);
+    let manifest = match exec {
+        Some(_) => cli::flag_value_os(args, "--manifest-path").map(PathBuf::from),
+        None => invocation.manifest_path.clone(),
+    };
+    manifest.or_else(|| paths::short_manifest(name, args))
+}
+
+fn cargo<'a>(invocation: &'a Invocation, exec: Option<&ExecCargo>) -> (&'a str, &'a [OsString]) {
+    match exec {
+        Some(exec) => {
+            let args = exec.args(invocation);
+            let name = args[0]
+                .to_str()
+                .expect("selected exec Cargo subcommand is UTF-8");
+            (name, args)
+        }
+        None => (&invocation.command, &invocation.cargo_args),
+    }
+}
+
 /// What the caller's side knows.
 pub(super) struct Caller<'a> {
     /// The canonical checkout root.
@@ -44,13 +166,20 @@ pub(super) struct RemoteCommand {
     pub(super) env: BTreeMap<String, String>,
 }
 
-pub(super) fn build(invocation: &Invocation, caller: &Caller<'_>) -> Result<RemoteCommand, String> {
+pub(super) fn build(
+    invocation: &Invocation,
+    exec: Option<&ExecCargo>,
+    caller: &Caller<'_>,
+) -> Result<RemoteCommand, String> {
     let nested = caller.cwd.strip_prefix(caller.root).map_err(|_| {
         "--platform runs from inside the checkout it verifies; change into it first".to_owned()
     })?;
     refuse_directory_settings(caller.root, nested)?;
-    let args = invocation
-        .cargo_args
+    let (name, args) = cargo(invocation, exec);
+    if exec.is_some() {
+        cli::refuse_storage_overrides(args)?;
+    }
+    let args = args
         .iter()
         .map(|argument| {
             argument
@@ -64,12 +193,12 @@ pub(super) fn build(invocation: &Invocation, caller: &Caller<'_>) -> Result<Remo
         .position(|argument| argument == "--")
         .unwrap_or(args.len());
     let (options, trailing) = args.split_at(separator);
-    if invocation.command == "clippy" && options.iter().any(|argument| argument == "--fix") {
+    if name == "clippy" && options.iter().any(|argument| argument == "--fix") {
         return Err(
             "--platform cannot take clippy --fix: the fixes would stay on the machine".to_owned(),
         );
     }
-    if invocation.command == "nextest"
+    if name == "nextest"
         && options.iter().any(|argument| {
             argument.starts_with("-R") || argument == "--rerun" || argument.starts_with("--rerun=")
         })
@@ -80,8 +209,11 @@ pub(super) fn build(invocation: &Invocation, caller: &Caller<'_>) -> Result<Remo
     }
 
     let mut argv = vec!["cargo".to_owned()];
+    if let Some(toolchain) = exec.and_then(|exec| exec.toolchain.as_ref()) {
+        argv.push(toolchain.clone());
+    }
     let manifest_given = options_for_machine(
-        &invocation.command,
+        name,
         options,
         caller,
         !nested.as_os_str().is_empty(),

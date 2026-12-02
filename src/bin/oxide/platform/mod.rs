@@ -45,6 +45,7 @@ pub(crate) struct Selection {
     /// The constraint and the text it came from.
     platform: Option<(String, PlatformConstraint)>,
     run_result: Option<PathBuf>,
+    exec: Option<command::ExecCargo>,
 }
 
 /// Where the command goes next.
@@ -67,37 +68,49 @@ impl std::fmt::Debug for ReservedLocal {
     }
 }
 
-/// The flags win over the environment. On a command whose output is needed
-/// here the flags were already refused by name, and the variables are ignored.
+/// The flags win over the environment. Commands whose output is needed here
+/// ignore the placement variables. Exec also accepts a flag for a local tool.
 pub(crate) fn select(
     invocation: &Invocation,
     variable: impl Fn(&str) -> Option<OsString>,
 ) -> Result<Option<Selection>, String> {
     let set = |name: &str| variable(name).filter(|value| !value.is_empty());
-    if !cli::verifies(&invocation.command, &invocation.cargo_args) {
-        for name in [PLATFORM_ENV, RUN_RESULT_ENV] {
-            if set(name).is_some_and(|value| name != PLATFORM_ENV || value != "local") {
-                eprintln!(
-                    "oxide: {name} applies to {}; this command runs as usual",
-                    cli::PLATFORM_COMMANDS
-                );
-            }
+    let requested = invocation
+        .platform
+        .as_ref()
+        .map(|value| (cli::PLATFORM, OsString::from(value)))
+        .or_else(|| set(PLATFORM_ENV).map(|value| (PLATFORM_ENV, value)));
+    let modelled = cli::verifies(&invocation.command, &invocation.cargo_args);
+    let exec = if invocation.command == "exec"
+        && requested
+            .as_ref()
+            .is_some_and(|(_, value)| value != "local")
+    {
+        command::ExecCargo::parse(&invocation.tool, &variable)
+    } else {
+        None
+    };
+    let result_from_env = set(RUN_RESULT_ENV).map(PathBuf::from);
+    if !modelled && result_from_env.is_some() {
+        eprintln!(
+            "oxide: {RUN_RESULT_ENV} applies to {}; this command runs as usual",
+            cli::PLATFORM_COMMANDS
+        );
+    }
+    if !modelled && exec.is_none() {
+        if let Some((source, _)) = requested.as_ref().filter(|(_, value)| value != "local") {
+            eprintln!(
+                "oxide: {source} applies to {}; this command runs as usual",
+                cli::PLATFORM_COMMANDS
+            );
         }
         return Ok(None);
     }
-    let requested = match &invocation.platform {
-        Some(value) => Some((cli::PLATFORM, value.clone())),
-        None => set(PLATFORM_ENV)
-            .map(|value| {
-                value
-                    .into_string()
-                    .map(|value| (PLATFORM_ENV, value))
-                    .map_err(|_| format!("{PLATFORM_ENV} must be valid UTF-8"))
-            })
-            .transpose()?,
-    };
     let platform = requested
         .map(|(source, value)| {
+            let value = value
+                .into_string()
+                .map_err(|_| format!("{source} must be valid UTF-8"))?;
             constraint::parse(&value)
                 .map(|constraint| (value, constraint))
                 .map_err(|error| format!("{source}: {error}"))
@@ -107,7 +120,7 @@ pub(crate) fn select(
     let run_result = invocation
         .run_result
         .clone()
-        .or_else(|| set(RUN_RESULT_ENV).map(PathBuf::from))
+        .or(result_from_env.filter(|_| modelled))
         .map(|path| {
             std::path::absolute(&path)
                 .map_err(|error| format!("cannot resolve --run-result: {error}"))
@@ -117,6 +130,7 @@ pub(crate) fn select(
         (platform.is_some() || run_result.is_some()).then_some(Selection {
             platform,
             run_result,
+            exec,
         }),
     )
 }
@@ -243,10 +257,7 @@ fn dispatch(
         record::clear(path)?;
     }
     // The checkout is the one holding the workspace the command names.
-    let directory = invocation
-        .manifest_path
-        .clone()
-        .or_else(|| paths::short_manifest(&invocation.command, &invocation.cargo_args))
+    let directory = command::manifest(invocation, selection.exec.as_ref())
         .and_then(|manifest| host.cwd.join(manifest).parent().map(Path::to_path_buf))
         .unwrap_or_else(|| host.cwd.clone());
     let Some((text, constraint)) = selection.platform else {
@@ -334,6 +345,7 @@ fn dispatch(
         Resolution::Remote { lease, .. } => {
             let run = remote::Run {
                 invocation,
+                exec: selection.exec.as_ref(),
                 root: &root,
                 run_result: selection.run_result.as_deref(),
                 started,

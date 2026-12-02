@@ -40,7 +40,7 @@ fn artifact_commands_refuse_a_platform_before_any_effect() {
     for args in [
         &["build", "--platform", "linux-any"][..],
         &["run", "--platform=linux-any"],
-        &["exec", "--platform", "linux-any", "--", "make"],
+        &["exec", "--run-result", "result.json", "--", "make"],
         &["nextest", "list", "--platform", "linux-any"],
         &["fmt", "--platform", "linux-any"],
     ] {
@@ -51,10 +51,116 @@ fn artifact_commands_refuse_a_platform_before_any_effect() {
             .unwrap();
         assert!(!output.status.success(), "{args:?} succeeded");
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("--platform"), "{args:?}: {stderr}");
+        let flag = if args[0] == "exec" {
+            "--run-result"
+        } else {
+            "--platform"
+        };
+        assert!(stderr.contains(flag), "{args:?}: {stderr}");
         assert!(!log.exists(), "{args:?} invoked Cargo");
         assert!(!pool.exists(), "{args:?} created a pool");
     }
+}
+
+#[test]
+fn exec_keeps_its_local_tool_and_only_places_direct_cargo_verification() {
+    let scratch = Scratch::new();
+    let root = scratch.path();
+    let app = root.join("app");
+    let pool = root.join("pool");
+    let barge = root.join("barge");
+    let manifest = app.join("Cargo.toml");
+    fs::create_dir_all(&app).unwrap();
+    fs::write(&manifest, "[workspace]\n").unwrap();
+    fs::write(app.join(".gitignore"), "target\n").unwrap();
+    git(&app, &["init", "--quiet"]);
+    git(&app, &["add", "-A"]);
+    git(&app, &["commit", "--quiet", "-m", "fixture"]);
+    let (bin, log) = fake_cargo(root, &manifest);
+    std::os::unix::fs::symlink(bin.join("cargo"), bin.join("python3")).unwrap();
+    let foreign = if cfg!(target_os = "linux") {
+        "darwin-x86_64"
+    } else {
+        "linux-x86_64"
+    };
+    let invoke = |args: &[&str], platform: Option<&str>| {
+        let mut command = private_env(root, &bin, &pool);
+        command
+            .current_dir(&app)
+            .env("OXIDE_POOL_CAP", "1GiB")
+            .env("OXIDE_POOL_CREATE", "1")
+            .env("BARGE_STATE_DIR", &barge)
+            .args(["exec", "--admission-budget", "20s"])
+            .args(args);
+        if let Some(platform) = platform {
+            command.env("OXIDE_PLATFORM", platform);
+        }
+        let output = command.output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{args:?}: {stderr}");
+        assert!(stderr.contains("build+execute strategy"), "{stderr}");
+        stderr
+    };
+
+    for (args, forwarded, note) in [
+        (&["--", "cargo", "build"][..], "build", "OXIDE_PLATFORM"),
+        (&["--", "python3", "x.py"], "x.py", "OXIDE_PLATFORM"),
+        (
+            &["--", "sh", "-c", "exec cargo run"],
+            "run",
+            "OXIDE_PLATFORM",
+        ),
+        (
+            &["--", "cargo", "--locked", "test"],
+            "--locked test",
+            "OXIDE_PLATFORM",
+        ),
+        (
+            &["--platform", foreign, "--", "cargo", "nextest", "list"],
+            "nextest list",
+            "--platform",
+        ),
+        (
+            &["--", bin.join("cargo").to_str().unwrap(), "check"],
+            "check",
+            "OXIDE_PLATFORM",
+        ),
+    ] {
+        let stderr = invoke(args, Some(foreign));
+        assert!(
+            stderr.contains(&format!("{note} applies")),
+            "{args:?}: {stderr}"
+        );
+        assert!(!barge.exists(), "{args:?} opened Barge");
+        assert_eq!(
+            fs::read_to_string(&log).unwrap().lines().last(),
+            Some(forwarded)
+        );
+    }
+    for (args, platform) in [
+        (&["--", "cargo", "test", "--workspace"][..], None),
+        (
+            &["--platform=local", "--", "cargo", "test", "--workspace"],
+            Some(foreign),
+        ),
+    ] {
+        let stderr = invoke(args, platform);
+        assert!(!stderr.contains("applies to"), "{stderr}");
+        assert!(!barge.exists(), "{args:?} opened Barge");
+        assert_eq!(
+            fs::read_to_string(&log).unwrap().lines().last(),
+            Some("test --workspace")
+        );
+    }
+    let stderr = invoke(
+        &["--platform=host", "--", "cargo", "+1.97.1", "check"],
+        Some(foreign),
+    );
+    assert!(stderr.contains("oxide: placement: host"), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(log).unwrap().lines().last(),
+        Some("+1.97.1 check")
+    );
 }
 
 #[test]
