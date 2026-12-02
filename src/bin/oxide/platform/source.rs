@@ -112,6 +112,21 @@ impl<'a> Tree<'a> {
             .any(|name| name == path.as_bytes()))
     }
 
+    /// Every `Cargo.toml` the tree holds, at any depth, relative to its root.
+    pub(super) fn manifests(&self) -> Result<Vec<String>, String> {
+        let listed = git(
+            self.root,
+            None,
+            &["ls-tree", "-r", "-z", "--name-only", self.id],
+        )?;
+        Ok(listed
+            .split(|byte| *byte == 0)
+            .filter_map(|name| std::str::from_utf8(name).ok())
+            .filter(|name| *name == "Cargo.toml" || name.ends_with("/Cargo.toml"))
+            .map(str::to_owned)
+            .collect())
+    }
+
     /// The text of the file at `path`, or `None` when the tree does not hold it.
     pub(super) fn text(&self, path: &str) -> Result<Option<String>, String> {
         if !self.holds(path)? {

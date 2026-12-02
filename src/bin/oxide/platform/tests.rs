@@ -2729,6 +2729,163 @@ fn a_run_below_an_ignored_manifest_names_the_manifest_the_upload_holds() {
 }
 
 #[test]
+fn a_path_dependency_under_the_workspace_is_a_member_and_locks_to_its_lock() {
+    // Cargo adds `dep` to the workspace because `app` depends on it by path and
+    // it sits under the root, though `members` names only `app`.
+    let fixture = Fixture::new();
+    fixture.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"app\"]\n\n[package]\nname = \"app\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write("Cargo.lock", "version = 4\n");
+    fixture.write(
+        "app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.0.0\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+    );
+    fixture.write("app/src/lib.rs", "");
+    fixture.write(
+        "dep/Cargo.toml",
+        "[package]\nname = \"dep\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write("dep/src/lib.rs", "");
+    let built = build_in(
+        &fixture,
+        "",
+        &invocation("check", &["--manifest-path", "dep/Cargo.toml"]),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        built.prepare,
+        [
+            "cargo",
+            "fetch",
+            "--locked",
+            "--manifest-path",
+            "dep/Cargo.toml"
+        ]
+    );
+}
+
+#[test]
+fn a_path_dependency_the_workspace_excludes_is_its_own_workspace() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"app\"]\nexclude = [\"dep\"]\n\n[package]\nname = \"app\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write("Cargo.lock", "version = 4\n");
+    fixture.write(
+        "app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.0.0\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+    );
+    fixture.write("app/src/lib.rs", "");
+    fixture.write(
+        "dep/Cargo.toml",
+        "[package]\nname = \"dep\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write("dep/src/lib.rs", "");
+    let built = build_in(
+        &fixture,
+        "",
+        &invocation("check", &["--manifest-path", "dep/Cargo.toml"]),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        built.prepare,
+        ["cargo", "fetch", "--manifest-path", "dep/Cargo.toml"]
+    );
+}
+
+#[test]
+fn path_dependencies_count_in_every_section_and_transitively() {
+    // `app` reaches `dev` in dev-dependencies, `dev` reaches `leaf` in a target
+    // table, and `leaf` reaches `shared` through `[workspace.dependencies]`.
+    let fixture = Fixture::new();
+    fixture.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"app\"]\n\n[workspace.dependencies]\nshared = { path = \"shared\" }\n\n[package]\nname = \"app\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write("Cargo.lock", "version = 4\n");
+    fixture.write(
+        "app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.0.0\"\n\n[dev-dependencies]\ndev = { path = \"../dev\" }\n",
+    );
+    fixture.write("app/src/lib.rs", "");
+    fixture.write(
+        "dev/Cargo.toml",
+        "[package]\nname = \"dev\"\nversion = \"0.0.0\"\n\n[target.'cfg(unix)'.dependencies]\nleaf = { path = \"../leaf\" }\n",
+    );
+    fixture.write("dev/src/lib.rs", "");
+    fixture.write(
+        "leaf/Cargo.toml",
+        "[package]\nname = \"leaf\"\nversion = \"0.0.0\"\n\n[dependencies]\nshared = { workspace = true }\n",
+    );
+    fixture.write("leaf/src/lib.rs", "");
+    fixture.write(
+        "shared/Cargo.toml",
+        "[package]\nname = \"shared\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write("shared/src/lib.rs", "");
+    for leaf in ["dev", "leaf", "shared"] {
+        let manifest = format!("{leaf}/Cargo.toml");
+        let built = build_in(
+            &fixture,
+            "",
+            &invocation("check", &["--manifest-path", &manifest]),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            built.prepare,
+            [
+                "cargo",
+                "fetch",
+                "--locked",
+                "--manifest-path",
+                manifest.as_str()
+            ],
+            "{leaf}"
+        );
+    }
+}
+
+#[test]
+fn a_path_dependency_reached_only_through_a_package_outside_the_workspace_is_refused() {
+    // Cargo does not follow `outside` (it is outside `ws`), so `ws/inner` is not
+    // a member through it and Cargo refuses it.
+    let fixture = Fixture::new();
+    fixture.write("ws/Cargo.toml", "[workspace]\nmembers = [\"app\"]\n");
+    fixture.write(
+        "ws/app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.0.0\"\n\n[dependencies]\noutside = { path = \"../../outside\" }\n",
+    );
+    fixture.write("ws/app/src/lib.rs", "");
+    fixture.write(
+        "ws/inner/Cargo.toml",
+        "[package]\nname = \"inner\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write("ws/inner/src/lib.rs", "");
+    fixture.write(
+        "outside/Cargo.toml",
+        "[package]\nname = \"outside\"\nversion = \"0.0.0\"\n\n[dependencies]\ninner = { path = \"../ws/inner\" }\n",
+    );
+    fixture.write("outside/src/lib.rs", "");
+    let error = build_in(
+        &fixture,
+        "",
+        &invocation("check", &["--manifest-path", "ws/inner/Cargo.toml"]),
+        &[],
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("cannot place ws/inner/Cargo.toml"),
+        "{error}"
+    );
+}
+
+#[test]
 fn an_unconfirmed_result_is_reported_and_never_repeated() {
     let fixture = Fixture::new();
     let platform = host_platform();

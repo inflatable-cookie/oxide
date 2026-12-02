@@ -483,14 +483,21 @@ both starting at the machine's checkout root.
   manifest and `--config` values, so a patch or source replacement applies.
   `net.offline` is left out, because prepare has network access. It adds
   `--locked` exactly when the `Cargo.lock` beside the workspace root is in the
-  uploaded tree. Oxide finds that root from the manifests in the upload, by
-  Cargo's rule: an explicit `package.workspace`, a package that is its own
-  workspace, or the nearest ancestor `[workspace]` that lists the package as a
-  member and does not exclude it. Globs in `members` and `exclude` match whole
-  path components (`*`, `?`, `[...]`, `**`). No local Cargo runs, so the
-  requested toolchain need not be installed here, and an ignored manifest
-  neither joins nor blocks a workspace. A package the upload's manifests place
-  in no workspace is refused before the run, as the command would refuse it.
+  uploaded tree. Oxide finds that root from the manifests in the upload, applying
+  Cargo's selection rule: an explicit `package.workspace`; a package that is its
+  own workspace; otherwise the nearest ancestor `[workspace]` that takes the
+  package as a member. A member is a package its `members` globs list, or a path
+  dependency of a member, in any dependency section (including
+  `[workspace.dependencies]` inheritance), that sits under the workspace
+  directory, followed transitively. `exclude` removes a package from membership,
+  and Cargo does not follow a path dependency that leaves the workspace
+  directory. Globs match whole path components (`*`, `?`, `[...]`, `**`). A
+  pattern that uses other syntax, such as braces or escapes, matches only its
+  literal text, so a package it was meant to list is refused unless another rule
+  places it. No local Cargo runs, so the requested toolchain need not be installed
+  here, and an ignored manifest neither joins nor blocks a workspace. A package
+  the upload's manifests place in no workspace is refused before the run, as the
+  command would refuse it.
   Cargo is a rustup proxy, so prepare also installs the toolchain that
   `RUSTUP_TOOLCHAIN` names or the checkout pins. No separate toolchain step
   runs.
