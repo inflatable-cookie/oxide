@@ -1136,8 +1136,15 @@ fn probing_an_abandoned_hold_is_not_reported_as_a_byte_walk() {
     let view = managed::prepare_pool(&pool).unwrap();
     assert_eq!(view.slots.len(), 1);
     assert_eq!(view.slots[0].state, SlotOccupancy::Idle);
-    let (micros, walked, _, opaque) = super::admission_cost::latest(&pool);
-    assert!(opaque, "the probe is an opaque listing");
+    let (micros, walked, listed, opaque) = super::admission_cost::latest(&pool);
+    let breakdown = super::admission_cost::latest_breakdown(&pool);
+    assert!(
+        !opaque,
+        "abandoned-hold acquisition runs outside the pool lock"
+    );
+    assert_eq!(listed, 0, "no inventory listing under the pool lock");
+    assert_eq!(breakdown.barge_holds, 0);
+    assert_eq!(breakdown.barge_listings, 0);
     assert_eq!(
         walked, 0,
         "a lock probe is not a byte walk ({micros} µs under the lock)"
@@ -1171,7 +1178,13 @@ fn byte_pressure_lists_protection_once_for_every_victim_it_retires() {
         .iter()
         .filter(|walk| matches!(walk, PoolWalk::Inventory))
         .count();
-    assert_eq!(listed, 1, "{walks:?}");
+    assert_eq!(
+        listed, 0,
+        "byte-pressure eviction checks candidates in O(1) without a full inventory: {walks:?}"
+    );
+    let breakdown = super::admission_cost::latest_breakdown(&pool);
+    assert_eq!(breakdown.inventory_listings, 0);
+    assert_eq!(breakdown.barge_listings, 0);
 }
 
 #[test]
@@ -1300,21 +1313,19 @@ fn admission_cost_and_protection_at_the_256_slot_ceiling() {
     assert!(warm.grant.reused_slot);
     assert!(walks.is_empty(), "warm admission does not walk the payload");
     let (warm_us, walked, listed, opaque) = admission_cost::latest(&pool);
+    let warm_breakdown = admission_cost::latest_breakdown(&pool);
     assert_eq!(
         (walked, listed, opaque),
-        (0, 0, true),
-        "Barge hold resolves by enumerating markers"
+        (0, 0, false),
+        "warm reuse acquires its Barge hold outside the pool lock"
     );
-    let summary = admission_cost::take_summary()
-        .expect("unavailable listing count triggers the build summary");
-    assert!(
-        summary.contains("Barge listing count unavailable"),
-        "{summary}"
-    );
-    assert!(
-        summary.contains("accounting") && summary.contains("byte walks 0"),
-        "{summary}"
-    );
+    assert_eq!(warm_breakdown.barge_holds, 0);
+    assert_eq!(warm_breakdown.barge_listings, 0);
+    assert_eq!(warm_breakdown.entry_stats, 0);
+    let warm_summary = admission_cost::take_summary();
+    if warm_us <= 2_000_000 {
+        assert_eq!(warm_summary, None);
+    }
     managed::release(&pool, &warm.grant.lease_id).unwrap();
     drop(warm);
 
@@ -1347,10 +1358,18 @@ fn admission_cost_and_protection_at_the_256_slot_ceiling() {
         "a ceiling eviction walks no evicted tree under the pool lock: {walks:?}"
     );
     let (eviction_us, walked, listed, opaque) = admission_cost::latest(&pool);
+    let eviction_breakdown = admission_cost::latest_breakdown(&pool);
     assert_eq!(
         (walked, listed, opaque),
-        (0, 256, true),
-        "one bytes-free protection listing, no sizing walk"
+        (0, 0, false),
+        "ceiling eviction selects victim and holds fresh root outside the pool lock"
+    );
+    assert_eq!(eviction_breakdown.barge_listings, 0);
+    assert_eq!(eviction_breakdown.barge_holds, 0);
+    assert_eq!(eviction_breakdown.inventory_listings, 0);
+    assert!(
+        eviction_breakdown.entry_stats <= 2,
+        "only O(1) victim revalidation under the pool lock: {eviction_breakdown:?}"
     );
     // Timings are observations; the walk counts above prove that the deleted
     // tree is not what the admission's lock hold is spent on.
@@ -1398,7 +1417,11 @@ fn admission_cost_and_protection_at_the_256_slot_ceiling() {
     );
     assert_eq!(walks, [PoolWalk::Inventory]);
     let (refused_us, walked, listed, opaque) = admission_cost::latest(&pool);
-    assert_eq!((walked, listed, opaque), (0, 512, false));
+    let refused_breakdown = admission_cost::latest_breakdown(&pool);
+    assert_eq!((walked, listed, opaque), (0, 0, false));
+    assert_eq!(refused_breakdown.barge_listings, 0);
+    assert_eq!(refused_breakdown.inventory_listings, 0);
+    assert_eq!(refused_breakdown.entry_stats, 0);
 
     let ((), walks) = count_pool_walks(|| {
         assert_eq!(managed::status(&pool).unwrap().slots.len(), 256);
@@ -1408,7 +1431,7 @@ fn admission_cost_and_protection_at_the_256_slot_ceiling() {
         );
         let history = admission_cost::recorded(&pool).unwrap().unwrap();
         assert!(
-            history.contains("explicit inventory entries 512"),
+            history.contains("explicit inventory entries 0"),
             "{history}"
         );
         assert!(
@@ -1418,7 +1441,7 @@ fn admission_cost_and_protection_at_the_256_slot_ceiling() {
     });
     assert!(walks.is_empty(), "default status walks and lists no roots");
     writeln!(std::io::stderr().lock(),
-        "256 slots, timings in µs and root counts: adoption max {max_prepare_us} (8 rows per batch, 0 walks, marker count unavailable), warm {warm_us} (0 walks, marker count unavailable), reserve {reserve_us} (0 roots), eviction {eviction_us} (1 walk, marker count unavailable, admission wall {admission_wall:?}), refusal {refused_us} (0 walks, 512 explicit inventory entries), status 0 roots, warm and eviction summaries disclosed the unavailable listing count"
+        "256 slots, timings in µs and root counts: adoption max {max_prepare_us} (8 rows per batch, 0 walks), warm {warm_us} (0 walks, 0 under-lock listings), reserve {reserve_us} (0 roots), eviction {eviction_us} (0 walks, 0 under-lock listings, admission wall {admission_wall:?}), refusal {refused_us} (0 walks, 0 under-lock listings), status 0 roots"
     ).unwrap();
 }
 
@@ -1479,10 +1502,9 @@ fn admission_release_and_status_only_walk_the_roots_they_need() {
         .1;
     let (lease, walks) = count_pool_walks(|| managed::lease(eviction));
     let lease = lease.unwrap();
-    assert_eq!(
-        walks,
-        vec![PoolWalk::Inventory],
-        "the decision lists protection; it does not evict under the pool lock"
+    assert!(
+        walks.is_empty(),
+        "byte-pressure eviction checks candidates in O(1) and does not evict under the pool lock: {walks:?}"
     );
     assert!(
         roots[0].exists(),
@@ -1994,4 +2016,271 @@ fn idle_reuse_skips_barge_held_slot_and_surfaces_barge_held_when_none_is_free() 
 
     drop(external_hold_first);
     drop(external_hold_second);
+}
+
+/// Populate `pool` with `count` idle, Barge-owned slots (all belonging to
+/// `project_base` except slot 1 which belongs to `warm_project`), with
+/// recorded sizes so admission does not walk them.
+fn populate_barge_owned_slots(
+    pool: &Path,
+    warm_project: &Path,
+    other_project: &Path,
+    workspace: &Path,
+    count: usize,
+) {
+    assert!(count >= 2 && count <= super::MAX_SLOTS);
+    let seed = managed::lease(request(pool, warm_project, workspace, "seed")).unwrap();
+    let seed_lease_id = seed.grant.lease_id.clone();
+    managed::release(pool, &seed_lease_id).unwrap();
+    drop(seed);
+
+    let storage = fixture_storage(pool);
+    let mut created = Vec::with_capacity(count - 1);
+    for _ in 1..count {
+        let root = storage.create("slot").unwrap();
+        fs::create_dir(root.path.join("build")).unwrap();
+        fs::write(root.path.join("build/artifact"), b"tiny").unwrap();
+        created.push((root.id, root.folder));
+    }
+
+    update_ledger(pool, |ledger| {
+        let template = ledger["slots"][0].clone();
+        let store = ledger["store_id"].as_str().unwrap().to_owned();
+        let mut slots = Vec::with_capacity(count);
+        let mut first = template.clone();
+        first["rank"] = (count as u64).into();
+        slots.push(first);
+        for (idx, (root_id, folder)) in created.into_iter().enumerate() {
+            let slot_id = (idx + 2) as u64;
+            let mut row = template.clone();
+            row["id"] = slot_id.into();
+            row["incarnation"] = 1_u64.into();
+            row["state"] = "idle".into();
+            row["project"] = other_project.to_str().unwrap().into();
+            row["workspace"] = workspace.to_str().unwrap().into();
+            row["lease_id"] = serde_json::Value::Null;
+            row["last_lease_id"] = format!("v1.{store}.{slot_id}.1.{slot_id}").into();
+            row["dir"] = folder.into();
+            row["root"] = root_id.into();
+            row["owned"] = true.into();
+            // Oldest rank is slot `count`, so slot `count` is evicted first.
+            row["rank"] = ((count as u64) - (idx as u64 + 1)).into();
+            row["recorded"] = serde_json::json!({
+                "for_lease": row["last_lease_id"],
+                "logical_bytes": 1024,
+                "entries": 1,
+                "at_ms": 1,
+            });
+            slots.push(row);
+        }
+        ledger["slots"] = slots.into();
+        ledger["capacity_policy"] = super::RAISED_CAPACITY_POLICY_VERSION.into();
+        ledger["next_slot"] = ((count as u64) + 1).into();
+        ledger["next_lease"] = ((count as u64) + 1).into();
+        ledger["next_rank"] = ((count as u64) + 1).into();
+    });
+}
+
+#[test]
+fn under_lock_accounting_does_not_scale_with_inventory_entries() {
+    use super::admission_cost;
+    use std::io::Write;
+
+    let mut observations = Vec::new();
+    for slot_count in [193_usize, super::MAX_SLOTS] {
+        let fixture = Fixture::new(&format!("scale-{slot_count}"));
+        let pool = fixture.pool();
+        let warm_project = fixture.dir("warm-project");
+        let other_project = fixture.dir("other-project");
+        let active_project = fixture.dir("active-project");
+        let new_project = fixture.dir("new-project");
+        let workspace = fixture.dir("workspace");
+        populate_barge_owned_slots(&pool, &warm_project, &other_project, &workspace, slot_count);
+
+        // Hold one live slot so `recover_abandoned_holds` runs with an active
+        // holder on every subsequent admission (at 256 slots this previously
+        // triggered 256+256 = 512 explicit inventory entries under the lock).
+        let active = managed::lease(request(&pool, &active_project, &workspace, "active")).unwrap();
+        let _ = managed::settle_pending_evictions(&pool).unwrap();
+
+        let warm_started = std::time::Instant::now();
+        let warm = managed::lease(request(&pool, &warm_project, &workspace, "warm")).unwrap();
+        let warm_wall = warm_started.elapsed();
+        assert!(warm.grant.reused_slot);
+        let (warm_lock_us, warm_walked, warm_listed, warm_opaque) = admission_cost::latest(&pool);
+        let warm_breakdown = admission_cost::latest_breakdown(&pool);
+        assert_eq!((warm_walked, warm_listed, warm_opaque), (0, 0, false));
+        assert_eq!(warm_breakdown.barge_listings, 0);
+        assert_eq!(warm_breakdown.barge_holds, 0);
+        assert_eq!(warm_breakdown.inventory_listings, 0);
+        assert_eq!(warm_breakdown.entry_stats, 0);
+        assert_eq!(warm_breakdown.ledger_reads, 1);
+        managed::release(&pool, &warm.grant.lease_id).unwrap();
+        drop(warm);
+
+        let new_started = std::time::Instant::now();
+        let fresh = managed::lease(request(&pool, &new_project, &workspace, "fresh")).unwrap();
+        let new_wall = new_started.elapsed();
+        assert!(!fresh.grant.reused_slot);
+        let (new_lock_us, new_walked, new_listed, new_opaque) = admission_cost::latest(&pool);
+        let new_breakdown = admission_cost::latest_breakdown(&pool);
+        assert_eq!((new_walked, new_listed, new_opaque), (0, 0, false));
+        assert_eq!(new_breakdown.barge_listings, 0);
+        assert_eq!(new_breakdown.barge_holds, 0);
+        assert_eq!(new_breakdown.inventory_listings, 0);
+        assert!(
+            new_breakdown.entry_stats <= 2,
+            "under-lock stats must be O(1) at {slot_count} slots: {new_breakdown:?}"
+        );
+        assert_eq!(new_breakdown.ledger_reads, 1);
+
+        let status_line = admission_cost::recorded(&pool).unwrap().unwrap();
+        assert!(
+            status_line.contains("explicit inventory entries 0"),
+            "{status_line}"
+        );
+        observations.push(format!(
+            "{slot_count} slots: warm lock {warm_lock_us} µs (wall {warm_wall:?}, breakdown {warm_breakdown:?}), new lock {new_lock_us} µs (wall {new_wall:?}, breakdown {new_breakdown:?}), status: {status_line}"
+        ));
+
+        managed::release(&pool, &fresh.grant.lease_id).unwrap();
+        drop(fresh);
+        managed::release(&pool, &active.grant.lease_id).unwrap();
+        drop(active);
+        let _ = managed::settle_pending_evictions(&pool).unwrap();
+    }
+
+    writeln!(
+        std::io::stderr().lock(),
+        "scale observations:\n  {}",
+        observations.join("\n  ")
+    )
+    .unwrap();
+}
+
+#[test]
+fn concurrent_inventory_change_between_prelock_and_lock_retries_without_stale_admission_or_eviction(
+) {
+    // Scenario A: warm reuse candidate changes incarnation between out-of-lock
+    // hold acquisition and under-lock re-check -> must retry, never grant the
+    // stale incarnation.
+    {
+        let fixture = Fixture::new("concurrent-warm");
+        let pool = fixture.pool();
+        let project = fixture.dir("project");
+        let workspace = fixture.dir("workspace");
+        let first = managed::lease(request(&pool, &project, &workspace, "first")).unwrap();
+        managed::release(&pool, &first.grant.lease_id).unwrap();
+        drop(first);
+
+        let pool_for_hook = pool.clone();
+        let leased = super::pool::with_before_lock_hook(
+            move || {
+                update_ledger(&pool_for_hook, |ledger| {
+                    ledger["slots"][0]["incarnation"] = 2_u64.into();
+                });
+            },
+            || managed::lease(request(&pool, &project, &workspace, "second")).unwrap(),
+        );
+        assert!(leased.grant.reused_slot);
+        assert_eq!(
+            leased.grant.incarnation, "2",
+            "re-check must retry and grant the current incarnation, never the stale one"
+        );
+        managed::release(&pool, &leased.grant.lease_id).unwrap();
+        drop(leased);
+    }
+
+    // Scenario B: ceiling victim is pinned between out-of-lock selection and
+    // under-lock re-check -> must NOT evict the pinned victim; must skip to
+    // the next eligible LRU slot.
+    {
+        let fixture = Fixture::new("concurrent-evict-pin");
+        let pool = fixture.pool();
+        let warm_project = fixture.dir("warm");
+        let other_project = fixture.dir("other");
+        let new_project = fixture.dir("new");
+        let workspace = fixture.dir("workspace");
+        populate_barge_owned_slots(
+            &pool,
+            &warm_project,
+            &other_project,
+            &workspace,
+            super::MAX_SLOTS,
+        );
+
+        let ledger: serde_json::Value =
+            serde_json::from_slice(&fs::read(pool.join("ledger.json")).unwrap()).unwrap();
+        let oldest_slot = super::MAX_SLOTS as u64;
+        let oldest_root = ledger["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|slot| slot["id"].as_u64() == Some(oldest_slot))
+            .unwrap()["root"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let second_oldest_slot = (super::MAX_SLOTS - 1) as u64;
+
+        let pool_for_hook = pool.clone();
+        let root_for_hook = oldest_root.clone();
+        let admitted = super::pool::with_before_lock_hook(
+            move || {
+                let storage = fixture_storage(&pool_for_hook);
+                storage
+                    .pin_in(None, &root_for_hook, "concurrent pin")
+                    .unwrap();
+            },
+            || managed::lease(request(&pool, &new_project, &workspace, "fresh")).unwrap(),
+        );
+        assert!(!admitted.grant.reused_slot);
+        let snap = managed::snapshot(&pool).unwrap();
+        assert!(
+            snap.slots
+                .iter()
+                .any(|slot| slot.slot_id == oldest_slot.to_string()),
+            "concurrently pinned victim {oldest_slot} must never be evicted"
+        );
+        assert!(
+            !snap
+                .slots
+                .iter()
+                .any(|slot| slot.slot_id == second_oldest_slot.to_string()),
+            "next eligible LRU slot {second_oldest_slot} should be retired instead"
+        );
+        managed::release(&pool, &admitted.grant.lease_id).unwrap();
+        drop(admitted);
+        let _ = managed::settle_pending_evictions(&pool).unwrap();
+    }
+
+    // Scenario C: abandoned held slot changes lease_id between out-of-lock
+    // recovery probe and under-lock re-check -> must NOT clobber the new lease
+    // to Idle.
+    {
+        let fixture = Fixture::new("concurrent-abandoned");
+        let pool = fixture.pool();
+        let project = fixture.dir("project");
+        let workspace = fixture.dir("workspace");
+        let held = managed::lease(request(&pool, &project, &workspace, "gone")).unwrap();
+        // Simulate crash: drop hold without releasing ledger row.
+        drop(held);
+
+        let pool_for_hook = pool.clone();
+        let view = super::pool::with_before_lock_hook(
+            move || {
+                update_ledger(&pool_for_hook, |ledger| {
+                    ledger["slots"][0]["lease_id"] = "v1.changed.1.1.999".into();
+                    ledger["slots"][0]["last_lease_id"] = "v1.changed.1.1.999".into();
+                });
+            },
+            || managed::ledger_view(&pool).unwrap(),
+        );
+        assert_eq!(
+            view.slots[0].lease_id.as_deref(),
+            Some("v1.changed.1.1.999"),
+            "concurrent lease replacement must not be overwritten by a stale out-of-lock recovery"
+        );
+        assert_eq!(view.slots[0].state, SlotOccupancy::Held);
+    }
 }

@@ -968,8 +968,14 @@ impl PoolStorage {
         #[cfg(test)]
         HOLD_ATTEMPTS.with(|count| count.set(count.get() + 1));
         admission_cost::opaque_listing();
-        area.try_hold(id, Mode::Exclusive)
-            .map_err(|error| format!("cannot test slot root {id}: {error}"))
+        admission_cost::counted_barge_hold();
+        admission_cost::in_accounting_sub_phase(
+            admission_cost::AccountingSubPhase::BargeHold,
+            || {
+                area.try_hold(id, Mode::Exclusive)
+                    .map_err(|error| format!("cannot test slot root {id}: {error}"))
+            },
+        )
     }
 
     /// Try one exclusive hold attempt for a scan or a probe.
@@ -982,8 +988,14 @@ impl PoolStorage {
         #[cfg(test)]
         HOLD_ONCE_ATTEMPTS.with(|count| count.set(count.get() + 1));
         admission_cost::opaque_listing();
-        area.try_hold_once(id, Mode::Exclusive)
-            .map_err(|error| format!("cannot test slot root {id}: {error}"))
+        admission_cost::counted_barge_hold();
+        admission_cost::in_accounting_sub_phase(
+            admission_cost::AccountingSubPhase::BargeHold,
+            || {
+                area.try_hold_once(id, Mode::Exclusive)
+                    .map_err(|error| format!("cannot test slot root {id}: {error}"))
+            },
+        )
     }
 
     /// Snapshot held root IDs with Barge's single-attempt listing probes.
@@ -995,10 +1007,15 @@ impl PoolStorage {
         if FAIL_HOLD_SNAPSHOT.with(std::cell::Cell::get) {
             return Err("injected hold snapshot failure".to_owned());
         }
-        let listing = self
-            .area_for(project_folder)?
-            .list_without_bytes()
-            .map_err(|error| format!("cannot inspect slot holds: {error}"))?;
+        admission_cost::counted_barge_listing();
+        let listing = admission_cost::in_accounting_sub_phase(
+            admission_cost::AccountingSubPhase::BargeListing,
+            || {
+                self.area_for(project_folder)?
+                    .list_without_bytes()
+                    .map_err(|error| format!("cannot inspect slot holds: {error}"))
+            },
+        )?;
         admission_cost::listed(listing.roots.len() + listing.stragglers.len());
         Ok(listing
             .roots
@@ -1033,18 +1050,24 @@ impl PoolStorage {
 
     /// One metadata-only inventory for a ceiling refusal or a protected victim.
     pub(crate) fn list_protection(&self) -> Result<Vec<barge::RootInfo>, String> {
-        let mut roots = Vec::new();
-        for area in self.areas()? {
-            #[cfg(test)]
-            observe_pool_walk(PoolWalk::Inventory);
-            let listing = area.list_without_bytes().map_err(|error| {
-                admission_cost::opaque_listing();
-                error.to_string()
-            })?;
-            admission_cost::listed(listing.roots.len() + listing.stragglers.len());
-            roots.extend(listing.roots);
-        }
-        Ok(roots)
+        admission_cost::counted_inventory_listing();
+        admission_cost::in_accounting_sub_phase(
+            admission_cost::AccountingSubPhase::InventoryListing,
+            || {
+                let mut roots = Vec::new();
+                for area in self.areas()? {
+                    #[cfg(test)]
+                    observe_pool_walk(PoolWalk::Inventory);
+                    let listing = area.list_without_bytes().map_err(|error| {
+                        admission_cost::opaque_listing();
+                        error.to_string()
+                    })?;
+                    admission_cost::listed(listing.roots.len() + listing.stragglers.len());
+                    roots.extend(listing.roots);
+                }
+                Ok(roots)
+            },
+        )
     }
 
     /// Evict one root from whichever area holds it.
@@ -1123,9 +1146,15 @@ impl PoolStorage {
     /// Take a waiting exclusive hold on a root.
     pub fn hold(&self, id: &str) -> Result<Hold, String> {
         admission_cost::opaque_listing();
-        self.area
-            .hold(id, Mode::Exclusive)
-            .map_err(|error| format!("cannot hold slot root {id}: {error}"))
+        admission_cost::counted_barge_hold();
+        admission_cost::in_accounting_sub_phase(
+            admission_cost::AccountingSubPhase::BargeHold,
+            || {
+                self.area
+                    .hold(id, Mode::Exclusive)
+                    .map_err(|error| format!("cannot hold slot root {id}: {error}"))
+            },
+        )
     }
 
     /// Try to take an exclusive hold without waiting. `None` means another
@@ -1214,6 +1243,216 @@ pub fn eviction_moved(error: &barge::Error) -> bool {
             .contains("; evicted root remains in trash at ")
 }
 
+fn valid_barge_root_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn read_barge_record_json(
+    parent: &std::fs::File,
+    name: &std::ffi::CStr,
+) -> std::io::Result<serde_json::Value> {
+    use std::fs::File;
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::MetadataExt;
+
+    const MAX_RECORD: u64 = 16 * 1024;
+    // SAFETY: the held directory and C string are live for the call.
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: openat returned a new descriptor, now owned by File.
+    let file = unsafe { File::from_raw_fd(fd) };
+    let metadata = file.metadata()?;
+    // SAFETY: geteuid is infallible and needs no arguments.
+    if !metadata.is_file()
+        || metadata.len() > MAX_RECORD
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o022 != 0
+    {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_RECORD + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_RECORD {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    serde_json::from_slice(&bytes).map_err(std::io::Error::other)
+}
+
+fn open_slot_parent_dir(path: &Path) -> Result<std::fs::File, ()> {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let parent = path.parent().ok_or(())?;
+    if std::fs::canonicalize(parent).map_err(|_| ())? != parent {
+        return Err(());
+    }
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(parent)
+        .map_err(|_| ())
+}
+
+fn verify_slot_marker_in(
+    parent: &std::fs::File,
+    path: &Path,
+    folder: Option<&str>,
+    id: &str,
+) -> Result<(), ()> {
+    use crate::fs_util::open_directory_at;
+    use std::ffi::{CString, OsStr};
+    use std::fs::File;
+    use std::os::fd::AsFd;
+
+    if !valid_barge_root_id(id) {
+        return Err(());
+    }
+    let leaf = CString::new(path.file_name().and_then(OsStr::to_str).ok_or(())?).map_err(|_| ())?;
+    let root = open_directory_at(parent.as_fd(), &leaf)
+        .map(File::from)
+        .map_err(|_| ())?;
+    let marker = read_barge_record_json(&root, c".barge-root.json").map_err(|_| ())?;
+    let area = folder.map_or_else(
+        || format!("{NAMESPACE}/{POOL_AREA}"),
+        |folder| format!("{NAMESPACE}/{POOL_AREA}-{}", slug(folder)),
+    );
+    if marker["id"].as_str() != Some(id) || marker["area"].as_str() != Some(area.as_str()) {
+        return Err(());
+    }
+    Ok(())
+}
+
+fn slot_hold_is_locked_in(parent: &std::fs::File, id: &str) -> Result<bool, ()> {
+    use crate::fs_util::open_directory_at;
+    use std::ffi::CString;
+    use std::fs::File;
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd};
+    use std::os::unix::fs::MetadataExt;
+
+    if !valid_barge_root_id(id) {
+        return Err(());
+    }
+    let locks_dir = match open_directory_at(parent.as_fd(), c".barge")
+        .and_then(|barge| open_directory_at(barge.as_fd(), c"locks"))
+    {
+        Ok(dir) => File::from(dir),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err(()),
+    };
+    let lock_name = CString::new(format!("{id}.lock")).map_err(|_| ())?;
+    // SAFETY: the held directory and C string are live for the call.
+    let fd = unsafe {
+        libc::openat(
+            locks_dir.as_raw_fd(),
+            lock_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if fd < 0 {
+        let error = std::io::Error::last_os_error();
+        return if error.kind() == std::io::ErrorKind::NotFound {
+            Ok(false)
+        } else {
+            Err(())
+        };
+    }
+    // SAFETY: openat returned a new descriptor, now owned by File.
+    let file = unsafe { File::from_raw_fd(fd) };
+    let metadata = file.metadata().map_err(|_| ())?;
+    // SAFETY: geteuid is infallible and needs no arguments.
+    if !metadata.is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o022 != 0
+    {
+        return Err(());
+    }
+    // SAFETY: file stays open for the non-blocking flock probe and drops immediately.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        Ok(false)
+    } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK) {
+        Ok(true)
+    } else {
+        Err(())
+    }
+}
+
+/// Probe one known slot's Barge hold lock without listing the area.
+///
+/// Returns `Ok(true)` when another holder keeps the lock, `Ok(false)` when no
+/// lock is held (including when no lock file exists yet), and `Err(())` when
+/// the lock state cannot be read safely (callers must treat unknown as held).
+pub(crate) fn slot_hold_is_locked(path: &Path, id: &str) -> Result<bool, ()> {
+    admission_cost::counted_entry_stat(1);
+    admission_cost::in_accounting_sub_phase(admission_cost::AccountingSubPhase::EntryStat, || {
+        let parent = open_slot_parent_dir(path)?;
+        slot_hold_is_locked_in(&parent, id)
+    })
+}
+
+/// Check in O(1) whether one known slot is currently unheld, unpinned, and
+/// still bears its recorded Barge root marker.
+///
+/// Any missing marker, unreadable pin, unreadable lock, or unexpected metadata
+/// returns `false` (unknown stays unknown and is never evictable). Barge's own
+/// `evict` still re-verifies marker, hold, and pin under its area lock.
+pub(crate) fn slot_is_unprotected(path: &Path, folder: Option<&str>, id: &str) -> bool {
+    use crate::fs_util::open_directory_at;
+    use std::ffi::CString;
+    use std::os::fd::{AsFd, AsRawFd};
+
+    admission_cost::counted_entry_stat(1);
+    admission_cost::in_accounting_sub_phase(admission_cost::AccountingSubPhase::EntryStat, || {
+        let Ok(parent) = open_slot_parent_dir(path) else {
+            return false;
+        };
+        if verify_slot_marker_in(&parent, path, folder, id).is_err() {
+            return false;
+        }
+        let Ok(pin_name) = CString::new(format!("{id}.json")) else {
+            return false;
+        };
+        let pinned_or_unknown = match open_directory_at(parent.as_fd(), c".barge")
+            .and_then(|barge| open_directory_at(barge.as_fd(), c"pins"))
+        {
+            Ok(pins) => {
+                // SAFETY: pins descriptor and C string are live for the call.
+                let fd = unsafe {
+                    libc::openat(
+                        pins.as_raw_fd(),
+                        pin_name.as_ptr(),
+                        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+                    )
+                };
+                if fd >= 0 {
+                    // SAFETY: close the descriptor we just opened.
+                    unsafe { libc::close(fd) };
+                    true
+                } else {
+                    std::io::Error::last_os_error().kind() != std::io::ErrorKind::NotFound
+                }
+            }
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        };
+        if pinned_or_unknown {
+            return false;
+        }
+        matches!(slot_hold_is_locked_in(&parent, id), Ok(false))
+    })
+}
+
 /// Read a single Barge pin record for a known slot. Barge has no public pin
 /// reason accessor at the pinned revision. This private-layout read is only
 /// for diagnostics. A missing, raced or unreadable fact cannot permit eviction.
@@ -1224,76 +1463,17 @@ pub(crate) fn slot_pin_reason(
 ) -> Result<Option<String>, ()> {
     use crate::fs_util::{entry_label, open_directory_at};
     use std::ffi::{CStr, CString, OsStr};
-    use std::fs::{File, OpenOptions};
-    use std::io::Read;
-    use std::os::fd::{AsFd, AsRawFd, FromRawFd};
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::fs::File;
+    use std::os::fd::AsFd;
 
-    const MAX_RECORD: u64 = 16 * 1024;
-    fn read_json(parent: &File, name: &CStr) -> std::io::Result<serde_json::Value> {
-        // SAFETY: the held directory and C string are live for the call.
-        let fd = unsafe {
-            libc::openat(
-                parent.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
-            )
-        };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: openat returned a new descriptor, now owned by File.
-        let file = unsafe { File::from_raw_fd(fd) };
-        let metadata = file.metadata()?;
-        // SAFETY: geteuid is infallible and needs no arguments.
-        if !metadata.is_file()
-            || metadata.len() > MAX_RECORD
-            || metadata.uid() != unsafe { libc::geteuid() }
-            || metadata.mode() & 0o022 != 0
-        {
-            return Err(std::io::ErrorKind::InvalidData.into());
-        }
-        let mut bytes = Vec::new();
-        file.take(MAX_RECORD + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_RECORD {
-            return Err(std::io::ErrorKind::InvalidData.into());
-        }
-        serde_json::from_slice(&bytes).map_err(std::io::Error::other)
-    }
-
-    let parent = path.parent().ok_or(())?;
-    if std::fs::canonicalize(parent).map_err(|_| ())? != parent {
-        return Err(());
-    }
-    let parent = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(parent)
-        .map_err(|_| ())?;
+    let parent = open_slot_parent_dir(path)?;
+    verify_slot_marker_in(&parent, path, folder, id)?;
     let open_child =
         |parent: &File, name: &CStr| open_directory_at(parent.as_fd(), name).map(File::from);
-    let leaf = CString::new(path.file_name().and_then(OsStr::to_str).ok_or(())?).map_err(|_| ())?;
-    let root = open_child(&parent, &leaf).map_err(|_| ())?;
-    let marker = read_json(&root, c".barge-root.json").map_err(|_| ())?;
-    let area = folder.map_or_else(
-        || format!("{NAMESPACE}/{POOL_AREA}"),
-        |folder| format!("{NAMESPACE}/{POOL_AREA}-{}", slug(folder)),
-    );
-    if marker["id"].as_str() != Some(id) || marker["area"].as_str() != Some(area.as_str()) {
-        return Err(());
-    }
-    if !id
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        || id.is_empty()
-        || id.len() > 64
-    {
-        return Err(());
-    }
     let pin_name = CString::new(format!("{id}.json")).map_err(|_| ())?;
     let pin = open_child(&parent, c".barge")
         .and_then(|barge| open_child(&barge, c"pins"))
-        .and_then(|pins| read_json(&pins, &pin_name));
+        .and_then(|pins| read_barge_record_json(&pins, &pin_name));
     match pin {
         Ok(pin)
             if pin["schema"].as_str() == Some(barge::pin::PIN_SCHEMA)

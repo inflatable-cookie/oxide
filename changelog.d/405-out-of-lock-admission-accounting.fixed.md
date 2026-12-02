@@ -1,0 +1,1 @@
+Move inventory-scaling admission accounting, Barge hold acquisition, and ceiling victim selection outside the pool lock with O(1) under-lock revalidation, and report `accounting` sub-phases in `admission-cost.json` and `oxide status`.

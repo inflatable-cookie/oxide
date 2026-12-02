@@ -32,9 +32,12 @@ pub(super) fn write_config(pool: &Path, config: &PoolConfig) -> Result<(), Lease
 }
 
 pub(super) fn write_ledger(pool: &Path, ledger: &Ledger) -> Result<(), LeaseError> {
-    let bytes = serde_json::to_vec(ledger).map_err(|error| LeaseError::Io(error.to_string()))?;
-    persist_private_file(&pool.join(LEDGER_NAME), &bytes)?;
-    Ok(())
+    admission_cost::in_accounting_sub_phase(admission_cost::AccountingSubPhase::LedgerWrite, || {
+        let bytes =
+            serde_json::to_vec(ledger).map_err(|error| LeaseError::Io(error.to_string()))?;
+        persist_private_file(&pool.join(LEDGER_NAME), &bytes)?;
+        Ok(())
+    })
 }
 
 /// Read-side shape checks: identities, the recorded slot path and the
@@ -136,14 +139,17 @@ pub(super) fn read_config(pool: &Path) -> Result<PoolConfig, LeaseError> {
 }
 
 pub(super) fn read_ledger(pool: &Path) -> Result<Ledger, LeaseError> {
-    let bytes = read_private_file(&pool.join(LEDGER_NAME))?;
-    let ledger: Ledger =
-        serde_json::from_slice(&bytes).map_err(|_| LeaseError::UnknownAccounting)?;
-    if !matches!(ledger.version, LEGACY_LEDGER_VERSION | LEDGER_VERSION) {
-        return Err(LeaseError::BackingMismatch);
-    }
-    validate_ledger_read(&ledger)?;
-    Ok(ledger)
+    admission_cost::counted_ledger_read();
+    admission_cost::in_accounting_sub_phase(admission_cost::AccountingSubPhase::LedgerRead, || {
+        let bytes = read_private_file(&pool.join(LEDGER_NAME))?;
+        let ledger: Ledger =
+            serde_json::from_slice(&bytes).map_err(|_| LeaseError::UnknownAccounting)?;
+        if !matches!(ledger.version, LEGACY_LEDGER_VERSION | LEDGER_VERSION) {
+            return Err(LeaseError::BackingMismatch);
+        }
+        validate_ledger_read(&ledger)?;
+        Ok(ledger)
+    })
 }
 
 impl Pool {

@@ -94,11 +94,44 @@ thread_local! {
     /// test can prove a refused adoption quarantines its row instead of
     /// refusing every command.
     pub(super) static FAIL_ADOPTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// One-shot callback invoked right before acquiring the pool lock after
+    /// out-of-lock preparation, so tests can simulate concurrent inventory or
+    /// ledger changes deterministically.
+    pub(super) static BEFORE_LOCK_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
 pub(in crate::lease) fn fail_next_adoption() {
     FAIL_ADOPTION.with(|flag| flag.set(true));
+}
+
+#[cfg(test)]
+pub(super) fn run_before_lock_hook() {
+    let hook = BEFORE_LOCK_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+pub(in crate::lease) fn with_before_lock_hook<T>(
+    hook: impl FnOnce() + 'static,
+    body: impl FnOnce() -> T,
+) -> T {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            BEFORE_LOCK_HOOK.with(|slot| {
+                slot.borrow_mut().take();
+            });
+        }
+    }
+    BEFORE_LOCK_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+    let _clear = Clear;
+    body()
 }
 
 #[cfg(test)]

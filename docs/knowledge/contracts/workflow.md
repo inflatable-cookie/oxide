@@ -815,7 +815,12 @@ says `temp: inherited <path>` or `temp: oxide <path>`.
   The budget is not a quota. A running build may pass it.
 - **Accounting:** each walk is bounded. An incomplete walk refuses with
   `unknown_accounting` and names its cause. Its bytes never make a slot evictable,
-  and reuse needs the slot's own walk to be complete.
+  and reuse needs the slot's own walk to be complete. Inventory-scaling
+  admission work — abandoned-hold acquisition, idle-root existence checks,
+  warm-reuse and fresh-root Barge holds, and ceiling victim selection or
+  refusal diagnosis — runs outside the pool lock and re-validates the affected
+  slot identity and protection in O(1) under the lock, retrying on concurrent
+  change rather than committing stale state.
 - **Host reserve:** no pool is created below 20 GiB of free space. A supervised
   build samples the pool filesystem about once a second. At 22 GiB free (the 20 GiB
   reserve plus a 2 GiB margin) it stops the owned process group. The stop is an
@@ -1117,7 +1122,10 @@ Privacy & Security, Developer Tools. It states that the cause is inferred.
   the checkout's stray-output scan and the Cargo home) under one 60-second budget.
   It still writes nothing. A pending deletion makes coverage unknown.
 - The recent admission maxima come from `admission-cost.json`, a diagnostic
-  replaced atomically but not flushed to disk. After a crash it may be
+  replaced atomically but not flushed to disk. When `accounting` is the slowest
+  phase, `oxide status` reports its sub-phase breakdown (`ledger-read`,
+  `barge-open`, `barge-listing`, `barge-hold`, `entry-stats`,
+  `inventory-listing`, `ledger-write`). After a crash it may be
   unreadable; the next sample starts it again.
 - Status also reports the config file and its source, the effective host limit,
   Time Machine and Spotlight state, legacy and orphaned pools, the newest 16

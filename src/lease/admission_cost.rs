@@ -42,6 +42,86 @@ impl Phase {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AccountingSubPhase {
+    LedgerRead,
+    BargeOpen,
+    BargeListing,
+    BargeHold,
+    EntryStat,
+    InventoryListing,
+    LedgerWrite,
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(default)]
+pub(crate) struct AccountingBreakdown {
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub(crate) ledger_read_us: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub(crate) barge_open_us: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub(crate) barge_listing_us: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub(crate) barge_hold_us: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub(crate) entry_stat_us: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub(crate) inventory_listing_us: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub(crate) ledger_write_us: u64,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub(crate) ledger_reads: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub(crate) barge_listings: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub(crate) barge_holds: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub(crate) entry_stats: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub(crate) inventory_listings: usize,
+}
+
+impl AccountingBreakdown {
+    fn add_micros(&mut self, sub: AccountingSubPhase, elapsed: u64) {
+        let slot = match sub {
+            AccountingSubPhase::LedgerRead => &mut self.ledger_read_us,
+            AccountingSubPhase::BargeOpen => &mut self.barge_open_us,
+            AccountingSubPhase::BargeListing => &mut self.barge_listing_us,
+            AccountingSubPhase::BargeHold => &mut self.barge_hold_us,
+            AccountingSubPhase::EntryStat => &mut self.entry_stat_us,
+            AccountingSubPhase::InventoryListing => &mut self.inventory_listing_us,
+            AccountingSubPhase::LedgerWrite => &mut self.ledger_write_us,
+        };
+        *slot = slot.saturating_add(elapsed);
+    }
+
+    fn format_sub_phases(&self) -> Option<String> {
+        let parts: Vec<String> = [
+            ("ledger-read", self.ledger_read_us),
+            ("barge-open", self.barge_open_us),
+            ("barge-listing", self.barge_listing_us),
+            ("barge-hold", self.barge_hold_us),
+            ("entry-stats", self.entry_stat_us),
+            ("inventory-listing", self.inventory_listing_us),
+            ("ledger-write", self.ledger_write_us),
+        ]
+        .into_iter()
+        .filter(|(_, us)| *us > 0)
+        .map(|(name, us)| format!("{name} {:.1} ms", us as f64 / 1000.0))
+        .collect();
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 struct Cost {
     micros: u64,
@@ -54,6 +134,8 @@ struct Cost {
 pub(super) struct Sample {
     micros: u64,
     phases: [Cost; PHASES.len()],
+    #[serde(default)]
+    accounting: AccountingBreakdown,
 }
 
 impl Sample {
@@ -82,8 +164,16 @@ impl Sample {
                 || cost.listed != 0
                 || cost.opaque_listing
             {
+                let sub = if phase == Phase::Accounting {
+                    self.accounting
+                        .format_sub_phases()
+                        .map(|detail| format!(" [{detail}]"))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 phases.push(format!(
-                    "{} {:.1} ms, byte walks {}, inventory entries {}{}",
+                    "{} {:.1} ms{sub}, byte walks {}, inventory entries {}{}",
                     phase.name(),
                     cost.micros as f64 / 1000.0,
                     cost.walked,
@@ -244,6 +334,50 @@ pub(crate) fn in_phase<T>(phase: Phase, action: impl FnOnce() -> T) -> T {
     action()
 }
 
+pub(crate) fn in_accounting_sub_phase<T>(sub: AccountingSubPhase, action: impl FnOnce() -> T) -> T {
+    let started = TRACE.with_borrow(|trace| trace.is_some().then(Instant::now));
+    let result = action();
+    if let Some(started) = started {
+        let elapsed = micros(started.elapsed());
+        TRACE.with_borrow_mut(|trace| {
+            if let Some(trace) = trace {
+                trace.sample.accounting.add_micros(sub, elapsed);
+            }
+        });
+    }
+    result
+}
+
+fn observe_accounting(action: impl FnOnce(&mut AccountingBreakdown)) {
+    TRACE.with_borrow_mut(|trace| {
+        if let Some(trace) = trace {
+            action(&mut trace.sample.accounting);
+        }
+    });
+}
+
+pub(crate) fn counted_ledger_read() {
+    observe_accounting(|detail| detail.ledger_reads = detail.ledger_reads.saturating_add(1));
+}
+
+pub(crate) fn counted_barge_listing() {
+    observe_accounting(|detail| detail.barge_listings = detail.barge_listings.saturating_add(1));
+}
+
+pub(crate) fn counted_barge_hold() {
+    observe_accounting(|detail| detail.barge_holds = detail.barge_holds.saturating_add(1));
+}
+
+pub(crate) fn counted_entry_stat(count: usize) {
+    observe_accounting(|detail| detail.entry_stats = detail.entry_stats.saturating_add(count));
+}
+
+pub(crate) fn counted_inventory_listing() {
+    observe_accounting(|detail| {
+        detail.inventory_listings = detail.inventory_listings.saturating_add(1);
+    });
+}
+
 fn observe(action: impl FnOnce(&mut Cost)) {
     TRACE.with_borrow_mut(|trace| {
         if let Some(trace) = trace {
@@ -361,11 +495,18 @@ pub fn recorded(pool: &Path) -> Result<Option<String>, String> {
         .into_iter()
         .max_by_key(|phase| slowest.phases[*phase as usize].micros)
         .unwrap_or(Phase::Accounting);
+    let phase_label = if slow_phase == Phase::Accounting {
+        match slowest.accounting.format_sub_phases() {
+            Some(detail) => format!("{}: {detail}", slow_phase.name()),
+            None => slow_phase.name().to_owned(),
+        }
+    } else {
+        slow_phase.name().to_owned()
+    };
     Ok(Some(format!(
-        "recent admission maxima ({} holds): lock {:.1} ms ({}), byte walks {walked}, explicit inventory entries {listed}{}",
+        "recent admission maxima ({} holds): lock {:.1} ms ({phase_label}), byte walks {walked}, explicit inventory entries {listed}{}",
         history.len(),
         slowest.micros as f64 / 1000.0,
-        slow_phase.name(),
         if opaque == 0 { String::new() } else { format!(", Barge listing count unavailable for {opaque} holds") }
     )))
 }
@@ -380,6 +521,12 @@ pub(super) fn latest(pool: &Path) -> (u64, usize, usize, bool) {
         sample.listed(),
         sample.opaque_listing(),
     )
+}
+
+#[cfg(test)]
+pub(super) fn latest_breakdown(pool: &Path) -> AccountingBreakdown {
+    let history = read(&pool.join(MANAGED_NAME)).unwrap();
+    history.last().unwrap().accounting
 }
 
 #[cfg(test)]

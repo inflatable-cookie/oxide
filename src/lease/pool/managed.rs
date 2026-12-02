@@ -382,6 +382,40 @@ pub fn lease(request: LeaseRequest) -> Result<Leased, LeaseError> {
 
 /// [`lease`], with this admission's accounting notes.
 pub fn lease_measured(request: LeaseRequest) -> Result<Leased, LeaseError> {
+    use super::prelock::{
+        discard_unused_pre_lease, prepare_lease, prepare_open, LockedOutcome, PreLease,
+        MAX_CONCURRENT_RETRIES,
+    };
+    for attempt in 0..MAX_CONCURRENT_RETRIES {
+        let pre_open = prepare_open(&request.pool, None);
+        let cleanup_storage = pre_open.as_ref().and_then(|pre| pre.storage.clone());
+        let mut pre_lease = match pre_open.as_ref() {
+            Some(pre) => prepare_lease(&request, pre)?,
+            None => PreLease::None,
+        };
+        let allow_retry = attempt + 1 < MAX_CONCURRENT_RETRIES;
+        let outcome = {
+            match Pool::open_observed_with_prelock(
+                &request.pool,
+                Phase::Accounting,
+                pre_open,
+                allow_retry,
+            ) {
+                Ok(LockedOutcome::Done(mut pool)) => {
+                    pool.lease_with_prelock(&request, &mut pre_lease, allow_retry)
+                }
+                Ok(LockedOutcome::Retry) => Ok(LockedOutcome::Retry),
+                Err(error) => Err(error),
+            }
+        };
+        // PoolLock is guaranteed dropped before releasing any unused hold or
+        // discarding any unused pre-created fresh root.
+        discard_unused_pre_lease(&request.pool, cleanup_storage.as_ref(), pre_lease);
+        match outcome? {
+            LockedOutcome::Done(leased) => return Ok(leased),
+            LockedOutcome::Retry => continue,
+        }
+    }
     Pool::open_observed(&request.pool, Phase::Accounting)?.lease(&request)
 }
 
