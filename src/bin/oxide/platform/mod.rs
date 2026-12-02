@@ -294,6 +294,7 @@ fn dispatch(
         owner: RunOwner::Checkout(root.clone()),
         outputs: Vec::new(),
         outputs_max_bytes: None,
+        secrets: Vec::new(),
         // Every remote run is version 2. Its prepare argv and the command's
         // launchers are set once a machine is held, in `remote::run`.
         version: RunVersion::V2,

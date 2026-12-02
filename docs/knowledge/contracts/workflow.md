@@ -430,7 +430,7 @@ and executes a remote run; Oxide builds the request and maps the result
   qualifies, a matching host can reserve an Oxide build permit in the usual
   queue. Oxide waits for both until either qualifies and uses that same
   reservation for local slot admission. Joined runs use their outer session's
-  permit route. [Barge's placement order and live-state filters](https://github.com/inflatable-cookie/barge/blob/2b5980e97858d25ef86c58b6a6763878654cfa76/docs/knowledge/runs.md#resolution-order)
+  permit route. [Barge's placement order and live-state filters](https://github.com/inflatable-cookie/barge/blob/5ec174d9e3f20b7cc0e4e91ce9cb763aa6e4761c/docs/knowledge/runs.md#resolution-order)
 - Oxide shows wait positions for the host or machine and prints Barge's
   explanation once as `oxide: placement: …`. Ctrl-C cancels the wait. A
   matching host remains Barge's fallback when its capacity wait ends. The
@@ -498,9 +498,10 @@ both starting at the machine's checkout root.
   here, and an ignored manifest neither joins nor blocks a workspace. A package
   the upload's manifests place in no workspace is refused before the run, as the
   command would refuse it.
-  Cargo is a rustup proxy, so prepare also installs the toolchain that
-  `RUSTUP_TOOLCHAIN` names or the checkout pins. No separate toolchain step
-  runs.
+  The machine's rustup and Cargo tools come from operator-mounted, read-only
+  directories, with `PATH` and `RUSTUP_HOME` set by the machine. A requested
+  toolchain must already be installed there. If it is missing, the run fails at
+  `Preparing` and follows the matching-host fallback.
 - The machine starts at its checkout root. A run from outside the checkout
   refuses, as does one with `.cargo/config*` or `rust-toolchain*` between the
   working directory and the root. A subdirectory adds the nearest `Cargo.toml`
@@ -546,9 +547,6 @@ both starting at the machine's checkout root.
   names the requested toolchain too. Barge's optional `image` identifies the
   operator-configured image used for the run and is preserved in
   `RunResult.image`; the one-line summary includes it when present.
-- Named toolchains that a machine lacks are fetched on demand. Bazzite's rustup
-  attempts the fetch (observed on 2026-12-02 with a nonexistent version, which
-  failed at download); a failed fetch is a Toolchain-stage failure.
 - The caller's Cargo configuration files and rustup directory overrides do not
   travel. `clippy --fix` and nextest `--rerun` refuse.
 
@@ -570,14 +568,15 @@ rather than the exit status, which is never returned as the command's.
 Output from prepare does not count as the command having started, so an
 admission window that closes during prepare still ends the wait.
 
-Private Git dependencies are unavailable to remote runs until Barge's Git
-credential relay (a later pin move). The daemon's fetch credential applies to
-version 1 only, so a prepare that needs a private repository fails and falls
-back or exits 75 as above.
+Private Git dependencies fetch during `prepare` through Barge's Git credential
+relay, using the initiating Mac's Git credentials. Barge seals each answer to
+the run, and the remote machine does not keep it. The client must stay connected
+through `prepare` to answer relay requests. A denied or unavailable credential
+fails preparation and follows the matching-host fallback or exits 75 as above.
 
-See Barge's [version 2 places and phases](https://github.com/inflatable-cookie/barge/blob/2b5980e97858d25ef86c58b6a6763878654cfa76/docs/knowledge/runs.md#version-2-places-and-phases),
-its [remote execution contract](https://github.com/inflatable-cookie/barge/blob/2b5980e97858d25ef86c58b6a6763878654cfa76/docs/knowledge/runs.md#remote-execution)
-and the [migration example](https://github.com/inflatable-cookie/barge/blob/2b5980e97858d25ef86c58b6a6763878654cfa76/docs/knowledge/contracts/consumption.md#migrating-remote-runs-to-v2).
+See Barge's [version 2 places and phases](https://github.com/inflatable-cookie/barge/blob/5ec174d9e3f20b7cc0e4e91ce9cb763aa6e4761c/docs/knowledge/runs.md#version-2-places-and-phases),
+its [remote execution contract](https://github.com/inflatable-cookie/barge/blob/5ec174d9e3f20b7cc0e4e91ce9cb763aa6e4761c/docs/knowledge/runs.md#remote-execution)
+and the [migration example](https://github.com/inflatable-cookie/barge/blob/5ec174d9e3f20b7cc0e4e91ce9cb763aa6e4761c/docs/knowledge/contracts/consumption.md#migrating-remote-runs-to-v2).
 
 Output streams live to stdout and stderr. Barge sends a keepalive after 15
 seconds of quiet; the client enforces a 60-second idle timeout for daemons that

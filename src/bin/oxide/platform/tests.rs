@@ -187,6 +187,7 @@ impl Fixture {
             owner: RunOwner::Checkout(self.repo.clone()),
             outputs: Vec::new(),
             outputs_max_bytes: None,
+            secrets: Vec::new(),
             version: RunVersion::V2,
             prepare: None,
             command_offline: false,
@@ -335,6 +336,8 @@ impl Transport for Fake {
             outputs: Vec::new(),
             source_mode: self.source_mode,
             image: self.image.map(str::to_owned),
+            mode: None,
+            labels: Vec::new(),
         })
     }
 
@@ -562,6 +565,7 @@ impl RemoteStateProbe for AvailableMemory<'_> {
             probed.set(true);
         }
         RemoteLiveState::Awake {
+            labels: Vec::new(),
             load: Some(RemoteLoad {
                 mem_available_bytes: Some(self.gib << 30),
                 ..RemoteLoad::default()
