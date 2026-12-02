@@ -74,10 +74,13 @@ impl Transport for Machines {
                 RunEvent::Stage(stage) => events(Event::Stage(stage)),
                 RunEvent::Output { stream, data } => {
                     let pipe = match stream {
-                        RunOutputStream::Stdout => Pipe::Stdout,
-                        RunOutputStream::Stderr => Pipe::Stderr,
+                        RunOutputStream::Stdout => Some(Pipe::Stdout),
+                        RunOutputStream::Stderr => Some(Pipe::Stderr),
+                        RunOutputStream::Unknown => None,
                     };
-                    events(Event::Output(pipe, &data));
+                    if let Some(pipe) = pipe {
+                        events(Event::Output(pipe, &data));
+                    }
                 }
                 _ => {}
             },
@@ -218,13 +221,19 @@ pub(super) fn run(
                     let _ = writeln!(host.stderr, "oxide: {reason}; running locally instead");
                     return Ok(Ended::FallBack(display));
                 }
-                super::LocalFallback::Unavailable(_) => return Err(format!("{reason}; {advice}")),
+                super::LocalFallback::Unavailable(_) => {
+                    return Err(super::refused_platform(
+                        run.requested_platform,
+                        &reason,
+                        &advice,
+                    ))
+                }
             }
         }
         Err(command::BuildError::Failed(error)) => return Err(error),
     };
-    request.command = command::launch(&command.argv, &command.cwd);
-    request.prepare = Some(command::launch(&command.prepare, &command.cwd));
+    request.command = command::launch(&command.argv);
+    request.prepare = Some(command::launch(&command.prepare));
     request.env = command.env;
     if let Some(note) = command.note {
         let _ = writeln!(host.stderr, "oxide: {note}");
@@ -526,6 +535,7 @@ pub(super) fn exit_code(outcome: &RunOutcome) -> u8 {
         RunOutcome::Cancelled => EXIT_CANCELLED,
         RunOutcome::BudgetExpired => budget::Origin::Execution.exit_code(),
         RunOutcome::Infrastructure { .. } => EXIT_INFRASTRUCTURE,
+        RunOutcome::Unknown => EXIT_UNCONFIRMED,
     }
 }
 
@@ -538,6 +548,7 @@ fn stage_name(stage: RunStage) -> &'static str {
         RunStage::Fetching => "Fetching",
         RunStage::Preparing => "Preparing",
         RunStage::Running => "Running",
+        RunStage::Unknown => "Unknown",
     }
 }
 
@@ -559,6 +570,7 @@ fn outcome_text(outcome: &RunOutcome) -> String {
         RunOutcome::Cancelled => "cancelled".to_owned(),
         RunOutcome::BudgetExpired => "budget expired".to_owned(),
         RunOutcome::Infrastructure { stage, .. } => format!("failed at {}", stage_name(*stage)),
+        RunOutcome::Unknown => "unknown outcome".to_owned(),
     }
 }
 
@@ -593,8 +605,14 @@ fn summary(
         .image
         .as_deref()
         .map_or_else(String::new, |image| format!(", image {image}"));
+    let cwd = result
+        .cwd
+        .as_deref()
+        .unwrap_or(".")
+        .escape_debug()
+        .to_string();
     format!(
-        "oxide: remote {platform} on {machine} slot {slot}, tree {}, {outcome}, {:.1}s{wake}, log {log}, {} profile, {} strategy, toolchain {toolchain}{image}{waited}",
+        "oxide: remote {platform} on {machine} slot {slot}, cwd {cwd}, tree {}, {outcome}, {:.1}s{wake}, log {log}, {} profile, {} strategy, toolchain {toolchain}{image}{waited}",
         short(tree),
         run.started.elapsed().as_secs_f64(),
         run.invocation.profile.label(),
@@ -629,6 +647,7 @@ fn report_budget(
         RunOutcome::Signalled { .. } | RunOutcome::Cancelled if !prestart => {
             (budget::Outcome::ChildSignal, None)
         }
+        RunOutcome::Unknown if !prestart => (budget::Outcome::UnconfirmedClosure, None),
         _ => (budget::Outcome::SpawnFailure, None),
     };
     if let Some(origin) = stop {

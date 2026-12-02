@@ -288,7 +288,7 @@ fn watch_every_file(root: &Path, index: &Path) -> Result<(), String> {
 fn refuse_unsupported(root: &Path, index: &Path) -> Result<(), SnapshotError> {
     let refused = |what: &str, path: &[u8]| {
         SnapshotError::Refused(format!(
-            "--platform does not support {what} ({})",
+            "remote runs do not support {what} ({})",
             crate::config::bounded(&String::from_utf8_lossy(path))
         ))
     };

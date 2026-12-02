@@ -32,12 +32,12 @@ fn args(values: &[&str]) -> Vec<OsString> {
 }
 
 /// The words a launcher adds before a phase's Cargo argv.
-const LAUNCHER: usize = 5;
+const LAUNCHER: usize = 4;
 
 /// What the remote launcher sends for the Cargo argv `argv`.
 fn sent(argv: &[&str]) -> Vec<String> {
     let argv: Vec<String> = argv.iter().map(|word| (*word).to_owned()).collect();
-    command::launch(&argv, ".")
+    command::launch(&argv)
 }
 
 fn invocation(command: &str, rest: &[&str]) -> Invocation {
@@ -180,6 +180,7 @@ impl Fixture {
                 patch: None,
             },
             command: Vec::new(),
+            cwd: None,
             env: Default::default(),
             budget: Duration::from_secs(1),
             fallback: Fallback::RemoteOnly,
@@ -323,6 +324,7 @@ impl Transport for Fake {
             tree: request.source.tree.clone(),
             toolchain: self.toolchain.map(str::to_owned),
             command: request.command.clone(),
+            cwd: request.cwd.clone(),
             started_ms: 1,
             finished_ms: 2,
             waking_ms: Some(4_100),
@@ -589,6 +591,7 @@ impl RemoteStateProbe for AvailableMemory<'_> {
                 mem_available_bytes: Some(self.gib << 30),
                 ..RemoteLoad::default()
             }),
+            run_capabilities: Vec::new(),
         }
     }
 }
@@ -1496,7 +1499,7 @@ fn the_remote_command_holds_no_local_path() {
         build_in(&fixture, "", &invocation("test", rest), variables).unwrap_err()
     };
     let error = refused(&["--manifest-path", outside.to_str().unwrap()], &[]);
-    assert!(error.contains("inside the checkout"), "{error}");
+    assert!(error.contains("outside the checkout"), "{error}");
     let in_repo = fixture.repo.join("data").display().to_string();
     for (rest, variables) in [
         (vec!["--", in_repo.as_str()], vec![]),
@@ -1537,7 +1540,7 @@ fn the_remote_command_holds_no_local_path() {
     )
     .unwrap_err();
     let error = error.to_string();
-    assert!(error.contains("inside the checkout"), "{error}");
+    assert!(error.contains("outside the checkout"), "{error}");
 }
 
 /// The machine starts at the root, so every path Cargo or nextest would
@@ -1650,7 +1653,7 @@ fn subdirectory_paths_keep_their_meaning_at_the_root() {
         &["--manifest-path", "/srv/other/Cargo.toml"],
     ] {
         let error = nextest(rest, &[]).unwrap_err();
-        assert!(error.contains("inside the checkout"), "{rest:?}: {error}");
+        assert!(error.contains("outside the checkout"), "{rest:?}: {error}");
     }
     for rerun in [
         &["--rerun", "latest"][..],
@@ -1722,7 +1725,7 @@ fn any_path_only_this_host_has_is_refused() {
     ] {
         let error = build_in(&fixture, "", &invocation("test", rest), &[]).unwrap_err();
         assert!(
-            error.contains("local path") || error.contains("inside the checkout"),
+            error.contains("local path") || error.contains("outside the checkout"),
             "{rest:?}: {error}"
         );
     }
@@ -1878,13 +1881,25 @@ fn submodules_and_lfs_are_refused_before_barge() {
             &format!("160000,{head},vendor"),
         ]);
     });
+    assert!(
+        gitlink.starts_with(&format!("refused --platform {FOREIGN}:")),
+        "{gitlink}"
+    );
     assert!(gitlink.contains("submodules (vendor)"), "{gitlink}");
     let modules = refusal(&|fixture| fixture.write(".gitmodules", ""));
+    assert!(
+        modules.starts_with(&format!("refused --platform {FOREIGN}:")),
+        "{modules}"
+    );
     assert!(modules.contains("submodules"), "{modules}");
     let attribute = refusal(&|fixture| {
         fixture.write(".gitattributes", "*.big filter=lfs\n");
         fixture.write("asset.big", "bytes");
     });
+    assert!(
+        attribute.starts_with(&format!("refused --platform {FOREIGN}:")),
+        "{attribute}"
+    );
     assert!(attribute.contains("Git LFS (asset.big)"), "{attribute}");
     let pointer = refusal(&|fixture| {
         fixture.write(
@@ -1892,6 +1907,10 @@ fn submodules_and_lfs_are_refused_before_barge() {
             "version https://git-lfs.github.com/spec/v1\noid sha256:00\nsize 1\n",
         )
     });
+    assert!(
+        pointer.starts_with(&format!("refused --platform {FOREIGN}:")),
+        "{pointer}"
+    );
     assert!(pointer.contains("Git LFS (pointer.dat)"), "{pointer}");
     // Mentioning the pointer line is not a pointer.
     let fixture = Fixture::new();
@@ -1900,6 +1919,77 @@ fn submodules_and_lfs_are_refused_before_barge() {
         "A pointer starts `version https://git-lfs.github.com/spec/v1`.\n",
     );
     source::snapshot(&fixture.repo, Purpose::Platform).unwrap();
+}
+
+#[test]
+fn outside_paths_and_invalid_cwd_are_platform_refusals() {
+    let fixture = Fixture::new();
+    fixture.machine(FOREIGN);
+    let outside = fixture.root.join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let manifest = fixture.repo.join("Cargo.toml");
+    let fake = Fake::exits(0);
+    let ran = Setup::new(&fake).in_directory(&outside).run(
+        &fixture,
+        &invocation(
+            "check",
+            &[
+                "--platform",
+                FOREIGN,
+                "--manifest-path",
+                manifest.to_str().unwrap(),
+            ],
+        ),
+    );
+    let error = ran.result.unwrap_err();
+    assert!(
+        error.starts_with(&format!("refused --platform {FOREIGN}:")),
+        "{error}"
+    );
+    assert!(
+        error.contains("working directory is outside the checkout"),
+        "{error}"
+    );
+    assert!(fake.requests.borrow().is_empty());
+    assert_eq!(fixture.leases(), 0);
+
+    let fake = Fake::exits(0);
+    let ran = Setup::new(&fake).run(
+        &fixture,
+        &invocation(
+            "check",
+            &[
+                "--platform",
+                FOREIGN,
+                "--config",
+                "env.DATA.value='/Users/someone/private'",
+            ],
+        ),
+    );
+    let error = ran.result.unwrap_err();
+    assert!(
+        error.starts_with(&format!("refused --platform {FOREIGN}:")),
+        "{error}"
+    );
+    assert!(error.contains("local path"), "{error}");
+    assert!(fake.requests.borrow().is_empty());
+    assert_eq!(fixture.leases(), 0);
+
+    let fake = Fake::exits(0);
+    let ran = Setup::new(&fake)
+        .in_directory(&fixture.repo.join(".git"))
+        .run(&fixture, &invocation("check", &["--platform", FOREIGN]));
+    let error = ran.result.unwrap_err();
+    assert!(
+        error.starts_with(&format!("refused --platform {FOREIGN}:")),
+        "{error}"
+    );
+    assert!(
+        error.contains("cwd must not be .git or inside .git"),
+        "{error}"
+    );
+    assert!(fake.requests.borrow().is_empty());
+    assert_eq!(fixture.leases(), 0);
 }
 
 #[test]
@@ -1939,14 +2029,14 @@ fn unshippable_sources_fall_back_only_when_the_host_matches() {
 
     check(
         &|fixture| fixture.write(".gitmodules", ""),
-        "submodules (.gitmodules)",
+        "remote runs do not support submodules (.gitmodules)",
     );
     check(
         &|fixture| {
             fixture.write(".gitattributes", "*.big filter=lfs\n");
             fixture.write("asset.big", "bytes");
         },
-        "Git LFS (asset.big)",
+        "remote runs do not support Git LFS (asset.big)",
     );
 }
 
@@ -2111,6 +2201,7 @@ fn outcomes_map_to_exit_codes() {
         (RunOutcome::Signalled { signal: 9 }, 137),
         (RunOutcome::Cancelled, 130),
         (RunOutcome::BudgetExpired, 125),
+        (RunOutcome::Unknown, remote::EXIT_UNCONFIRMED),
     ] {
         assert_eq!(remote::exit_code(&outcome), code, "{outcome:?}");
     }
@@ -2124,6 +2215,11 @@ fn a_remote_run_streams_records_summarises_and_returns_the_lease() {
         (RunOutcome::Signalled { signal: 11 }, 139, "signalled 11"),
         (RunOutcome::Cancelled, 130, "cancelled"),
         (RunOutcome::BudgetExpired, 125, "budget expired"),
+        (
+            RunOutcome::Unknown,
+            remote::EXIT_UNCONFIRMED,
+            "unknown outcome",
+        ),
     ] {
         let fixture = Fixture::new();
         fixture.machine(FOREIGN);
@@ -2165,6 +2261,7 @@ fn a_remote_run_streams_records_summarises_and_returns_the_lease() {
         let requests = fake.requests.borrow();
         let (request, patch) = &requests[0];
         assert_eq!(request.version, RunVersion::V2);
+        assert_eq!(request.cwd, None);
         assert_eq!(request.command[..LAUNCHER], sent(&[])[..LAUNCHER]);
         assert_eq!(request.command[LAUNCHER..][..2], ["cargo", "test"]);
         assert_eq!(request.prepare, Some(sent(&["cargo", "fetch"])));
@@ -2183,7 +2280,7 @@ fn a_remote_run_streams_records_summarises_and_returns_the_lease() {
             .unwrap();
         assert!(
             line.starts_with(&format!(
-                "oxide: remote {FOREIGN} on fake slot 0, tree {}, {shown}, ",
+                "oxide: remote {FOREIGN} on fake slot 0, cwd ., tree {}, {shown}, ",
                 &tree[..12]
             )),
             "{line}"
@@ -2196,6 +2293,7 @@ fn a_remote_run_streams_records_summarises_and_returns_the_lease() {
         );
         let written = recorded(&record);
         assert_eq!(written.machine, "fake");
+        assert_eq!(written.cwd, None);
         assert_eq!(written.outcome, outcome);
         assert_eq!(written.source_mode, Some(RunSourceMode::Archive));
         assert_eq!(
@@ -2210,6 +2308,52 @@ fn a_remote_run_streams_records_summarises_and_returns_the_lease() {
         assert_eq!(written.command, request.command);
         assert_eq!(fake.fetched.get(), 0, "a complete stream needs no log");
     }
+}
+
+#[test]
+fn nested_remote_run_uses_barges_cwd_and_records_the_echo() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "sub/Cargo.toml",
+        "[package]\nname='nested'\nversion='0.1.0'\n[workspace]\n",
+    );
+    fixture.write("sub/src/lib.rs", "");
+    fixture.machine(FOREIGN);
+    let record = fixture.root.join("nested-result.json");
+    let fake = Fake::exits(0);
+
+    let ran = Setup::new(&fake)
+        .in_directory(&fixture.repo.join("sub"))
+        .run(
+            &fixture,
+            &invocation(
+                "check",
+                &[
+                    "--platform",
+                    FOREIGN,
+                    "--run-result",
+                    record.to_str().unwrap(),
+                ],
+            ),
+        );
+
+    assert_eq!(ran.code(), 0, "{}", ran.stderr);
+    let requests = fake.requests.borrow();
+    let request = &requests[0].0;
+    assert_eq!(request.cwd.as_deref(), Some("sub"));
+    for phase in [request.prepare.as_ref().unwrap(), &request.command] {
+        assert_eq!(phase[0..2], ["sh", "-c"]);
+        assert!(phase[2].contains("exec \"$@\""));
+        assert!(!phase[2].contains("cd --"));
+    }
+    assert_eq!(recorded(&record).cwd.as_deref(), Some("sub"));
+    assert!(
+        ran.stderr
+            .lines()
+            .any(|line| line.starts_with("oxide: remote ") && line.contains("cwd sub,")),
+        "{}",
+        ran.stderr
+    );
 }
 
 #[test]
@@ -2345,13 +2489,13 @@ fn exec_cargo_refuses_options_that_cannot_travel() {
     for (options, refusal) in [
         (
             &["nextest", "run", "--config-file", outside.to_str().unwrap()][..],
-            "needs --config-file inside the checkout",
+            "--config-file names a local path outside the checkout",
         ),
         (
             &["check", "--config", "build.target-dir='wrapper'"],
             "owns build and target",
         ),
-        (&["clippy", "--fix"], "cannot take clippy --fix"),
+        (&["clippy", "--fix"], "clippy --fix"),
     ] {
         let mut given = args(&["--platform", FOREIGN, "--", "cargo"]);
         given.extend(args(options));
@@ -2606,9 +2750,8 @@ fn both_launchers_export_barges_places_without_forcing_offline_mode() {
         [
             "sh",
             "-c",
-            &format!("{EXPORTS}; cd -- \"$1\" || exit; shift; exec \"$@\""),
+            &format!("{EXPORTS}; exec \"$@\""),
             "sh",
-            ".",
             "cargo",
             "fetch"
         ]
@@ -2618,9 +2761,8 @@ fn both_launchers_export_barges_places_without_forcing_offline_mode() {
         [
             "sh",
             "-c",
-            &format!("{EXPORTS}; cd -- \"$1\" || exit; shift; exec \"$@\""),
+            &format!("{EXPORTS}; exec \"$@\""),
             "sh",
-            ".",
             "cargo",
             "check",
         ]
@@ -3501,8 +3643,44 @@ impl RemoteStateProbe for LabeledProbe {
                 ..RemoteLoad::default()
             }),
             labels: self.labels.clone(),
+            run_capabilities: Vec::new(),
         }
     }
+}
+
+#[test]
+fn cwd_requests_skip_daemons_without_cwd_capability() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "sub/Cargo.toml",
+        "[package]\nname='nested'\nversion='0.1.0'\n[workspace]\n",
+    );
+    fixture.write("sub/src/lib.rs", "");
+    fixture.machine(FOREIGN);
+    let probe = LabeledProbe { labels: Vec::new() };
+    let fake = Fake::exits(0);
+    let mut setup = Setup::new(&fake);
+    setup.probe = &probe;
+    setup.windows.admission = Some(Instant::now() + Duration::from_secs(5));
+
+    let ran = setup
+        .in_directory(&fixture.repo.join("sub"))
+        .run(&fixture, &invocation("check", &["--platform", FOREIGN]));
+
+    assert!(
+        matches!(ran.result, Ok(Dispatch::Exit(124))),
+        "{}",
+        ran.stderr
+    );
+    assert!(
+        ran.stderr.lines().any(|line| {
+            line.starts_with("oxide: placement:") && line.contains("fake: cwd needs a newer barged")
+        }),
+        "{}",
+        ran.stderr
+    );
+    assert!(fake.requests.borrow().is_empty());
+    assert_eq!(fixture.leases(), 0);
 }
 
 #[test]
@@ -4028,7 +4206,10 @@ fn nested_launchers_keep_caller_directory_and_toolchain_selection() {
         &[],
     )
     .unwrap();
-    assert_eq!(command.cwd, sub);
+    assert_eq!(
+        command::working_directory(&fixture.repo, &fixture.repo.join(sub)).unwrap(),
+        Some(sub.to_owned())
+    );
     assert!(!command.env.contains_key("RUSTUP_TOOLCHAIN"));
     assert!(command
         .argv
@@ -4039,18 +4220,10 @@ fn nested_launchers_keep_caller_directory_and_toolchain_selection() {
         .windows(2)
         .any(|w| w == ["--config", "source.vendor.directory='vendor'"]));
     for phase in [&command.argv, &command.prepare] {
-        let launch = command::launch(phase, &command.cwd);
-        let output = Command::new(&launch[0])
-            .args(&launch[1..5])
-            .args(["pwd"])
-            .current_dir(&fixture.repo)
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-        assert_eq!(
-            String::from_utf8(output.stdout).unwrap().trim(),
-            fixture.repo.join(sub).to_str().unwrap()
-        );
+        let launch = command::launch(phase);
+        assert_eq!(launch.len(), phase.len() + LAUNCHER);
+        assert!(launch[2].contains("exec \"$@\""));
+        assert!(!launch[2].contains("cd "));
     }
     assert!(!fixture.repo.join("injected").exists());
     let root = build_in(&fixture, "", &invocation("check", &[]), &[]).unwrap();

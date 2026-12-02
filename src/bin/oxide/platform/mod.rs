@@ -41,6 +41,10 @@ pub(crate) const RUN_RESULT_ENV: &str = "OXIDE_RUN_RESULT";
 const WAIT_SLICE: Duration = Duration::from_millis(200);
 const SESSION_ENDED: &str = "the outer Oxide session ended";
 
+pub(super) fn refused_platform(platform: &str, reason: &str, advice: &str) -> String {
+    format!("refused --platform {platform}: {reason}; {advice}")
+}
+
 /// What a verification command asked for.
 #[derive(Debug)]
 pub(crate) struct Selection {
@@ -331,7 +335,16 @@ fn dispatch(
             requested_platform: None,
         }));
     };
-    let root = admitted!(source::root(&directory));
+    let root = command::git_metadata_root(&host.cwd)
+        .map(Ok)
+        .unwrap_or_else(|| source::root(&directory));
+    let root = admitted!(root);
+    let cwd = command::working_directory(&root, &host.cwd).map_err(|error| match error {
+        command::BuildError::Refused { reason, advice } => {
+            refused_platform(&text, &reason, &advice)
+        }
+        command::BuildError::Failed(error) => error,
+    })?;
     let mut request = RunRequest {
         platform: requirement.platform,
         needs: requirement.needs,
@@ -349,6 +362,7 @@ fn dispatch(
         // time it has left are set once one is held, so a local placement is
         // never limited by what can be sent.
         command: Vec::new(),
+        cwd,
         env: Default::default(),
         budget: Duration::from_millis(budget::MAX_DURATION_MS),
         fallback: Fallback::LocalAllowed,
@@ -366,7 +380,7 @@ fn dispatch(
     let snapshot = match source::snapshot(&root, source::Purpose::Platform) {
         Ok(snapshot) => snapshot,
         Err(source::SnapshotError::Refused(reason)) => {
-            let refusal = source::SnapshotError::Refused(reason.clone()).to_string();
+            let refusal = refused_platform(&text, &reason, "run without a platform");
             if !request.platform.matches(&constraint::host()) {
                 return Err(refusal);
             }
