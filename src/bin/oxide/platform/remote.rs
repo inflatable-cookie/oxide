@@ -1,7 +1,7 @@
 //! A run on a leased machine: stream its output, cancel it, return the lease
 //! and map its outcome to this command's exit code.
 
-use super::command::{self, Caller, Phase};
+use super::command::{self, Caller};
 use super::{constraint, record, source, Host, SESSION_ENDED};
 use crate::budget;
 use crate::cli::Invocation;
@@ -203,8 +203,8 @@ pub(super) fn run(
             uploaded: &uploaded,
         },
     )?;
-    request.command = command::launch(Phase::Command, &command.argv);
-    request.prepare = Some(command::launch(Phase::Prepare, &command.prepare));
+    request.command = command::launch(&command.argv);
+    request.prepare = Some(command::launch(&command.prepare));
     request.env = command.env;
     if let Some(note) = command.note {
         let _ = writeln!(host.stderr, "oxide: {note}");

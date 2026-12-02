@@ -182,24 +182,12 @@ pub(super) struct RemoteCommand {
     pub(super) note: Option<String>,
 }
 
-/// The two phases of a remote run. Both start in the checkout root.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Phase {
-    Prepare,
-    Command,
-}
-
-/// Wrap a phase's Cargo argv in a launcher that exports Barge's places as
-/// Cargo's variables. The request's `env` map holds literal values only, so
-/// `sh` expands the paths on the machine. Only the command runs offline: the
-/// prepare phase is the one that fetches.
-pub(super) fn launch(phase: Phase, argv: &[String]) -> Vec<String> {
-    let offline = match phase {
-        Phase::Prepare => "",
-        Phase::Command => " CARGO_NET_OFFLINE=true",
-    };
+/// Wrap Cargo argv in a launcher that exports Barge's places as Cargo's
+/// variables. The request's `env` map holds literal values only, so `sh`
+/// expands the paths on the machine.
+pub(super) fn launch(argv: &[String]) -> Vec<String> {
     let script = format!(
-        "export CARGO_TARGET_DIR=\"$BARGE_CACHE_DIR/target\" CARGO_HOME=\"$BARGE_SHARED_CACHE_DIR/cargo\" CARGO_NET_GIT_FETCH_WITH_CLI=true{offline}; exec \"$@\""
+        "export CARGO_TARGET_DIR=\"$BARGE_CACHE_DIR/target\" CARGO_HOME=\"$BARGE_SHARED_CACHE_DIR/cargo\" CARGO_NET_GIT_FETCH_WITH_CLI=true; exec \"$@\""
     );
     ["sh", "-c", script.as_str(), "sh"]
         .into_iter()

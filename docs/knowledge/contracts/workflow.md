@@ -566,9 +566,10 @@ one. Barge's version 2 places are `BARGE_WORK_DIR`, `BARGE_SCRATCH_DIR`,
 `BARGE_CACHE_DIR` (kept per repository and slot) and `BARGE_SHARED_CACHE_DIR`
 (kept across repositories on the machine). The prepare phase runs at
 `Preparing`, after `Syncing` and before `Running`, with network access. The
-command then runs at `Running` with `CARGO_NET_OFFLINE=true` in its launcher
-only. Oxide does not set `command_offline`, so the shared environment is
-unchanged.
+command then runs at `Running` without forcing Cargo offline; build scripts
+may use the network as they do in local runs. Credentials are available only
+during prepare, through Barge's Git credential relay and secrets. Oxide does
+not set `command_offline`, so the shared environment is unchanged.
 
 A prepare failure has `failed_stage: "preparing"` and happens before the
 command starts. It follows the same matching-host fallback as `Fetching` and

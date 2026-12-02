@@ -1,7 +1,7 @@
 //! Platform runs against a real Barge account on fixtures and a fake machine
 //! transport: nothing here contacts a machine.
 
-use super::command::{self, Caller, Phase, RemoteCommand};
+use super::command::{self, Caller, RemoteCommand};
 use super::remote::{self, Event, Pipe, Transport};
 use super::source::{self, Purpose};
 use super::*;
@@ -34,10 +34,10 @@ fn args(values: &[&str]) -> Vec<OsString> {
 /// The words a launcher adds before a phase's Cargo argv.
 const LAUNCHER: usize = 4;
 
-/// What a remote phase sends for the Cargo argv `argv`.
-fn sent(phase: Phase, argv: &[&str]) -> Vec<String> {
+/// What the remote launcher sends for the Cargo argv `argv`.
+fn sent(argv: &[&str]) -> Vec<String> {
     let argv: Vec<String> = argv.iter().map(|word| (*word).to_owned()).collect();
-    command::launch(phase, &argv)
+    command::launch(&argv)
 }
 
 fn invocation(command: &str, rest: &[&str]) -> Invocation {
@@ -1944,15 +1944,9 @@ fn a_remote_run_streams_records_summarises_and_returns_the_lease() {
         let requests = fake.requests.borrow();
         let (request, patch) = &requests[0];
         assert_eq!(request.version, RunVersion::V2);
-        assert_eq!(
-            request.command[..LAUNCHER],
-            sent(Phase::Command, &[])[..LAUNCHER]
-        );
+        assert_eq!(request.command[..LAUNCHER], sent(&[])[..LAUNCHER]);
         assert_eq!(request.command[LAUNCHER..][..2], ["cargo", "test"]);
-        assert_eq!(
-            request.prepare,
-            Some(sent(Phase::Prepare, &["cargo", "fetch"]))
-        );
+        assert_eq!(request.prepare, Some(sent(&["cargo", "fetch"])));
         assert_eq!(request.env["RUSTFLAGS"], "-D warnings");
         assert!(!request.env.contains_key("SECRET"));
         assert_eq!(request.budget, Duration::from_secs(90));
@@ -2112,12 +2106,8 @@ fn exec_cargo_verification_uses_the_remote_command_builder() {
         let requests = fake.requests.borrow();
         assert_eq!(requests.len(), 1, "{tool:?}");
         let request = &requests[0].0;
-        assert_eq!(request.command, sent(Phase::Command, &expected), "{tool:?}");
-        assert_eq!(
-            request.prepare,
-            Some(sent(Phase::Prepare, &fetch)),
-            "{tool:?}"
-        );
+        assert_eq!(request.command, sent(&expected), "{tool:?}");
+        assert_eq!(request.prepare, Some(sent(&fetch)), "{tool:?}");
         assert_eq!(request.env["RUSTFLAGS"], "-D warnings");
         assert!(!request.env.contains_key("CARGO_TARGET_DIR"));
         assert!(!request.env.contains_key("RUSTUP_HOME"));
@@ -2373,10 +2363,10 @@ fn a_prepare_failure_falls_back_to_a_matching_host_and_never_reports_its_status_
 }
 
 #[test]
-fn the_launchers_export_barges_places_and_only_the_command_runs_offline() {
+fn both_launchers_export_barges_places_without_forcing_offline_mode() {
     const EXPORTS: &str = "export CARGO_TARGET_DIR=\"$BARGE_CACHE_DIR/target\" CARGO_HOME=\"$BARGE_SHARED_CACHE_DIR/cargo\" CARGO_NET_GIT_FETCH_WITH_CLI=true";
     assert_eq!(
-        sent(Phase::Prepare, &["cargo", "fetch"]),
+        sent(&["cargo", "fetch"]),
         [
             "sh",
             "-c",
@@ -2387,11 +2377,11 @@ fn the_launchers_export_barges_places_and_only_the_command_runs_offline() {
         ]
     );
     assert_eq!(
-        sent(Phase::Command, &["cargo", "check"]),
+        sent(&["cargo", "check"]),
         [
             "sh",
             "-c",
-            &format!("{EXPORTS} CARGO_NET_OFFLINE=true; exec \"$@\""),
+            &format!("{EXPORTS}; exec \"$@\""),
             "sh",
             "cargo",
             "check",
@@ -2410,24 +2400,15 @@ fn prepare_locks_exactly_when_the_uploaded_tree_holds_a_lock() {
         let requests = fake.requests.borrow();
         requests[0].0.prepare.clone().unwrap()
     };
-    assert_eq!(
-        prepared(&fixture),
-        sent(Phase::Prepare, &["cargo", "fetch"])
-    );
+    assert_eq!(prepared(&fixture), sent(&["cargo", "fetch"]));
 
     // An untracked lock is uploaded with the tree, so the machine locks to it.
     fixture.write("Cargo.lock", "version = 4\n");
-    assert_eq!(
-        prepared(&fixture),
-        sent(Phase::Prepare, &["cargo", "fetch", "--locked"])
-    );
+    assert_eq!(prepared(&fixture), sent(&["cargo", "fetch", "--locked"]));
 
     // A lock the checkout ignores is not uploaded, so the machine has none.
     fixture.write(".gitignore", "ignored.txt\ntarget/\nCargo.lock\n");
-    assert_eq!(
-        prepared(&fixture),
-        sent(Phase::Prepare, &["cargo", "fetch"])
-    );
+    assert_eq!(prepared(&fixture), sent(&["cargo", "fetch"]));
 }
 
 #[test]
@@ -2658,17 +2639,14 @@ fn a_toolchain_the_local_machine_lacks_still_selects_the_lock() {
     let requests = fake.requests.borrow();
     assert_eq!(
         requests[0].0.prepare,
-        Some(sent(
-            Phase::Prepare,
-            &[
-                "cargo",
-                "+1.999.0",
-                "fetch",
-                "--locked",
-                "--manifest-path",
-                "nested/Cargo.toml"
-            ]
-        ))
+        Some(sent(&[
+            "cargo",
+            "+1.999.0",
+            "fetch",
+            "--locked",
+            "--manifest-path",
+            "nested/Cargo.toml"
+        ]))
     );
 }
 
