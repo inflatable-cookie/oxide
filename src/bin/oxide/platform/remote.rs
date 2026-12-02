@@ -490,6 +490,7 @@ fn stage_name(stage: RunStage) -> &'static str {
         RunStage::Waking => "Waking",
         RunStage::Syncing => "Syncing",
         RunStage::Toolchain => "Toolchain",
+        RunStage::Fetching => "Fetching",
         RunStage::Running => "Running",
     }
 }
@@ -524,8 +525,12 @@ fn summary(
     let waited = run.waited.map_or_else(String::new, |waited| {
         format!(", waited {:.1}s", waited.as_secs_f64())
     });
+    let image = result
+        .image
+        .as_deref()
+        .map_or_else(String::new, |image| format!(", image {image}"));
     format!(
-        "oxide: remote {platform} on {machine} slot {slot}, tree {}, {outcome}, {:.1}s{wake}, log {log}, {} profile, {} strategy, toolchain {toolchain}{waited}",
+        "oxide: remote {platform} on {machine} slot {slot}, tree {}, {outcome}, {:.1}s{wake}, log {log}, {} profile, {} strategy, toolchain {toolchain}{image}{waited}",
         short(tree),
         run.started.elapsed().as_secs_f64(),
         run.invocation.profile.label(),

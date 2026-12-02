@@ -121,6 +121,7 @@ impl LocalRecord {
                 area: None,
                 outputs: Vec::new(),
                 source_mode: None,
+                image: None,
             },
         }
     }

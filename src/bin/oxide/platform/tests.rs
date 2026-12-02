@@ -214,6 +214,7 @@ struct Fake {
     fetched: Cell<u32>,
     /// What the machine's compiler probe reports.
     toolchain: Option<&'static str>,
+    image: Option<&'static str>,
 }
 
 impl Fake {
@@ -226,6 +227,7 @@ impl Fake {
             requests: RefCell::default(),
             fetched: Cell::new(0),
             toolchain: Some("rustc 1.100.0"),
+            image: None,
         }
     }
 
@@ -316,6 +318,7 @@ impl Transport for Fake {
             area: None,
             outputs: Vec::new(),
             source_mode: self.source_mode,
+            image: self.image.map(str::to_owned),
         })
     }
 
@@ -1878,6 +1881,7 @@ fn a_remote_run_streams_records_summarises_and_returns_the_lease() {
         let record = fixture.root.join("result.json");
         let mut fake = Fake::new(Script::Finish(outcome.clone()));
         fake.source_mode = Some(RunSourceMode::Archive);
+        fake.image = Some("ghcr.io/example/rust-runner:1");
         fake.output = vec![
             (Pipe::Stdout, b"to stdout\n"),
             (Pipe::Stderr, b"to stderr\n"),
@@ -1933,7 +1937,7 @@ fn a_remote_run_streams_records_summarises_and_returns_the_lease() {
         );
         assert!(
             line.ends_with(&format!(
-                "s, wake 4.1s, log {LOG}, quick profile, build+execute strategy, toolchain 1.100.0"
+                "s, wake 4.1s, log {LOG}, quick profile, build+execute strategy, toolchain 1.100.0, image ghcr.io/example/rust-runner:1"
             )),
             "{line}"
         );
@@ -1941,9 +1945,14 @@ fn a_remote_run_streams_records_summarises_and_returns_the_lease() {
         assert_eq!(written.machine, "fake");
         assert_eq!(written.outcome, outcome);
         assert_eq!(written.source_mode, Some(RunSourceMode::Archive));
+        assert_eq!(
+            written.image.as_deref(),
+            Some("ghcr.io/example/rust-runner:1")
+        );
         let json: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
         assert_eq!(json["source_mode"], "archive");
+        assert_eq!(json["image"], "ghcr.io/example/rust-runner:1");
         assert_eq!(&written.tree, tree);
         assert_eq!(written.command, request.command);
         assert_eq!(fake.fetched.get(), 0, "a complete stream needs no log");
@@ -2202,6 +2211,46 @@ fn infrastructure_falls_back_only_on_a_matching_host() {
     let ran = setup.run(&fixture, &invocation("check", &["--platform", &platform]));
     assert_eq!(ran.code(), 130, "{}", ran.stderr);
     assert_eq!(fixture.leases(), 0);
+}
+
+#[test]
+fn a_fetching_failure_falls_back_to_a_matching_host() {
+    let fixture = Fixture::new();
+    let platform = host_platform();
+    fixture.machine(&platform);
+    let record = fixture.root.join("result.json");
+    let fake = Fake::new(Script::Finish(RunOutcome::Infrastructure {
+        stage: RunStage::Fetching,
+        reason: "private dependency fetch failed".to_owned(),
+    }));
+
+    let ran = Setup::new(&fake).run(
+        &fixture,
+        &invocation(
+            "check",
+            &[
+                "--platform",
+                &platform,
+                "--run-result",
+                record.to_str().unwrap(),
+            ],
+        ),
+    );
+
+    assert!(ran
+        .stderr
+        .contains("failed at Fetching: private dependency fetch failed; running locally instead"));
+    assert_eq!(fake.requests.borrow().len(), 1);
+    assert!(!record.exists(), "the remote failure is not the run record");
+    let Ok(Dispatch::Local(Some(local), None)) = ran.result else {
+        panic!("expected a recorded local fallback: {:?}", ran.result);
+    };
+    local
+        .finish(RunOutcome::Exited { code: 0 }, Some(Instant::now()))
+        .unwrap();
+    let written = recorded(&record);
+    assert_eq!(written.machine, "local");
+    assert_eq!(written.image, None);
 }
 
 #[test]
@@ -2583,6 +2632,7 @@ fn a_record_replaces_only_an_earlier_record() {
     assert_eq!(written.command, ["cargo", "test"]);
     assert_eq!(written.outcome, RunOutcome::Exited { code: 101 });
     assert_eq!(written.source_mode, None);
+    assert_eq!(written.image, None);
     let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert!(json.get("source_mode").is_none());
     assert!(written.finished_ms >= written.started_ms);
