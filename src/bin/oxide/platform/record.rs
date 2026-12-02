@@ -5,6 +5,8 @@ use super::constraint;
 use super::source::Snapshot;
 use crate::cli::Invocation;
 use barge::run::{LogRef, RunOutcome, RunResult};
+use std::ffi::OsStr;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
@@ -41,10 +43,32 @@ pub(super) fn clear(path: &Path) -> Result<(), String> {
 
 /// Publish the whole record or none of it.
 pub(super) fn write(path: &Path, result: &RunResult) -> Result<(), String> {
-    let failed = |error: &dyn std::fmt::Display| {
-        format!("cannot write --run-result {}: {error}", path.display())
-    };
-    let mut bytes = serde_json::to_vec_pretty(result).map_err(|error| failed(&error))?;
+    let bytes = serde_json::to_vec_pretty(result).map_err(|error| failed(path, &error))?;
+    publish(path, bytes)
+}
+
+/// A remote run's record: Barge's result plus `requested_toolchain`, the
+/// `RUSTUP_TOOLCHAIN` the request sent, or null when the checkout or the machine
+/// chose it. Barge's `toolchain` stays the compiler the machine reported.
+pub(super) fn write_remote(
+    path: &Path,
+    result: &RunResult,
+    requested: Option<&str>,
+) -> Result<(), String> {
+    let mut value = serde_json::to_value(result).map_err(|error| failed(path, &error))?;
+    if let Some(object) = value.as_object_mut() {
+        let requested = requested.map_or(serde_json::Value::Null, serde_json::Value::from);
+        object.insert("requested_toolchain".to_owned(), requested);
+    }
+    let bytes = serde_json::to_vec_pretty(&value).map_err(|error| failed(path, &error))?;
+    publish(path, bytes)
+}
+
+fn failed(path: &Path, error: &dyn std::fmt::Display) -> String {
+    format!("cannot write --run-result {}: {error}", path.display())
+}
+
+fn publish(path: &Path, mut bytes: Vec<u8>) -> Result<(), String> {
     bytes.push(b'\n');
     let mut name = path.file_name().unwrap_or_default().to_owned();
     name.push(format!(".{}.tmp", std::process::id()));
@@ -53,7 +77,7 @@ pub(super) fn write(path: &Path, result: &RunResult) -> Result<(), String> {
         .and_then(|()| std::fs::rename(&temporary, path))
         .map_err(|error| {
             let _ = std::fs::remove_file(&temporary);
-            failed(&error)
+            failed(path, &error)
         })
 }
 
@@ -84,7 +108,7 @@ impl LocalRecord {
                 base: source.base.clone(),
                 patch_digest: source.patch.as_ref().map(|patch| patch.digest.clone()),
                 tree: source.tree.clone(),
-                toolchain: toolchain(),
+                toolchain: rustc_version(),
                 command,
                 started_ms: 0,
                 finished_ms: 0,
@@ -117,15 +141,113 @@ impl LocalRecord {
     }
 }
 
-/// `rustc --version` as the command's own directory resolves it.
-fn toolchain() -> Option<String> {
-    let rustc = std::env::var_os("RUSTC")
+/// The compiler program, as cargo reads it: `RUSTC` when set.
+fn compiler() -> std::ffi::OsString {
+    std::env::var_os("RUSTC")
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "rustc".into());
-    let output = crate::budget::output(Command::new(rustc).arg("--version")).ok()?;
+        .unwrap_or_else(|| "rustc".into())
+}
+
+fn output_text(command: &mut Command) -> Option<String> {
+    let output = crate::budget::output(command).ok()?;
     output
         .status
         .success()
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        .filter(|version| !version.is_empty())
+        .filter(|text| !text.is_empty())
+}
+
+/// `rustc --version` as the command's own directory resolves it.
+pub(super) fn rustc_version() -> Option<String> {
+    output_text(Command::new(compiler()).arg("--version"))
+}
+
+/// The release a machine can name for the local toolchain, or why none can be
+/// named. Only an official toolchain qualifies: `RUSTC` must be unset, the
+/// `rustc` that PATH resolves must be rustup's proxy, and rustup must name the
+/// active toolchain `<release>-<host triple>` (or `stable-<host triple>`).
+pub(super) fn portable_release() -> Result<String, String> {
+    if std::env::var_os("RUSTC").is_some_and(|value| !value.is_empty()) {
+        return Err("RUSTC names a compiler the machine cannot have".to_owned());
+    }
+    portable_release_on(std::env::var_os("PATH").as_deref())
+}
+
+/// [`portable_release`] for a given PATH, where the local command finds `rustc`.
+pub(super) fn portable_release_on(path: Option<&OsStr>) -> Result<String, String> {
+    let rustc = on_path(path, "rustc").ok_or("rustc is not on PATH")?;
+    let rustup = on_path(path, "rustup").ok_or("rustup is not on PATH")?;
+    if !same_file(&rustc, &rustup) {
+        return Err(
+            "the rustc on PATH is not rustup's proxy, so it is not an official toolchain"
+                .to_owned(),
+        );
+    }
+    let line = output_text(Command::new(&rustc).arg("--version"))
+        .ok_or("the local rustc version cannot be read")?;
+    let verbose = output_text(Command::new(&rustc).arg("-vV")).ok_or("rustc -vV cannot be read")?;
+    let active = output_text(Command::new(&rustup).args(["show", "active-toolchain"]))
+        .and_then(|text| text.split_whitespace().next().map(str::to_owned))
+        .ok_or("rustup cannot name the active toolchain")?;
+    release_of(&line, &verbose, &active)
+}
+
+/// The file `name` resolves to on `path`, which is how the command finds it.
+fn on_path(path: Option<&OsStr>, name: &str) -> Option<PathBuf> {
+    std::env::split_paths(path?)
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+/// Whether two paths name the same file, so a hard link or symlink counts.
+fn same_file(first: &Path, second: &Path) -> bool {
+    match (std::fs::metadata(first), std::fs::metadata(second)) {
+        (Ok(first), Ok(second)) => first.dev() == second.dev() && first.ino() == second.ino(),
+        _ => false,
+    }
+}
+
+/// The pure decision behind [`portable_release`]: `version_line` is
+/// `rustc --version`, `verbose` is `rustc -vV`, and `active` is the first word
+/// of `rustup show active-toolchain`.
+pub(super) fn release_of(
+    version_line: &str,
+    verbose: &str,
+    active: &str,
+) -> Result<String, String> {
+    let mut words = version_line.split_whitespace();
+    let version = match (words.next(), words.next()) {
+        (Some("rustc"), Some(version)) if plain_release(version) => version,
+        _ => {
+            return Err(format!(
+                "the local compiler {} is not a release",
+                crate::config::bounded(version_line)
+            ))
+        }
+    };
+    let host = verbose
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .map(str::trim)
+        .filter(|host| !host.is_empty())
+        .ok_or("rustc -vV names no host")?;
+    let suffix = format!("-{host}");
+    let channel = active.strip_suffix(suffix.as_str()).unwrap_or("");
+    if channel == version || channel == "stable" {
+        Ok(version.to_owned())
+    } else {
+        Err(format!(
+            "the active toolchain {} is not an official release",
+            crate::config::bounded(active)
+        ))
+    }
+}
+
+/// `X.Y.Z` with decimal parts only: no pre-release tag, no host triple.
+fn plain_release(version: &str) -> bool {
+    let parts: Vec<&str> = version.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
 }

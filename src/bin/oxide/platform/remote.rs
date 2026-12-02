@@ -198,10 +198,15 @@ pub(super) fn run(
             cwd: &host.cwd,
             environment: &host.environment,
             bypass_wrapper: host.bypass_wrapper,
+            release: host.local_release,
         },
     )?;
     request.command = command.argv;
     request.env = command.env;
+    if let Some(note) = command.note {
+        let _ = writeln!(host.stderr, "oxide: {note}");
+    }
+    let requested = request.env.get("RUSTUP_TOOLCHAIN").cloned();
     // Taken now: preparing and waiting have already used part of an inherited
     // deadline, and the machine must not get that part again.
     let windows = host.windows;
@@ -310,9 +315,9 @@ pub(super) fn run(
         _ => exit_code(&result.outcome),
     };
 
-    let written = run
-        .run_result
-        .map_or(Ok(()), |path| record::write(path, &result));
+    let written = run.run_result.map_or(Ok(()), |path| {
+        record::write_remote(path, &result, requested.as_deref())
+    });
     let _ = writeln!(
         host.stderr,
         "{}",
@@ -322,6 +327,9 @@ pub(super) fn run(
             &platform,
             &machine,
             slot,
+            requested
+                .as_deref()
+                .unwrap_or("checkout or machine default"),
             &result
         )
     );
@@ -496,6 +504,7 @@ fn summary(
     platform: &str,
     machine: &str,
     slot: u32,
+    toolchain: &str,
     result: &RunResult,
 ) -> String {
     let outcome = match &result.outcome {
@@ -516,7 +525,7 @@ fn summary(
         format!(", waited {:.1}s", waited.as_secs_f64())
     });
     format!(
-        "oxide: remote {platform} on {machine} slot {slot}, tree {}, {outcome}, {:.1}s{wake}, log {log}, {} profile, {} strategy{waited}",
+        "oxide: remote {platform} on {machine} slot {slot}, tree {}, {outcome}, {:.1}s{wake}, log {log}, {} profile, {} strategy, toolchain {toolchain}{waited}",
         short(tree),
         run.started.elapsed().as_secs_f64(),
         run.invocation.profile.label(),
