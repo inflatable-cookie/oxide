@@ -365,7 +365,14 @@ impl<'a> Setup<'a> {
     }
 
     fn run(self, fixture: &Fixture, invocation: &Invocation) -> Ran {
-        let selection = select(invocation, |_| None).unwrap().unwrap();
+        let selection = select(invocation, |name| {
+            self.environment
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+        })
+        .unwrap()
+        .unwrap();
         self.run_selection(fixture, invocation, selection)
     }
 
@@ -574,6 +581,7 @@ fn an_explicit_local_resolution_uses_ordinary_admission() {
         Selection {
             platform: Some(("local".to_owned(), PlatformConstraint::Local)),
             run_result: None,
+            exec: None,
         },
     );
     assert!(
@@ -841,9 +849,9 @@ fn only_verification_commands_take_the_platform_flags() {
                 };
             assert!(error.contains(refusal), "{command}: {error}");
         }
-        let error = parse_exec(&args(&[flag, "--", "make"])).unwrap_err();
-        assert!(error.contains("is needed locally"), "{error}");
     }
+    let error = parse_exec(&args(&["--run-result=r.json", "--", "make"])).unwrap_err();
+    assert!(error.contains("is needed locally"), "{error}");
     assert!(crate::cli::refuse_unleased_platform("fmt", &args(&["--platform", "any"])).is_err());
     // A tool's own flag, and anything after `--`, is left alone.
     let tool = invocation("ndk", &["--platform", "21", "build"]);
@@ -936,6 +944,7 @@ fn build_in(
     let variables = environment(variables);
     command::build(
         invocation,
+        None,
         &Caller {
             root: &fixture.repo,
             cwd: &fixture.repo.join(cwd).canonicalize().unwrap(),
@@ -1152,6 +1161,7 @@ fn the_remote_command_holds_no_local_path() {
     assert!(error.contains("--fix"), "{error}");
     let error = command::build(
         &invocation("check", &[]),
+        None,
         &Caller {
             root: &fixture.repo,
             cwd: &fixture.root,
@@ -1659,6 +1669,130 @@ fn nextest_run_keeps_its_strategy_label() {
         Duration::from_millis(budget::MAX_DURATION_MS)
     );
     assert_eq!(requests[0].1, None, "a clean checkout sends no patch");
+}
+
+#[test]
+fn exec_cargo_verification_uses_the_remote_command_builder() {
+    let fixture = Fixture::new();
+    fixture.machine(FOREIGN);
+    let rustup_home = fixture.root.join("rustup");
+    let cargo = rustup_home.join("toolchains/1.97.1-aarch64-apple-darwin/bin/cargo");
+    std::fs::create_dir_all(cargo.parent().unwrap()).unwrap();
+    std::fs::write(&cargo, "fixture Cargo").unwrap();
+    fixture.write("specs/machine.json", "{}");
+    let target_spec = fixture.repo.join("specs/machine.json");
+    let quick = r#"profile.dev.debug="line-tables-only""#;
+    for (tool, expected) in [
+        (
+            &[
+                "cargo",
+                "nextest",
+                "run",
+                "-p",
+                "x",
+                "--lib",
+                "-E",
+                "test(/foo::bar/)",
+            ][..],
+            vec![
+                "cargo",
+                "nextest",
+                "run",
+                "-p",
+                "x",
+                "--lib",
+                "-E",
+                "test(/foo::bar/)",
+                "--config",
+                quick,
+            ],
+        ),
+        (
+            &["cargo", "test", "--workspace", "--", "--test-threads=1"],
+            vec![
+                "cargo",
+                "test",
+                "--workspace",
+                "--config",
+                quick,
+                "--",
+                "--test-threads=1",
+            ],
+        ),
+        (
+            &["cargo", "+1.97.1", "check", "--offline"],
+            vec!["cargo", "+1.97.1", "check", "--offline", "--config", quick],
+        ),
+        (
+            &[
+                cargo.to_str().unwrap(),
+                "clippy",
+                "--target",
+                target_spec.to_str().unwrap(),
+                "--config=net.offline=true",
+            ],
+            vec![
+                "cargo",
+                "+1.97.1",
+                "clippy",
+                "--target",
+                "specs/machine.json",
+                "--config=net.offline=true",
+                "--config",
+                quick,
+            ],
+        ),
+    ] {
+        let mut options = args(&["--"]);
+        options.extend(args(tool));
+        let invocation = parse_exec(&options).unwrap().unwrap();
+        let fake = Fake::exits(0);
+        let mut setup = Setup::new(&fake);
+        setup.environment = environment(&[
+            (PLATFORM_ENV, FOREIGN),
+            ("RUSTUP_HOME", rustup_home.to_str().unwrap()),
+            ("RUSTFLAGS", "-D warnings"),
+            ("CARGO_TARGET_DIR", "/wrapper/target"),
+        ]);
+        let ran = setup.run(&fixture, &invocation);
+        assert_eq!(ran.code(), 0, "{tool:?}: {}", ran.stderr);
+        let requests = fake.requests.borrow();
+        assert_eq!(requests.len(), 1, "{tool:?}");
+        let request = &requests[0].0;
+        assert_eq!(request.command, expected, "{tool:?}");
+        assert_eq!(request.env["RUSTFLAGS"], "-D warnings");
+        assert!(!request.env.contains_key("CARGO_TARGET_DIR"));
+        assert!(!request.env.contains_key("RUSTUP_HOME"));
+        assert_eq!(fixture.leases(), 0);
+    }
+}
+
+#[test]
+fn exec_cargo_refuses_options_that_cannot_travel() {
+    let fixture = Fixture::new();
+    fixture.machine(FOREIGN);
+    let fake = Fake::exits(0);
+    let outside = fixture.root.join("nextest.toml");
+    for (options, refusal) in [
+        (
+            &["nextest", "run", "--config-file", outside.to_str().unwrap()][..],
+            "needs --config-file inside the checkout",
+        ),
+        (
+            &["check", "--config", "build.target-dir='wrapper'"],
+            "owns build and target",
+        ),
+        (&["clippy", "--fix"], "cannot take clippy --fix"),
+    ] {
+        let mut given = args(&["--platform", FOREIGN, "--", "cargo"]);
+        given.extend(args(options));
+        let invocation = parse_exec(&given).unwrap().unwrap();
+        let ran = Setup::new(&fake).run(&fixture, &invocation);
+        let error = ran.result.unwrap_err();
+        assert!(error.contains(refusal), "{options:?}: {error}");
+        assert!(fake.requests.borrow().is_empty());
+        assert_eq!(fixture.leases(), 0);
+    }
 }
 
 #[test]

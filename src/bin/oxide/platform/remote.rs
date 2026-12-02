@@ -102,6 +102,7 @@ pub(super) fn transport() -> Option<&'static dyn Transport> {
 /// What this command asked for.
 pub(super) struct Run<'a> {
     pub(super) invocation: &'a Invocation,
+    pub(super) exec: Option<&'a command::ExecCargo>,
     pub(super) root: &'a Path,
     pub(super) run_result: Option<&'a Path>,
     pub(super) started: Instant,
@@ -191,6 +192,7 @@ pub(super) fn run(
     };
     let command = command::build(
         run.invocation,
+        run.exec,
         &Caller {
             root: run.root,
             cwd: &host.cwd,

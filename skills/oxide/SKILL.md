@@ -133,7 +133,11 @@ macOS, and there is no deadline inheritance for nested `oxide` calls.
 `--platform <os-arch|os-any|any>` (or `OXIDE_PLATFORM`) to verify on a machine
 Barge knows, for example `--platform linux-x86_64`. A matching host runs as
 usual. A remote run sends the working tree (not ignored files), streams output
-and ends with `oxide: remote …`. Other commands refuse the flag.
+and ends with `oxide: remote …`. `oxide exec --platform <constraint> -- cargo`
+can place the same verification commands. Other wrapped tools stay local.
+Remote `exec` gets the verification environment allowlist, so a wrapper's
+`CARGO_TARGET_DIR` stays here. Commands that need their outputs here refuse
+the flag outside `exec`.
 `--run-result <path>` (or `OXIDE_RUN_RESULT`) writes the result JSON for review
 evidence.
 

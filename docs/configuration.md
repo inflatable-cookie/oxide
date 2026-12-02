@@ -70,8 +70,8 @@ Commands beyond the limit wait in first-in, first-out order. `oxide status` list
 | `OXIDE_POOL_BACKEND=directory-budget` | The only supported backend. It is a directory pool with a size budget, on every platform. |
 | `OXIDE_ALLOW_RUSTC_WRAPPER=1` | Keep an inherited `rustc` wrapper such as sccache. Leased builds bypass it by default. When you keep it, Oxide's interruption and toolchain-identity guarantees no longer cover the build. |
 | `OXIDE_COLD_SEED=0` | Turn off cold-slot seeding. It is on by default. |
-| `OXIDE_PLATFORM` | Platform for `check`, `clippy`, `test` and `nextest run`, such as `linux-x86_64`, `linux-any` or `any`. `--platform` wins. See [platform runs](commands.md#platform-runs). |
-| `OXIDE_RUN_RESULT` | File to write those commands' result JSON to. `--run-result` wins. |
+| `OXIDE_PLATFORM` | Platform for verification commands, including eligible `exec` commands. Examples include `linux-x86_64`, `linux-any` and `any`. `--platform` wins. See [platform runs](commands.md#platform-runs). |
+| `OXIDE_RUN_RESULT` | File to write result JSON for direct `oxide check`, `clippy`, `test` or `nextest run`. `--run-result` wins. |
 
 Pools written by the retired sparse-image backend are refused with a message, and `oxide status` lists them as legacy. Nothing in them is changed or deleted.
 

@@ -67,6 +67,7 @@ passthrough and inspection commands do not join.
 ```sh
 oxide check --workspace --platform linux-x86_64
 OXIDE_PLATFORM=linux-any oxide test
+oxide exec --platform linux-any -- cargo nextest run --workspace
 oxide test --platform any --run-result result.json
 ```
 
@@ -79,8 +80,9 @@ oxide test --platform any --run-result result.json
 - Path options such as `--manifest-path` and nextest's `--config-file` are rewritten for the machine. Any other absolute or outside-the-checkout path refuses, and most environment variables are never sent.
 - `--admission-budget` covers placement and preparation, including the wait for a machine or a host build permit. `--execution-budget` bounds the run.
 - **75** means the machine failed and this host cannot stand in. **76** means the result is unknown: check `barge run status` before running it again.
-- `--run-result <path>`, or `OXIDE_RUN_RESULT`, writes the result as JSON, for local runs too.
-- `build`, `run`, `exec` and other commands refuse `--platform`, because their output is needed here.
+- `--run-result <path>`, or `OXIDE_RUN_RESULT`, writes the result as JSON for direct `oxide check`, `clippy`, `test` and `nextest run`, for local runs too.
+- `exec` can place direct Cargo verification commands. Other wrapped commands stay here. On a machine, wrapper variables such as `CARGO_TARGET_DIR` stay behind, and the machine places the build and target directories.
+- `build`, `run` and other commands that need their outputs here refuse `--platform`.
 
 The full rules are in the [workflow contract](knowledge/contracts/workflow.md#platform-runs).
 
@@ -93,7 +95,7 @@ oxide exec --profile release -- npm run tauri build
 oxide exec --manifest-path crates/app/Cargo.toml -- ./scripts/package.sh
 ```
 
-- Oxide's options come before `--`. Everything after `--` is run exactly as given, without a shell.
+- Oxide's options come before `--`. For a local run, everything after `--` is run exactly as given, without a shell.
 - `--profile` picks the slot and recipe only. The tool still chooses its own dev or release build.
 - Final outputs go to `<workspace>/target`, or to the profile links in a converted checkout (see [configuration](configuration.md#owned-outputs)). `--output <member>` declares the complete set of output directories. If you leave it out, Oxide derives the set from the checkout's recorded output receipt.
 - A tool that passes its own `--target` needs a matching `--output <triple>/debug` or `--output <triple>/release`.
