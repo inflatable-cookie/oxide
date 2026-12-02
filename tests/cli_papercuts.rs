@@ -616,6 +616,33 @@ fn status_exits_cleanly_after_stdout_closes() {
     assert!(!stderr.contains("panicked"), "{stderr}");
 }
 
+#[test]
+fn status_shows_maxima_for_both_admission_locks() {
+    let scratch = Scratch::new();
+    let (manifest, _, bin, _) = run_fixture(&scratch);
+    let pool = scratch.path().join("fixture-pool");
+    let output = private_env(scratch.path(), &bin, &pool)
+        .current_dir(manifest.parent().unwrap())
+        .arg("status")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("recent admission maxima ("), "{stdout}");
+    let front = stdout
+        .lines()
+        .find(|line| line.contains("recent admission-lock maxima ("))
+        .expect("status reports front-door admission holds");
+    assert!(
+        front.contains("holds):") && front.contains("inventory operations"),
+        "{front}"
+    );
+}
+
 /// A signal that arrives while Cargo runs ends the command and never launches
 /// the program. Counterfactual: the release-then-exec hand-off ran the program
 /// anyway and returned its exit code.

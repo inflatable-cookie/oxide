@@ -184,7 +184,11 @@ impl Store {
             return Ok(true);
         }
         let _timing = oxide_storage::timing::span(oxide_storage::timing::Phase::Flush);
-        let outcome = flush_volume(&self.pool);
+        let outcome = {
+            use oxide_storage::lease::admission_cost::front;
+            let _flush = front::span(front::Phase::Flush);
+            flush_volume(&self.pool)
+        };
         let mut state = self.load()?;
         let flushed = match &outcome {
             Ok(elapsed) => {

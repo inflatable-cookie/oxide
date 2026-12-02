@@ -385,6 +385,7 @@ pub fn start_lock_trace() {
 pub struct AdmissionLock {
     _file: File,
     _sample: Option<LockSample>,
+    _cost: Option<crate::lease::admission_cost::front::Hold>,
 }
 
 #[derive(Debug)]
@@ -395,6 +396,13 @@ struct LockSample {
 }
 
 impl AdmissionLock {
+    pub fn acquired_for(file: File, waiting: Instant, control: &std::path::Path) -> Self {
+        let cost = crate::lease::admission_cost::front::Hold::start(control);
+        let mut lock = Self::acquired(file, waiting);
+        lock._cost = cost;
+        lock
+    }
+
     pub fn acquired(file: File, waiting: Instant) -> Self {
         let sample = with(|recorder| {
             let acquired = Instant::now();
@@ -411,6 +419,7 @@ impl AdmissionLock {
         Self {
             _file: file,
             _sample: sample,
+            _cost: None,
         }
     }
 }

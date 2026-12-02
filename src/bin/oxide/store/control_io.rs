@@ -267,7 +267,7 @@ fn take_admission(
     let priority = private_file(&control.join(RELEASE_PRIORITY), create)?;
     let started = Instant::now();
     crate::budget::lock_with(what, || try_admission_turn(&file, priority.as_ref()))?;
-    Ok(AdmissionLock::acquired(file, started))
+    Ok(AdmissionLock::acquired_for(file, started, control))
 }
 
 /// Try one turn. Keep the priority probe across the nonblocking admission
@@ -291,7 +291,8 @@ pub(super) fn try_admission(control: &Path, file: File) -> Result<Option<Admissi
         .ok_or("could not open the release priority lock")?;
     let started = Instant::now();
     let _timing = oxide_storage::timing::span(oxide_storage::timing::Phase::AdmissionLock);
-    Ok(try_admission_turn(&file, Some(&priority))?.then(|| AdmissionLock::acquired(file, started)))
+    Ok(try_admission_turn(&file, Some(&priority))?
+        .then(|| AdmissionLock::acquired_for(file, started, control)))
 }
 
 pub(super) fn prepare_front_door_pool(pool: &Path, context: &str) -> Result<LedgerView, String> {
@@ -354,7 +355,7 @@ pub(super) fn lock_release_admission(
             .and_then(|view| view.evicting_slot_ids.into_iter().next());
         eprintln!("{}", admission_wait_message(slot.as_deref()));
     })?;
-    Ok(AdmissionLock::acquired(file, started))
+    Ok(AdmissionLock::acquired_for(file, started, control))
 }
 
 /// A lost slot is recovered to idle and then evicted; the message says so and
@@ -549,6 +550,10 @@ pub(super) fn bounded_read(path: &Path, max: u64) -> Result<Option<Vec<u8>>, Str
     let Some(file) = private_file(path, false)? else {
         return Ok(None);
     };
+    read_bounded_file(&file, path, max).map(Some)
+}
+
+fn read_bounded_file(file: &File, path: &Path, max: u64) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     file.take(max + 1)
         .read_to_end(&mut bytes)
@@ -556,7 +561,7 @@ pub(super) fn bounded_read(path: &Path, max: u64) -> Result<Option<Vec<u8>>, Str
     if bytes.len() as u64 > max {
         return Err(format!("{} exceeds its byte limit", path.display()));
     }
-    Ok(Some(bytes))
+    Ok(bytes)
 }
 
 /// One control state document through the shared parser (`parse_state`), the
@@ -566,6 +571,46 @@ pub(super) fn read_state(path: &Path) -> Result<Option<State>, String> {
     bounded_read(path, MAX_STATE_BYTES)?
         .map(|bytes| parse_state(&bytes))
         .transpose()
+}
+
+/// An open descriptor pins the observed inode across atomic replacements.
+/// Its change time also catches a non-cooperative in-place replacement.
+pub(super) struct StateStamp {
+    _file: File,
+    fingerprint: (u64, u64, i64, i64, u64),
+}
+
+impl StateStamp {
+    fn fingerprint(file: &File) -> Result<(u64, u64, i64, i64, u64), String> {
+        let metadata = file.metadata().map_err(|error| error.to_string())?;
+        Ok((
+            metadata.dev(),
+            metadata.ino(),
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+            metadata.len(),
+        ))
+    }
+
+    pub(super) fn still_current(&self, path: &Path) -> Result<bool, String> {
+        let Some(file) = private_file(path, false)? else {
+            return Ok(false);
+        };
+        Ok(self.fingerprint == Self::fingerprint(&file)?)
+    }
+}
+
+pub(super) fn read_stamped_state(path: &Path) -> Result<(State, StateStamp), String> {
+    let file = private_file(path, false)?.ok_or("Oxide control state disappeared")?;
+    let fingerprint = StateStamp::fingerprint(&file)?;
+    let state = parse_state(&read_bounded_file(&file, path, MAX_STATE_BYTES)?)?;
+    Ok((
+        state,
+        StateStamp {
+            _file: file,
+            fingerprint,
+        },
+    ))
 }
 
 /// The state document of one control directory. `Ok(None)` means no state
@@ -615,9 +660,17 @@ fn write_then_rename(temp: &Path, dest: &Path, dir: &Path, bytes: &[u8]) -> std:
         .custom_flags(libc::O_NOFOLLOW)
         .open(temp)?;
     file.write_all(bytes)?;
-    file.sync_all()?;
+    {
+        let _flush = oxide_storage::lease::admission_cost::front::span(
+            oxide_storage::lease::admission_cost::front::Phase::Flush,
+        );
+        file.sync_all()?;
+    }
     drop(file);
     fs::rename(temp, dest)?;
+    let _flush = oxide_storage::lease::admission_cost::front::span(
+        oxide_storage::lease::admission_cost::front::Phase::Flush,
+    );
     File::open(dir)?.sync_all()
 }
 

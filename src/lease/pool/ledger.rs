@@ -32,6 +32,7 @@ pub(super) fn write_config(pool: &Path, config: &PoolConfig) -> Result<(), Lease
 }
 
 pub(super) fn write_ledger(pool: &Path, ledger: &Ledger) -> Result<(), LeaseError> {
+    let _phase = admission_cost::front::span(admission_cost::front::Phase::Ledger);
     admission_cost::in_accounting_sub_phase(admission_cost::AccountingSubPhase::LedgerWrite, || {
         let bytes =
             serde_json::to_vec(ledger).map_err(|error| LeaseError::Io(error.to_string()))?;
@@ -139,6 +140,7 @@ pub(super) fn read_config(pool: &Path) -> Result<PoolConfig, LeaseError> {
 }
 
 pub(super) fn read_ledger(pool: &Path) -> Result<Ledger, LeaseError> {
+    let _phase = admission_cost::front::span(admission_cost::front::Phase::Ledger);
     admission_cost::counted_ledger_read();
     admission_cost::in_accounting_sub_phase(admission_cost::AccountingSubPhase::LedgerRead, || {
         let bytes = read_private_file(&pool.join(LEDGER_NAME))?;

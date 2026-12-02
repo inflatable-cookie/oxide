@@ -166,6 +166,7 @@ fn passive_payload_root(root: &Path, config: &PoolConfig) -> Option<PathBuf> {
 /// passively (e.g. brand-new or corrupt pool), letting the locked open handle
 /// and report the exact error.
 pub(super) fn prepare_open(root: &Path, releasing: Option<&str>) -> Option<PreOpen> {
+    let _phase = admission_cost::front::span(admission_cost::front::Phase::Prelock);
     let root = canonical_existing_dir(root, true).ok()?;
     // Match `Pool::open`'s refusal order: never touch Barge state under a
     // foreign or retired pool directory.
@@ -204,6 +205,7 @@ pub(super) fn prepare_open(root: &Path, releasing: Option<&str>) -> Option<PreOp
         let Ok(path) = slot_path_under(&payload_root, slot.id, slot.dir.as_deref()) else {
             continue;
         };
+        admission_cost::front::count(|sample| sample.entry_probes += 1);
         // O(1) flock probe on this held slot's lock file: a live holder skips
         // any Barge listing or retried hold. Unknown (`Err`) stays conservative.
         if !matches!(
@@ -238,6 +240,7 @@ pub(super) fn prepare_open(root: &Path, releasing: Option<&str>) -> Option<PreOp
         let Ok(path) = slot_path_under(&payload_root, slot.id, slot.dir.as_deref()) else {
             continue;
         };
+        admission_cost::front::count(|sample| sample.entry_probes += 1);
         if fs::symlink_metadata(&path)
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         {
@@ -290,12 +293,36 @@ pub(super) fn prepare_open(root: &Path, releasing: Option<&str>) -> Option<PreOp
 pub(super) fn prepare_lease(
     request: &LeaseRequest,
     pre_open: &PreOpen,
+    allow_missing_project: bool,
 ) -> Result<PreLease, LeaseError> {
+    let _phase = admission_cost::front::span(admission_cost::front::Phase::Prelock);
     let Some(storage) = pre_open.storage.as_ref() else {
         return Ok(PreLease::None);
     };
-    let Ok(project) = canonical_existing_dir(&request.project, false) else {
-        return Ok(PreLease::None);
+    let project = match canonical_existing_dir(&request.project, false) {
+        Ok(project) => project,
+        // A new front-door record's affinity directory is created when
+        // its claim is published. Only its verified parent can supply a
+        // prospective path, and the locked grant still verifies the directory.
+        Err(_) if allow_missing_project => {
+            let Some(parent) = request.project.parent() else {
+                return Ok(PreLease::None);
+            };
+            let Ok(parent) = canonical_existing_dir(parent, false) else {
+                return Ok(PreLease::None);
+            };
+            let Some(name) = request.project.file_name() else {
+                return Ok(PreLease::None);
+            };
+            let path = parent.join(name);
+            if !fs::symlink_metadata(&path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Ok(PreLease::None);
+            }
+            path
+        }
+        Err(_) => return Ok(PreLease::None),
     };
     if canonical_existing_dir(&request.workspace, false).is_err()
         || require_holder(&request.holder).is_err()
@@ -467,6 +494,8 @@ fn prepare_sizes(
     pre: &PreOpen,
     storage: &crate::storage::PoolStorage,
 ) -> BTreeMap<u64, PreparedSize> {
+    admission_cost::front::count(|sample| sample.sizing_passes += 1);
+    let _phase = admission_cost::front::span(admission_cost::front::Phase::Sizing);
     let deadline = Instant::now() + Duration::from_millis(ACCOUNTING_MAX_ELAPSED_MS);
     pre.planned_ledger
         .slots
@@ -519,6 +548,7 @@ pub(super) fn discard_unused_pre_lease(
     storage: Option<&crate::storage::PoolStorage>,
     pre_lease: PreLease,
 ) {
+    let _phase = admission_cost::front::span(admission_cost::front::Phase::HoldDrop);
     match pre_lease {
         PreLease::Warm { hold, .. } => drop(hold),
         PreLease::Fresh { root, hold, .. } => {

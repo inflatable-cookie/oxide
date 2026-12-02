@@ -155,15 +155,15 @@ reports reconciliation-blocked.
 
 ### Admission observations (oxide#317)
 
-Oxide times each admission lock hold, including front-door preparation and refused
-attempts. A private sidecar keeps the last 32 observations, including the
-`accounting` sub-phase breakdown (`ledger-read`, `barge-open`, `barge-listing`,
-`barge-hold`, `entry-stats`, `inventory-listing`, `byte-walk`, `ledger-write`)
-and under-lock operation and fallback counts. The writer publishes after the
-pool lock is dropped. The build summary names the phase for holds over two
-seconds, holds with more than one byte walk, and holds with an unavailable Barge
-listing count. Default status reads recent per-pool maxima without taking the
-pool lock.
+Oxide keeps the last 32 observed holds for each lock in private diagnostic
+sidecars. The pool history tracks accounting sub-phases, operation counts and
+fallbacks. The build summary names the phase for pool holds over two seconds,
+holds with more than one byte walk, and holds with an unavailable Barge inventory
+count. The front-door history covers slot acquisition and return. It partitions
+hold time into control and queue work, preparation, sizing, root creation, Barge holds, the pool lock wait
+and section, ledger I/O, flushes, recovery and hold cleanup. It also counts byte
+walks, entry probes and inventory operations. History publication follows lock
+release and uses atomic replacement without a disk flush.
 
 Inventory-scaling admission work runs outside the pool lock (oxide#405):
 abandoned-hold probing and acquisition, idle-root existence scans, warm-reuse
@@ -184,6 +184,19 @@ candidate is retried. Admission prepares its next attempt after releasing
 both locks, so measurement holds cannot change victim selection. If a
 surviving idle slot still has an unknown size, admission refuses before
 byte-pressure eviction. Count and free-space eviction use their own checks.
+
+A front-door acquisition prepares the slot and its Barge work outside admission.
+The pool lock then protects the comparison with the selected ledger view and
+the grant's accounting and ledger commit. This also keeps a second slot chooser
+from seeing the control claim without seeing its ledger outcome. With the pool
+lock held, the front door can try admission once, without waiting. Contention
+releases the pool lock and retries. Once admission verifies the control
+snapshot and publishes its claim, it drops the gate before the ledger commit
+and before releasing any speculative Barge holds or roots. If a final
+protection check asks for a retry, the front door settles the claim and keeps
+the ticket. Verified size observations can be persisted under the pool lock before the claim, then a fresh
+attempt selects from that ledger. [Slots and admission](workflow.md#slots-and-admission)
+covers ticket and host-permit eligibility.
 
 Count one byte walk per root submitted to a sizing traversal, including incomplete
 or later-failed walks. Barge's eviction counts reclaimed bytes during deletion,

@@ -250,8 +250,13 @@ impl Store {
         checkout: &Path,
     ) -> Result<(Option<timing::AdmissionLock>, bool), String> {
         let admission = self.sibling_admission()?;
+        Ok((admission, self.sibling_cleaning(checkout)?))
+    }
+
+    /// The caller holds the sibling admission lock when this store uses it.
+    pub(super) fn sibling_cleaning(&self, checkout: &Path) -> Result<bool, String> {
         let Some(sibling) = self.sibling.as_ref().filter(|sibling| sibling.barrier) else {
-            return Ok((None, false));
+            return Ok(false);
         };
         let cleaning = match self.checked_sibling_state()? {
             None => false,
@@ -277,7 +282,7 @@ impl Store {
                 live
             }
         };
-        Ok((admission, cleaning))
+        Ok(cleaning)
     }
 
     /// Wait until no live or unsettled command for this checkout holds a

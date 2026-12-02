@@ -442,20 +442,21 @@ pub(super) struct Pool {
     reconciliation_blocked: bool,
 }
 
-#[cfg(test)]
 impl Drop for Pool {
     fn drop(&mut self) {
         // Release the pool lock before dropping any deferred Barge holds, and
         // assert the lock is actually released before `barge::Hold::drop` runs.
         drop(self._lock.take());
-        let count = self.deferred_hold_drops.len();
-        if count > 0 {
+        let _phase = admission_cost::front::span(admission_cost::front::Phase::HoldDrop);
+        #[cfg(test)]
+        if !self.deferred_hold_drops.is_empty() {
             assert!(
                 !lock::pool_lock_is_held(&self.root),
                 "deferred Barge holds must drop only after the pool lock is released"
             );
-            injected::record_deferred_hold_drop_unlocked(count);
-            self.deferred_hold_drops.clear();
+            injected::record_deferred_hold_drop_unlocked(self.deferred_hold_drops.len());
         }
+        self.deferred_hold_drops.clear();
+        drop(self.pending_hold.take());
     }
 }

@@ -263,6 +263,13 @@ digest and the receipt digest are reported under separate labels.
   order and capacity under admission. `waited` sums the sleeps after blocked
   polls. [Phase timing](#phase-timing) shows poll work, lock waits and nested
   permit waits separately.
+- **Slot preparation:** selection, sizing, and speculative Barge root and hold
+  work use snapshots outside admission. The claim rechecks the control document,
+  FIFO position, clean barriers, host limit and record locks before publishing.
+  A concurrent control or ledger change restarts preparation. The pool lock
+  protects the selection and ledger grant across the claim. If admission is
+  busy or a return has announced priority, the claim drops the pool lock before
+  retrying. See the [local lease contract](local-lease.md#admission-observations-oxide317).
 - **Idle polls write nothing:** a blocked poll replaces the control document
   only when the poll changed it. Each replacement holds admission through two
   disk flushes.
@@ -905,16 +912,12 @@ says `temp: inherited <path>` or `temp: oxide <path>`.
   the budget recorded at its registration. Admission evicts whole idle slots until
   the pool is under budget. If only held slots remain, admission reports `Full`.
   The budget is not a quota. A running build may pass it.
-- **Accounting:** each walk is bounded. An incomplete walk refuses with
-  `unknown_accounting` and names its cause. Its bytes never make a slot evictable,
-  and reuse needs the slot's own walk to be complete. Inventory-scaling
-  admission work — abandoned-hold acquisition, idle-root existence checks,
-  warm-reuse and fresh-root Barge holds, and ceiling victim selection or
-  refusal diagnosis — runs outside the pool lock and re-validates the affected
-  slot identity and protection in O(1) under the lock, retrying on concurrent
-  change rather than committing stale state. Fresh-slot admission still runs a
-  bounded walk under the pool lock for any idle slot without a recorded size
-  (such as a recently recovered crashed slot) until one is persisted.
+- **Accounting:** each walk is bounded. Incomplete measurements leave the
+  slot's size unknown, so these measurements cannot justify byte-pressure
+  eviction or a grant. Warm reuse can use an owned compatible slot without a
+  size walk. Fresh-slot admission prepares missing idle sizes and custody
+  outside both locks, then verifies the observations against the current ledger.
+  See [admission observations](local-lease.md#admission-observations-oxide317).
 - **Host reserve:** no pool is created below 20 GiB of free space. A supervised
   build samples the pool filesystem about once a second. At 22 GiB free (the 20 GiB
   reserve plus a 2 GiB margin) it stops the owned process group. The stop is an
@@ -1215,14 +1218,10 @@ Privacy & Security, Developer Tools. It states that the cause is inferred.
 - `oxide status --measure` runs the bounded walks (the whole payload, each slot,
   the checkout's stray-output scan and the Cargo home) under one 60-second budget.
   It still writes nothing. A pending deletion makes coverage unknown.
-- The recent admission maxima come from `admission-cost.json`, a diagnostic
-  replaced atomically but not flushed to disk. When `accounting` is the slowest
-  phase, `oxide status` reports its sub-phase breakdown (`ledger-read`,
-  `barge-open`, `barge-listing`, `barge-hold`, `entry-stats`,
-  `inventory-listing`, `ledger-write`). Older samples may include `byte-walk`.
-  Fresh-slot admission now sizes unrecorded idle roots before taking the pool
-  lock. See [admission observations](local-lease.md#admission-observations-oxide317).
-  After a crash the history may be unreadable. The next sample starts it again.
+- Recent maxima report the pool lock from `admission-cost.json` and the
+  front-door admission lock from `admission-lock-cost.json`. Each line shows the
+  slowest recent hold's breakdown and maximum operation counts. A crash can
+  leave either history unreadable. The next sample starts it again.
 - Status also reports the config file and its source, the effective host limit,
   Time Machine and Spotlight state, legacy and orphaned pools, the newest 16
   automatic recoveries, and the temporary-directory choice the next command would

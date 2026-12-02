@@ -390,7 +390,7 @@ pub fn lease_measured(request: LeaseRequest) -> Result<Leased, LeaseError> {
         let pre_open = prepare_open(&request.pool, None);
         let cleanup_storage = pre_open.as_ref().and_then(|pre| pre.storage.clone());
         let mut pre_lease = match pre_open.as_ref() {
-            Some(pre) => prepare_lease(&request, pre)?,
+            Some(pre) => prepare_lease(&request, pre, false)?,
             None => PreLease::None,
         };
         let outcome = {
@@ -415,6 +415,89 @@ pub fn lease_measured(request: LeaseRequest) -> Result<Leased, LeaseError> {
     // been cleaned up outside the pool lock, so the explicit fallback cannot
     // self-contend on its own hold.
     Pool::open_observed_fallback(&request.pool, Phase::Accounting)?.lease(&request)
+}
+
+/// The pool lock belongs to this prepared attempt. The front door can
+/// check and publish its claim before using it, with no gap in the ledger
+/// generation. Any admission flock must be taken nonblocking and dropped
+/// before calling [`Self::commit`].
+pub struct PreparedGrant<'a> {
+    pool: &'a mut Pool,
+    request: &'a LeaseRequest,
+    prepared: &'a mut super::prelock::PreLease,
+}
+
+impl PreparedGrant<'_> {
+    /// A changed protection check asks the caller to roll back the control
+    /// claim and prepare again. Only bounded retries precede the library's
+    /// existing fallback, which still runs with admission released.
+    pub fn commit(self, retries: usize) -> Result<Option<Leased>, LeaseError> {
+        let allow_retry = retries < super::prelock::MAX_CONCURRENT_RETRIES;
+        match self
+            .pool
+            .lease_with_prelock(self.request, self.prepared, allow_retry)?
+        {
+            super::prelock::LockedOutcome::Done(leased) => Ok(Some(leased)),
+            super::prelock::LockedOutcome::Retry => Ok(None),
+        }
+    }
+}
+
+/// Prepare one front-door attempt without admission held. Run the decision
+/// with the pool lock held only when the selection view still matches.
+/// Size observations are independently verified and published before a
+/// claim, then preparation restarts. `None` asks the caller to retry.
+pub fn with_current_lease<T>(
+    pool_root: &Path,
+    selection: &LedgerView,
+    request: Option<&LeaseRequest>,
+    decide: impl FnOnce(Option<PreparedGrant<'_>>) -> T,
+) -> Result<Option<T>, LeaseError> {
+    use super::prelock::{
+        discard_unused_pre_lease, prepare_lease, prepare_open, LockedOutcome, PreLease,
+    };
+
+    if request.is_some_and(|request| request.pool != pool_root) {
+        return Err(LeaseError::InvalidInput(
+            "prepared lease belongs to another pool",
+        ));
+    }
+    let pre_open = prepare_open(pool_root, None);
+    let cleanup_storage = pre_open.as_ref().and_then(|pre| pre.storage.clone());
+    let mut prepared = match (request, pre_open.as_ref()) {
+        (Some(request), Some(pre)) => prepare_lease(request, pre, true)?,
+        _ => PreLease::None,
+    };
+    let outcome = (|| {
+        let LockedOutcome::Done(mut pool) =
+            Pool::open_observed_with_prelock(pool_root, Phase::Accounting, pre_open, true)?
+        else {
+            return Ok(None);
+        };
+        let current = pool.ledger_view()?;
+        if selection.store_id != current.store_id
+            || selection.backend != current.backend
+            || selection.cap_bytes != current.cap_bytes
+            || selection.slots != current.slots
+        {
+            return Ok(None);
+        }
+        if matches!(prepared, PreLease::RecordSizes(_)) {
+            let PreLease::RecordSizes(sizes) = std::mem::replace(&mut prepared, PreLease::None)
+            else {
+                unreachable!()
+            };
+            pool.record_prepared_sizes(sizes)?;
+            return Ok(None);
+        }
+        Ok(Some(decide(request.map(|request| PreparedGrant {
+            pool: &mut pool,
+            request,
+            prepared: &mut prepared,
+        }))))
+    })();
+    discard_unused_pre_lease(pool_root, cleanup_storage.as_ref(), prepared);
+    outcome
 }
 
 pub fn release(pool: &Path, lease_id: &str) -> Result<ReleaseReceipt, LeaseError> {
@@ -489,6 +572,7 @@ pub fn barge_held_slots(pool: &Path) -> Result<std::collections::BTreeSet<String
         let area = backing
             .existing_pool_area(&storage, folder)
             .map_err(LeaseError::Barge)?;
+        super::admission_cost::front::count(|sample| sample.inventories += 1);
         let listing = area
             .list_without_bytes()
             .map_err(|error| LeaseError::Barge(error.to_string()))?;

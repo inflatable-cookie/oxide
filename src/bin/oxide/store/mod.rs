@@ -703,6 +703,10 @@ impl Store {
 
     fn forget_record(&self, state: &mut State, id: u64) {
         state.records.retain(|record| record.id != id);
+        self.remove_record_files(id);
+    }
+
+    fn remove_record_files(&self, id: u64) {
         let _ = fs::remove_dir(self.affinity_dir(id));
         let _ = fs::remove_file(self.lock_path(id));
         let _ = fs::remove_file(admission::permit_path(&self.control, id));
