@@ -430,7 +430,7 @@ and executes a remote run; Oxide builds the request and maps the result
   qualifies, a matching host can reserve an Oxide build permit in the usual
   queue. Oxide waits for both until either qualifies and uses that same
   reservation for local slot admission. Joined runs use their outer session's
-  permit route. [Barge's placement order and live-state filters](https://github.com/inflatable-cookie/barge/blob/d63d18e6e602d30b319202262bc25a2ba7f080f9/docs/knowledge/runs.md#resolution-order)
+  permit route. [Barge's placement order and live-state filters](https://github.com/inflatable-cookie/barge/blob/3ee255bd97f997ce8e7533a2c1796d926cca22f8/docs/knowledge/runs.md#resolution-order)
 - Oxide shows wait positions for the host or machine and prints Barge's
   explanation once as `oxide: placement: …`. Ctrl-C cancels the wait. A
   matching host remains Barge's fallback when its capacity wait ends. The
@@ -512,12 +512,25 @@ Submodules and Git LFS refuse any platform request before Barge is asked.
   `requested_toolchain`: the `RUSTUP_TOOLCHAIN` the request sent, or null when
   the checkout or the machine chose it. Barge's `toolchain` is the compiler the
   machine reported, which can be null when its probe failed. The run summary
-  names the requested toolchain too.
+  names the requested toolchain too. Barge's optional `image` identifies the
+  operator-configured image used for the run and is preserved in
+  `RunResult.image`; the one-line summary includes it when present.
 - Named toolchains that a machine lacks are fetched on demand. Bazzite's rustup
   attempts the fetch (observed on 2026-12-02 with a nonexistent version, which
   failed at download); a failed fetch is a Toolchain-stage failure.
 - The caller's Cargo configuration files and rustup directory overrides do not
   travel. `clippy --fix` and nextest `--rerun` refuse.
+
+Machines may run toolchain probes and commands inside an operator-configured
+Podman image. When the image and private Git credentials are configured and
+the checkout has a `Cargo.lock`, Barge fetches private dependencies in a
+separate credentialed `Fetching` phase before the command starts. It removes
+the temporary credential helper before `Running`, where Cargo runs offline.
+Remote runs report the optional `Fetching` stage between `Toolchain` and
+`Running`; a failure there occurs before the command starts and follows the
+existing matching-host infrastructure fallback.
+See [Barge's remote execution and result contract](https://github.com/inflatable-cookie/barge/blob/3ee255bd97f997ce8e7533a2c1796d926cca22f8/docs/knowledge/runs.md#remote-execution)
+for the image, credential and fetch details.
 
 Output streams live to stdout and stderr. Barge sends a keepalive after 15
 seconds of quiet; the client enforces a 60-second idle timeout for daemons that
@@ -553,17 +566,18 @@ the command starts, 125 after. The outer session ending also cancels, and the
 command fails without a result or a local fallback.
 
 The summary is one line:
-`oxide: remote linux-x86_64 on bazzite slot 0, tree <short>, exited 0, 23.5s, wake 4.1s, log <location>, quick profile, build strategy`.
+`oxide: remote linux-x86_64 on bazzite slot 0, tree <short>, exited 0, 23.5s, wake 4.1s, log <location>, quick profile, build strategy, toolchain <release>[, image <reference>]`.
 The wake time and any capacity wait appear only when there were some.
 
 ### Run result
 
 `--run-result <path>`, or `OXIDE_RUN_RESULT`, writes Barge's `RunResult` JSON,
-including `source_mode` when Barge reports a seed, bundle or archive.
-A local run records machine `local`, its source tree and an empty log. Only a
-confirmed outcome is recorded: an earlier record at the path is removed at the
-start, and any other file there refuses. It needs a Git checkout with a
-commit. Leased children do not inherit the variable.
+including `source_mode` for a seed, bundle or archive and `image` when the
+machine used an operator-configured image.
+A local run records machine `local`, its source tree, an empty log and
+`image: None`. Only a confirmed outcome is recorded: an earlier record at the
+path is removed at the start, and any other file there refuses. It needs a Git
+checkout with a commit. Leased children do not inherit the variable.
 
 ## Cross-checkout freshness
 
