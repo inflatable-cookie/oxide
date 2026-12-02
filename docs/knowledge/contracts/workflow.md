@@ -1211,8 +1211,10 @@ Privacy & Security, Developer Tools. It states that the cause is inferred.
   replaced atomically but not flushed to disk. When `accounting` is the slowest
   phase, `oxide status` reports its sub-phase breakdown (`ledger-read`,
   `barge-open`, `barge-listing`, `barge-hold`, `entry-stats`,
-  `inventory-listing`, `byte-walk`, `ledger-write`). After a crash it may be
-  unreadable; the next sample starts it again.
+  `inventory-listing`, `ledger-write`). Older samples may include `byte-walk`.
+  Fresh-slot admission now sizes unrecorded idle roots before taking the pool
+  lock. See [admission observations](local-lease.md#admission-observations-oxide317).
+  After a crash the history may be unreadable. The next sample starts it again.
 - Status also reports the config file and its source, the effective host limit,
   Time Machine and Spotlight state, legacy and orphaned pools, the newest 16
   automatic recoveries, and the temporary-directory choice the next command would

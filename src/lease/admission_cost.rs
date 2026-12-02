@@ -50,7 +50,6 @@ pub(crate) enum AccountingSubPhase {
     BargeHold,
     EntryStat,
     InventoryListing,
-    ByteWalk,
     LedgerWrite,
 }
 
@@ -80,6 +79,10 @@ pub(crate) struct AccountingBreakdown {
     #[serde(skip_serializing_if = "is_zero_u64")]
     pub(crate) byte_walk_us: u64,
     #[serde(skip_serializing_if = "is_zero_u64")]
+    pub(crate) walk_entries: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub(crate) walk_files: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
     pub(crate) ledger_write_us: u64,
     #[serde(skip_serializing_if = "is_zero_usize")]
     pub(crate) ledger_reads: usize,
@@ -104,7 +107,6 @@ impl AccountingBreakdown {
             AccountingSubPhase::BargeHold => &mut self.barge_hold_us,
             AccountingSubPhase::EntryStat => &mut self.entry_stat_us,
             AccountingSubPhase::InventoryListing => &mut self.inventory_listing_us,
-            AccountingSubPhase::ByteWalk => &mut self.byte_walk_us,
             AccountingSubPhase::LedgerWrite => &mut self.ledger_write_us,
         };
         *slot = slot.saturating_add(elapsed);
@@ -404,6 +406,13 @@ fn observe(action: impl FnOnce(&mut Cost)) {
 
 pub(crate) fn walked(roots: usize) {
     observe(|cost| cost.walked = cost.walked.saturating_add(roots));
+}
+
+pub(crate) fn counted_walk_entries(entries: u64, files: u64) {
+    observe_accounting(|cost| {
+        cost.walk_entries = cost.walk_entries.saturating_add(entries);
+        cost.walk_files = cost.walk_files.saturating_add(files);
+    });
 }
 
 pub(crate) fn listed(roots: usize) {

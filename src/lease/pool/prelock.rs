@@ -60,6 +60,39 @@ pub(super) struct VictimCandidate {
     pub(super) root_id: String,
 }
 
+/// A complete size observation whose ledger row and root identity must still
+/// match when it is recorded.
+pub(super) struct PreparedSize {
+    slot: SlotRecord,
+    root_identity: (u64, u64),
+    recovery_hold: bool,
+    pub(super) record: serde_json::Value,
+}
+
+impl PreparedSize {
+    pub(super) fn still_current(&self, slot: &SlotRecord, payload: &Path) -> bool {
+        if slot.incarnation != self.slot.incarnation
+            || slot.last_lease_id != self.slot.last_lease_id
+            || slot.dir != self.slot.dir
+            || slot.root != self.slot.root
+            || slot.owned != self.slot.owned
+        {
+            return false;
+        }
+        let Ok(path) = slot_path_under(payload, slot.id, slot.dir.as_deref()) else {
+            return false;
+        };
+        if let Some(root) = slot.root.as_deref() {
+            if !self.recovery_hold
+                && !matches!(crate::storage::slot_hold_is_locked(&path, root), Ok(false))
+            {
+                return false;
+            }
+        }
+        size_root_identity(slot, &path) == Some(self.root_identity)
+    }
+}
+
 /// Out-of-lock preparation for [`managed::lease_measured`].
 pub(super) enum PreLease {
     /// A compatible idle owned slot whose Barge hold was already acquired.
@@ -403,6 +436,71 @@ pub(super) fn prepare_lease(
             Err(error)
         }
     }
+}
+
+/// Identify a Barge-owned root, or a plain legacy directory whose Oxide
+/// holder is known absent. A foreign or unfinished Barge adoption supplies
+/// no authority to sample a legacy directory.
+fn size_root_identity(slot: &SlotRecord, path: &Path) -> Option<(u64, u64)> {
+    if slot.owned {
+        return crate::storage::slot_root_identity(path, slot.area_folder(), slot.root.as_deref()?);
+    }
+    if slot.root.is_some()
+        || !legacy_writer_absent(&slot.holder)
+        || fs::canonicalize(path).ok()?.as_path() != path
+        || !fs::symlink_metadata(path.join(".barge-root.json"))
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return None;
+    }
+    let metadata = fs::symlink_metadata(path).ok()?;
+    (metadata.is_dir() && metadata.uid() == current_uid() && metadata.mode() & 0o022 == 0)
+        .then_some((metadata.dev(), metadata.ino()))
+}
+
+/// Measure unrecorded idle roots only for a fresh admission. An exclusive
+/// hold fences writers on Barge roots during each walk. The last lease ID
+/// detects an intervening Oxide lease after that hold is dropped.
+pub(super) fn prepare_sizes(request: &LeaseRequest, pre: &PreOpen) -> BTreeMap<u64, PreparedSize> {
+    let Some(storage) = pre.storage.as_ref() else {
+        return BTreeMap::new();
+    };
+    let deadline = Instant::now() + Duration::from_millis(ACCOUNTING_MAX_ELAPSED_MS);
+    pre.planned_ledger
+        .slots
+        .iter()
+        .filter(|slot| {
+            slot.is_idle()
+                && slot.recorded_size().is_none()
+                && Some(slot.id) != request.replace_slot
+        })
+        .take_while(|_| Instant::now() < deadline)
+        .filter_map(|slot| {
+            let path = slot_path_under(&pre.payload_root, slot.id, slot.dir.as_deref()).ok()?;
+            let recovery_hold = pre.recovered.iter().any(|rec| rec.slot_id == slot.id);
+            let _hold = match slot.root.as_deref() {
+                Some(root) if slot.owned && !recovery_hold => {
+                    Some(storage.try_hold_once_in(slot.area_folder(), root).ok()??)
+                }
+                // prepare_open already holds recovered roots through the locked recheck.
+                _ => None,
+            };
+            let identity = || size_root_identity(slot, &path);
+            let root_identity = identity()?;
+            let record = observed_size(slot, &path, deadline)?;
+            (identity() == Some(root_identity)).then(|| {
+                (
+                    slot.id,
+                    PreparedSize {
+                        slot: slot.clone(),
+                        root_identity,
+                        recovery_hold,
+                        record,
+                    },
+                )
+            })
+        })
+        .collect()
 }
 
 /// Release any out-of-lock hold or unused fresh root **after** the pool lock

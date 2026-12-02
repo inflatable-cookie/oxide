@@ -383,8 +383,8 @@ pub fn lease(request: LeaseRequest) -> Result<Leased, LeaseError> {
 /// [`lease`], with this admission's accounting notes.
 pub fn lease_measured(request: LeaseRequest) -> Result<Leased, LeaseError> {
     use super::prelock::{
-        discard_unused_pre_lease, prepare_lease, prepare_open, LockedOutcome, PreLease,
-        MAX_CONCURRENT_RETRIES,
+        discard_unused_pre_lease, prepare_lease, prepare_open, prepare_sizes, LockedOutcome,
+        PreLease, MAX_CONCURRENT_RETRIES,
     };
     for _ in 0..MAX_CONCURRENT_RETRIES {
         let pre_open = prepare_open(&request.pool, None);
@@ -393,11 +393,16 @@ pub fn lease_measured(request: LeaseRequest) -> Result<Leased, LeaseError> {
             Some(pre) => prepare_lease(&request, pre)?,
             None => PreLease::None,
         };
+        let sizes = pre_open
+            .as_ref()
+            .filter(|_| matches!(pre_lease, PreLease::Fresh { .. }))
+            .map(|pre| prepare_sizes(&request, pre))
+            .unwrap_or_default();
         let outcome = {
             match Pool::open_observed_with_prelock(&request.pool, Phase::Accounting, pre_open, true)
             {
                 Ok(LockedOutcome::Done(mut pool)) => {
-                    pool.lease_with_prelock(&request, &mut pre_lease, true)
+                    pool.lease_with_prelock(&request, &mut pre_lease, sizes, true)
                 }
                 Ok(LockedOutcome::Retry) => Ok(LockedOutcome::Retry),
                 Err(error) => Err(error),

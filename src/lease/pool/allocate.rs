@@ -33,10 +33,22 @@ fn slot_tree_bytes(path: &Path, deadline: Instant) -> Option<(u64, u64)> {
         return None;
     }
     admission_cost::walked(1);
-    let device = root.dev();
+    let mut entries = 0_u64;
+    let mut files = 0_u64;
+    let bytes = walk_slot_tree(path, root.dev(), deadline, &mut entries, &mut files);
+    admission_cost::counted_walk_entries(entries, files);
+    Some((bytes?, entries))
+}
+
+fn walk_slot_tree(
+    path: &Path,
+    device: u64,
+    deadline: Instant,
+    entries: &mut u64,
+    files: &mut u64,
+) -> Option<u64> {
     let mut directories = vec![path.to_path_buf()];
     let mut total = 0_u64;
-    let mut entries = 0_u64;
     while let Some(directory) = directories.pop() {
         if Instant::now() >= deadline {
             return None;
@@ -54,15 +66,16 @@ fn slot_tree_bytes(path: &Path, deadline: Instant) -> Option<(u64, u64)> {
             if metadata.is_symlink() || metadata.dev() != device {
                 continue;
             }
-            entries = entries.saturating_add(1);
+            *entries = entries.saturating_add(1);
             if metadata.is_dir() {
                 directories.push(child);
             } else {
+                *files = files.saturating_add(1);
                 total = total.saturating_add(metadata.len());
             }
         }
     }
-    (Instant::now() < deadline).then_some((total, entries))
+    (Instant::now() < deadline).then_some(total)
 }
 
 /// Coverage for a complete logical observation, or an unknown figure.
@@ -162,6 +175,7 @@ impl Pool {
         &mut self,
         request: &LeaseRequest,
         pre_lease: &mut prelock::PreLease,
+        sizes: BTreeMap<u64, prelock::PreparedSize>,
         allow_retry: bool,
     ) -> Result<prelock::LockedOutcome<Leased>, LeaseError> {
         self.pending_hold = None;
@@ -463,6 +477,7 @@ impl Pool {
                     hold,
                     ceiling_victim,
                     pre_lease,
+                    sizes,
                     allow_retry,
                 )
             }
@@ -699,6 +714,7 @@ impl Pool {
         hold: barge::Hold,
         ceiling_victim: Option<prelock::VictimCandidate>,
         pre_lease: &mut prelock::PreLease,
+        sizes: BTreeMap<u64, prelock::PreparedSize>,
         allow_retry: bool,
     ) -> Result<prelock::LockedOutcome<Leased>, LeaseError> {
         let mut stash = Some((root, hold));
@@ -712,6 +728,17 @@ impl Pool {
                 };
             }
         };
+        match self.commit_prepared_sizes(sizes) {
+            Ok(prelock::LockedOutcome::Done(())) => {}
+            Ok(prelock::LockedOutcome::Retry) => {
+                restore(pre_lease, &mut stash);
+                return Ok(prelock::LockedOutcome::Retry);
+            }
+            Err(error) => {
+                restore(pre_lease, &mut stash);
+                return Err(error);
+            }
+        }
         if let Some(victim) = request.replace_slot {
             match self.retire_idle_slot(victim) {
                 Ok(kept) => self.note_eviction(kept),
@@ -849,7 +876,7 @@ impl Pool {
             let kept = self.retire_idle_slot(victim)?;
             self.note_eviction(kept);
         }
-        // Retire count victims before measuring any unrecorded survivors.
+        // Count eviction is independent of the byte budget.
         if self.ledger.slots.len() >= MAX_SLOTS {
             admission_cost::in_phase(Phase::Eviction, || self.make_slot_room())?;
         }
@@ -997,36 +1024,44 @@ impl Pool {
         })
     }
 
-    /// Sample only idle slots lacking a current observation, once before
-    /// pressure decisions. A held row is never sampled: its tree is still being
-    /// written, so a walk under this lock would be long and its figure would
-    /// describe a build in progress. It is charged the largest current
-    /// observation instead, and a partial walk gets the same positive,
-    /// unpublished estimate and cannot nominate a byte-pressure victim.
+    fn commit_prepared_sizes(
+        &mut self,
+        mut sizes: BTreeMap<u64, prelock::PreparedSize>,
+    ) -> Result<prelock::LockedOutcome<()>, LeaseError> {
+        let mut changed = false;
+        for slot in &mut self.ledger.slots {
+            if !slot.is_idle() || slot.recorded_size().is_some() {
+                continue;
+            }
+            let Some(sample) = sizes.remove(&slot.id) else {
+                continue;
+            };
+            if !sample.still_current(slot, self.backing.payload_root()) {
+                return Ok(prelock::LockedOutcome::Retry);
+            }
+            slot.recorded = Some(sample.record);
+            changed = true;
+        }
+        if changed {
+            self.persist_revised()?;
+        }
+        Ok(prelock::LockedOutcome::Done(()))
+    }
+
+    /// Charge the ledger after count evictions. An idle slot with no verified
+    /// size could fill the entire budget by itself. Refuse before byte-pressure
+    /// eviction rather than guess its size or evict any slot on that guess.
+    /// Held rows keep the existing estimate for an in-progress build.
     fn admission_charges(
         &mut self,
     ) -> Result<(BTreeMap<u64, u64>, Vec<UnmeasuredSlot>), LeaseError> {
-        let deadline = Instant::now() + Duration::from_millis(ACCOUNTING_MAX_ELAPSED_MS);
         let mut charges = BTreeMap::new();
         let mut missing = Vec::new();
-        let mut changed = false;
-        for index in 0..self.ledger.slots.len() {
-            let slot = &self.ledger.slots[index];
-            if slot.is_idle() && slot.recorded_size().is_none() && Instant::now() < deadline {
-                let record = self.slot_path(slot.id).ok().and_then(|path| {
-                    admission_cost::in_accounting_sub_phase(
-                        admission_cost::AccountingSubPhase::ByteWalk,
-                        || observed_size(slot, &path, deadline),
-                    )
-                });
-                if let Some(record) = record {
-                    self.ledger.slots[index].recorded = Some(record);
-                    changed = true;
-                }
-            }
-            let slot = &self.ledger.slots[index];
+        for slot in &self.ledger.slots {
             if let Some(record) = slot.recorded_size() {
                 charges.insert(slot.id, record.logical_bytes);
+            } else if slot.is_idle() {
+                return Err(LeaseError::Full);
             } else {
                 missing.push((
                     slot.id,
@@ -1037,9 +1072,6 @@ impl Pool {
                     },
                 ));
             }
-        }
-        if changed {
-            self.persist_revised()?;
         }
         let estimate = charges.values().copied().max().unwrap_or(0).max(1);
         let unmeasured = missing

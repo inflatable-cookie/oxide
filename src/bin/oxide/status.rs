@@ -521,16 +521,12 @@ fn print_pool(
                         report.recorded_slots,
                         report.recorded_slots + report.unrecorded_slots,
                         if report.unrecorded_slots > 0 {
-                            format!(
-                                " ({} unrecorded: a lower bound the next admission walks)",
-                                report.unrecorded_slots
-                            )
+                            format!(" ({} unrecorded: a lower bound)", report.unrecorded_slots)
                         } else {
                             String::new()
                         }
                     ),
-                    None =>
-                        "none recorded yet; the next admission walks the slots it needs".to_owned(),
+                    None => "none recorded yet".to_owned(),
                 }
             );
             println!(
