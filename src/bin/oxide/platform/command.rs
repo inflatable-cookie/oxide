@@ -5,6 +5,8 @@
 //! output itself.
 
 use super::paths::{self, Kind};
+use super::source;
+use super::workspace;
 use crate::cli::{self, Invocation, Profile};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -165,14 +167,45 @@ pub(super) struct Caller<'a> {
     /// The local release, read only when the checkout pins none and the caller
     /// names none. An error says why no release can be named.
     pub(super) release: &'a dyn Fn() -> Result<String, String>,
+    /// The uploaded tree, which decides which lockfile applies.
+    pub(super) uploaded: &'a source::Tree<'a>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
 pub(super) struct RemoteCommand {
+    /// The command phase's Cargo argv, before its launcher.
     pub(super) argv: Vec<String>,
+    /// The prepare phase's Cargo argv, before its launcher.
+    pub(super) prepare: Vec<String>,
     pub(super) env: BTreeMap<String, String>,
     /// Why the machine was not told a toolchain. Printed once per run.
     pub(super) note: Option<String>,
+}
+
+/// The two phases of a remote run. Both start in the checkout root.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Phase {
+    Prepare,
+    Command,
+}
+
+/// Wrap a phase's Cargo argv in a launcher that exports Barge's places as
+/// Cargo's variables. The request's `env` map holds literal values only, so
+/// `sh` expands the paths on the machine. Only the command runs offline: the
+/// prepare phase is the one that fetches.
+pub(super) fn launch(phase: Phase, argv: &[String]) -> Vec<String> {
+    let offline = match phase {
+        Phase::Prepare => "",
+        Phase::Command => " CARGO_NET_OFFLINE=true",
+    };
+    let script = format!(
+        "export CARGO_TARGET_DIR=\"$BARGE_CACHE_DIR/target\" CARGO_HOME=\"$BARGE_SHARED_CACHE_DIR/cargo\" CARGO_NET_GIT_FETCH_WITH_CLI=true{offline}; exec \"$@\""
+    );
+    ["sh", "-c", script.as_str(), "sh"]
+        .into_iter()
+        .map(str::to_owned)
+        .chain(argv.iter().cloned())
+        .collect()
 }
 
 pub(super) fn build(
@@ -217,36 +250,35 @@ pub(super) fn build(
         );
     }
 
+    let selector = exec.and_then(|exec| exec.toolchain.clone());
     let mut argv = vec!["cargo".to_owned()];
-    if let Some(toolchain) = exec.and_then(|exec| exec.toolchain.as_ref()) {
-        argv.push(toolchain.clone());
-    }
-    let manifest_given = options_for_machine(
+    argv.extend(selector.clone());
+    let given = options_for_machine(
         name,
         options,
         caller,
         !nested.as_os_str().is_empty(),
         &mut argv,
     )?;
+    let mut manifest = given.manifest;
     // Cargo picks the package from the working directory; the machine starts
     // at the root, so name the same manifest.
-    if !manifest_given && !nested.as_os_str().is_empty() {
-        let manifest = nearest_manifest(caller.root, caller.cwd)
+    if manifest.is_none() && !nested.as_os_str().is_empty() {
+        let found = nearest_manifest(caller.uploaded, nested)?
             .ok_or("no Cargo.toml between this directory and the checkout root")?;
-        if manifest.parent() != Some(caller.root) {
-            let manifest = manifest
+        if found
+            .parent()
+            .is_some_and(|parent| !parent.as_os_str().is_empty())
+        {
+            let found = found
                 .to_str()
-                .ok_or("--platform needs a UTF-8 manifest path")?;
+                .ok_or("--platform needs a UTF-8 manifest path")?
+                .to_owned();
             argv.push("--manifest-path".to_owned());
-            argv.push(paths::rebase(
-                caller.root,
-                caller.cwd,
-                "--manifest-path",
-                manifest,
-            )?);
+            argv.push(found.clone());
+            manifest = Some(found);
         }
     }
-
     let mut config = invocation.profile.config_recipe().to_vec();
     if args
         .iter()
@@ -267,8 +299,30 @@ pub(super) fn build(
     }
 
     let mut env = environment(invocation.profile, caller)?;
+    // The prepare phase fetches what this command resolves: the same toolchain
+    // selector, manifest and `--config` values (a patch or source replacement
+    // changes what is fetched), and the lock Cargo uses for that manifest.
+    let selected = manifest.clone().unwrap_or_else(|| "Cargo.toml".to_owned());
+    let locked = lock_for(caller.uploaded, &selected)?;
+    let mut prepare = vec!["cargo".to_owned()];
+    prepare.extend(selector);
+    prepare.push("fetch".to_owned());
+    if locked {
+        prepare.push("--locked".to_owned());
+    }
+    prepare.extend(given.config);
+    if let Some(manifest) = manifest {
+        prepare.push("--manifest-path".to_owned());
+        prepare.push(manifest);
+    }
+
     let note = unpinned_toolchain(&mut env, caller);
-    Ok(RemoteCommand { argv, env, note })
+    Ok(RemoteCommand {
+        argv,
+        prepare,
+        env,
+        note,
+    })
 }
 
 /// A checkout that pins no toolchain, and a caller that names none, gets the
@@ -296,16 +350,26 @@ fn unpinned_toolchain(env: &mut BTreeMap<String, String>, caller: &Caller<'_>) -
     }
 }
 
-/// Add Cargo's options as the machine must read them, and report whether they
-/// name a manifest.
+/// What the caller's Cargo options name and that a fetch must also see.
+#[derive(Debug, Default)]
+struct Given {
+    /// The `--manifest-path`, rebased to the checkout root.
+    manifest: Option<String>,
+    /// The `--config` words, as the command receives them, without any
+    /// `net.offline` setting: prepare has network access by design.
+    config: Vec<String>,
+}
+
+/// Add Cargo's options as the machine must read them, and return what they name
+/// that the prepare phase needs.
 fn options_for_machine(
     command: &str,
     options: &[String],
     caller: &Caller<'_>,
     below_root: bool,
     argv: &mut Vec<String>,
-) -> Result<bool, String> {
-    let mut manifest_given = false;
+) -> Result<Given, String> {
+    let mut given = Given::default();
     let mut options = options.iter();
     while let Some(argument) = options.next() {
         let Some((kind, flag, written)) = paths::option(command, argument) else {
@@ -322,13 +386,16 @@ fn options_for_machine(
         match kind {
             Kind::Manifest | Kind::Path => {
                 let flag = if kind == Kind::Manifest {
-                    manifest_given = true;
                     "--manifest-path"
                 } else {
                     flag
                 };
+                let rebased = paths::rebase(caller.root, caller.cwd, flag, value)?;
                 argv.push(flag.to_owned());
-                argv.push(paths::rebase(caller.root, caller.cwd, flag, value)?);
+                if kind == Kind::Manifest {
+                    given.manifest = Some(rebased.clone());
+                }
+                argv.push(rebased);
             }
             Kind::Target if paths::is_target_path(value) => {
                 argv.push(flag.to_owned());
@@ -348,10 +415,29 @@ fn options_for_machine(
                 if written.is_none() {
                     argv.push(value.to_owned());
                 }
+                if kind == Kind::Config && !value.starts_with("net.offline") {
+                    given.config.push(argument.clone());
+                    if written.is_none() {
+                        given.config.push(value.to_owned());
+                    }
+                }
             }
         }
     }
-    Ok(manifest_given)
+    Ok(given)
+}
+
+/// Whether the lock Cargo reads for the manifest at `manifest` (relative to the
+/// root) is in the uploaded tree. Cargo reads it beside the workspace root it
+/// selects for that manifest.
+fn lock_for(uploaded: &source::Tree<'_>, manifest: &str) -> Result<bool, String> {
+    let root = workspace::root_of(uploaded, manifest)?;
+    let lock = if root.is_empty() {
+        "Cargo.lock".to_owned()
+    } else {
+        format!("{root}/Cargo.lock")
+    };
+    uploaded.holds(&lock)
 }
 
 fn environment(profile: Profile, caller: &Caller<'_>) -> Result<BTreeMap<String, String>, String> {
@@ -404,11 +490,19 @@ fn refuse_local_path(what: &str, name: &str, value: &str) -> Result<(), String> 
     Ok(())
 }
 
-fn nearest_manifest(root: &Path, cwd: &Path) -> Option<PathBuf> {
-    cwd.ancestors()
-        .take_while(|directory| directory.starts_with(root))
-        .map(|directory| directory.join("Cargo.toml"))
-        .find(|manifest| manifest.is_file())
+/// The nearest `Cargo.toml` from `nested` up to the root, as the upload holds
+/// it, relative to the root.
+fn nearest_manifest(uploaded: &source::Tree<'_>, nested: &Path) -> Result<Option<PathBuf>, String> {
+    for directory in nested.ancestors() {
+        let manifest = directory.join("Cargo.toml");
+        let name = manifest
+            .to_str()
+            .ok_or("--platform needs a UTF-8 manifest path")?;
+        if uploaded.holds(name)? {
+            return Ok(Some(manifest));
+        }
+    }
+    Ok(None)
 }
 
 /// Cargo and rustup read these from the working directory up. Below the root

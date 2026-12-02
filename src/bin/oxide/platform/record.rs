@@ -114,6 +114,7 @@ impl LocalRecord {
                 finished_ms: 0,
                 waking_ms: None,
                 outcome: RunOutcome::Cancelled,
+                failed_stage: None,
                 log: LogRef {
                     digest: String::new(),
                     location: String::new(),

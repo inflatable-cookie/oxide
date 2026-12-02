@@ -1,7 +1,7 @@
 //! Platform runs against a real Barge account on fixtures and a fake machine
 //! transport: nothing here contacts a machine.
 
-use super::command::{self, Caller, RemoteCommand};
+use super::command::{self, Caller, Phase, RemoteCommand};
 use super::remote::{self, Event, Pipe, Transport};
 use super::source::{self, Purpose};
 use super::*;
@@ -11,7 +11,7 @@ use crate::store::tests::{init_lease_fixture, permit_snapshot};
 use crate::store::{Acquired, Admission, Lease, WaitAccounting};
 use barge::run::{
     LogRef, MachineLease, NoRemoteStateProbe, Platform, RemoteLiveState, RemoteLoad,
-    RemoteStateProbe, RunOutcome, RunResult, RunSourceMode, RunStage,
+    RemoteStateProbe, RunOutcome, RunResult, RunSourceMode, RunStage, RunVersion,
 };
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
@@ -29,6 +29,15 @@ const LOG: &str = "barge://fake/v1/runs/logs/0123";
 
 fn args(values: &[&str]) -> Vec<OsString> {
     values.iter().map(OsString::from).collect()
+}
+
+/// The words a launcher adds before a phase's Cargo argv.
+const LAUNCHER: usize = 4;
+
+/// What a remote phase sends for the Cargo argv `argv`.
+fn sent(phase: Phase, argv: &[&str]) -> Vec<String> {
+    let argv: Vec<String> = argv.iter().map(|word| (*word).to_owned()).collect();
+    command::launch(phase, &argv)
 }
 
 fn invocation(command: &str, rest: &[&str]) -> Invocation {
@@ -178,6 +187,9 @@ impl Fixture {
             owner: RunOwner::Checkout(self.repo.clone()),
             outputs: Vec::new(),
             outputs_max_bytes: None,
+            version: RunVersion::V2,
+            prepare: None,
+            command_offline: false,
         };
         match self.barge.run_resolve(&request, None, &mut |_| {}).unwrap() {
             Resolution::Remote { lease, .. } => lease,
@@ -215,6 +227,8 @@ struct Fake {
     /// What the machine's compiler probe reports.
     toolchain: Option<&'static str>,
     image: Option<&'static str>,
+    /// Barge's stage that ended the run before its command, when one did.
+    failed_stage: Option<RunStage>,
 }
 
 impl Fake {
@@ -228,6 +242,7 @@ impl Fake {
             fetched: Cell::new(0),
             toolchain: Some("rustc 1.100.0"),
             image: None,
+            failed_stage: None,
         }
     }
 
@@ -311,6 +326,7 @@ impl Transport for Fake {
             finished_ms: 2,
             waking_ms: Some(4_100),
             outcome,
+            failed_stage: self.failed_stage,
             log: LogRef {
                 digest: digest(&self.retained()),
                 location: LOG.to_owned(),
@@ -978,6 +994,8 @@ fn build_with(
     release: &dyn Fn() -> Result<String, String>,
 ) -> Result<RemoteCommand, String> {
     let variables = environment(variables);
+    let snapshot = source::snapshot(&fixture.repo, Purpose::Platform).unwrap();
+    let uploaded = source::Tree::new(&fixture.repo, &snapshot.tree);
     command::build(
         invocation,
         None,
@@ -987,6 +1005,7 @@ fn build_with(
             environment: &variables,
             bypass_wrapper: true,
             release,
+            uploaded: &uploaded,
         },
     )
 }
@@ -1457,12 +1476,16 @@ fn the_remote_command_holds_no_local_path() {
             "{rest:?} {variables:?}: {error}"
         );
     }
+    // The stray manifest above the checkout would make Cargo refuse every later
+    // build, as it would any command run in that tree.
+    std::fs::remove_file(&outside).unwrap();
 
     fixture.write("member/.cargo/config.toml", "");
     let error = build_in(&fixture, "member", &invocation("check", &[]), &[]).unwrap_err();
     assert!(error.contains("member/.cargo/config.toml"), "{error}");
     let error = build_in(&fixture, "", &invocation("clippy", &["--fix"]), &[]).unwrap_err();
     assert!(error.contains("--fix"), "{error}");
+    let uploaded = source::Tree::new(&fixture.repo, "HEAD");
     let error = command::build(
         &invocation("check", &[]),
         None,
@@ -1472,6 +1495,7 @@ fn the_remote_command_holds_no_local_path() {
             environment: &[],
             bypass_wrapper: false,
             release: &unreadable("the local rustc version cannot be read"),
+            uploaded: &uploaded,
         },
     )
     .unwrap_err();
@@ -1487,6 +1511,7 @@ fn subdirectory_paths_keep_their_meaning_at_the_root() {
         "member/Cargo.toml",
         "[package]\nname = \"member\"\nversion = \"0.0.0\"\n",
     );
+    fixture.write("member/src/lib.rs", "");
     fixture.write("member/.config/nextest.toml", "");
     fixture.write(".config/nextest.toml", "");
     fixture.write("member/spec.json", "{}");
@@ -1914,7 +1939,16 @@ fn a_remote_run_streams_records_summarises_and_returns_the_lease() {
         );
         let requests = fake.requests.borrow();
         let (request, patch) = &requests[0];
-        assert_eq!(request.command[..2], ["cargo", "test"]);
+        assert_eq!(request.version, RunVersion::V2);
+        assert_eq!(
+            request.command[..LAUNCHER],
+            sent(Phase::Command, &[])[..LAUNCHER]
+        );
+        assert_eq!(request.command[LAUNCHER..][..2], ["cargo", "test"]);
+        assert_eq!(
+            request.prepare,
+            Some(sent(Phase::Prepare, &["cargo", "fetch"]))
+        );
         assert_eq!(request.env["RUSTFLAGS"], "-D warnings");
         assert!(!request.env.contains_key("SECRET"));
         assert_eq!(request.budget, Duration::from_secs(90));
@@ -1993,7 +2027,7 @@ fn exec_cargo_verification_uses_the_remote_command_builder() {
     fixture.write("specs/machine.json", "{}");
     let target_spec = fixture.repo.join("specs/machine.json");
     let quick = r#"profile.dev.debug="line-tables-only""#;
-    for (tool, expected) in [
+    for (tool, expected, fetch) in [
         (
             &[
                 "cargo",
@@ -2017,6 +2051,7 @@ fn exec_cargo_verification_uses_the_remote_command_builder() {
                 "--config",
                 quick,
             ],
+            vec!["cargo", "fetch"],
         ),
         (
             &["cargo", "test", "--workspace", "--", "--test-threads=1"],
@@ -2029,10 +2064,12 @@ fn exec_cargo_verification_uses_the_remote_command_builder() {
                 "--",
                 "--test-threads=1",
             ],
+            vec!["cargo", "fetch"],
         ),
         (
             &["cargo", "+1.97.1", "check", "--offline"],
             vec!["cargo", "+1.97.1", "check", "--offline", "--config", quick],
+            vec!["cargo", "+1.97.1", "fetch"],
         ),
         (
             &[
@@ -2052,6 +2089,7 @@ fn exec_cargo_verification_uses_the_remote_command_builder() {
                 "--config",
                 quick,
             ],
+            vec!["cargo", "+1.97.1", "fetch"],
         ),
     ] {
         let mut options = args(&["--"]);
@@ -2070,7 +2108,12 @@ fn exec_cargo_verification_uses_the_remote_command_builder() {
         let requests = fake.requests.borrow();
         assert_eq!(requests.len(), 1, "{tool:?}");
         let request = &requests[0].0;
-        assert_eq!(request.command, expected, "{tool:?}");
+        assert_eq!(request.command, sent(Phase::Command, &expected), "{tool:?}");
+        assert_eq!(
+            request.prepare,
+            Some(sent(Phase::Prepare, &fetch)),
+            "{tool:?}"
+        );
         assert_eq!(request.env["RUSTFLAGS"], "-D warnings");
         assert!(!request.env.contains_key("CARGO_TARGET_DIR"));
         assert!(!request.env.contains_key("RUSTUP_HOME"));
@@ -2251,6 +2294,595 @@ fn a_fetching_failure_falls_back_to_a_matching_host() {
     let written = recorded(&record);
     assert_eq!(written.machine, "local");
     assert_eq!(written.image, None);
+}
+
+#[test]
+fn a_prepare_failure_falls_back_to_a_matching_host_and_never_reports_its_status_as_the_commands() {
+    let fixture = Fixture::new();
+    let platform = host_platform();
+    fixture.machine(&platform);
+    let record = fixture.root.join("result.json");
+    let mut fake = Fake::exits(101);
+    fake.failed_stage = Some(RunStage::Preparing);
+
+    let ran = Setup::new(&fake).run(
+        &fixture,
+        &invocation(
+            "check",
+            &[
+                "--platform",
+                &platform,
+                "--run-result",
+                record.to_str().unwrap(),
+            ],
+        ),
+    );
+
+    assert!(
+        ran.stderr
+            .contains("failed at Preparing: exited 101; running locally instead"),
+        "{}",
+        ran.stderr
+    );
+    assert_eq!(fake.requests.borrow().len(), 1);
+    assert!(!record.exists(), "the remote failure is not the run record");
+    let Ok(Dispatch::Local(Some(local), None)) = ran.result else {
+        panic!("expected a recorded local fallback: {:?}", ran.result);
+    };
+    local
+        .finish(RunOutcome::Exited { code: 0 }, Some(Instant::now()))
+        .unwrap();
+    assert_eq!(recorded(&record).machine, "local");
+
+    // Off a matching host the failure stands: the command never ran, so the
+    // prepare's status 101 is not reported as its own.
+    fixture.machine(FOREIGN);
+    let mut fake = Fake::exits(101);
+    fake.failed_stage = Some(RunStage::Preparing);
+    let ran = Setup::new(&fake).run(
+        &fixture,
+        &invocation(
+            "check",
+            &[
+                "--platform",
+                FOREIGN,
+                "--run-result",
+                record.to_str().unwrap(),
+            ],
+        ),
+    );
+    assert_eq!(ran.code(), 75, "{}", ran.stderr);
+    assert!(
+        ran.stderr.contains("failed at Preparing: exited 101\n"),
+        "{}",
+        ran.stderr
+    );
+    assert!(
+        ran.stderr.contains(" toolchain 1.100.0") && ran.stderr.contains(", failed at Preparing, "),
+        "{}",
+        ran.stderr
+    );
+    let written = recorded(&record);
+    assert_eq!(written.failed_stage, Some(RunStage::Preparing));
+    assert_eq!(written.outcome, RunOutcome::Exited { code: 101 });
+    assert_eq!(fixture.leases(), 0);
+}
+
+#[test]
+fn the_launchers_export_barges_places_and_only_the_command_runs_offline() {
+    const EXPORTS: &str = "export CARGO_TARGET_DIR=\"$BARGE_CACHE_DIR/target\" CARGO_HOME=\"$BARGE_SHARED_CACHE_DIR/cargo\" CARGO_NET_GIT_FETCH_WITH_CLI=true";
+    assert_eq!(
+        sent(Phase::Prepare, &["cargo", "fetch"]),
+        [
+            "sh",
+            "-c",
+            &format!("{EXPORTS}; exec \"$@\""),
+            "sh",
+            "cargo",
+            "fetch"
+        ]
+    );
+    assert_eq!(
+        sent(Phase::Command, &["cargo", "check"]),
+        [
+            "sh",
+            "-c",
+            &format!("{EXPORTS} CARGO_NET_OFFLINE=true; exec \"$@\""),
+            "sh",
+            "cargo",
+            "check",
+        ]
+    );
+}
+
+#[test]
+fn prepare_locks_exactly_when_the_uploaded_tree_holds_a_lock() {
+    let fixture = Fixture::new();
+    fixture.machine(FOREIGN);
+    let prepared = |fixture: &Fixture| {
+        let fake = Fake::exits(0);
+        let ran = Setup::new(&fake).run(fixture, &invocation("check", &["--platform", FOREIGN]));
+        assert_eq!(ran.code(), 0, "{}", ran.stderr);
+        let requests = fake.requests.borrow();
+        requests[0].0.prepare.clone().unwrap()
+    };
+    assert_eq!(
+        prepared(&fixture),
+        sent(Phase::Prepare, &["cargo", "fetch"])
+    );
+
+    // An untracked lock is uploaded with the tree, so the machine locks to it.
+    fixture.write("Cargo.lock", "version = 4\n");
+    assert_eq!(
+        prepared(&fixture),
+        sent(Phase::Prepare, &["cargo", "fetch", "--locked"])
+    );
+
+    // A lock the checkout ignores is not uploaded, so the machine has none.
+    fixture.write(".gitignore", "ignored.txt\ntarget/\nCargo.lock\n");
+    assert_eq!(
+        prepared(&fixture),
+        sent(Phase::Prepare, &["cargo", "fetch"])
+    );
+}
+
+#[test]
+fn prepare_fetches_the_manifest_the_command_names() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "member/Cargo.toml",
+        "[package]\nname = \"member\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write("member/src/lib.rs", "pub fn two() -> u8 { 2 }\n");
+
+    let below = build_in(&fixture, "member", &invocation("check", &[]), &[]).unwrap();
+    assert_eq!(
+        below.prepare,
+        ["cargo", "fetch", "--manifest-path", "member/Cargo.toml"]
+    );
+    assert_eq!(
+        below.argv[..4],
+        ["cargo", "check", "--manifest-path", "member/Cargo.toml"]
+    );
+
+    let given = build_in(
+        &fixture,
+        "",
+        &invocation("check", &["--manifest-path", "member/Cargo.toml"]),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        given.prepare,
+        ["cargo", "fetch", "--manifest-path", "member/Cargo.toml"]
+    );
+}
+
+#[test]
+fn prepare_carries_the_commands_config_but_never_net_offline() {
+    let fixture = Fixture::new();
+    let patch = "patch.crates-io.dep.git=\"https://example.test/dep.git\"";
+    let built = build_in(
+        &fixture,
+        "",
+        &invocation("check", &["--config", patch, "--config=net.offline=true"]),
+        &[],
+    )
+    .unwrap();
+    // A patch changes what is fetched, so prepare sees it; the offline setting
+    // is the command's alone, since prepare has network access by design.
+    assert_eq!(built.prepare, ["cargo", "fetch", "--config", patch]);
+    assert!(built.argv.iter().any(|word| word.contains("net.offline")));
+}
+
+#[test]
+fn prepare_locks_to_the_lock_cargo_uses_for_the_selected_manifest() {
+    // An independent nested workspace: the root lock is unrelated to it.
+    let fixture = Fixture::new();
+    fixture.write("Cargo.lock", "version = 4\n");
+    fixture.write(
+        "nested/Cargo.toml",
+        "[workspace]\nmembers = []\n\n[package]\nname = \"nested\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write("nested/src/lib.rs", "");
+    let selected = |fixture: &Fixture| {
+        build_in(
+            fixture,
+            "",
+            &invocation("check", &["--manifest-path", "nested/Cargo.toml"]),
+            &[],
+        )
+        .unwrap()
+        .prepare
+    };
+    assert_eq!(
+        selected(&fixture),
+        ["cargo", "fetch", "--manifest-path", "nested/Cargo.toml"]
+    );
+
+    // Its own lock is the one Cargo reads, so the fetch locks to it.
+    fixture.write("nested/Cargo.lock", "version = 4\n");
+    assert_eq!(
+        selected(&fixture),
+        [
+            "cargo",
+            "fetch",
+            "--locked",
+            "--manifest-path",
+            "nested/Cargo.toml"
+        ]
+    );
+}
+
+#[test]
+fn a_workspace_member_locks_to_the_workspace_root_lock() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"member\"]\n\n[package]\nname = \"app\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write("Cargo.lock", "version = 4\n");
+    fixture.write(
+        "member/Cargo.toml",
+        "[package]\nname = \"member\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write("member/src/lib.rs", "");
+    let built = build_in(&fixture, "member", &invocation("check", &[]), &[]).unwrap();
+    assert_eq!(
+        built.prepare,
+        [
+            "cargo",
+            "fetch",
+            "--locked",
+            "--manifest-path",
+            "member/Cargo.toml"
+        ]
+    );
+}
+
+#[test]
+fn an_excluded_package_locks_to_its_own_lock_not_the_root_workspace_lock() {
+    // The root workspace excludes `nested`, so Cargo selects `nested` as its own
+    // workspace and reads `nested/Cargo.lock`. The root lock is unrelated.
+    let fixture = Fixture::new();
+    fixture.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = []\nexclude = [\"nested\"]\n\n[package]\nname = \"app\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write("Cargo.lock", "version = 4\n");
+    fixture.write(
+        "nested/Cargo.toml",
+        "[package]\nname = \"nested\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write("nested/src/lib.rs", "");
+    let selected = |fixture: &Fixture| {
+        build_in(
+            fixture,
+            "",
+            &invocation("check", &["--manifest-path", "nested/Cargo.toml"]),
+            &[],
+        )
+        .unwrap()
+        .prepare
+    };
+    assert_eq!(
+        selected(&fixture),
+        ["cargo", "fetch", "--manifest-path", "nested/Cargo.toml"]
+    );
+    fixture.write("nested/Cargo.lock", "version = 4\n");
+    assert_eq!(
+        selected(&fixture),
+        [
+            "cargo",
+            "fetch",
+            "--locked",
+            "--manifest-path",
+            "nested/Cargo.toml"
+        ]
+    );
+}
+
+#[test]
+fn an_explicit_package_workspace_locks_to_the_named_workspace_lock() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"nested\"]\n\n[package]\nname = \"app\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write("Cargo.lock", "version = 4\n");
+    fixture.write(
+        "nested/Cargo.toml",
+        "[package]\nname = \"nested\"\nversion = \"0.0.0\"\nworkspace = \"..\"\n",
+    );
+    fixture.write("nested/src/lib.rs", "");
+    let built = build_in(&fixture, "nested", &invocation("check", &[]), &[]).unwrap();
+    assert_eq!(
+        built.prepare,
+        [
+            "cargo",
+            "fetch",
+            "--locked",
+            "--manifest-path",
+            "nested/Cargo.toml"
+        ]
+    );
+}
+
+#[test]
+fn a_package_cargo_cannot_place_is_refused_before_the_run() {
+    // Not a member and not excluded: Cargo refuses it, so the command would too.
+    let fixture = Fixture::new();
+    fixture.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = []\n\n[package]\nname = \"app\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write(
+        "nested/Cargo.toml",
+        "[package]\nname = \"nested\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write("nested/src/lib.rs", "");
+    let error = build_in(&fixture, "nested", &invocation("check", &[]), &[]).unwrap_err();
+    assert!(error.contains("cannot place nested/Cargo.toml"), "{error}");
+}
+
+#[test]
+fn a_toolchain_the_local_machine_lacks_still_selects_the_lock() {
+    // The lock is chosen from the upload with no local Cargo, so a pinned
+    // toolchain that is not installed here does not stop the run.
+    let fixture = Fixture::new();
+    fixture.machine(FOREIGN);
+    fixture.write(
+        "nested/Cargo.toml",
+        "[package]\nname = \"nested\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+    );
+    fixture.write("nested/src/lib.rs", "");
+    fixture.write("nested/Cargo.lock", "version = 4\n");
+    let mut options = args(&["--"]);
+    options.extend(args(&[
+        "cargo",
+        "+1.999.0",
+        "check",
+        "--manifest-path",
+        "nested/Cargo.toml",
+    ]));
+    let invocation = parse_exec(&options).unwrap().unwrap();
+    let fake = Fake::exits(0);
+    let mut setup = Setup::new(&fake);
+    setup.environment = environment(&[(PLATFORM_ENV, FOREIGN)]);
+    let ran = setup.run(&fixture, &invocation);
+    assert_eq!(ran.code(), 0, "{}", ran.stderr);
+    let requests = fake.requests.borrow();
+    assert_eq!(
+        requests[0].0.prepare,
+        Some(sent(
+            Phase::Prepare,
+            &[
+                "cargo",
+                "+1.999.0",
+                "fetch",
+                "--locked",
+                "--manifest-path",
+                "nested/Cargo.toml"
+            ]
+        ))
+    );
+}
+
+#[test]
+fn an_ignored_root_manifest_is_not_a_workspace_the_machine_sees() {
+    // The root manifest is ignored, so the upload lacks it. Its empty
+    // `[workspace]` would refuse `nested` if the checkout were consulted; the
+    // machine sees `nested` as its own package and reads its own lock.
+    let fixture = Fixture::new();
+    fixture.git(&["rm", "--cached", "--quiet", "Cargo.toml"]);
+    fixture.write(".gitignore", "ignored.txt\ntarget/\n/Cargo.toml\n");
+    fixture.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = []\n\n[package]\nname = \"app\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write(
+        "nested/Cargo.toml",
+        "[package]\nname = \"nested\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write("nested/src/lib.rs", "");
+    fixture.commit();
+    let selected = |fixture: &Fixture| {
+        build_in(
+            fixture,
+            "",
+            &invocation("check", &["--manifest-path", "nested/Cargo.toml"]),
+            &[],
+        )
+        .unwrap()
+        .prepare
+    };
+    assert_eq!(
+        selected(&fixture),
+        ["cargo", "fetch", "--manifest-path", "nested/Cargo.toml"]
+    );
+    fixture.write("nested/Cargo.lock", "version = 4\n");
+    assert_eq!(
+        selected(&fixture),
+        [
+            "cargo",
+            "fetch",
+            "--locked",
+            "--manifest-path",
+            "nested/Cargo.toml"
+        ]
+    );
+}
+
+#[test]
+fn a_run_below_an_ignored_manifest_names_the_manifest_the_upload_holds() {
+    // `nested/Cargo.toml` is ignored, so the machine has only the root manifest.
+    // Naming the ignored file would point the machine at nothing.
+    let fixture = Fixture::new();
+    fixture.write(".gitignore", "ignored.txt\ntarget/\nnested/Cargo.toml\n");
+    fixture.write(
+        "nested/Cargo.toml",
+        "[package]\nname = \"nested\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write("nested/src/lib.rs", "");
+    let built = build_in(&fixture, "nested/src", &invocation("check", &[]), &[]).unwrap();
+    assert_eq!(built.prepare, ["cargo", "fetch"]);
+}
+
+#[test]
+fn a_path_dependency_under_the_workspace_is_a_member_and_locks_to_its_lock() {
+    // Cargo adds `dep` to the workspace because `app` depends on it by path and
+    // it sits under the root, though `members` names only `app`.
+    let fixture = Fixture::new();
+    fixture.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"app\"]\n\n[package]\nname = \"app\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write("Cargo.lock", "version = 4\n");
+    fixture.write(
+        "app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.0.0\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+    );
+    fixture.write("app/src/lib.rs", "");
+    fixture.write(
+        "dep/Cargo.toml",
+        "[package]\nname = \"dep\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write("dep/src/lib.rs", "");
+    let built = build_in(
+        &fixture,
+        "",
+        &invocation("check", &["--manifest-path", "dep/Cargo.toml"]),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        built.prepare,
+        [
+            "cargo",
+            "fetch",
+            "--locked",
+            "--manifest-path",
+            "dep/Cargo.toml"
+        ]
+    );
+}
+
+#[test]
+fn a_path_dependency_the_workspace_excludes_is_its_own_workspace() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"app\"]\nexclude = [\"dep\"]\n\n[package]\nname = \"app\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write("Cargo.lock", "version = 4\n");
+    fixture.write(
+        "app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.0.0\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+    );
+    fixture.write("app/src/lib.rs", "");
+    fixture.write(
+        "dep/Cargo.toml",
+        "[package]\nname = \"dep\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write("dep/src/lib.rs", "");
+    let built = build_in(
+        &fixture,
+        "",
+        &invocation("check", &["--manifest-path", "dep/Cargo.toml"]),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        built.prepare,
+        ["cargo", "fetch", "--manifest-path", "dep/Cargo.toml"]
+    );
+}
+
+#[test]
+fn path_dependencies_count_in_every_section_and_transitively() {
+    // `app` reaches `dev` in dev-dependencies, `dev` reaches `leaf` in a target
+    // table, and `leaf` reaches `shared` through `[workspace.dependencies]`.
+    let fixture = Fixture::new();
+    fixture.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"app\"]\n\n[workspace.dependencies]\nshared = { path = \"shared\" }\n\n[package]\nname = \"app\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write("Cargo.lock", "version = 4\n");
+    fixture.write(
+        "app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.0.0\"\n\n[dev-dependencies]\ndev = { path = \"../dev\" }\n",
+    );
+    fixture.write("app/src/lib.rs", "");
+    fixture.write(
+        "dev/Cargo.toml",
+        "[package]\nname = \"dev\"\nversion = \"0.0.0\"\n\n[target.'cfg(unix)'.dependencies]\nleaf = { path = \"../leaf\" }\n",
+    );
+    fixture.write("dev/src/lib.rs", "");
+    fixture.write(
+        "leaf/Cargo.toml",
+        "[package]\nname = \"leaf\"\nversion = \"0.0.0\"\n\n[dependencies]\nshared = { workspace = true }\n",
+    );
+    fixture.write("leaf/src/lib.rs", "");
+    fixture.write(
+        "shared/Cargo.toml",
+        "[package]\nname = \"shared\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write("shared/src/lib.rs", "");
+    for leaf in ["dev", "leaf", "shared"] {
+        let manifest = format!("{leaf}/Cargo.toml");
+        let built = build_in(
+            &fixture,
+            "",
+            &invocation("check", &["--manifest-path", &manifest]),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            built.prepare,
+            [
+                "cargo",
+                "fetch",
+                "--locked",
+                "--manifest-path",
+                manifest.as_str()
+            ],
+            "{leaf}"
+        );
+    }
+}
+
+#[test]
+fn a_path_dependency_reached_only_through_a_package_outside_the_workspace_is_refused() {
+    // Cargo does not follow `outside` (it is outside `ws`), so `ws/inner` is not
+    // a member through it and Cargo refuses it.
+    let fixture = Fixture::new();
+    fixture.write("ws/Cargo.toml", "[workspace]\nmembers = [\"app\"]\n");
+    fixture.write(
+        "ws/app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.0.0\"\n\n[dependencies]\noutside = { path = \"../../outside\" }\n",
+    );
+    fixture.write("ws/app/src/lib.rs", "");
+    fixture.write(
+        "ws/inner/Cargo.toml",
+        "[package]\nname = \"inner\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write("ws/inner/src/lib.rs", "");
+    fixture.write(
+        "outside/Cargo.toml",
+        "[package]\nname = \"outside\"\nversion = \"0.0.0\"\n\n[dependencies]\ninner = { path = \"../ws/inner\" }\n",
+    );
+    fixture.write("outside/src/lib.rs", "");
+    let error = build_in(
+        &fixture,
+        "",
+        &invocation("check", &["--manifest-path", "ws/inner/Cargo.toml"]),
+        &[],
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("cannot place ws/inner/Cargo.toml"),
+        "{error}"
+    );
 }
 
 #[test]

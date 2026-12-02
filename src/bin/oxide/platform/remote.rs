@@ -1,8 +1,8 @@
 //! A run on a leased machine: stream its output, cancel it, return the lease
 //! and map its outcome to this command's exit code.
 
-use super::command::{self, Caller};
-use super::{constraint, record, Host, SESSION_ENDED};
+use super::command::{self, Caller, Phase};
+use super::{constraint, record, source, Host, SESSION_ENDED};
 use crate::budget;
 use crate::cli::Invocation;
 use barge::run::{LogRef, MachineLease, RunOutcome, RunRequest, RunResult, RunStage};
@@ -190,6 +190,7 @@ pub(super) fn run(
             "the platform resolves to the machine {machine}, but this oxide was built without the `remote-runs` feature; rebuild it with that feature, or run on a matching host"
         ));
     };
+    let uploaded = source::Tree::new(run.root, &request.source.tree);
     let command = command::build(
         run.invocation,
         run.exec,
@@ -199,9 +200,11 @@ pub(super) fn run(
             environment: &host.environment,
             bypass_wrapper: host.bypass_wrapper,
             release: host.local_release,
+            uploaded: &uploaded,
         },
     )?;
-    request.command = command.argv;
+    request.command = command::launch(Phase::Command, &command.argv);
+    request.prepare = Some(command::launch(Phase::Prepare, &command.prepare));
     request.env = command.env;
     if let Some(note) = command.note {
         let _ = writeln!(host.stderr, "oxide: {note}");
@@ -255,7 +258,8 @@ pub(super) fn run(
     complete_output(host, transport, &result, &observed, &machine);
 
     let signalled = (host.interrupted)().is_some();
-    if let RunOutcome::Infrastructure { stage, reason } = &result.outcome {
+    let prestart = prestart(&result);
+    if let Some((stage, reason)) = &prestart {
         let stands_in = request.platform.matches(&constraint::host());
         let still_wanted = observed.stop.is_none()
             && !signalled
@@ -281,10 +285,7 @@ pub(super) fn run(
     }
     // An ending our own cancel caused is reported as what caused it. A command
     // that finished first keeps its own result.
-    let unfinished = matches!(
-        result.outcome,
-        RunOutcome::Cancelled | RunOutcome::Infrastructure { .. }
-    );
+    let unfinished = prestart.is_some() || matches!(result.outcome, RunOutcome::Cancelled);
     let started_in_time = observed
         .running
         .is_some_and(|running| windows.inherited.is_none_or(|deadline| running < deadline));
@@ -309,9 +310,10 @@ pub(super) fn run(
             admission = true;
             budget::Origin::Admission.exit_code()
         }
-        _ if signalled && matches!(result.outcome, RunOutcome::Infrastructure { .. }) => {
-            EXIT_CANCELLED
-        }
+        _ if signalled && prestart.is_some() => EXIT_CANCELLED,
+        // A prepare that failed carries its own exit status, but the command
+        // never ran, so that status is not the command's to report.
+        _ if prestart.is_some() => EXIT_INFRASTRUCTURE,
         _ => exit_code(&result.outcome),
     };
 
@@ -333,7 +335,14 @@ pub(super) fn run(
             &result
         )
     );
-    report_budget(&result.outcome, admission, code, &observed, lease_state);
+    report_budget(
+        &result.outcome,
+        admission,
+        prestart.is_some(),
+        code,
+        &observed,
+        lease_state,
+    );
     match written {
         Ok(()) => {}
         Err(error) if code == 0 => return Err(error),
@@ -392,6 +401,9 @@ fn watched(
                 return;
             }
         });
+        // The prepare phase prints too, before the command has started, so
+        // only output of the Running stage counts as the command's.
+        let mut executing = false;
         let result = transport.run_remote_with_cancel(
             lease,
             request,
@@ -400,13 +412,16 @@ fn watched(
                     let _ = writeln!(host.stderr, "oxide: waking {machine}");
                 }
                 Event::Stage(RunStage::Running) => {
+                    executing = true;
                     running.get_or_insert_with(Instant::now);
                     child_started.store(true, Ordering::SeqCst);
                 }
-                Event::Stage(_) => {}
+                Event::Stage(_) => executing = false,
                 Event::Output(pipe, data) => {
-                    running.get_or_insert_with(Instant::now);
-                    child_started.store(true, Ordering::SeqCst);
+                    if executing {
+                        running.get_or_insert_with(Instant::now);
+                        child_started.store(true, Ordering::SeqCst);
+                    }
                     streamed.update(data);
                     streamed_bytes += data.len();
                     let sink = match pipe {
@@ -491,7 +506,29 @@ fn stage_name(stage: RunStage) -> &'static str {
         RunStage::Syncing => "Syncing",
         RunStage::Toolchain => "Toolchain",
         RunStage::Fetching => "Fetching",
+        RunStage::Preparing => "Preparing",
         RunStage::Running => "Running",
+    }
+}
+
+/// Where a run failed before its command started, with the reason. Barge
+/// reports a failed prepare as that phase's own outcome, marked by
+/// `failed_stage`, so an exit status there is not the command's.
+fn prestart(result: &RunResult) -> Option<(RunStage, String)> {
+    match (&result.outcome, result.failed_stage) {
+        (RunOutcome::Infrastructure { stage, reason }, _) => Some((*stage, reason.clone())),
+        (outcome, Some(RunStage::Preparing)) => Some((RunStage::Preparing, outcome_text(outcome))),
+        _ => None,
+    }
+}
+
+fn outcome_text(outcome: &RunOutcome) -> String {
+    match outcome {
+        RunOutcome::Exited { code } => format!("exited {code}"),
+        RunOutcome::Signalled { signal } => format!("signalled {signal}"),
+        RunOutcome::Cancelled => "cancelled".to_owned(),
+        RunOutcome::BudgetExpired => "budget expired".to_owned(),
+        RunOutcome::Infrastructure { stage, .. } => format!("failed at {}", stage_name(*stage)),
     }
 }
 
@@ -508,12 +545,9 @@ fn summary(
     toolchain: &str,
     result: &RunResult,
 ) -> String {
-    let outcome = match &result.outcome {
-        RunOutcome::Exited { code } => format!("exited {code}"),
-        RunOutcome::Signalled { signal } => format!("signalled {signal}"),
-        RunOutcome::Cancelled => "cancelled".to_owned(),
-        RunOutcome::BudgetExpired => "budget expired".to_owned(),
-        RunOutcome::Infrastructure { stage, .. } => format!("failed at {}", stage_name(*stage)),
+    let outcome = match (result.failed_stage, &result.outcome) {
+        (Some(stage), _) => format!("failed at {}", stage_name(stage)),
+        (None, outcome) => outcome_text(outcome),
     };
     let wake = result.waking_ms.map_or_else(String::new, |ms| {
         format!(", wake {:.1}s", Duration::from_millis(ms).as_secs_f64())
@@ -543,6 +577,7 @@ fn summary(
 fn report_budget(
     outcome: &RunOutcome,
     admission: bool,
+    prestart: bool,
     code: u8,
     observed: &Observed,
     lease: budget::Lease,
@@ -550,6 +585,7 @@ fn report_budget(
     if let Some(started) = observed.running {
         budget::arm_execution(started, budget::Phase::PrimaryCargo);
     }
+    // A run that failed before its command started has no child status.
     let (kind, stop) = match outcome {
         _ if admission => (
             budget::Outcome::AdmissionDeadline,
@@ -559,19 +595,19 @@ fn report_budget(
             budget::Outcome::ExecutionDeadline,
             Some(budget::Origin::Execution),
         ),
-        RunOutcome::Exited { .. } => (budget::Outcome::ChildExit, None),
-        RunOutcome::Signalled { .. } | RunOutcome::Cancelled => {
+        RunOutcome::Exited { .. } if !prestart => (budget::Outcome::ChildExit, None),
+        RunOutcome::Signalled { .. } | RunOutcome::Cancelled if !prestart => {
             (budget::Outcome::ChildSignal, None)
         }
-        RunOutcome::Infrastructure { .. } => (budget::Outcome::SpawnFailure, None),
+        _ => (budget::Outcome::SpawnFailure, None),
     };
     if let Some(origin) = stop {
         budget::latch(origin);
         budget::report_stop(origin);
     }
     let status = match outcome {
-        RunOutcome::Exited { code } => Some(ExitStatus::from_raw((code & 0xff) << 8)),
-        RunOutcome::Signalled { signal } => Some(ExitStatus::from_raw(signal & 0x7f)),
+        RunOutcome::Exited { code } if !prestart => Some(ExitStatus::from_raw((code & 0xff) << 8)),
+        RunOutcome::Signalled { signal } if !prestart => Some(ExitStatus::from_raw(signal & 0x7f)),
         _ => None,
     };
     budget::finished(

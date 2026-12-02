@@ -24,11 +24,11 @@ remote-runs = ["dep:barge-machine"]
 # Oxide keeps its Cargo front door, slots, leases, recipes, output member links
 # and seeding. Its own dependencies (serde, serde_json, libc) are already pinned
 # here.
-barge = { git = "https://github.com/inflatable-cookie/barge", rev = "3ee255bd97f997ce8e7533a2c1796d926cca22f8" }
+barge = { git = "https://github.com/inflatable-cookie/barge", rev = "2b5980e97858d25ef86c58b6a6763878654cfa76" }
 # Platform runs (oxide#384): the machine registry and the remote run client,
 # at the same revision as `barge`. Behind the default-on `remote-runs` feature,
 # so `--no-default-features` builds an Oxide that only runs locally.
-barge-machine = { git = "https://github.com/inflatable-cookie/barge", rev = "3ee255bd97f997ce8e7533a2c1796d926cca22f8", optional = true }
+barge-machine = { git = "https://github.com/inflatable-cookie/barge", rev = "2b5980e97858d25ef86c58b6a6763878654cfa76", optional = true }
 basic-toml = "=0.1.10"
 # Cold-slot seeding source verification (oxide#166): a pinned archive reader
 # for registry `.crate` files. `flate2` uses its pure-Rust backend and `tar` is
@@ -45,7 +45,7 @@ sha2 = "=0.11.3"
 tar = { version = "=0.4.46", default-features = false }
 
 [dev-dependencies]
-barge = { git = "https://github.com/inflatable-cookie/barge", rev = "3ee255bd97f997ce8e7533a2c1796d926cca22f8", features = ["testing"] }
+barge = { git = "https://github.com/inflatable-cookie/barge", rev = "2b5980e97858d25ef86c58b6a6763878654cfa76", features = ["testing"] }
 
 [[bin]]
 name = "oxide"

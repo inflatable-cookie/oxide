@@ -430,7 +430,7 @@ and executes a remote run; Oxide builds the request and maps the result
   qualifies, a matching host can reserve an Oxide build permit in the usual
   queue. Oxide waits for both until either qualifies and uses that same
   reservation for local slot admission. Joined runs use their outer session's
-  permit route. [Barge's placement order and live-state filters](https://github.com/inflatable-cookie/barge/blob/3ee255bd97f997ce8e7533a2c1796d926cca22f8/docs/knowledge/runs.md#resolution-order)
+  permit route. [Barge's placement order and live-state filters](https://github.com/inflatable-cookie/barge/blob/2b5980e97858d25ef86c58b6a6763878654cfa76/docs/knowledge/runs.md#resolution-order)
 - Oxide shows wait positions for the host or machine and prints Barge's
   explanation once as `oxide: placement: …`. Ctrl-C cancels the wait. A
   matching host remains Barge's fallback when its capacity wait ends. The
@@ -465,15 +465,46 @@ Submodules and Git LFS refuse any platform request before Barge is asked.
 
 ### The remote command
 
-- The argv is `cargo` with the arguments Oxide would use here. The profile
-  recipe travels as `--config` values. The machine places build and target
-  directories. For remote `exec`, Cargo keeps the wrapped command's own
-  options and gets the same path checks and `--config` handling. Put any
+Remote runs are Barge version 2. Each run has a `prepare` phase and a command,
+both starting at the machine's checkout root.
+
+- The command's Cargo argv is `cargo` with the arguments Oxide would use here.
+  The profile recipe travels as `--config` values. The machine places build
+  and target directories. For remote `exec`, Cargo keeps the wrapped command's
+  own options and gets the same path checks and `--config` handling. Put any
   Cargo manifest selection after `--` in the wrapped command.
+- Each phase runs through `sh -c` with an explicit launcher that exports Barge's
+  places as Cargo's variables: `CARGO_TARGET_DIR=$BARGE_CACHE_DIR/target`,
+  `CARGO_HOME=$BARGE_SHARED_CACHE_DIR/cargo` and
+  `CARGO_NET_GIT_FETCH_WITH_CLI=true`, so Barge's Git URL rewrite applies. The
+  request's `env` map holds literal values only, so the paths expand on the
+  machine.
+- The prepare argv is `cargo fetch`, with the command's toolchain selector,
+  manifest and `--config` values, so a patch or source replacement applies.
+  `net.offline` is left out, because prepare has network access. It adds
+  `--locked` exactly when the `Cargo.lock` beside the workspace root is in the
+  uploaded tree. Oxide finds that root from the manifests in the upload, applying
+  Cargo's selection rule: an explicit `package.workspace`; a package that is its
+  own workspace; otherwise the nearest ancestor `[workspace]` that takes the
+  package as a member. A member is a package its `members` globs list, or a path
+  dependency of a member, in any dependency section (including
+  `[workspace.dependencies]` inheritance), that sits under the workspace
+  directory, followed transitively. `exclude` removes a package from membership,
+  and Cargo does not follow a path dependency that leaves the workspace
+  directory. Globs match whole path components (`*`, `?`, `[...]`, `**`). A
+  pattern that uses other syntax, such as braces or escapes, matches only its
+  literal text, so a package it was meant to list is refused unless another rule
+  places it. No local Cargo runs, so the requested toolchain need not be installed
+  here, and an ignored manifest neither joins nor blocks a workspace. A package
+  the upload's manifests place in no workspace is refused before the run, as the
+  command would refuse it.
+  Cargo is a rustup proxy, so prepare also installs the toolchain that
+  `RUSTUP_TOOLCHAIN` names or the checkout pins. No separate toolchain step
+  runs.
 - The machine starts at its checkout root. A run from outside the checkout
   refuses, as does one with `.cargo/config*` or `rust-toolchain*` between the
-  working directory and the root. A subdirectory adds the manifest Cargo would
-  select there.
+  working directory and the root. A subdirectory adds the nearest `Cargo.toml`
+  the upload holds, so an ignored manifest is never named.
 - Path options are rewritten relative to the root, and refuse a path outside
   the checkout: `--manifest-path` (and `-m`), a `--target` or
   `CARGO_BUILD_TARGET` specification file, `--lockfile-path`, `--artifact-dir`,
@@ -511,7 +542,7 @@ Submodules and Git LFS refuse any platform request before Barge is asked.
 - The `--run-result` record of a remote run carries Barge's result plus
   `requested_toolchain`: the `RUSTUP_TOOLCHAIN` the request sent, or null when
   the checkout or the machine chose it. Barge's `toolchain` is the compiler the
-  machine reported, which can be null when its probe failed. The run summary
+  machine reported. Version 2 runs no probe, so it is null. The run summary
   names the requested toolchain too. Barge's optional `image` identifies the
   operator-configured image used for the run and is preserved in
   `RunResult.image`; the one-line summary includes it when present.
@@ -521,16 +552,32 @@ Submodules and Git LFS refuse any platform request before Barge is asked.
 - The caller's Cargo configuration files and rustup directory overrides do not
   travel. `clippy --fix` and nextest `--rerun` refuse.
 
-Machines may run toolchain probes and commands inside an operator-configured
-Podman image. When the image and private Git credentials are configured and
-the checkout has a `Cargo.lock`, Barge fetches private dependencies in a
-separate credentialed `Fetching` phase before the command starts. It removes
-the temporary credential helper before `Running`, where Cargo runs offline.
-Remote runs report the optional `Fetching` stage between `Toolchain` and
-`Running`; a failure there occurs before the command starts and follows the
-existing matching-host infrastructure fallback.
-See [Barge's remote execution and result contract](https://github.com/inflatable-cookie/barge/blob/3ee255bd97f997ce8e7533a2c1796d926cca22f8/docs/knowledge/runs.md#remote-execution)
-for the image, credential and fetch details.
+Both phases run in the machine's operator-configured Podman image when it has
+one. Barge's version 2 places are `BARGE_WORK_DIR`, `BARGE_SCRATCH_DIR`,
+`BARGE_CACHE_DIR` (kept per repository and slot) and `BARGE_SHARED_CACHE_DIR`
+(kept across repositories on the machine). The prepare phase runs at
+`Preparing`, after `Syncing` and before `Running`, with network access. The
+command then runs at `Running` with `CARGO_NET_OFFLINE=true` in its launcher
+only. Oxide does not set `command_offline`, so the shared environment is
+unchanged.
+
+A prepare failure has `failed_stage: "preparing"` and happens before the
+command starts. It follows the same matching-host fallback as `Fetching` and
+`Toolchain`: a matching host runs the command locally, and any other host
+exits 75 with the stage and reason. Barge reports a prepare that exits
+non-zero with that phase's own exit status, so Oxide reads `failed_stage`
+rather than the exit status, which is never returned as the command's.
+Output from prepare does not count as the command having started, so an
+admission window that closes during prepare still ends the wait.
+
+Private Git dependencies are unavailable to remote runs until Barge's Git
+credential relay (a later pin move). The daemon's fetch credential applies to
+version 1 only, so a prepare that needs a private repository fails and falls
+back or exits 75 as above.
+
+See Barge's [version 2 places and phases](https://github.com/inflatable-cookie/barge/blob/2b5980e97858d25ef86c58b6a6763878654cfa76/docs/knowledge/runs.md#version-2-places-and-phases),
+its [remote execution contract](https://github.com/inflatable-cookie/barge/blob/2b5980e97858d25ef86c58b6a6763878654cfa76/docs/knowledge/runs.md#remote-execution)
+and the [migration example](https://github.com/inflatable-cookie/barge/blob/2b5980e97858d25ef86c58b6a6763878654cfa76/docs/knowledge/contracts/consumption.md#migrating-remote-runs-to-v2).
 
 Output streams live to stdout and stderr. Barge sends a keepalive after 15
 seconds of quiet; the client enforces a 60-second idle timeout for daemons that

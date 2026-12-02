@@ -88,6 +88,58 @@ pub(super) fn root(directory: &Path) -> Result<PathBuf, String> {
         .map_err(|error| format!("cannot resolve the checkout {top}: {error}"))
 }
 
+/// The uploaded tree, read through Git: what the machine will see. A file the
+/// checkout ignores is not in it, so the machine does not see it either.
+pub(super) struct Tree<'a> {
+    root: &'a Path,
+    id: &'a str,
+}
+
+impl<'a> Tree<'a> {
+    pub(super) fn new(root: &'a Path, id: &'a str) -> Self {
+        Self { root, id }
+    }
+
+    /// Whether the tree holds `path` as an entry.
+    pub(super) fn holds(&self, path: &str) -> Result<bool, String> {
+        let listed = git(
+            self.root,
+            None,
+            &["ls-tree", "-z", "--name-only", self.id, "--", path],
+        )?;
+        Ok(listed
+            .split(|byte| *byte == 0)
+            .any(|name| name == path.as_bytes()))
+    }
+
+    /// Every `Cargo.toml` the tree holds, at any depth, relative to its root.
+    pub(super) fn manifests(&self) -> Result<Vec<String>, String> {
+        let listed = git(
+            self.root,
+            None,
+            &["ls-tree", "-r", "-z", "--name-only", self.id],
+        )?;
+        Ok(listed
+            .split(|byte| *byte == 0)
+            .filter_map(|name| std::str::from_utf8(name).ok())
+            .filter(|name| *name == "Cargo.toml" || name.ends_with("/Cargo.toml"))
+            .map(str::to_owned)
+            .collect())
+    }
+
+    /// The text of the file at `path`, or `None` when the tree does not hold it.
+    pub(super) fn text(&self, path: &str) -> Result<Option<String>, String> {
+        if !self.holds(path)? {
+            return Ok(None);
+        }
+        let object = format!("{}:{path}", self.id);
+        let bytes = git(self.root, None, &["cat-file", "blob", object.as_str()])?;
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| format!("{path} in the upload is not UTF-8"))
+    }
+}
+
 pub(super) fn snapshot(root: &Path, purpose: Purpose) -> Result<Snapshot, String> {
     let base = line(root, None, &["rev-parse", "--verify", "HEAD^{commit}"])
         .map_err(|error| format!("the checkout has no commit to run from: {error}"))?;
