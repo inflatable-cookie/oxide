@@ -568,7 +568,8 @@ fn local_record(
 ) -> Result<Option<Box<LocalRecord>>, String> {
     path.map(|path| {
         let root = source::root(directory)?;
-        let snapshot = source::snapshot(&root, source::Purpose::Record)?;
+        let snapshot =
+            source::snapshot(&root, source::Purpose::Record).map_err(|error| error.to_string())?;
         Ok(Box::new(LocalRecord::prepare(
             path,
             invocation,
