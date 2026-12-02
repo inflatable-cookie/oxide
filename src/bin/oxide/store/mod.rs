@@ -85,10 +85,10 @@ use oxide_storage::lease::{
 
 use self::control_io::{
     bounded_read, check_writer_generation, create_pool, ensure_private_dir,
-    free_bytes_for_creation, lease_error, lock_admission_inner, prepare_front_door_pool,
+    free_bytes_for_creation, lease_error, lock_release_admission, prepare_front_door_pool,
     read_control_state_if_present, read_state, verify_private_dir,
 };
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const GIB: u64 = 1024 * 1024 * 1024;
@@ -772,21 +772,24 @@ impl Store {
 
     /// Take admission, then publish the generation before the first
     /// protected write. Release takes the same gate after Cargo has closed.
-    fn admission(&self) -> Result<File, String> {
+    fn admission(&self) -> Result<oxide_storage::timing::AdmissionLock, String> {
         let lock = lock_admission(&self.control)?;
         self.fence_admission_state()?;
         Ok(lock)
     }
 
-    fn release_admission(&self) -> Result<File, String> {
-        let lock = lock_admission_inner(&self.control, Some(&self.pool))?;
+    fn release_admission(
+        &self,
+        bound: Option<std::time::Duration>,
+    ) -> Result<oxide_storage::timing::AdmissionLock, String> {
+        let lock = lock_release_admission(&self.control, &self.pool, bound)?;
         self.fence_admission_state()?;
         Ok(lock)
     }
 
     /// Output initialization decides writer closure before publishing
     /// anything, including a generation bump.
-    fn control_admission(&self) -> Result<File, String> {
+    fn control_admission(&self) -> Result<oxide_storage::timing::AdmissionLock, String> {
         let lock = lock_admission(&self.control)?;
         check_writer_generation(&self.control)?;
         Ok(lock)
@@ -826,10 +829,8 @@ impl Store {
     /// [`Store::save`] for a pass that may have changed nothing: the document
     /// is replaced only when its bytes differ from the recorded ones.
     ///
-    /// Every waiting command takes admission again each poll. Replacing an
-    /// identical document held the lock through two full disk flushes each
-    /// time, so a handful of waiters kept it busy and every other command
-    /// queued behind them for the lock (oxide#390). Call with admission held:
+    /// Replacing an identical document used to hold admission through two
+    /// disk flushes on every blocked poll (oxide#390). Call with admission held:
     /// it excludes the other writers of this file.
     fn save_changes(&self, state: &State) -> Result<(), String> {
         let bytes = encoded_state(state)?;

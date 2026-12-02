@@ -52,6 +52,13 @@ at least one nested build has a grant. A crashed holder's exemption marker
 unlocks, so its unsettled record counts conservatively until recovery. The
 control document is unchanged.
 
+The admission lock serializes control writes. Slot return announces itself
+with a shared flock on the pool's release priority file. New front-door
+contenders take a brief exclusive probe there across their nonblocking
+admission attempt, so an announced return can take the writer lock next.
+The kernel clears the announcement on process exit. See
+[admission waiting](contracts/workflow.md#slots-and-admission).
+
 Prepare only requested components lazily. No eager copying of all targets and
 no full-copy fallback. Evict idle slots only, within explicit budgets; occupied
 space and actual disk writes must be measured separately.

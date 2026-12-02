@@ -326,6 +326,7 @@ pub fn install(options: Options) -> Result<(), String> {
         None => None,
     };
     let started = Instant::now();
+    timing::admission_started(started);
     let admission = options.admission.map(|limit| Admission {
         limit,
         expires: started + limit,
@@ -451,6 +452,7 @@ pub fn arm_execution(started: Instant, phase: Phase) {
             return;
         }
         state.armed = true;
+        timing::admission_finished(started);
         let late = state
             .admission
             .as_ref()
@@ -837,7 +839,14 @@ pub fn sigpipe_ignored() -> bool {
 /// polls the nonblocking primitive, so no wait outlives the admission window or,
 /// when no window was given, [`UNBUDGETED_LOCK_BOUND`].
 pub fn lock(file: &std::fs::File, what: &str) -> Result<(), String> {
-    bounded_lock(file, what, admission_deadline(), UNBUDGETED_LOCK_BOUND)
+    lock_with(what, || crate::store::flock_nonblocking(file))
+}
+
+pub(super) fn lock_with(
+    what: &str,
+    attempt: impl FnMut() -> Result<bool, String>,
+) -> Result<(), String> {
+    wait_for_lock(what, admission_deadline(), UNBUDGETED_LOCK_BOUND, attempt)
 }
 
 /// The longest an admission-class lock wait may last when the command has no
@@ -847,11 +856,23 @@ pub const UNBUDGETED_LOCK_BOUND: Duration = Duration::from_secs(120);
 
 /// Take `file`'s exclusive lock with a poll that never outlives `bound`, or the
 /// admission window when that ends first. A refusal names the lock it waited on.
+#[cfg(test)]
 fn bounded_lock(
     file: &std::fs::File,
     what: &str,
     admission: Option<Instant>,
     bound: Duration,
+) -> Result<(), String> {
+    wait_for_lock(what, admission, bound, || {
+        crate::store::flock_nonblocking(file)
+    })
+}
+
+fn wait_for_lock(
+    what: &str,
+    admission: Option<Instant>,
+    bound: Duration,
+    mut attempt: impl FnMut() -> Result<bool, String>,
 ) -> Result<(), String> {
     let _timing = timing::span(timing::Phase::AdmissionLock);
     let started = Instant::now();
@@ -861,7 +882,7 @@ fn bounded_lock(
         _ => (default, false),
     };
     loop {
-        if crate::store::flock_nonblocking(file)? {
+        if attempt()? {
             return Ok(());
         }
         if Instant::now() >= limit {

@@ -256,11 +256,13 @@ digest and the receipt digest are reported under separate labels.
   are omitted. Ctrl-C cancels with exit 130. Do not kill a waiting command or
   fall back to `cargo`. Wait totals use a monotonic clock and are attributed to
   the last exclusive reason. They are approximate observations.
-- **What a wait covers:** a waiting command polls every 200 ms under the
-  admission lock. `waited` is only the sleep after each blocked poll, until the
-  next one starts. A poll's own lock wait and work are not in it, whether the
-  poll was blocked or granted ([phase timing](#phase-timing) shows them). A
-  nested command's wait for the outer host permit is not in it either.
+- **What a wait covers:** a waiting slot command rechecks every 200 ms. Host
+  waiters behind a live, unblocked ticket read the queue without taking the
+  admission lock. The first eligible ticket rechecks under the lock, so it
+  can also recover capacity from a dead build. Every grant still checks queue
+  order and capacity under admission. `waited` sums the sleeps after blocked
+  polls. [Phase timing](#phase-timing) shows poll work, lock waits and nested
+  permit waits separately.
 - **Idle polls write nothing:** a blocked poll replaces the control document
   only when the poll changed it. Each replacement holds admission through two
   disk flushes.
@@ -282,12 +284,12 @@ oxide exec --execution-budget 300s -- npm run tauri build
 - `--admission-budget` covers everything before the child starts, including
   preparation, slot and permit waits, and the freshness gate. Expiry starts
   nothing and exits 124.
-- Release waits are not admission waits. Taking the admission lock to hand a
-  slot back, to unshare or discard it, or to remove a queue entry ignores the
-  admission budget and keeps its 120 s bound. An admission budget that expires
-  during such a wait does not fail the release, and the command still exits 124
-  with its existing message. A release that hits the 120 s bound is refused and
-  leaves the slot held for later recovery, as before.
+- Returning a slot takes priority over new admission attempts and waits for
+  admission without a deadline. After five seconds it reports the wait, then
+  sleeps in the kernel until it can take the lock. Unsharing, discarding and
+  removing a queue entry keep a 120 s lock bound. These operations can finish
+  after the admission window ends, so an admission expiry can still return
+  its slot and exit 124.
 - `--execution-budget` starts when the child is observed to start. It covers
   compilation, Cargo locks, tests, output drain and closeout. Expiry stops the
   owned process group (TERM, a grace period, then KILL) and exits 125. A child's
@@ -358,8 +360,15 @@ other threads counts only while the command waits for it.
 
 - `attempts` counts polls (`total`, `blocked`). `blocked_ms` is the whole length
   of the blocked ones, so it overlaps the lock and pool phases.
-- `lock_waits` gives, for `admission_lock`, `pool_lock` and `seed_lock`, the
-  number of acquisitions timed and the longest.
+- `lock_waits` counts timed acquisition attempts and reports the longest
+  wait for `admission_lock`, `pool_lock` and `seed_lock`.
+  `admission_lock_holds` gives the front door's actual admission-lock
+  acquisitions, their total hold time and the longest hold.
+- `OXIDE_TIMING=trace` adds `admission_lock_trace`. Each interval contains
+  device and inode, then wait start, acquisition and release in host-monotonic
+  nanoseconds. Match by device and inode to compare a wait with concurrent
+  holds in other traced processes. The trace caps recorded intervals at
+  4,096 per command and reports omissions.
 - The summary's `waited` total is `queue + host_limit + other_wait`, and its
   per-reason figures follow the same split. With budget events, `oxide:
   admission queue wait <n> ns` is `queue + host_limit`.
@@ -367,7 +376,9 @@ other threads counts only while the command waits for it.
   the wait in `pool_lock`.
 - The budget events' `admission_elapsed_ms` starts when budgets are installed
   (early in `front_door`) and, on the start record, ends when the child is
-  observed to start.
+  observed to start. Between those same points, the timing line's `admission`
+  object reports elapsed time, queue sleeps, other waits, lock waits, work
+  and admission-lock holds. Work is elapsed time less the recorded waits.
 
 ## What one command does (local executor)
 
@@ -760,11 +771,10 @@ explicit recovery.
   record's lock file. The kernel drops that lock when the process dies. The record
   names the holder (PID, process start time and holder string), the lease ID, the
   phase and Cargo's process-group ID.
-- Every wait on the pool lock or an admission-class lock is bounded (oxide#325).
-  It ends at the command's admission window when one is set, otherwise after
-  120 s, and refuses with a message naming what it waited on: the slot recorded
-  as being deleted, or an unknown holder. It prints one progress line after
-  5 s. No such wait is unbounded.
+- Pool-lock and admission-class waits are normally bounded by the admission
+  window or a 120 s backstop. Slot return uses the priority path described
+  under [time budgets](#time-budgets). It still takes the admission writer
+  lock before publishing the release.
 - Ctrl-C and termination signals (INT, TERM, HUP, QUIT) are forwarded to the
   group, and the group is continued after them so a stopped member acts on the
   signal. Oxide releases only after the group is empty. A clean exit or Ctrl-C is
@@ -1287,21 +1297,18 @@ Oxide's own repository is the only adopter that installs the binary.
 - **Canary** (internal task `effigy oxide:canary -- --pin <commit>`) runs before a storage-affecting
   pin is installed, after reviewed merge. It stages the same build, runs `status` and
   `pool describe --json`, then in a fresh dependency-free crate on the selected
-  pool's scratch directory runs two offline `oxide check`s. The first must take a
-  new slot within 10 seconds. The second must reuse that slot within 5 seconds.
-  Override the limits with `--new-seconds` and `--warm-seconds`. The reported
-  admission ends when the child starts: a ceiling eviction's Barge trash
-  deletion runs beside the writer, with the pool and admission locks released,
-  so it is not counted in this figure (oxide#324). Each check has a 300-second
+  pool's scratch directory runs two offline `oxide check`s. The first creates
+  a slot and the second must reuse it. The new slot has a 10-second limit for
+  each of its admission work and longest admission-lock hold. Warm reuse has a
+  5-second limit for each. Override them with `--new-seconds` and
+  `--warm-seconds`. The measurement ends when the child starts. Each check has a 300-second
   admission budget and a 60-second execution budget. The receipt records
   FAIL before the attempt, and PASS only after both checks and cleanup. The crate is
   removed only after writer closure is confirmed.
-- **Canary figures:** "admission excluding queue wait" is the start record's
-  `admission_elapsed_ms` less the `admission queue wait` line, so `queue` and
-  `host_limit` are the only [phases](#phase-timing) deducted. Lock waits,
-  including those between sleeps in the queue, count against the limit. Each
-  check runs with `OXIDE_TIMING=1`, so its timing line shows where the figure
-  went. An older staged binary prints none.
+- **Canary figures:** wall time, queue wait, lock wait, other wait and
+  "admission excluding queue wait" are observations. The two limits use the
+  pre-child [phase timing](#phase-timing) split. A pin that predates split
+  timing uses the earlier elapsed-minus-queue limit.
 - **Canary modes** (oxide#323). All modes share one receipt per pin:
   - *Live* (default): as above. It refuses when any staged capability differs
     from the installed receipt's: `control_state_version`,

@@ -697,7 +697,8 @@ def assess_canary(label, result, wall, events, expected, payload, limit):
     if queue_ns >= elapsed_ns + 1_000_000:
         raise Refusal(f"{label}: queue wait exceeds pre-child time")
     admission = max(0, elapsed_ns - queue_ns) / 1_000_000_000
-    print(f"{label}: admission {admission:.3f}s excluding queue wait (limit {limit:g}s)")
+    print(f"{label}: admission {admission:.3f}s excluding queue wait")
+    overruns = canary_limit_overruns(label, result.stderr, elapsed_ns, admission, limit)
     slots = list(re.finditer(
         r"^oxide: .* profile, build strategy, slot (\S+) (cold|warm), .*?$", result.stderr, re.MULTILINE
     ))
@@ -708,7 +709,50 @@ def assess_canary(label, result, wall, events, expected, payload, limit):
     correct_pool = f"{marker}{payload})" in slot[0] if payload is not None else marker not in slot[0]
     if not correct_pool or slot[2] != expected:
         raise Refusal(f"{label}: expected a {expected} slot on the selected pool")
-    return slot[1], admission
+    return slot[1], overruns
+
+
+def canary_limit_overruns(label, stderr, elapsed_ns, legacy_admission, limit):
+    lines = [line.removeprefix("oxide: timing ") for line in stderr.splitlines()
+             if line.startswith("oxide: timing ")]
+    try:
+        if len(lines) > 1:
+            raise ValueError
+        timing = json.loads(lines[0]) if lines else {"v": 1}
+        if not isinstance(timing, dict) or timing.get("v") != 1:
+            raise ValueError
+        if "admission" not in timing and "admission_lock_holds" not in timing:
+            print(f"{label}: split timing unavailable; applying {limit:g}s to admission excluding queue wait")
+            return [f"{label} admission exceeded {limit:g}s"] if legacy_admission > limit else []
+
+        split = timing["admission"]
+        fields = ("elapsed_ns", "queue_ns", "other_wait_ns", "lock_wait_ns", "work_ns")
+        measured, queue, other, locks, work = (split[name] for name in fields)
+        if (any(type(split[name]) is not int or split[name] < 0 for name in fields)
+                or measured != queue + other + locks + work
+                or measured >= elapsed_ns + 1_000_000):
+            raise ValueError
+        holds = split["lock_holds"]
+        count, total_ms, longest_ms = (holds[name] for name in ("count", "total_ms", "longest_ms"))
+        if (type(count) is not int or count < 1
+                or any(type(value) not in (int, float) or not math.isfinite(value) or value < 0
+                       for value in (total_ms, longest_ms))
+                or longest_ms > total_ms or longest_ms * 1_000_000 > measured + 500):
+            raise ValueError
+    except (KeyError, TypeError, ValueError, OverflowError):
+        raise Refusal(f"{label}: invalid split admission timing") from None
+
+    work_seconds, hold_seconds = work / 1_000_000_000, longest_ms / 1000
+    print(f"{label}: admission work {work_seconds:.3f}s, longest admission-lock hold {hold_seconds:.3f}s "
+          f"({count} acquisitions, {total_ms / 1000:.3f}s total hold), limit {limit:g}s each")
+    print(f"{label}: pre-child lock wait {locks / 1_000_000_000:.3f}s, "
+          f"queue wait {queue / 1_000_000_000:.3f}s, other wait {other / 1_000_000_000:.3f}s")
+    overruns = []
+    if work_seconds > limit:
+        overruns.append(f"{label} admission work exceeded {limit:g}s")
+    if hold_seconds > limit:
+        overruns.append(f"{label} longest admission-lock hold exceeded {limit:g}s")
+    return overruns
 
 
 LIVE_CONFIG = "config.json"
@@ -726,8 +770,7 @@ def canary_environment():
     environment = {key: value for key, value in os.environ.items()
                    if key not in excluded and not key.startswith(("OXIDE_TEST_", "OXIDE_PROOF_"))}
     environment["OXIDE_INTERNAL_HANDED_OFF"] = "1"
-    # Each check reports where its wall time went (the workflow contract's
-    # phase timing); the figure it is judged on is unchanged.
+    # The timing line measures pre-child work, hold and contention separately.
     environment["OXIDE_TIMING"] = "1"
     return environment
 
@@ -761,9 +804,8 @@ def exercise(built, environment, scratch, scratch_id, payload, arguments, closur
             closure["safe"] = (terminal.get("v") == 1 and terminal.get("event") == "finished"
                                and terminal.get("lease") == "released"
                                and terminal.get("drain") in ("complete", "not_reached"))
-            slot, admission = assess_canary(label, result, wall, events, expected, payload, limit)
-            if admission > limit:
-                missed_limits.append(f"{label} admission exceeded {limit:g}s")
+            slot, overruns = assess_canary(label, result, wall, events, expected, payload, limit)
+            missed_limits.extend(overruns)
             if expected == "cold":
                 cold_slot = slot
                 if after_new is not None:

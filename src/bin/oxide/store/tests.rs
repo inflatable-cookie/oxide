@@ -17,7 +17,7 @@ use oxide_storage::lease::{
     LeaseError, LedgerSlot, Profile as LeaseProfile, SlotOccupancy, UnmeasuredSlot, MANAGED_NAME,
 };
 use serde::Deserialize;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -198,11 +198,17 @@ fn release_admission_notice_and_budget_are_bounded_and_truthful() {
     let waiter = OpenOptions::new().write(true).open(&path).unwrap();
     flock_blocking(&holder).unwrap();
     let calls = std::cell::Cell::new(0);
-    wait_release_admission(&waiter, Duration::ZERO, Duration::from_secs(120), || {
-        calls.set(calls.get() + 1);
-        // SAFETY: holder owns this fixture lock.
-        assert_eq!(unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_UN) }, 0);
-    })
+    wait_release_admission(
+        &waiter,
+        Duration::ZERO,
+        Some(Duration::from_secs(120)),
+        None,
+        || {
+            calls.set(calls.get() + 1);
+            // SAFETY: holder owns this fixture lock.
+            assert_eq!(unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_UN) }, 0);
+        },
+    )
     .unwrap();
     assert_eq!(calls.get(), 1);
     // SAFETY: waiter owns this fixture lock.
@@ -210,7 +216,8 @@ fn release_admission_notice_and_budget_are_bounded_and_truthful() {
     wait_release_admission(
         &waiter,
         Duration::from_secs(5),
-        Duration::from_secs(120),
+        Some(Duration::from_secs(120)),
+        None,
         || panic!("uncontended notice"),
     )
     .unwrap();
@@ -219,16 +226,28 @@ fn release_admission_notice_and_budget_are_bounded_and_truthful() {
     flock_blocking(&holder).unwrap();
     // A release wait never ends on an admission budget: the lock bound is the
     // only refusal, and it is the one named here.
-    let refusal = wait_release_admission(&waiter, Duration::ZERO, Duration::from_millis(60), || {})
-        .unwrap_err();
+    let refusal = wait_release_admission(
+        &waiter,
+        Duration::ZERO,
+        Some(Duration::from_millis(60)),
+        None,
+        || {},
+    )
+    .unwrap_err();
     assert!(
         refusal.starts_with("gave up waiting for the admission lock after "),
         "{refusal}"
     );
     // An unbudgeted wait on a held lock ends at its bound, naming what it waited on.
     let started = Instant::now();
-    let refusal = wait_release_admission(&waiter, Duration::ZERO, Duration::from_millis(60), || {})
-        .unwrap_err();
+    let refusal = wait_release_admission(
+        &waiter,
+        Duration::ZERO,
+        Some(Duration::from_millis(60)),
+        None,
+        || {},
+    )
+    .unwrap_err();
     assert!(
         refusal.starts_with("gave up waiting for the admission lock after "),
         "{refusal}"
@@ -263,7 +282,8 @@ fn release_admission_wait_is_bounded_when_the_holder_never_lets_go() {
     let refusal = wait_release_admission(
         &waiter,
         Duration::from_millis(10),
-        Duration::from_millis(80),
+        Some(Duration::from_millis(80)),
+        None,
         || {},
     )
     .unwrap_err();
@@ -287,8 +307,14 @@ fn release_wait_is_bounded_by_its_bound_alone() {
     flock_blocking(&holder).unwrap();
     let started = Instant::now();
     // The wait stops at its bound, the only limit a release has.
-    let refusal = wait_release_admission(&waiter, Duration::ZERO, Duration::from_millis(60), || {})
-        .unwrap_err();
+    let refusal = wait_release_admission(
+        &waiter,
+        Duration::ZERO,
+        Some(Duration::from_millis(60)),
+        None,
+        || {},
+    )
+    .unwrap_err();
     assert!(
         refusal.starts_with("gave up waiting for the admission lock after "),
         "{refusal}"
@@ -346,7 +372,7 @@ fn post_build_release_succeeds_under_contention_after_expired_admission_budget()
     });
     let disposition = store
         .release(held, None)
-        .expect("release with an already-expired budget must still wait on the bound");
+        .expect("release with an already-expired budget must still return custody");
     assert_eq!(disposition, ReleaseDisposition::Released);
     releaser.join().unwrap();
 
@@ -1526,6 +1552,205 @@ fn a_blocked_poll_takes_admission_once_and_writes_only_when_state_changes() {
     assert_ne!(inode(), recorded);
     assert_eq!(internal.load().unwrap().tickets.len(), 1);
     internal.remove_ticket(first).unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_full_host_herd_keeps_fifo_without_hammering_admission() {
+    use oxide_storage::timing;
+    use serde_json::Value;
+    use std::sync::Barrier;
+
+    const ROUNDS: usize = 8;
+    for waiters in [1, 20] {
+        let (root, mut store, key) = lease_fixture(&format!("admission-herd-{waiters}"));
+        store.max_active = 1;
+        let held = lease(&store, &key, None).unwrap();
+        let tickets: Vec<_> = (0..waiters)
+            .map(|_| store.register_ticket().unwrap())
+            .collect();
+        let step = Barrier::new(waiters);
+
+        // Exercise the previous lock-on-every-poll route on the same fixture
+        // and clock. A round contains one poll per waiter and one 200 ms sleep.
+        for advisory in [false, true] {
+            let reports = std::thread::scope(|scope| {
+                let threads: Vec<_> = tickets
+                    .iter()
+                    .map(|(ticket, _)| {
+                        let (store, key, step) = (&store, &key, &step);
+                        scope.spawn(move || {
+                            timing::start_lock_trace();
+                            let mut outcomes = Vec::new();
+                            for _ in 0..ROUNDS {
+                                step.wait();
+                                let started = Instant::now();
+                                let outcome = if advisory {
+                                    store.poll_host(*ticket, key)
+                                } else {
+                                    store.attempt(
+                                        *ticket,
+                                        key,
+                                        Profile::Quick,
+                                        Some(1),
+                                        false,
+                                        None,
+                                    )
+                                };
+                                timing::attempt(matches!(outcome, Ok(Err(_))), started.elapsed());
+                                outcomes.push(outcome);
+                                std::thread::sleep(WAIT_POLL);
+                            }
+                            let line = timing::take_line().unwrap();
+                            let report: Value =
+                                serde_json::from_str(line.strip_prefix("oxide: timing ").unwrap())
+                                    .unwrap();
+                            (outcomes, report)
+                        })
+                    })
+                    .collect();
+                threads
+                    .into_iter()
+                    .map(|thread| thread.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            for (position, (outcomes, report)) in reports.iter().enumerate() {
+                for outcome in outcomes {
+                    match outcome.as_ref().unwrap().as_ref().err().unwrap() {
+                        Wait::HostLimit(1) => assert_eq!(position, 0),
+                        Wait::Queue(place) => assert_eq!(*place, position + 1),
+                        wait => panic!("unexpected wait {wait:?}"),
+                    }
+                }
+                // Behind a live predecessor, a follower enters zero lock waits
+                // per round, regardless of the size of the herd. The queue head
+                // can take admission once per round to check for recovery.
+                let count = if advisory && position > 0 { 0 } else { ROUNDS };
+                assert_eq!(report["attempts"]["blocked"], ROUNDS);
+                assert_eq!(report["admission_lock_holds"]["count"], count);
+                assert_eq!(report["lock_waits"]["admission_lock"]["count"], count);
+            }
+            let intervals: Vec<_> = reports
+                .iter()
+                .enumerate()
+                .flat_map(|(index, (_, report))| {
+                    report["admission_lock_trace"]["intervals"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(move |entry| {
+                            let entry: [u64; 5] = serde_json::from_value(entry.clone()).unwrap();
+                            (index, entry)
+                        })
+                })
+                .collect();
+            let longest_hold = intervals
+                .iter()
+                .map(|(_, entry)| entry[4] - entry[3])
+                .max()
+                .unwrap();
+            let (index, longest) = intervals
+                .iter()
+                .max_by_key(|(_, entry)| entry[3] - entry[2])
+                .unwrap();
+            let ahead: u64 = intervals
+                .iter()
+                .filter(|(holder, hold)| holder != index && hold[..2] == longest[..2])
+                .map(|(_, hold)| {
+                    longest[3]
+                        .min(hold[4])
+                        .saturating_sub(longest[2].max(hold[3]))
+                })
+                .sum();
+            eprintln!(
+                "admission herd: {waiters} waiters, advisory {advisory}, {} acquisitions, longest wait {:.3} ms (other holds overlapped {:.3} ms), longest hold {:.3} ms",
+                intervals.len(), (longest[3] - longest[2]) as f64 / 1e6, ahead as f64 / 1e6,
+                longest_hold as f64 / 1e6
+            );
+        }
+        assert_eq!(
+            store.release(held, None).unwrap(),
+            ReleaseDisposition::Released
+        );
+        for (id, _ticket) in tickets {
+            store.remove_ticket(id).unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn a_pending_slot_return_goes_before_a_full_host_herd() {
+    use std::os::unix::process::CommandExt;
+
+    let (root, mut store, key) = lease_fixture("release-ahead-of-admission-herd");
+    store.max_active = 1;
+    let held = lease(&store, &key, None).unwrap();
+    store.mark_spawning(&held).unwrap();
+    let mut cargo = std::process::Command::new("true")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    store
+        .mark_running(&held, i32::try_from(cargo.id()).unwrap())
+        .unwrap();
+    assert!(cargo.wait().unwrap().success());
+    let tickets: Vec<_> = (0..20).map(|_| store.register_ticket().unwrap()).collect();
+
+    let priority_path = store.control.join(RELEASE_PRIORITY);
+    let announced = private_file(&priority_path, false).unwrap().unwrap();
+    // SAFETY: the fixture owns this descriptor. Model an announced release
+    // while the actual admission lock is free.
+    assert_eq!(
+        unsafe { libc::flock(announced.as_raw_fd(), libc::LOCK_SH) },
+        0
+    );
+    let file = open_admission_file(&store.control).unwrap().unwrap();
+    assert!(try_admission(&store.control, file).unwrap().is_none());
+    let file = open_admission_file(&store.control).unwrap().unwrap();
+    assert!(flock_nonblocking(&file).unwrap());
+    drop(file);
+    drop(announced);
+
+    let next = std::thread::scope(|scope| {
+        let holder = open_admission_file(&store.control).unwrap().unwrap();
+        flock_blocking(&holder).unwrap();
+        let store = &store;
+        let releasing = scope.spawn(move || store.release(held, None));
+        let backstop = Instant::now() + Duration::from_secs(10);
+        while !matches!(probe_lock(&priority_path, false).unwrap(), Probe::Held) {
+            assert!(
+                Instant::now() < backstop,
+                "slot release did not announce priority"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let key = &key;
+        let first = tickets[0].0;
+        let head = scope.spawn(move || store.poll_host(first, key));
+        let followers: Vec<_> = tickets[1..]
+            .iter()
+            .map(|(id, _)| scope.spawn(move || store.poll_host(*id, key)))
+            .collect();
+        for (index, follower) in followers.into_iter().enumerate() {
+            assert!(
+                matches!(follower.join().unwrap(), Ok(Err(Wait::Queue(place))) if place == index + 2)
+            );
+        }
+        drop(holder);
+        assert_eq!(
+            releasing.join().unwrap().unwrap(),
+            ReleaseDisposition::Released
+        );
+        head.join()
+            .unwrap()
+            .unwrap()
+            .expect("the head sees the host permit released")
+    });
+    store.release(next, None).unwrap();
+    for (id, _ticket) in tickets {
+        store.remove_ticket(id).unwrap();
+    }
     fs::remove_dir_all(root).unwrap();
 }
 

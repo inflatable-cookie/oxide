@@ -450,6 +450,16 @@ else:
         print(f"oxide: admission queue wait {wait} ns", file=sys.stderr)
         print(f"oxide: quick profile, build strategy, slot 9 {warmth}, 0.1s, "
               "(directory-budget-v1, budget-only), pool lock 2.1 ms", file=sys.stderr)
+        if not CONFIG["legacy_timing"]:
+            locks = 0 if warm else CONFIG["cold_lock_wait_ms"] * 1_000_000
+            holds = dict(count=3, total_ms=CONFIG["hold_ms"], longest_ms=CONFIG["hold_ms"])
+            admission = dict(elapsed_ns=elapsed * 1_000_000, queue_ns=wait, other_wait_ns=0,
+                             lock_wait_ns=locks, work_ns=elapsed * 1_000_000 - wait - locks,
+                             lock_holds=holds)
+            if CONFIG["missing_split"]:
+                admission = None
+            print("oxide: timing " + json.dumps(dict(v=1, admission_lock_holds=holds,
+                                                     admission=admission)), file=sys.stderr)
         writer = int(args[args.index("--budget-events") + 1])
         for event in (
             dict(seq=1, event="admitted_child_started", phase="primary_cargo",
@@ -498,7 +508,8 @@ class CanaryTests(unittest.TestCase):
             self.addCleanup(patcher.stop)
 
     def fake_build(self, cold_ms=12_200, warm_ms=200, queue_ns=12_000_000_000, mode="live",
-                   mutate_live=False, describe=None, **capabilities):
+                   mutate_live=False, describe=None, cold_lock_wait_ms=0, hold_ms=25,
+                   legacy_timing=False, missing_split=False, **capabilities):
         probe = {**self.CAPABILITIES, **capabilities, "test_controls": False}
 
         def build(pin, instance, staging):
@@ -506,7 +517,8 @@ class CanaryTests(unittest.TestCase):
             config = dict(probe=probe, pin=pin, instance=instance, mode=mode, live=str(self.pool),
                           scratch=str(self.scratch), log=str(self.log), cold_ms=cold_ms,
                           warm_ms=warm_ms, queue_ns=queue_ns, mutate_live=mutate_live,
-                          describe=describe)
+                          describe=describe, cold_lock_wait_ms=cold_lock_wait_ms,
+                          hold_ms=hold_ms, legacy_timing=legacy_timing, missing_split=missing_split)
             built.write_text(FAKE_OXIDE.replace("__PYTHON__", sys.executable)
                              .replace("__CONFIG__", repr(json.dumps(config))))
             built.chmod(0o700)
@@ -535,13 +547,16 @@ class CanaryTests(unittest.TestCase):
         self.assertTrue((self.pool / "slot-9").is_file())
         self.assertEqual(self.destination.read_text(), "#!/bin/sh\nexit 99\n")
 
-    def test_pass_uses_same_slot_and_excludes_queue_time(self):
-        status, stdout, stderr, builder = self.invoke(["--canary"], self.fake_build())
+    def test_pass_uses_same_slot_and_excludes_queue_and_lock_wait(self):
+        status, stdout, stderr, builder = self.invoke(
+            ["--canary"], self.fake_build(cold_ms=77_200, cold_lock_wait_ms=65_000))
         self.assertEqual(status, 0, stderr)
         builder.assert_called_once()
         self.assertIn("oxide:canary PASS", stdout)
         self.assertIn("new slot: queue wait 12.000s", stdout)
-        self.assertIn("new slot: admission 0.200s", stdout)
+        self.assertIn("new slot: admission 65.200s excluding queue wait", stdout)
+        self.assertIn("new slot: admission work 0.200s, longest admission-lock hold 0.025s", stdout)
+        self.assertIn("new slot: pre-child lock wait 65.000s, queue wait 12.000s", stdout)
         self.assertIn("pool lock 2.1 ms", stderr)
         self.assert_only_crate_removed()
         installer.require_canary(self.PIN)
@@ -555,12 +570,33 @@ class CanaryTests(unittest.TestCase):
         status, stdout, stderr, _ = self.invoke(flags, self.fake_build())
         self.assertEqual(status, 1)
         self.assertIn("oxide:canary FAIL", stderr)
-        self.assertIn("new slot admission exceeded 0.1s", stderr)
-        self.assertIn("warm reuse admission exceeded 0.1s", stderr)
+        self.assertIn("new slot admission work exceeded 0.1s", stderr)
+        self.assertIn("warm reuse admission work exceeded 0.1s", stderr)
         self.assertNotIn("oxide:canary PASS", stdout)
         self.assert_only_crate_removed()
         with self.assertRaises(installer.Refusal):
             installer.require_canary(self.PIN)
+
+    def test_hold_limit_applies_even_when_admission_work_is_below_it(self):
+        flags = ["--canary", "--new-seconds", "0.1"]
+        status, _, stderr, _ = self.invoke(
+            flags, self.fake_build(cold_lock_wait_ms=150, hold_ms=125))
+        self.assertEqual(status, 1)
+        self.assertIn("new slot longest admission-lock hold exceeded 0.1s", stderr)
+        self.assertNotIn("new slot admission work exceeded", stderr)
+        self.assert_only_crate_removed()
+
+    def test_new_timing_requires_a_valid_split(self):
+        status, _, stderr, _ = self.invoke(["--canary"], self.fake_build(missing_split=True))
+        self.assertEqual(status, 1)
+        self.assertIn("new slot: invalid split admission timing", stderr)
+
+    def test_older_canary_uses_original_threshold(self):
+        status, stdout, stderr, _ = self.invoke(
+            ["--canary"], self.fake_build(cold_ms=77_200, legacy_timing=True))
+        self.assertEqual(status, 1)
+        self.assertIn("split timing unavailable", stdout)
+        self.assertIn("new slot admission exceeded 10s", stderr)
 
     def test_install_and_reinstall_refuse_missing_pass_before_building(self):
         for flags in ([], ["--replace"]):

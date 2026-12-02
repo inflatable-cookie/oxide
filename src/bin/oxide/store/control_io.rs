@@ -8,6 +8,7 @@
 use super::*;
 use oxide_storage::lease::managed::{init_budget_pool, snapshot};
 use oxide_storage::lease::{check_control_writer, fence_admission_writer, LeaseError};
+use oxide_storage::timing::AdmissionLock;
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -237,20 +238,60 @@ pub(super) fn open_admission_file(control: &Path) -> Result<Option<File>, String
 }
 
 /// Take the internal pool's existing admission lock for metadata updates and
-/// command admission. Only the lock file may be created; the control
+/// command admission. Only lock files may be created; the control
 /// directory must already exist.
-pub(crate) fn lock_admission(control: &Path) -> Result<File, String> {
-    lock_admission_inner(control, None)
+pub(crate) fn lock_admission(control: &Path) -> Result<AdmissionLock, String> {
+    lock_named_admission(control, "admission")
+}
+
+pub(super) fn lock_named_admission(control: &Path, what: &str) -> Result<AdmissionLock, String> {
+    let file = required_admission_file(control)?;
+    take_admission(control, file, what, true)
 }
 
 /// Take admission without creating any control files.
-pub(crate) fn lock_existing_admission(control: &Path) -> Result<File, String> {
+pub(crate) fn lock_existing_admission(control: &Path) -> Result<AdmissionLock, String> {
     verify_private_dir(control)?;
     let path = control.join("admission.lock");
     let file = private_file(&path, false)?
         .ok_or_else(|| format!("cannot take admission: {} is missing", path.display()))?;
-    crate::budget::lock(&file, "admission")?;
-    Ok(file)
+    take_admission(control, file, "admission", false)
+}
+
+fn take_admission(
+    control: &Path,
+    file: File,
+    what: &str,
+    create: bool,
+) -> Result<AdmissionLock, String> {
+    let priority = private_file(&control.join(RELEASE_PRIORITY), create)?;
+    let started = Instant::now();
+    crate::budget::lock_with(what, || try_admission_turn(&file, priority.as_ref()))?;
+    Ok(AdmissionLock::acquired(file, started))
+}
+
+/// Try one turn. Keep the priority probe across the nonblocking admission
+/// flock so a contender cannot race between the two after release announces.
+fn try_admission_turn(file: &File, priority: Option<&File>) -> Result<bool, String> {
+    let Some(priority) = priority else {
+        return flock_nonblocking(file);
+    };
+    if !flock_nonblocking(priority)? {
+        return Ok(false);
+    }
+    let acquired = flock_nonblocking(file);
+    flock(priority, libc::LOCK_UN)?;
+    acquired
+}
+
+/// The placement and broker callbacks get one turn, then return to their
+/// cancellable wait loops.
+pub(super) fn try_admission(control: &Path, file: File) -> Result<Option<AdmissionLock>, String> {
+    let priority = private_file(&control.join(RELEASE_PRIORITY), true)?
+        .ok_or("could not open the release priority lock")?;
+    let started = Instant::now();
+    let _timing = oxide_storage::timing::span(oxide_storage::timing::Phase::AdmissionLock);
+    Ok(try_admission_turn(&file, Some(&priority))?.then(|| AdmissionLock::acquired(file, started)))
 }
 
 pub(super) fn prepare_front_door_pool(pool: &Path, context: &str) -> Result<LedgerView, String> {
@@ -279,34 +320,41 @@ pub(super) fn check_writer_generation(control: &Path) -> Result<(), String> {
         .map_err(|error| lease_error("cannot open the Oxide writer", &error))
 }
 
-pub(super) fn lock_admission_inner(
-    control: &Path,
-    release_pool: Option<&Path>,
-) -> Result<File, String> {
+fn required_admission_file(control: &Path) -> Result<File, String> {
     // An absent control directory names itself; every other failure to reach
     // an open descriptor is the precise error [`open_admission_file`] reports,
     // so "no lock" and "cannot tell" are never confused.
-    let Some(file) = open_admission_file(control)? else {
-        return Err(format!("{} does not exist", control.display()));
-    };
-    if let Some(pool) = release_pool {
-        // A release runs after admission has decided, so the admission budget
-        // never bounds it. Only the lock bound does.
-        wait_release_admission(
-            &file,
-            Duration::from_secs(5),
-            crate::budget::UNBUDGETED_LOCK_BOUND,
-            || {
-                let slot = snapshot(pool)
-                    .ok()
-                    .and_then(|view| view.evicting_slot_ids.into_iter().next());
-                eprintln!("{}", admission_wait_message(slot.as_deref()));
-            },
-        )?;
+    open_admission_file(control)?.ok_or_else(|| format!("{} does not exist", control.display()))
+}
+
+// Shared among releasers. Ordinary contenders take it exclusively only for
+// one nonblocking flock, never across a sleep or an admission critical section.
+// The kernel withdraws the announcement if a releaser dies.
+pub(super) const RELEASE_PRIORITY: &str = "admission-release.lock";
+
+pub(super) fn lock_release_admission(
+    control: &Path,
+    pool: &Path,
+    bound: Option<Duration>,
+) -> Result<AdmissionLock, String> {
+    let file = required_admission_file(control)?;
+    let priority = private_file(&control.join(RELEASE_PRIORITY), true)?
+        .ok_or("could not open the release priority lock")?;
+    let started = Instant::now();
+    let _timing = oxide_storage::timing::span(oxide_storage::timing::Phase::AdmissionLock);
+    let check_priority = if bound.is_none() {
+        flock(&priority, libc::LOCK_SH)?;
+        None
     } else {
-        crate::budget::lock(&file, "admission")?;
-    }
-    Ok(file)
+        Some(&priority)
+    };
+    wait_release_admission(&file, Duration::from_secs(5), bound, check_priority, || {
+        let slot = snapshot(pool)
+            .ok()
+            .and_then(|view| view.evicting_slot_ids.into_iter().next());
+        eprintln!("{}", admission_wait_message(slot.as_deref()));
+    })?;
+    Ok(AdmissionLock::acquired(file, started))
 }
 
 /// A lost slot is recovered to idle and then evicted; the message says so and
@@ -395,28 +443,28 @@ mod release_gate {
     }
 }
 
-/// Wait for a release's admission lock. Only `bound` ends the wait without the
-/// lock: an admission budget never does, because a release runs after
-/// admission has decided. Every refusal names the bound it reached.
+/// Wait for admission to return custody. Ticket cleanup keeps its own bound.
+/// Slot release waits even after the progress notice because Cargo may have
+/// completed and there is still a durable lease to hand back.
 pub(super) fn wait_release_admission(
     file: &File,
     notice_delay: Duration,
-    bound: Duration,
+    bound: Option<Duration>,
+    check_priority: Option<&File>,
     notice: impl FnOnce(),
 ) -> Result<(), String> {
-    let _timing = oxide_storage::timing::span(oxide_storage::timing::Phase::AdmissionLock);
     #[cfg(debug_assertions)]
     release_gate::enter();
     let started = Instant::now();
     let mut notice = Some(notice);
     loop {
-        if flock_nonblocking(file)? {
+        if try_admission_turn(file, check_priority)? {
             return Ok(());
         }
         #[cfg(debug_assertions)]
         release_gate::after_failed_attempt();
         let waited = started.elapsed();
-        if waited >= bound {
+        if let Some(bound) = bound.filter(|bound| waited >= *bound) {
             return Err(format!(
                 "gave up waiting for the admission lock after {:.1}s (the {:.0}s bound was reached; the notice above names its holder)",
                 waited.as_secs_f64(),
@@ -426,6 +474,9 @@ pub(super) fn wait_release_admission(
         if notice.is_some() && waited >= notice_delay {
             if let Some(notice) = notice.take() {
                 notice();
+            }
+            if bound.is_none() {
+                return flock(file, libc::LOCK_EX);
             }
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -594,7 +645,7 @@ pub(super) fn probe_lock(path: &Path, create: bool) -> Result<Probe, String> {
     }
 }
 
-/// A blocking exclusive `flock` for test fixtures only: product waits are bounded.
+/// A blocking exclusive `flock` for test fixtures.
 #[cfg(test)]
 pub(crate) fn flock_blocking(file: &File) -> Result<(), String> {
     flock(file, libc::LOCK_EX)
@@ -614,8 +665,7 @@ pub(crate) fn flock_nonblocking(file: &File) -> Result<bool, String> {
     }
 }
 
-#[cfg(test)]
-pub(super) fn flock(file: &File, operation: libc::c_int) -> Result<(), String> {
+fn flock(file: &File, operation: libc::c_int) -> Result<(), String> {
     loop {
         // SAFETY: the descriptor is open for the duration of the call.
         if unsafe { libc::flock(file.as_raw_fd(), operation) } == 0 {
