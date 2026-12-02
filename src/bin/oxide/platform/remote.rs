@@ -105,6 +105,7 @@ pub(super) struct Run<'a> {
     pub(super) exec: Option<&'a command::ExecCargo>,
     pub(super) root: &'a Path,
     pub(super) run_result: Option<&'a Path>,
+    pub(super) requested_platform: &'a str,
     pub(super) started: Instant,
     /// Time spent waiting for a machine.
     pub(super) waited: Option<Duration>,
@@ -112,8 +113,9 @@ pub(super) struct Run<'a> {
 
 pub(super) enum Ended {
     Exit(u8),
-    /// The machine failed and this host matches the request.
-    FallBack,
+    /// The machine failed and this host qualifies to stand in, carrying a
+    /// display reservation when the request needs a display.
+    FallBack(Option<barge::run::DisplayLease>),
 }
 
 /// A machine lease that goes back on every path, including a panic.
@@ -180,6 +182,11 @@ pub(super) fn run(
     let machine = lease.machine().to_owned();
     let slot = lease.slot();
     let platform = constraint::shown(lease.platform());
+    let platform = if run.requested_platform == platform {
+        platform
+    } else {
+        format!("{platform} ({})", run.requested_platform)
+    };
     let mut held = Held {
         barge,
         lease,
@@ -260,27 +267,37 @@ pub(super) fn run(
     let signalled = (host.interrupted)().is_some();
     let prestart = prestart(&result);
     if let Some((stage, reason)) = &prestart {
-        let stands_in = request.platform.matches(&constraint::host());
         let still_wanted = observed.stop.is_none()
             && !signalled
             && !(host.outer_ended)()
             && windows
                 .inherited
                 .is_none_or(|deadline| Instant::now() < deadline);
-        let fall_back = stands_in && still_wanted;
+        let fallback = if still_wanted {
+            super::resolve_local_fallback(host, barge, request)?
+        } else {
+            super::LocalFallback::Unavailable(None)
+        };
+        let (display, unavailable) = match fallback {
+            super::LocalFallback::Eligible(display) => (Some(display), None),
+            super::LocalFallback::Unavailable(why) => (None, why),
+        };
         let _ = writeln!(
             host.stderr,
             "oxide: the remote run on {machine} failed at {}: {}{}",
             stage_name(*stage),
             crate::config::bounded(reason),
-            if fall_back {
+            if display.is_some() {
                 "; running locally instead"
             } else {
                 ""
             }
         );
-        if fall_back {
-            return Ok(Ended::FallBack);
+        if let Some(display) = display {
+            return Ok(Ended::FallBack(display));
+        }
+        if let Some(why) = unavailable {
+            let _ = writeln!(host.stderr, "oxide: local fallback unavailable: {why}");
         }
     }
     // An ending our own cancel caused is reported as what caused it. A command
@@ -318,7 +335,7 @@ pub(super) fn run(
     };
 
     let written = run.run_result.map_or(Ok(()), |path| {
-        record::write_remote(path, &result, requested.as_deref())
+        record::write_remote(path, &result, requested.as_deref(), run.requested_platform)
     });
     let _ = writeln!(
         host.stderr,

@@ -334,4 +334,53 @@ fn a_local_placement_runs_here_and_records_the_result() {
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("no matching platform"), "{stderr}");
     assert!(!stderr.contains("Checking"), "{stderr}");
+
+    // Suffixed needs reach placement and record `requested_platform` and the
+    // summary note; unreadable display-only targets are skipped and named.
+    fs::create_dir_all(root.join("barge")).unwrap();
+    fs::write(
+        root.join("barge/run-targets.json"),
+        serde_json::json!({
+            "remote": [{
+                "machine": "display-vm",
+                "platform": foreign,
+                "max": 1,
+                "display_only": true,
+                "capabilities": {"display": true},
+                "wake_timeout_s": 90
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(app.join("src/lib.rs"), "pub fn value() -> u8 { 42 }\n").unwrap();
+    let output = invoke(
+        &[
+            "check",
+            "--admission-budget",
+            "20s",
+            "--offline",
+            "--platform",
+            "any+cores=1",
+            "--run-result",
+            record.to_str().unwrap(),
+        ],
+        &[],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("oxide: placement: host:")
+            && stderr.contains(
+                "display-vm skipped (run-targets field \"wake_timeout_s\" needs a newer Barge)"
+            ),
+        "{stderr}"
+    );
+    assert!(stderr.contains("platform any+cores=1"), "{stderr}");
+    assert_eq!(read()["requested_platform"], "any+cores=1");
+
+    let output = invoke(&["check", "--offline", "--platform", "any+gpu"], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("unmet capability"), "{stderr}");
 }

@@ -419,15 +419,26 @@ flag wins. With neither, behaviour is unchanged. Barge resolves the placement
 and executes a remote run; Oxide builds the request and maps the result
 ([`platform/`](../../../src/bin/oxide/platform/mod.rs)).
 
-- Barge parses `os-arch`, `os-any`, `any-arch` and `any`. A bare
-  `linux`, `darwin` or `macos` means that OS on any architecture. A bare
-  `arm64`/`aarch64` means `any-arm64`; `amd64`/`x86_64` means `any-x86_64`.
-  `darwin` and `macos` are aliases. `host`, `host-host`, `host-any` and
-  `any-host` fill in the host's values at parse time; `local` runs here as
-  if no platform were set, without a Barge lease.
+- Barge parses `<platform>[+<need>]...` through `PlatformRequirement::parse`
+  (see [Barge's platform strings](https://github.com/inflatable-cookie/barge/blob/68afa145f0de7c3d886f4c9af6b1d222b08b9f81/docs/knowledge/runs.md#platform-strings)
+  for the need suffixes and units). The base `<platform>` takes `os-arch`,
+  `os-any`, `any-arch` and `any`; bare `linux`, `darwin` or `macos` means that
+  OS on any architecture, `arm64`/`aarch64` means `any-arm64`, `amd64`/`x86_64`
+  means `any-x86_64`, `darwin` and `macos` are aliases, and `host`, `host-host`,
+  `host-any` and `any-host` fill in the host's values at parse time. Plain
+  `local` (with no `+need` suffixes) runs here as if no platform were set,
+  without a Barge lease; `local` with needs passes those needs to Barge for
+  host validation. Parsed needs travel in `RunRequest.needs`.
+- Target and machine registries are forward-compatible with newer Barge schemas
+  (see [Barge's targets](https://github.com/inflatable-cookie/barge/blob/68afa145f0de7c3d886f4c9af6b1d222b08b9f81/docs/knowledge/runs.md#targets)
+  and [consumption contract](https://github.com/inflatable-cookie/barge/blob/68afa145f0de7c3d886f4c9af6b1d222b08b9f81/docs/knowledge/contracts/consumption.md)):
+  `run-targets.json` ignores unknown top-level keys and skips target entries
+  that carry unknown fields, and `machines.json` ignores unknown fields and
+  keeps them when rewritten.
 - Other commands need their output here: they refuse the flags, and a leased
   one ignores the variables with a note, except that `local` needs no note.
-  An external subcommand keeps a `--platform` whose value is not a constraint.
+  An external subcommand keeps a `--platform` whose value is not a platform
+  requirement.
   `oxide exec` accepts `--platform` before its `--` separator. Only direct
   `cargo check`, `cargo clippy`, `cargo test` and `cargo nextest run` can go
   remote. Use bare `cargo` with an optional `+toolchain`, or the Cargo
@@ -437,20 +448,24 @@ and executes a remote run; Oxide builds the request and maps the result
   A host placement launches the original tool with ordinary `exec` custody.
 - The request's owner is the Git work-tree root. Local fallback is allowed.
   Its run budget is the execution budget, or seven days without one.
-- For an independent run, a qualifying remote slot wins the poll. When none
-  qualifies, a matching host can reserve an Oxide build permit in the usual
-  queue. Oxide waits for both until either qualifies and uses that same
-  reservation for local slot admission. Joined runs use their outer session's
-  permit route. [Barge's placement order and live-state filters](https://github.com/inflatable-cookie/barge/blob/5ec174d9e3f20b7cc0e4e91ce9cb763aa6e4761c/docs/knowledge/runs.md#resolution-order)
+- For an independent run without display or remote-only needs, a qualifying
+  remote slot wins the poll. When none qualifies, a matching host can reserve
+  an Oxide build permit in the usual queue. Oxide waits for both until either
+  qualifies and uses that same reservation for local slot admission. Joined runs
+  use their outer session's permit route. Display runs resolve through Barge's
+  display order without reserving a local permit ahead of time.
+  [Barge's placement order and live-state filters](https://github.com/inflatable-cookie/barge/blob/68afa145f0de7c3d886f4c9af6b1d222b08b9f81/docs/knowledge/runs.md#resolution-order)
 - Oxide shows wait positions for the host or machine and prints Barge's
-  explanation once as `oxide: placement: …`. Ctrl-C cancels the wait. A
-  matching host remains Barge's fallback when its capacity wait ends. The
-  wait is unbounded without an admission budget, whose expiry ends admission
-  with exit 124.
+  explanation once as `oxide: placement: …`, including any skipped-target notes
+  (such as a `run-targets.json` entry skipped for an unknown field). Ctrl-C
+  cancels the wait. A matching host remains Barge's fallback when its capacity
+  wait ends. The wait is unbounded without an admission budget, whose expiry
+  ends admission with exit 124.
 
 | Placement | What Oxide does |
 | --- | --- |
 | This host | Takes a local slot, using the reservation when supplied, and runs with local seeding. |
+| This host (display) | Holds Barge's host display lease through the local command, takes a local slot, and returns the display lease once the command stops. |
 | A machine | Runs there. No local slot is leased and no host build permit is taken. |
 | A local container | Returns the lease and refuses; not supported yet. |
 | Denied | Refuses with Barge's reason. |
@@ -552,10 +567,13 @@ both starting at the machine's checkout root.
   nothing. Oxide prints one `oxide:` note, and the machine's default or the
   local fallback applies.
 - The `--run-result` record of a remote run carries Barge's result plus
-  `requested_toolchain`: the `RUSTUP_TOOLCHAIN` the request sent, or null when
-  the checkout or the machine chose it. Barge's `toolchain` is the compiler the
-  machine reported. Version 2 runs no probe, so it is null. The run summary
-  names the requested toolchain too. Barge's optional `image` identifies the
+  `requested_toolchain` (the `RUSTUP_TOOLCHAIN` the request sent, or null when
+  the checkout or the machine chose it) and `requested_platform` (the requested
+  platform string, including any `+need` suffixes). Barge's `toolchain` is the
+  compiler the machine reported, and `platform` is its concrete `os-arch`.
+  Version 2 runs no probe, so it is null. The run summary names the requested
+  toolchain and, when it differs from the machine's concrete platform, the
+  requested platform string. Barge's optional `image` identifies the
   operator-configured image used for the run and is preserved in
   `RunResult.image`; the one-line summary includes it when present.
 - The caller's Cargo configuration files and rustup directory overrides do not
@@ -573,7 +591,9 @@ not set `command_offline`, so the shared environment is unchanged.
 
 A prepare failure has `failed_stage: "preparing"` and happens before the
 command starts. It follows the same matching-host fallback as `Fetching` and
-`Toolchain`: a matching host runs the command locally, and any other host
+`Toolchain`: Oxide re-resolves locally through Barge to verify both the
+platform and every requested capability need (acquiring a host display lease
+when needed). A qualifying host runs the command locally, and any other host
 exits 75 with the stage and reason. Barge reports a prepare that exits
 non-zero with that phase's own exit status, so Oxide reads `failed_stage`
 rather than the exit status, which is never returned as the command's.
@@ -586,9 +606,9 @@ the run, and the remote machine does not keep it. The client must stay connected
 through `prepare` to answer relay requests. A denied or unavailable credential
 fails preparation and follows the matching-host fallback or exits 75 as above.
 
-See Barge's [version 2 places and phases](https://github.com/inflatable-cookie/barge/blob/5ec174d9e3f20b7cc0e4e91ce9cb763aa6e4761c/docs/knowledge/runs.md#version-2-places-and-phases),
-its [remote execution contract](https://github.com/inflatable-cookie/barge/blob/5ec174d9e3f20b7cc0e4e91ce9cb763aa6e4761c/docs/knowledge/runs.md#remote-execution)
-and the [migration example](https://github.com/inflatable-cookie/barge/blob/5ec174d9e3f20b7cc0e4e91ce9cb763aa6e4761c/docs/knowledge/contracts/consumption.md#migrating-remote-runs-to-v2).
+See Barge's [version 2 places and phases](https://github.com/inflatable-cookie/barge/blob/68afa145f0de7c3d886f4c9af6b1d222b08b9f81/docs/knowledge/runs.md#version-2-places-and-phases),
+its [remote execution contract](https://github.com/inflatable-cookie/barge/blob/68afa145f0de7c3d886f4c9af6b1d222b08b9f81/docs/knowledge/runs.md#remote-execution)
+and the [migration example](https://github.com/inflatable-cookie/barge/blob/68afa145f0de7c3d886f4c9af6b1d222b08b9f81/docs/knowledge/contracts/consumption.md#migrating-remote-runs-to-v2).
 
 Output streams live to stdout and stderr. Barge sends a keepalive after 15
 seconds of quiet; the client enforces a 60-second idle timeout for daemons that
@@ -608,7 +628,7 @@ the call ends.
 | `Cancelled` | 130 |
 | `BudgetExpired` | 125 (execution budget) |
 | Capacity wait or preparation outlasting admission | 124 (admission budget) |
-| `Infrastructure`, this host matches | runs here instead |
+| `Infrastructure`, host matches platform and needs | runs here instead (holding a host display lease when needed) |
 | `Infrastructure` otherwise | 75, with the stage and reason |
 | Unconfirmed after start | 76 |
 
@@ -624,8 +644,11 @@ the command starts, 125 after. The outer session ending also cancels, and the
 command fails without a result or a local fallback.
 
 The summary is one line:
-`oxide: remote linux-x86_64 on bazzite slot 0, tree <short>, exited 0, 23.5s, wake 4.1s, log <location>, quick profile, build strategy, toolchain <release>[, image <reference>]`.
-The wake time and any capacity wait appear only when there were some.
+`oxide: remote linux-x86_64[ (<requested>)] on bazzite slot 0, tree <short>, exited 0, 23.5s, wake 4.1s, log <location>, quick profile, build strategy, toolchain <release>[, image <reference>]`.
+The requested platform appears in parentheses when it differs from the machine's
+concrete `os-arch`, and the wake time and any capacity wait appear only when
+there were some. A platform-placed local run also records `platform <requested>`
+in the local summary note and `requested_platform` in `--run-result`.
 
 ### Run result
 

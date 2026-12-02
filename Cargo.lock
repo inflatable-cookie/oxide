@@ -21,7 +21,7 @@ dependencies = [
 [[package]]
 name = "barge"
 version = "0.1.0"
-source = "git+https://github.com/inflatable-cookie/barge?rev=5ec174d9e3f20b7cc0e4e91ce9cb763aa6e4761c#5ec174d9e3f20b7cc0e4e91ce9cb763aa6e4761c"
+source = "git+https://github.com/inflatable-cookie/barge?rev=68afa145f0de7c3d886f4c9af6b1d222b08b9f81#68afa145f0de7c3d886f4c9af6b1d222b08b9f81"
 dependencies = [
  "libc",
  "serde",
@@ -32,7 +32,7 @@ dependencies = [
 [[package]]
 name = "barge-machine"
 version = "0.1.0"
-source = "git+https://github.com/inflatable-cookie/barge?rev=5ec174d9e3f20b7cc0e4e91ce9cb763aa6e4761c#5ec174d9e3f20b7cc0e4e91ce9cb763aa6e4761c"
+source = "git+https://github.com/inflatable-cookie/barge?rev=68afa145f0de7c3d886f4c9af6b1d222b08b9f81#68afa145f0de7c3d886f4c9af6b1d222b08b9f81"
 dependencies = [
  "barge",
  "chacha20poly1305",
