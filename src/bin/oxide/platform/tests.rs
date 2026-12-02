@@ -32,12 +32,12 @@ fn args(values: &[&str]) -> Vec<OsString> {
 }
 
 /// The words a launcher adds before a phase's Cargo argv.
-const LAUNCHER: usize = 4;
+const LAUNCHER: usize = 5;
 
 /// What the remote launcher sends for the Cargo argv `argv`.
 fn sent(argv: &[&str]) -> Vec<String> {
     let argv: Vec<String> = argv.iter().map(|word| (*word).to_owned()).collect();
-    command::launch(&argv)
+    command::launch(&argv, ".")
 }
 
 fn invocation(command: &str, rest: &[&str]) -> Invocation {
@@ -1475,10 +1475,10 @@ fn the_remote_command_holds_no_local_path() {
     assert_eq!(manifest("", &[&inline]), relative);
     assert_eq!(
         manifest("member/src", &["--manifest-path", "../Cargo.toml"]),
-        relative
+        Some("../../member/Cargo.toml".to_owned())
     );
     // A subdirectory selects its package, as Cargo does there.
-    assert_eq!(manifest("member/src", &[]), relative);
+    assert_eq!(manifest("member/src", &[]), None);
     assert_eq!(manifest("src", &[]), None);
     assert_eq!(manifest("", &[]), None);
 
@@ -1511,8 +1511,7 @@ fn the_remote_command_holds_no_local_path() {
     std::fs::remove_file(&outside).unwrap();
 
     fixture.write("member/.cargo/config.toml", "");
-    let error = build_in(&fixture, "member", &invocation("check", &[]), &[]).unwrap_err();
-    assert!(error.contains("member/.cargo/config.toml"), "{error}");
+    build_in(&fixture, "member", &invocation("check", &[]), &[]).unwrap();
     let error = build_in(&fixture, "", &invocation("clippy", &["--fix"]), &[]).unwrap_err();
     assert!(error.contains("--fix"), "{error}");
     let uploaded = source::Tree::new(&fixture.repo, "HEAD");
@@ -1574,7 +1573,7 @@ fn subdirectory_paths_keep_their_meaning_at_the_root() {
         "--lockfile-path",
     ] {
         let value = ".config/nextest.toml";
-        let expected = "member/.config/nextest.toml";
+        let expected = "../member/.config/nextest.toml";
         assert_eq!(sent(&[flag, value], flag), expected, "{flag}");
         let inline = format!("{flag}={value}");
         assert_eq!(sent(&[&inline], flag), expected, "{inline}");
@@ -1582,20 +1581,23 @@ fn subdirectory_paths_keep_their_meaning_at_the_root() {
     // Existing or not, above or below, relative or absolute.
     assert_eq!(
         sent(&["--extract-to", "out/new"], "--extract-to"),
-        "member/out/new"
+        "../member/out/new"
     );
     assert_eq!(
         sent(
             &["--config-file", "../.config/nextest.toml"],
             "--config-file"
         ),
-        ".config/nextest.toml"
+        "../.config/nextest.toml"
     );
-    assert_eq!(sent(&["--workspace-remap", ".."], "--workspace-remap"), ".");
+    assert_eq!(
+        sent(&["--workspace-remap", ".."], "--workspace-remap"),
+        "../."
+    );
     let absolute = fixture.repo.join("member/spec.json").display().to_string();
     assert_eq!(
         sent(&["--config-file", &absolute], "--config-file"),
-        "member/spec.json"
+        "../member/spec.json"
     );
     assert_eq!(
         sent(&["--user-config-file", "none"], "--user-config-file"),
@@ -1618,19 +1620,19 @@ fn subdirectory_paths_keep_their_meaning_at_the_root() {
                 .filter(|(_, argument)| *argument == "--manifest-path")
                 .map(|(at, _)| argv[at + 1].as_str())
                 .collect();
-            assert_eq!(manifests, ["Cargo.toml"], "{short:?}: {argv:?}");
+            assert_eq!(manifests, ["../Cargo.toml"], "{short:?}: {argv:?}");
         }
     }
     assert_eq!(
         sent(&["--target", "spec.json"], "--target"),
-        "member/spec.json"
+        "../member/spec.json"
     );
     assert_eq!(
         sent(&["--target", "x86_64-unknown-linux-gnu"], "--target"),
         "x86_64-unknown-linux-gnu"
     );
     let command = nextest(&[], &[("CARGO_BUILD_TARGET", "spec.json")]).unwrap();
-    assert_eq!(command.env["CARGO_BUILD_TARGET"], "member/spec.json");
+    assert_eq!(command.env["CARGO_BUILD_TARGET"], "../member/spec.json");
 
     // A path that leaves the checkout cannot be rewritten.
     for rest in [
@@ -1649,27 +1651,12 @@ fn subdirectory_paths_keep_their_meaning_at_the_root() {
         let error = nextest(rerun, &[]).unwrap_err();
         assert!(error.contains("--rerun"), "{rerun:?}: {error}");
     }
-    // A `--config` key that could hold a relative path cannot be rewritten.
     for config in [
         "paths=['vendor']",
         "source.vendor.directory='vendor'",
-        "target.x86_64-unknown-linux-gnu.linker='cc.sh'",
-        "patch.crates-io.app.path='app'",
         "env.DATA.value='data'",
     ] {
-        let error = nextest(&["--config", config], &[]).unwrap_err();
-        assert!(
-            error.contains("from below the checkout root"),
-            "{config}: {error}"
-        );
-        // At the root the same relative value means the same thing there.
-        build_in(
-            &fixture,
-            "",
-            &invocation("check", &["--config", config]),
-            &[],
-        )
-        .unwrap();
+        assert_eq!(sent(&["--config", config], "--config"), config);
     }
     for config in [
         "profile.dev.debug=0",
@@ -2411,8 +2398,9 @@ fn both_launchers_export_barges_places_without_forcing_offline_mode() {
         [
             "sh",
             "-c",
-            &format!("{EXPORTS}; exec \"$@\""),
+            &format!("{EXPORTS}; cd -- \"$1\" || exit; shift; exec \"$@\""),
             "sh",
+            ".",
             "cargo",
             "fetch"
         ]
@@ -2422,8 +2410,9 @@ fn both_launchers_export_barges_places_without_forcing_offline_mode() {
         [
             "sh",
             "-c",
-            &format!("{EXPORTS}; exec \"$@\""),
+            &format!("{EXPORTS}; cd -- \"$1\" || exit; shift; exec \"$@\""),
             "sh",
+            ".",
             "cargo",
             "check",
         ]
@@ -2462,14 +2451,8 @@ fn prepare_fetches_the_manifest_the_command_names() {
     fixture.write("member/src/lib.rs", "pub fn two() -> u8 { 2 }\n");
 
     let below = build_in(&fixture, "member", &invocation("check", &[]), &[]).unwrap();
-    assert_eq!(
-        below.prepare,
-        ["cargo", "fetch", "--manifest-path", "member/Cargo.toml"]
-    );
-    assert_eq!(
-        below.argv[..4],
-        ["cargo", "check", "--manifest-path", "member/Cargo.toml"]
-    );
+    assert_eq!(below.prepare, ["cargo", "fetch"]);
+    assert_eq!(below.argv[..2], ["cargo", "check"]);
 
     let given = build_in(
         &fixture,
@@ -2554,16 +2537,7 @@ fn a_workspace_member_locks_to_the_workspace_root_lock() {
     );
     fixture.write("member/src/lib.rs", "");
     let built = build_in(&fixture, "member", &invocation("check", &[]), &[]).unwrap();
-    assert_eq!(
-        built.prepare,
-        [
-            "cargo",
-            "fetch",
-            "--locked",
-            "--manifest-path",
-            "member/Cargo.toml"
-        ]
-    );
+    assert_eq!(built.prepare, ["cargo", "fetch", "--locked"]);
 }
 
 #[test]
@@ -2622,16 +2596,7 @@ fn an_explicit_package_workspace_locks_to_the_named_workspace_lock() {
     );
     fixture.write("nested/src/lib.rs", "");
     let built = build_in(&fixture, "nested", &invocation("check", &[]), &[]).unwrap();
-    assert_eq!(
-        built.prepare,
-        [
-            "cargo",
-            "fetch",
-            "--locked",
-            "--manifest-path",
-            "nested/Cargo.toml"
-        ]
-    );
+    assert_eq!(built.prepare, ["cargo", "fetch", "--locked"]);
 }
 
 #[test]
@@ -3825,4 +3790,61 @@ fn prestart_failure_with_display_acquires_and_holds_host_display_lease() {
 
     local.display.take().unwrap().give_back();
     assert_eq!(fixture.leases(), 0, "host display lease returned after run");
+}
+
+#[test]
+fn nested_launchers_keep_caller_directory_and_toolchain_selection() {
+    let fixture = Fixture::new();
+    let sub = "sub space;$(touch injected)";
+    fixture.write(
+        &format!("{sub}/Cargo.toml"),
+        "[package]\nname='nested'\nversion='0.1.0'\n[workspace]\n",
+    );
+    fixture.write(
+        &format!("{sub}/rust-toolchain.toml"),
+        "[toolchain]\nchannel='stable'\n",
+    );
+    fixture.write(&format!("{sub}/.cargo/config.toml"), "[build]\njobs=1\n");
+    let command = build_in(
+        &fixture,
+        sub,
+        &invocation(
+            "check",
+            &[
+                "--manifest-path",
+                "Cargo.toml",
+                "--config",
+                "source.vendor.directory='vendor'",
+            ],
+        ),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(command.cwd, sub);
+    assert!(!command.env.contains_key("RUSTUP_TOOLCHAIN"));
+    assert!(command
+        .argv
+        .windows(2)
+        .any(|w| w == ["--manifest-path", &format!("../{sub}/Cargo.toml")]));
+    assert!(command
+        .prepare
+        .windows(2)
+        .any(|w| w == ["--config", "source.vendor.directory='vendor'"]));
+    for phase in [&command.argv, &command.prepare] {
+        let launch = command::launch(phase, &command.cwd);
+        let output = Command::new(&launch[0])
+            .args(&launch[1..5])
+            .args(["pwd"])
+            .current_dir(&fixture.repo)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().trim(),
+            fixture.repo.join(sub).to_str().unwrap()
+        );
+    }
+    assert!(!fixture.repo.join("injected").exists());
+    let root = build_in(&fixture, "", &invocation("check", &[]), &[]).unwrap();
+    assert_eq!(root.env["RUSTUP_TOOLCHAIN"], LOCAL_RELEASE);
 }

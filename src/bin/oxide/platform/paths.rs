@@ -1,5 +1,6 @@
 //! Paths on the way to a machine. An option Cargo or nextest resolves from the
-//! working directory is rewritten relative to the checkout root; anything else
+//! working directory is checked against the checkout and rewritten relative to
+//! that directory; anything else
 //! that names a path only this host has is refused.
 
 use std::path::{Component, Path, PathBuf};
@@ -148,25 +149,19 @@ fn resolve(path: &Path) -> PathBuf {
     normal
 }
 
-/// Whether a `--config` value keeps its meaning when the command starts at the
-/// root instead of below it: these keys never hold a path.
-pub(super) fn config_travels_from_below(config: &str) -> bool {
-    let Some((key, _)) = config.split_once('=') else {
-        return false;
-    };
-    let key = key.trim();
-    ["net.", "profile.", "term."]
-        .iter()
-        .any(|table| key.starts_with(table))
-        || [
-            "build.incremental",
-            "build.jobs",
-            "build.rustdocflags",
-            "build.rustflags",
-        ]
-        .contains(&key)
-        || (key.starts_with("target.")
-            && (key.ends_with(".rustflags") || key.ends_with(".rustdocflags")))
+/// Express an already validated root-relative path from the remote working directory.
+pub(super) fn from_cwd(root: &Path, cwd: &Path, relative: &str) -> Result<String, String> {
+    let nested = cwd
+        .strip_prefix(root)
+        .map_err(|_| "--platform working directory is outside the checkout")?;
+    let mut path = PathBuf::new();
+    for _ in nested.components() {
+        path.push("..");
+    }
+    path.push(relative);
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "--platform needs a UTF-8 path".to_owned())
 }
 
 /// Whether a value names a path that means something only here: an absolute

@@ -1,8 +1,8 @@
 //! The command a machine runs: Oxide's local Cargo command with its recipe as
 //! `--config` values, an explicit environment allowlist and no local paths.
 //!
-//! The machine starts it at the root of its own checkout and places build
-//! output itself.
+//! The machine starts it in the caller’s directory within its checkout and
+//! places build output itself.
 
 use super::paths::{self, Kind};
 use super::source;
@@ -30,7 +30,7 @@ const PROFILE_PREFIX: &str = "CARGO_PROFILE_";
 const TARGET_VARIABLE: &str = "CARGO_BUILD_TARGET";
 const TOOLCHAIN_VARIABLE: &str = "RUSTUP_TOOLCHAIN";
 /// Files that pin a checkout's toolchain. Rustup reads them from the working
-/// directory up, and a remote run starts at the root.
+/// directory up to the checkout root.
 const TOOLCHAIN_FILES: [&str; 2] = ["rust-toolchain.toml", "rust-toolchain"];
 
 /// A wrapped verification command. The original exec argv stays available for
@@ -178,6 +178,7 @@ pub(super) struct RemoteCommand {
     /// The prepare phase's Cargo argv, before its launcher.
     pub(super) prepare: Vec<String>,
     pub(super) env: BTreeMap<String, String>,
+    pub(super) cwd: String,
     /// Why the machine was not told a toolchain. Printed once per run.
     pub(super) note: Option<String>,
 }
@@ -185,13 +186,12 @@ pub(super) struct RemoteCommand {
 /// Wrap Cargo argv in a launcher that exports Barge's places as Cargo's
 /// variables. The request's `env` map holds literal values only, so `sh`
 /// expands the paths on the machine.
-pub(super) fn launch(argv: &[String]) -> Vec<String> {
-    let script = format!(
-        "export CARGO_TARGET_DIR=\"$BARGE_CACHE_DIR/target\" CARGO_HOME=\"$BARGE_SHARED_CACHE_DIR/cargo\" CARGO_NET_GIT_FETCH_WITH_CLI=true; exec \"$@\""
-    );
-    ["sh", "-c", script.as_str(), "sh"]
+pub(super) fn launch(argv: &[String], cwd: &str) -> Vec<String> {
+    let script = "export CARGO_TARGET_DIR=\"$BARGE_CACHE_DIR/target\" CARGO_HOME=\"$BARGE_SHARED_CACHE_DIR/cargo\" CARGO_NET_GIT_FETCH_WITH_CLI=true; cd -- \"$1\" || exit; shift; exec \"$@\"";
+    ["sh", "-c", script, "sh"]
         .into_iter()
         .map(str::to_owned)
+        .chain(std::iter::once(cwd.to_owned()))
         .chain(argv.iter().cloned())
         .collect()
 }
@@ -204,7 +204,10 @@ pub(super) fn build(
     let nested = caller.cwd.strip_prefix(caller.root).map_err(|_| {
         "--platform runs from inside the checkout it verifies; change into it first".to_owned()
     })?;
-    refuse_directory_settings(caller.root, nested)?;
+    let cwd = nested
+        .to_str()
+        .ok_or("--platform needs a UTF-8 working directory")?;
+    let cwd = if cwd.is_empty() { "." } else { cwd };
     let (name, args) = cargo(invocation, exec);
     if exec.is_some() {
         cli::refuse_storage_overrides(args)?;
@@ -241,32 +244,12 @@ pub(super) fn build(
     let selector = exec.and_then(|exec| exec.toolchain.clone());
     let mut argv = vec!["cargo".to_owned()];
     argv.extend(selector.clone());
-    let given = options_for_machine(
-        name,
-        options,
-        caller,
-        !nested.as_os_str().is_empty(),
-        &mut argv,
-    )?;
-    let mut manifest = given.manifest;
-    // Cargo picks the package from the working directory; the machine starts
-    // at the root, so name the same manifest.
-    if manifest.is_none() && !nested.as_os_str().is_empty() {
-        let found = nearest_manifest(caller.uploaded, nested)?
-            .ok_or("no Cargo.toml between this directory and the checkout root")?;
-        if found
-            .parent()
-            .is_some_and(|parent| !parent.as_os_str().is_empty())
-        {
-            let found = found
-                .to_str()
-                .ok_or("--platform needs a UTF-8 manifest path")?
-                .to_owned();
-            argv.push("--manifest-path".to_owned());
-            argv.push(found.clone());
-            manifest = Some(found);
-        }
-    }
+    let given = options_for_machine(name, options, caller, &mut argv)?;
+    let manifest = match given.manifest {
+        Some(manifest) => Some(manifest),
+        None => nearest_manifest(caller.uploaded, nested)?
+            .map(|path| path.to_string_lossy().into_owned()),
+    };
     let mut config = invocation.profile.config_recipe().to_vec();
     if args
         .iter()
@@ -299,7 +282,7 @@ pub(super) fn build(
         prepare.push("--locked".to_owned());
     }
     prepare.extend(given.config);
-    if let Some(manifest) = manifest {
+    if let Some(manifest) = given.prepare_manifest {
         prepare.push("--manifest-path".to_owned());
         prepare.push(manifest);
     }
@@ -309,6 +292,7 @@ pub(super) fn build(
         argv,
         prepare,
         env,
+        cwd: cwd.to_owned(),
         note,
     })
 }
@@ -321,9 +305,11 @@ fn unpinned_toolchain(env: &mut BTreeMap<String, String>, caller: &Caller<'_>) -
         .get(TOOLCHAIN_VARIABLE)
         .is_some_and(|value| !value.is_empty());
     if named
-        || TOOLCHAIN_FILES
-            .iter()
-            .any(|file| caller.root.join(file).exists())
+        || caller
+            .cwd
+            .ancestors()
+            .take_while(|dir| dir.starts_with(caller.root))
+            .any(|dir| TOOLCHAIN_FILES.iter().any(|file| dir.join(file).exists()))
     {
         return None;
     }
@@ -346,6 +332,7 @@ struct Given {
     /// The `--config` words, as the command receives them, without any
     /// `net.offline` setting: prepare has network access by design.
     config: Vec<String>,
+    prepare_manifest: Option<String>,
 }
 
 /// Add Cargo's options as the machine must read them, and return what they name
@@ -354,7 +341,6 @@ fn options_for_machine(
     command: &str,
     options: &[String],
     caller: &Caller<'_>,
-    below_root: bool,
     argv: &mut Vec<String>,
 ) -> Result<Given, String> {
     let mut given = Given::default();
@@ -379,25 +365,26 @@ fn options_for_machine(
                     flag
                 };
                 let rebased = paths::rebase(caller.root, caller.cwd, flag, value)?;
+                let remote = if flag == "--user-config-file" && value == "none" {
+                    rebased.clone()
+                } else {
+                    paths::from_cwd(caller.root, caller.cwd, &rebased)?
+                };
                 argv.push(flag.to_owned());
                 if kind == Kind::Manifest {
-                    given.manifest = Some(rebased.clone());
+                    given.manifest = Some(rebased);
+                    given.prepare_manifest = Some(remote.clone());
                 }
-                argv.push(rebased);
+                argv.push(remote);
             }
             Kind::Target if paths::is_target_path(value) => {
                 argv.push(flag.to_owned());
-                argv.push(paths::rebase(caller.root, caller.cwd, flag, value)?);
+                let rebased = paths::rebase(caller.root, caller.cwd, flag, value)?;
+                argv.push(paths::from_cwd(caller.root, caller.cwd, &rebased)?);
             }
             Kind::Target | Kind::Config | Kind::Filterset => {
                 if kind != Kind::Filterset {
                     refuse_local_path("argument", value, value)?;
-                }
-                if kind == Kind::Config && below_root && !paths::config_travels_from_below(value) {
-                    return Err(format!(
-                        "--platform cannot take --config {} from below the checkout root: it may name a path relative to this directory; run from the root",
-                        crate::config::bounded(value)
-                    ));
                 }
                 argv.push(argument.clone());
                 if written.is_none() {
@@ -455,7 +442,8 @@ fn environment(profile: Profile, caller: &Caller<'_>) -> Result<BTreeMap<String,
             .to_str()
             .ok_or_else(|| format!("--platform needs a UTF-8 value in {name}"))?;
         let value = if name == TARGET_VARIABLE && paths::is_target_path(value) {
-            paths::rebase(caller.root, caller.cwd, name, value)?
+            let rebased = paths::rebase(caller.root, caller.cwd, name, value)?;
+            paths::from_cwd(caller.root, caller.cwd, &rebased)?
         } else {
             refuse_local_path("variable", name, value)?;
             value.to_owned()
@@ -491,29 +479,4 @@ fn nearest_manifest(uploaded: &source::Tree<'_>, nested: &Path) -> Result<Option
         }
     }
     Ok(None)
-}
-
-/// Cargo and rustup read these from the working directory up. Below the root
-/// the machine would not see them, so the run refuses instead of differing.
-fn refuse_directory_settings(root: &Path, nested: &Path) -> Result<(), String> {
-    for relative in nested.ancestors() {
-        if relative.as_os_str().is_empty() {
-            break;
-        }
-        for name in [
-            ".cargo/config.toml",
-            ".cargo/config",
-            "rust-toolchain.toml",
-            "rust-toolchain",
-        ] {
-            let path = relative.join(name);
-            if root.join(&path).exists() {
-                return Err(format!(
-                    "--platform runs start at the checkout root, so {} would not apply; run from the root if it is not needed",
-                    path.display()
-                ));
-            }
-        }
-    }
-    Ok(())
 }

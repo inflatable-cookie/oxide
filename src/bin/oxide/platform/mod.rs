@@ -331,8 +331,10 @@ fn dispatch(
             requested_platform: None,
         }));
     };
-    let root = admitted!(source::root(&directory));
-    let snapshot = admitted!(source::snapshot(&root, source::Purpose::Platform));
+    let root =
+        admitted!(source::root(&directory).map_err(|error| format!("refused --platform: {error}")));
+    let snapshot = admitted!(source::snapshot(&root, source::Purpose::Platform)
+        .map_err(|error| format!("refused --platform: {error}")));
     let barge = account()?;
     let mut request = RunRequest {
         platform: requirement.platform,
