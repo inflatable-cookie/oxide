@@ -2399,10 +2399,11 @@ fn fresh_admission_at_ceiling_records_idle_and_recovered_sizes_without_locked_wa
         super::MAX_SLOTS,
     );
 
-    // Slot 1 is already idle. Slot 2 simulates a crash with no live hold and
-    // is recovered by this admission. Both survive the ceiling eviction.
+    // Slot 1 is already idle and slot 2 is recovered. The oldest slot is
+    // unrecorded too, so a measurement hold must leave it eligible for LRU.
     let before = managed::snapshot(&pool).unwrap();
-    let expected_walks = [&before.slots[0], &before.slots[1]].map(|slot| {
+    let oldest = before.slots.last().unwrap();
+    let expected_walks = [&before.slots[0], &before.slots[1], oldest].map(|slot| {
         PoolWalk::Measure(
             pool.join("payload/slots")
                 .join(slot.dir.as_deref().unwrap()),
@@ -2414,6 +2415,7 @@ fn fresh_admission_at_ceiling_records_idle_and_recovered_sizes_without_locked_wa
         slot["state"] = "held".into();
         slot["lease_id"] = slot["last_lease_id"].clone();
         slot["recorded"] = serde_json::Value::Null;
+        ledger["slots"][super::MAX_SLOTS - 1]["recorded"] = serde_json::Value::Null;
     });
 
     let _ = super::pool::take_deferred_hold_drops_unlocked();
@@ -2425,18 +2427,26 @@ fn fresh_admission_at_ceiling_records_idle_and_recovered_sizes_without_locked_wa
     let (_, walked, listed, opaque) = super::admission_cost::latest(&pool);
     let breakdown = super::admission_cost::latest_breakdown(&pool);
     assert_eq!((walked, listed, opaque), (0, 0, false));
-    assert_eq!((breakdown.walk_entries, breakdown.walk_files), (0, 0));
+    assert_eq!(
+        super::admission_cost::recent_walk_counts(&pool, 2),
+        [(0, 0, 0); 2],
+        "both the size commit and the subsequent admission are free of locked walks"
+    );
     assert_eq!(breakdown.barge_listings, 0);
     assert_eq!(breakdown.barge_holds, 0);
     assert_eq!(breakdown.inventory_listings, 0);
     assert!(breakdown.entry_stats <= 5, "{breakdown:?}");
     assert!(
-        super::pool::take_deferred_hold_drops_unlocked() >= 1,
-        "recovered hold must drop outside the pool lock"
+        super::pool::take_deferred_hold_drops_unlocked() >= 3,
+        "recovery and measurement holds must drop outside the pool lock"
     );
 
     let snapshot = managed::snapshot(&pool).unwrap();
     assert_eq!(snapshot.recorded_slots, super::MAX_SLOTS - 1);
+    assert!(!snapshot
+        .slots
+        .iter()
+        .any(|slot| slot.slot_id == oldest.slot_id));
     let (second, walks) = count_pool_walks(|| {
         managed::lease(request(&pool, &second_project, &workspace, "fresh-2")).unwrap()
     });
@@ -2447,6 +2457,50 @@ fn fresh_admission_at_ceiling_records_idle_and_recovered_sizes_without_locked_wa
     managed::release(&pool, &first.grant.lease_id).unwrap();
     drop(first);
     let _ = managed::settle_pending_evictions(&pool).unwrap();
+}
+
+#[test]
+fn a_barge_writer_cannot_change_a_root_between_measurement_and_size_commit() {
+    let fixture = Fixture::new("admission-size-writer");
+    let pool = fixture.pool();
+    let workspace = fixture.dir("workspace");
+    let idle = managed::lease(request(&pool, &fixture.dir("old"), &workspace, "old")).unwrap();
+    managed::release(&pool, &idle.grant.lease_id).unwrap();
+    drop(idle);
+
+    let expected_size = managed::snapshot(&pool).unwrap().recorded_total.unwrap();
+    update_ledger(&pool, |ledger| {
+        ledger["slots"][0]["recorded"] = serde_json::Value::Null
+    });
+    let writer = fixture_storage(&pool);
+    let (folder, root) = writer.all_roots().unwrap().remove(0);
+    let competing_artifact = root.path.join("build/competing-writer");
+    let artifact_for_hook = competing_artifact.clone();
+    let mut admission = request(&pool, &fixture.dir("fresh"), &workspace, "fresh");
+    admission.budget_bytes = Some(expected_size + 1);
+    let leased = super::pool::with_before_lock_hook(
+        move || {
+            // On a custody gap this writer can grow the tree without changing
+            // the Oxide ledger, including the lease ID and incarnation.
+            if let Some(_hold) = writer
+                .try_hold_once_in(folder.as_deref(), &root.id)
+                .unwrap()
+            {
+                fs::write(artifact_for_hook, b"larger than the remaining budget").unwrap();
+            }
+        },
+        || managed::lease(admission).unwrap(),
+    );
+
+    assert!(
+        !competing_artifact.exists(),
+        "the competing writer acquired custody"
+    );
+    assert_eq!(
+        managed::snapshot(&pool).unwrap().recorded_total,
+        Some(expected_size)
+    );
+    managed::release(&pool, &leased.grant.lease_id).unwrap();
 }
 
 #[test]

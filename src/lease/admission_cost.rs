@@ -555,6 +555,23 @@ pub(super) fn latest_breakdown(pool: &Path) -> AccountingBreakdown {
 }
 
 #[cfg(test)]
+pub(super) fn recent_walk_counts(pool: &Path, limit: usize) -> Vec<(usize, u64, u64)> {
+    read(&pool.join(MANAGED_NAME))
+        .unwrap()
+        .iter()
+        .rev()
+        .take(limit)
+        .map(|sample| {
+            (
+                sample.walked(),
+                sample.accounting.walk_entries,
+                sample.accounting.walk_files,
+            )
+        })
+        .collect()
+}
+
+#[cfg(test)]
 mod replace_tests {
     use super::*;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};

@@ -65,7 +65,8 @@ pub(super) struct VictimCandidate {
 pub(super) struct PreparedSize {
     slot: SlotRecord,
     root_identity: (u64, u64),
-    recovery_hold: bool,
+    /// A recovered root's hold is already carried by `PreOpen`.
+    pub(super) hold: Option<barge::Hold>,
     pub(super) record: serde_json::Value,
 }
 
@@ -82,13 +83,6 @@ impl PreparedSize {
         let Ok(path) = slot_path_under(payload, slot.id, slot.dir.as_deref()) else {
             return false;
         };
-        if let Some(root) = slot.root.as_deref() {
-            if !self.recovery_hold
-                && !matches!(crate::storage::slot_hold_is_locked(&path, root), Ok(false))
-            {
-                return false;
-            }
-        }
         size_root_identity(slot, &path) == Some(self.root_identity)
     }
 }
@@ -107,6 +101,9 @@ pub(super) enum PreLease {
         slot_id: u64,
         checked: BTreeSet<(u64, u64)>,
     },
+    /// Complete observations and their holds, to be committed before
+    /// preparing the next attempt's eviction and fresh root.
+    RecordSizes(BTreeMap<u64, PreparedSize>),
     /// A fresh Barge root created and held out-of-lock, with an optional
     /// pre-selected ceiling victim.
     Fresh {
@@ -414,11 +411,16 @@ pub(super) fn prepare_lease(
         }
     }
 
-    // 3. Pre-create and pre-hold the fresh Barge root outside the pool lock.
     let slots_dir = pre_open.payload_root.join(SLOTS_NAME);
     if !slots_dir.is_dir() {
         return Ok(PreLease::None);
     }
+    let sizes = prepare_sizes(request, pre_open, storage);
+    if !sizes.is_empty() {
+        return Ok(PreLease::RecordSizes(sizes));
+    }
+
+    // 3. Pre-create and pre-hold the fresh Barge root outside the pool lock.
     let budget = max_barge_label_bytes(&slots_dir);
     let root = storage
         .create(&barge_label(request.layout.as_ref(), budget))
@@ -459,12 +461,12 @@ fn size_root_identity(slot: &SlotRecord, path: &Path) -> Option<(u64, u64)> {
 }
 
 /// Measure unrecorded idle roots only for a fresh admission. An exclusive
-/// hold fences writers on Barge roots during each walk. The last lease ID
-/// detects an intervening Oxide lease after that hold is dropped.
-pub(super) fn prepare_sizes(request: &LeaseRequest, pre: &PreOpen) -> BTreeMap<u64, PreparedSize> {
-    let Some(storage) = pre.storage.as_ref() else {
-        return BTreeMap::new();
-    };
+/// hold fences Barge writers from the walk through the ledger commit.
+fn prepare_sizes(
+    request: &LeaseRequest,
+    pre: &PreOpen,
+    storage: &crate::storage::PoolStorage,
+) -> BTreeMap<u64, PreparedSize> {
     let deadline = Instant::now() + Duration::from_millis(ACCOUNTING_MAX_ELAPSED_MS);
     pre.planned_ledger
         .slots
@@ -477,12 +479,18 @@ pub(super) fn prepare_sizes(request: &LeaseRequest, pre: &PreOpen) -> BTreeMap<u
         .take_while(|_| Instant::now() < deadline)
         .filter_map(|slot| {
             let path = slot_path_under(&pre.payload_root, slot.id, slot.dir.as_deref()).ok()?;
-            let recovery_hold = pre.recovered.iter().any(|rec| rec.slot_id == slot.id);
-            let _hold = match slot.root.as_deref() {
-                Some(root) if slot.owned && !recovery_hold => {
+            let hold = match slot.root.as_deref().filter(|_| slot.owned) {
+                Some(root)
+                    if !pre.recovered.iter().any(|rec| {
+                        rec.slot_id == slot.id
+                            && rec.incarnation == slot.incarnation
+                            && rec.root_id == root
+                            && rec.lease_id.as_deref() == Some(slot.last_lease_id.as_str())
+                    }) =>
+                {
                     Some(storage.try_hold_once_in(slot.area_folder(), root).ok()??)
                 }
-                // prepare_open already holds recovered roots through the locked recheck.
+                // Recovered roots already have a hold in `pre`.
                 _ => None,
             };
             let identity = || size_root_identity(slot, &path);
@@ -494,7 +502,7 @@ pub(super) fn prepare_sizes(request: &LeaseRequest, pre: &PreOpen) -> BTreeMap<u
                     PreparedSize {
                         slot: slot.clone(),
                         root_identity,
-                        recovery_hold,
+                        hold,
                         record,
                     },
                 )
@@ -528,7 +536,10 @@ pub(super) fn discard_unused_pre_lease(
                 }
             }
         }
-        PreLease::BargeHeld { .. } | PreLease::CeilingRefusal { .. } | PreLease::None => {}
+        PreLease::BargeHeld { .. }
+        | PreLease::RecordSizes(_)
+        | PreLease::CeilingRefusal { .. }
+        | PreLease::None => {}
     }
 }
 

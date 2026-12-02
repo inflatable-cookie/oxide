@@ -178,8 +178,10 @@ during recovery are also released after the pool lock drops so
 also measures idle roots without a recorded size outside the pool lock, under
 their Barge holds or after establishing that a plain legacy directory's
 Oxide holder is absent. This includes roots being recovered from a crash. Oxide
-records a complete size only after checking the idle row, lease generation
-and root identity under the pool lock. A changed candidate is retried. If a
+keeps the exclusive Barge hold through the locked recheck of the idle row,
+lease generation and root identity and through the ledger write. A changed
+candidate is retried. Admission prepares its next attempt after releasing
+both locks, so measurement holds cannot change victim selection. If a
 surviving idle slot still has an unknown size, admission refuses before
 byte-pressure eviction. Count and free-space eviction use their own checks.
 

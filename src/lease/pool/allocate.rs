@@ -175,7 +175,6 @@ impl Pool {
         &mut self,
         request: &LeaseRequest,
         pre_lease: &mut prelock::PreLease,
-        sizes: BTreeMap<u64, prelock::PreparedSize>,
         allow_retry: bool,
     ) -> Result<prelock::LockedOutcome<Leased>, LeaseError> {
         self.pending_hold = None;
@@ -218,6 +217,15 @@ impl Pool {
 
         let prepared = std::mem::replace(pre_lease, prelock::PreLease::None);
         match prepared {
+            prelock::PreLease::RecordSizes(mut sizes) => {
+                // Keep exclusive custody until the ledger write. Retry only
+                // after releasing these holds so they cannot hide an LRU
+                // or reserve victim from the next admission attempt.
+                self.deferred_hold_drops
+                    .extend(sizes.values_mut().filter_map(|size| size.hold.take()));
+                self.commit_prepared_sizes(sizes)?;
+                Ok(prelock::LockedOutcome::Retry)
+            }
             prelock::PreLease::Warm {
                 slot_id,
                 incarnation,
@@ -477,7 +485,6 @@ impl Pool {
                     hold,
                     ceiling_victim,
                     pre_lease,
-                    sizes,
                     allow_retry,
                 )
             }
@@ -714,7 +721,6 @@ impl Pool {
         hold: barge::Hold,
         ceiling_victim: Option<prelock::VictimCandidate>,
         pre_lease: &mut prelock::PreLease,
-        sizes: BTreeMap<u64, prelock::PreparedSize>,
         allow_retry: bool,
     ) -> Result<prelock::LockedOutcome<Leased>, LeaseError> {
         let mut stash = Some((root, hold));
@@ -728,17 +734,6 @@ impl Pool {
                 };
             }
         };
-        match self.commit_prepared_sizes(sizes) {
-            Ok(prelock::LockedOutcome::Done(())) => {}
-            Ok(prelock::LockedOutcome::Retry) => {
-                restore(pre_lease, &mut stash);
-                return Ok(prelock::LockedOutcome::Retry);
-            }
-            Err(error) => {
-                restore(pre_lease, &mut stash);
-                return Err(error);
-            }
-        }
         if let Some(victim) = request.replace_slot {
             match self.retire_idle_slot(victim) {
                 Ok(kept) => self.note_eviction(kept),
@@ -1027,7 +1022,7 @@ impl Pool {
     fn commit_prepared_sizes(
         &mut self,
         mut sizes: BTreeMap<u64, prelock::PreparedSize>,
-    ) -> Result<prelock::LockedOutcome<()>, LeaseError> {
+    ) -> Result<(), LeaseError> {
         let mut changed = false;
         for slot in &mut self.ledger.slots {
             if !slot.is_idle() || slot.recorded_size().is_some() {
@@ -1037,7 +1032,8 @@ impl Pool {
                 continue;
             };
             if !sample.still_current(slot, self.backing.payload_root()) {
-                return Ok(prelock::LockedOutcome::Retry);
+                // This locked pass will retry without persisting the batch.
+                return Ok(());
             }
             slot.recorded = Some(sample.record);
             changed = true;
@@ -1045,7 +1041,7 @@ impl Pool {
         if changed {
             self.persist_revised()?;
         }
-        Ok(prelock::LockedOutcome::Done(()))
+        Ok(())
     }
 
     /// Charge the ledger after count evictions. An idle slot with no verified
