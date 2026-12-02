@@ -112,13 +112,6 @@ impl<'a> Tree<'a> {
             .split(|byte| *byte == 0)
             .any(|name| name == path.as_bytes()))
     }
-
-    /// The text of a file the tree holds.
-    pub(super) fn text(&self, path: &str) -> Result<String, String> {
-        let object = format!("{}:{path}", self.id);
-        String::from_utf8(git(self.root, None, &["show", &object])?)
-            .map_err(|_| format!("{path} in the source tree is not UTF-8"))
-    }
 }
 
 pub(super) fn snapshot(root: &Path, purpose: Purpose) -> Result<Snapshot, String> {

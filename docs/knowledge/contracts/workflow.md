@@ -482,11 +482,14 @@ both starting at the machine's checkout root.
 - The prepare argv is `cargo fetch`, with the command's toolchain selector,
   manifest and `--config` values, so a patch or source replacement applies.
   `net.offline` is left out, because prepare has network access. It adds
-  `--locked` exactly when the lock Cargo reads for the selected manifest is in
-  the uploaded tree: the `Cargo.lock` beside the nearest enclosing `[workspace]`
-  manifest, or beside the package itself when there is none. An unrelated lock
-  elsewhere does not count. Cargo is a rustup proxy, so prepare also installs
-  the toolchain that `RUSTUP_TOOLCHAIN` names or the checkout pins. No separate
+  `--locked` exactly when the `Cargo.lock` beside the workspace root that Cargo
+  selects for the manifest is in the uploaded tree. Oxide asks
+  `cargo locate-project --workspace` in the checkout, so membership, `exclude`
+  and `package.workspace` follow Cargo's own rules. The checkout's manifests
+  stand in for the upload; they differ only in ignored files, which the upload
+  omits. A package Cargo cannot place is refused before the run, as the command
+  would refuse it. Cargo is a rustup proxy, so prepare also installs the
+  toolchain that `RUSTUP_TOOLCHAIN` names or the checkout pins. No separate
   toolchain step runs.
 - The machine starts at its checkout root. A run from outside the checkout
   refuses, as does one with `.cargo/config*` or `rust-toolchain*` between the

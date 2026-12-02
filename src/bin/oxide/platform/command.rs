@@ -275,23 +275,6 @@ pub(super) fn build(
             manifest = Some(rebased);
         }
     }
-    // The prepare phase fetches what this command resolves: the same toolchain
-    // selector, manifest and `--config` values (a patch or source replacement
-    // changes what is fetched), and the lock Cargo uses for that manifest.
-    let selected = manifest.clone().unwrap_or_else(|| "Cargo.toml".to_owned());
-    let locked = lock_for(caller.uploaded, &selected)?;
-    let mut prepare = vec!["cargo".to_owned()];
-    prepare.extend(selector);
-    prepare.push("fetch".to_owned());
-    if locked {
-        prepare.push("--locked".to_owned());
-    }
-    prepare.extend(given.config);
-    if let Some(manifest) = manifest {
-        prepare.push("--manifest-path".to_owned());
-        prepare.push(manifest);
-    }
-
     let mut config = invocation.profile.config_recipe().to_vec();
     if args
         .iter()
@@ -312,6 +295,23 @@ pub(super) fn build(
     }
 
     let mut env = environment(invocation.profile, caller)?;
+    // The prepare phase fetches what this command resolves: the same toolchain
+    // selector, manifest and `--config` values (a patch or source replacement
+    // changes what is fetched), and the lock Cargo uses for that manifest.
+    let selected = manifest.clone().unwrap_or_else(|| "Cargo.toml".to_owned());
+    let locked = lock_for(caller.root, caller.uploaded, &selected)?;
+    let mut prepare = vec!["cargo".to_owned()];
+    prepare.extend(selector);
+    prepare.push("fetch".to_owned());
+    if locked {
+        prepare.push("--locked".to_owned());
+    }
+    prepare.extend(given.config);
+    if let Some(manifest) = manifest {
+        prepare.push("--manifest-path".to_owned());
+        prepare.push(manifest);
+    }
+
     let note = unpinned_toolchain(&mut env, caller);
     Ok(RemoteCommand {
         argv,
@@ -423,34 +423,45 @@ fn options_for_machine(
     Ok(given)
 }
 
-/// Whether Cargo reads the lock for the manifest at `manifest` (relative to the
-/// root) from the uploaded tree. Cargo's workspace is the nearest enclosing
-/// manifest with a `[workspace]` table, or the package itself, and its lock sits
-/// beside that workspace root. An unrelated lock elsewhere does not count.
-fn lock_for(uploaded: &source::Tree<'_>, manifest: &str) -> Result<bool, String> {
-    let directory = Path::new(manifest).parent().unwrap_or(Path::new(""));
-    let mut workspace = directory;
-    for ancestor in directory.ancestors() {
-        let candidate = join(ancestor, "Cargo.toml")?;
-        if uploaded.holds(&candidate)?
-            && uploaded
-                .text(&candidate)?
-                .lines()
-                .any(|line| line.trim_start().starts_with("[workspace]"))
-        {
-            workspace = ancestor;
-            break;
-        }
-    }
-    uploaded.holds(&join(workspace, "Cargo.lock")?)
+/// Whether the lock Cargo reads for the manifest at `manifest` (relative to the
+/// root) is in the uploaded tree. Cargo reads it beside the workspace root it
+/// selects for that manifest.
+fn lock_for(root: &Path, uploaded: &source::Tree<'_>, manifest: &str) -> Result<bool, String> {
+    let lock = workspace_dir(root, manifest)?.join("Cargo.lock");
+    let lock = lock
+        .to_str()
+        .ok_or("--platform needs a UTF-8 manifest path")?;
+    uploaded.holds(lock)
 }
 
-fn join(directory: &Path, name: &str) -> Result<String, String> {
-    directory
-        .join(name)
-        .to_str()
-        .map(str::to_owned)
-        .ok_or_else(|| "--platform needs a UTF-8 manifest path".to_owned())
+/// The directory, relative to the root, of the workspace Cargo selects for
+/// `manifest`. Cargo answers from the checkout's manifests, which stand in for
+/// the upload: they differ only in ignored files. Exclusions, membership and an
+/// explicit `package.workspace` all come from Cargo's own rules. The command
+/// reads nothing else and writes no lock.
+fn workspace_dir(root: &Path, manifest: &str) -> Result<PathBuf, String> {
+    let mut command = std::process::Command::new("cargo");
+    command
+        .current_dir(root)
+        .args(["locate-project", "--workspace", "--manifest-path", manifest]);
+    let output = crate::budget::output(&mut command)
+        .map_err(|error| format!("cannot run cargo locate-project: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "cargo cannot place {manifest} in a workspace: {}",
+            crate::config::bounded(String::from_utf8_lossy(&output.stderr).trim())
+        ));
+    }
+    let located: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("cargo locate-project answered unreadably: {error}"))?;
+    let workspace = located["root"]
+        .as_str()
+        .and_then(|path| Path::new(path).parent())
+        .ok_or("cargo locate-project named no workspace root")?;
+    workspace
+        .strip_prefix(root)
+        .map(Path::to_path_buf)
+        .map_err(|_| "cargo's workspace root is outside the checkout".to_owned())
 }
 
 fn environment(profile: Profile, caller: &Caller<'_>) -> Result<BTreeMap<String, String>, String> {

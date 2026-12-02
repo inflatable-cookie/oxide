@@ -1476,6 +1476,9 @@ fn the_remote_command_holds_no_local_path() {
             "{rest:?} {variables:?}: {error}"
         );
     }
+    // The stray manifest above the checkout would make Cargo refuse every later
+    // build, as it would any command run in that tree.
+    std::fs::remove_file(&outside).unwrap();
 
     fixture.write("member/.cargo/config.toml", "");
     let error = build_in(&fixture, "member", &invocation("check", &[]), &[]).unwrap_err();
@@ -1508,6 +1511,7 @@ fn subdirectory_paths_keep_their_meaning_at_the_root() {
         "member/Cargo.toml",
         "[package]\nname = \"member\"\nversion = \"0.0.0\"\n",
     );
+    fixture.write("member/src/lib.rs", "");
     fixture.write("member/.config/nextest.toml", "");
     fixture.write(".config/nextest.toml", "");
     fixture.write("member/spec.json", "{}");
@@ -2534,6 +2538,91 @@ fn a_workspace_member_locks_to_the_workspace_root_lock() {
             "member/Cargo.toml"
         ]
     );
+}
+
+#[test]
+fn an_excluded_package_locks_to_its_own_lock_not_the_root_workspace_lock() {
+    // The root workspace excludes `nested`, so Cargo selects `nested` as its own
+    // workspace and reads `nested/Cargo.lock`. The root lock is unrelated.
+    let fixture = Fixture::new();
+    fixture.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = []\nexclude = [\"nested\"]\n\n[package]\nname = \"app\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write("Cargo.lock", "version = 4\n");
+    fixture.write(
+        "nested/Cargo.toml",
+        "[package]\nname = \"nested\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write("nested/src/lib.rs", "");
+    let selected = |fixture: &Fixture| {
+        build_in(
+            fixture,
+            "",
+            &invocation("check", &["--manifest-path", "nested/Cargo.toml"]),
+            &[],
+        )
+        .unwrap()
+        .prepare
+    };
+    assert_eq!(
+        selected(&fixture),
+        ["cargo", "fetch", "--manifest-path", "nested/Cargo.toml"]
+    );
+    fixture.write("nested/Cargo.lock", "version = 4\n");
+    assert_eq!(
+        selected(&fixture),
+        [
+            "cargo",
+            "fetch",
+            "--locked",
+            "--manifest-path",
+            "nested/Cargo.toml"
+        ]
+    );
+}
+
+#[test]
+fn an_explicit_package_workspace_locks_to_the_named_workspace_lock() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"nested\"]\n\n[package]\nname = \"app\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write("Cargo.lock", "version = 4\n");
+    fixture.write(
+        "nested/Cargo.toml",
+        "[package]\nname = \"nested\"\nversion = \"0.0.0\"\nworkspace = \"..\"\n",
+    );
+    fixture.write("nested/src/lib.rs", "");
+    let built = build_in(&fixture, "nested", &invocation("check", &[]), &[]).unwrap();
+    assert_eq!(
+        built.prepare,
+        [
+            "cargo",
+            "fetch",
+            "--locked",
+            "--manifest-path",
+            "nested/Cargo.toml"
+        ]
+    );
+}
+
+#[test]
+fn a_package_cargo_cannot_place_is_refused_before_the_run() {
+    // Not a member and not excluded: Cargo refuses it, so the command would too.
+    let fixture = Fixture::new();
+    fixture.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = []\n\n[package]\nname = \"app\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write(
+        "nested/Cargo.toml",
+        "[package]\nname = \"nested\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write("nested/src/lib.rs", "");
+    let error = build_in(&fixture, "nested", &invocation("check", &[]), &[]).unwrap_err();
+    assert!(error.contains("cannot place nested/Cargo.toml"), "{error}");
 }
 
 #[test]
