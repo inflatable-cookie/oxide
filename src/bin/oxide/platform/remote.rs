@@ -198,7 +198,7 @@ pub(super) fn run(
         ));
     };
     let uploaded = source::Tree::new(run.root, &request.source.tree);
-    let command = command::build(
+    let command = match command::build(
         run.invocation,
         run.exec,
         &Caller {
@@ -209,8 +209,22 @@ pub(super) fn run(
             release: host.local_release,
             uploaded: &uploaded,
         },
-    )
-    .map_err(|error| format!("refused --platform: {error}"))?;
+    ) {
+        Ok(command) => command,
+        Err(command::BuildError::Refused(reason)) => {
+            match super::resolve_local_fallback(host, barge, request)? {
+                super::LocalFallback::Eligible(display) => {
+                    held.give_back();
+                    let _ = writeln!(host.stderr, "oxide: {reason}; running locally instead");
+                    return Ok(Ended::FallBack(display));
+                }
+                super::LocalFallback::Unavailable(_) => {
+                    return Err(format!("refused --platform: {reason}"));
+                }
+            }
+        }
+        Err(command::BuildError::Failed(error)) => return Err(error),
+    };
     request.command = command::launch(&command.argv, &command.cwd);
     request.prepare = Some(command::launch(&command.prepare, &command.cwd));
     request.env = command.env;

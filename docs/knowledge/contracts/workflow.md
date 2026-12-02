@@ -487,7 +487,9 @@ shallow `.git`; later runs send a boundary bundle. A gzip archive without
 upload limit. On the archive path, build scripts that invoke Git fail, and
 Barge puts a diagnostic at the top of the run log. `.gitattributes` rules that
 change archive contents can also make tree verification fail.
-Submodules and Git LFS refuse any platform request before Barge is asked.
+Submodules and Git LFS cannot travel in the source upload. When the host
+satisfies the requested platform and capability needs, Barge verifies a local
+fallback; otherwise the refusal stands before remote placement.
 
 ### The remote command
 
@@ -531,6 +533,10 @@ both starting at the caller's directory relative to the machine's checkout root.
 - A run from outside the checkout refuses. Both phases start in the caller's
   directory, so nested `.cargo/config*` and `rust-toolchain*` files apply.
   Lockfile selection uses the nearest manifest in the uploaded tree.
+- A nested setting that is present locally but absent from the uploaded tree
+  refuses before the command is sent. When the host satisfies the platform and
+  capability needs, Barge verifies a local fallback; otherwise the refusal
+  stands.
 - Path options are rewritten relative to the caller’s directory, and refuse a path outside
   the checkout: `--manifest-path` (and `-m`), a `--target` or
   `CARGO_BUILD_TARGET` specification file, `--lockfile-path`, `--artifact-dir`,
