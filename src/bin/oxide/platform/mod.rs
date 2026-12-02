@@ -316,17 +316,14 @@ fn dispatch(
     if let Some(path) = &selection.run_result {
         record::clear(path)?;
     }
+    let run_result = selection.run_result;
+    let exec = selection.exec;
     // The checkout is the one holding the workspace the command names.
-    let directory = command::manifest(invocation, selection.exec.as_ref())
+    let directory = command::manifest(invocation, exec.as_ref())
         .and_then(|manifest| host.cwd.join(manifest).parent().map(Path::to_path_buf))
         .unwrap_or_else(|| host.cwd.clone());
     let Some((text, requirement)) = selection.platform else {
-        let record = admitted!(local_record(
-            selection.run_result,
-            invocation,
-            &directory,
-            None,
-        ));
+        let record = admitted!(local_record(run_result, invocation, &directory, None));
         return Ok(Dispatch::Local(LocalDispatch {
             record,
             reserved: None,
@@ -401,18 +398,7 @@ fn dispatch(
     }
     match resolution {
         Resolution::LocalNative { .. } => {
-            let record = admitted!(local_record(
-                selection.run_result,
-                invocation,
-                &directory,
-                Some(&text),
-            ));
-            Ok(Dispatch::Local(LocalDispatch {
-                record,
-                reserved,
-                display: None,
-                requested_platform: Some(text),
-            }))
+            finish_local_dispatch(run_result, invocation, &directory, text, reserved, None)
         }
         Resolution::LocalContainer { lease, .. } => {
             barge.container_return(lease.id()).map_err(|error| {
@@ -434,50 +420,112 @@ fn dispatch(
         Resolution::Remote { lease, .. } => {
             let run = remote::Run {
                 invocation,
-                exec: selection.exec.as_ref(),
+                exec: exec.as_ref(),
                 root: &root,
-                run_result: selection.run_result.as_deref(),
+                run_result: run_result.as_deref(),
                 requested_platform: &text,
                 started,
                 waited,
             };
             match remote::run(host, &barge, lease, &mut request, &run)? {
                 remote::Ended::Exit(code) => Ok(Dispatch::Exit(code)),
-                remote::Ended::FallBack => {
-                    // The local run reads the files as they are now.
-                    let record = admitted!(local_record(
-                        selection.run_result,
+                remote::Ended::FallBack(display) => {
+                    // Construct the RAII display guard before `local_record` so any
+                    // error or admission expiry returns the host display lease.
+                    let held_display = display.map(|lease| HeldDisplay::new(barge, lease));
+                    finish_local_dispatch(
+                        run_result,
                         invocation,
                         &directory,
-                        Some(&text),
-                    ));
-                    Ok(Dispatch::Local(LocalDispatch {
-                        record,
-                        reserved: None,
-                        display: None,
-                        requested_platform: Some(text),
-                    }))
+                        text,
+                        None,
+                        held_display,
+                    )
                 }
             }
         }
         Resolution::LocalDisplay { lease, .. } => {
             let held_display = HeldDisplay::new(barge, lease);
-            let record = admitted!(local_record(
-                selection.run_result,
+            finish_local_dispatch(
+                run_result,
                 invocation,
                 &directory,
-                Some(&text),
-            ));
-            Ok(Dispatch::Local(LocalDispatch {
-                record,
-                reserved: None,
-                display: Some(Box::new(held_display)),
-                requested_platform: Some(text),
-            }))
+                text,
+                None,
+                Some(held_display),
+            )
         }
         _ => Err(format!(
             "--platform {text} resolved to a placement this Oxide does not know"
         )),
+    }
+}
+
+fn finish_local_dispatch(
+    run_result: Option<PathBuf>,
+    invocation: &Invocation,
+    directory: &Path,
+    text: String,
+    reserved: Option<Box<ReservedLocal>>,
+    display: Option<HeldDisplay>,
+) -> Result<Dispatch, String> {
+    let record = admitted!(local_record(run_result, invocation, directory, Some(&text)));
+    Ok(Dispatch::Local(LocalDispatch {
+        record,
+        reserved,
+        display: display.map(Box::new),
+        requested_platform: Some(text),
+    }))
+}
+
+enum LocalFallback {
+    Eligible(Option<DisplayLease>),
+    Unavailable(Option<String>),
+}
+
+/// Verify through Barge whether the host satisfies both platform and capability
+/// needs (and acquire any required display lease) before falling back locally.
+fn resolve_local_fallback(
+    host: &Host<'_>,
+    barge: &Barge,
+    request: &RunRequest,
+) -> Result<LocalFallback, String> {
+    if !request.platform.matches(&constraint::host()) {
+        return Ok(LocalFallback::Unavailable(None));
+    }
+    let fallback_request = RunRequest {
+        fallback: Fallback::LocalOnly,
+        ..request.clone()
+    };
+    #[cfg(test)]
+    let display_lock = host.display_lock;
+    #[cfg(not(test))]
+    let display_lock = {
+        let _ = host;
+        None
+    };
+    let resolution = resolve_slice(
+        barge,
+        &fallback_request,
+        Duration::ZERO,
+        &mut |_| {},
+        None,
+        None,
+        display_lock,
+    )
+    .map_err(|error| format!("Barge could not verify local fallback: {error}"))?;
+    match resolution {
+        Resolution::LocalNative { .. } => Ok(LocalFallback::Eligible(None)),
+        Resolution::LocalDisplay { lease, .. } => Ok(LocalFallback::Eligible(Some(lease))),
+        Resolution::LocalContainer { lease, .. } => {
+            let _ = barge.container_return(lease.id());
+            Ok(LocalFallback::Unavailable(Some(format!(
+                "local fallback resolves to container profile {}, which Oxide does not support",
+                lease.profile()
+            ))))
+        }
+        Resolution::Denied { reason, .. } => Ok(LocalFallback::Unavailable(Some(denial(&reason)))),
+        _ => Ok(LocalFallback::Unavailable(None)),
     }
 }
 

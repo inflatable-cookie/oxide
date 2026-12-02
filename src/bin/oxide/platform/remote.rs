@@ -113,8 +113,9 @@ pub(super) struct Run<'a> {
 
 pub(super) enum Ended {
     Exit(u8),
-    /// The machine failed and this host matches the request.
-    FallBack,
+    /// The machine failed and this host qualifies to stand in, carrying a
+    /// display reservation when the request needs a display.
+    FallBack(Option<barge::run::DisplayLease>),
 }
 
 /// A machine lease that goes back on every path, including a panic.
@@ -266,27 +267,37 @@ pub(super) fn run(
     let signalled = (host.interrupted)().is_some();
     let prestart = prestart(&result);
     if let Some((stage, reason)) = &prestart {
-        let stands_in = request.platform.matches(&constraint::host());
         let still_wanted = observed.stop.is_none()
             && !signalled
             && !(host.outer_ended)()
             && windows
                 .inherited
                 .is_none_or(|deadline| Instant::now() < deadline);
-        let fall_back = stands_in && still_wanted;
+        let fallback = if still_wanted {
+            super::resolve_local_fallback(host, barge, request)?
+        } else {
+            super::LocalFallback::Unavailable(None)
+        };
+        let (display, unavailable) = match fallback {
+            super::LocalFallback::Eligible(display) => (Some(display), None),
+            super::LocalFallback::Unavailable(why) => (None, why),
+        };
         let _ = writeln!(
             host.stderr,
             "oxide: the remote run on {machine} failed at {}: {}{}",
             stage_name(*stage),
             crate::config::bounded(reason),
-            if fall_back {
+            if display.is_some() {
                 "; running locally instead"
             } else {
                 ""
             }
         );
-        if fall_back {
-            return Ok(Ended::FallBack);
+        if let Some(display) = display {
+            return Ok(Ended::FallBack(display));
+        }
+        if let Some(why) = unavailable {
+            let _ = writeln!(host.stderr, "oxide: local fallback unavailable: {why}");
         }
     }
     // An ending our own cancel caused is reported as what caused it. A command

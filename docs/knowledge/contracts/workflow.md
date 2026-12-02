@@ -590,7 +590,9 @@ unchanged.
 
 A prepare failure has `failed_stage: "preparing"` and happens before the
 command starts. It follows the same matching-host fallback as `Fetching` and
-`Toolchain`: a matching host runs the command locally, and any other host
+`Toolchain`: Oxide re-resolves locally through Barge to verify both the
+platform and every requested capability need (acquiring a host display lease
+when needed). A qualifying host runs the command locally, and any other host
 exits 75 with the stage and reason. Barge reports a prepare that exits
 non-zero with that phase's own exit status, so Oxide reads `failed_stage`
 rather than the exit status, which is never returned as the command's.
@@ -625,7 +627,7 @@ the call ends.
 | `Cancelled` | 130 |
 | `BudgetExpired` | 125 (execution budget) |
 | Capacity wait or preparation outlasting admission | 124 (admission budget) |
-| `Infrastructure`, this host matches | runs here instead |
+| `Infrastructure`, host matches platform and needs | runs here instead (holding a host display lease when needed) |
 | `Infrastructure` otherwise | 75, with the stage and reason |
 | Unconfirmed after start | 76 |
 

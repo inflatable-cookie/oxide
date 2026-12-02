@@ -3632,3 +3632,219 @@ fn machines_json_with_unknown_fields_loads_and_preserves_them_on_rewrite() {
     );
     assert_eq!(rewritten["machines"][0]["daemon_port"], 7422);
 }
+
+#[test]
+fn prestart_failure_refuses_local_fallback_when_needs_are_unmet() {
+    let fixture = Fixture::new();
+    let platform = host_platform();
+    fixture.targets(serde_json::json!({
+        "remote": [
+            {
+                "machine": "gpu-box",
+                "platform": &platform,
+                "max": 1,
+                "capabilities": {"gpu": true, "vram_gib": 8, "display": true}
+            }
+        ]
+    }));
+    let record = fixture.root.join("unmet-fallback.json");
+
+    // `any+gpu` matches the host platform, but the host cannot meet `+gpu`.
+    let fake = Fake::fails();
+    let ran = Setup::new(&fake).run(
+        &fixture,
+        &invocation(
+            "check",
+            &[
+                "--platform",
+                "any+gpu",
+                "--run-result",
+                record.to_str().unwrap(),
+            ],
+        ),
+    );
+    assert_eq!(ran.code(), 75, "{}", ran.stderr);
+    assert!(
+        !ran.stderr.contains("running locally instead"),
+        "{}",
+        ran.stderr
+    );
+    assert!(
+        ran.stderr
+            .contains("local fallback unavailable: unmet capability"),
+        "{}",
+        ran.stderr
+    );
+    assert!(matches!(
+        recorded(&record).outcome,
+        RunOutcome::Infrastructure { .. }
+    ));
+    assert_eq!(fixture.leases(), 0);
+
+    // `any+label=oxide` also fails at Preparing without falling back to host.
+    let mut prepare_fail = Fake::exits(101);
+    prepare_fail.failed_stage = Some(RunStage::Preparing);
+    let oxide_probe = LabeledProbe {
+        labels: vec!["oxide".to_owned()],
+    };
+    let mut setup = Setup::new(&prepare_fail);
+    setup.probe = &oxide_probe;
+    let ran = setup.run(
+        &fixture,
+        &invocation(
+            "check",
+            &[
+                "--platform",
+                "any+label=oxide",
+                "--run-result",
+                record.to_str().unwrap(),
+            ],
+        ),
+    );
+    assert_eq!(ran.code(), 75, "{}", ran.stderr);
+    assert!(
+        !ran.stderr.contains("running locally instead"),
+        "{}",
+        ran.stderr
+    );
+    assert!(
+        ran.stderr
+            .contains("local fallback unavailable: unmet capability"),
+        "{}",
+        ran.stderr
+    );
+    assert_eq!(recorded(&record).failed_stage, Some(RunStage::Preparing));
+    assert_eq!(fixture.leases(), 0);
+
+    // `any+display` does not fall back when the host declares no display target.
+    let fake = Fake::fails();
+    let mut setup = Setup::new(&fake);
+    setup.display_lock = Some(&FixedDisplayLock(LockState::Unlocked));
+    let ran = setup.run(
+        &fixture,
+        &invocation("check", &["--platform", "any+display"]),
+    );
+    assert_eq!(ran.code(), 75, "{}", ran.stderr);
+    assert!(
+        !ran.stderr.contains("running locally instead"),
+        "{}",
+        ran.stderr
+    );
+    assert!(
+        ran.stderr
+            .contains("local fallback unavailable: no display available"),
+        "{}",
+        ran.stderr
+    );
+    assert_eq!(fixture.leases(), 0);
+}
+
+struct SequenceDisplayLock {
+    calls: Cell<usize>,
+    states: Vec<LockState>,
+}
+
+impl SequenceDisplayLock {
+    fn new(states: Vec<LockState>) -> Self {
+        Self {
+            calls: Cell::new(0),
+            states,
+        }
+    }
+}
+
+impl DisplayLock for SequenceDisplayLock {
+    fn lock_state(&self) -> LockState {
+        let index = self.calls.get();
+        self.calls.set(index + 1);
+        self.states
+            .get(index)
+            .copied()
+            .unwrap_or_else(|| *self.states.last().unwrap())
+    }
+}
+
+#[test]
+fn prestart_failure_with_display_acquires_and_holds_host_display_lease() {
+    let fixture = Fixture::new();
+    let platform = host_platform();
+    fixture.targets(serde_json::json!({
+        "host": {"display": true},
+        "remote": [
+            {
+                "machine": "display-vm",
+                "platform": &platform,
+                "max": 1,
+                "display_only": true,
+                "capabilities": {"display": true}
+            }
+        ]
+    }));
+    let record = fixture.root.join("display-fallback.json");
+
+    // Host console starts locked (selecting `display-vm`), then unlocks before
+    // fallback verification after `display-vm` fails at Preparing.
+    let mut fake = Fake::exits(101);
+    fake.failed_stage = Some(RunStage::Preparing);
+    let lock = SequenceDisplayLock::new(vec![LockState::Locked, LockState::Unlocked]);
+    let mut setup = Setup::new(&fake);
+    setup.display_lock = Some(&lock);
+    let ran = setup.run(
+        &fixture,
+        &invocation(
+            "check",
+            &[
+                "--platform",
+                "any+display",
+                "--run-result",
+                record.to_str().unwrap(),
+            ],
+        ),
+    );
+    assert!(
+        ran.stderr
+            .contains("failed at Preparing: exited 101; running locally instead"),
+        "{}",
+        ran.stderr
+    );
+    let Ok(Dispatch::Local(mut local)) = ran.result else {
+        panic!("expected local display fallback: {:?}", ran.result);
+    };
+    assert!(local.display.is_some(), "host display lease must be held");
+    assert_eq!(local.requested_platform.as_deref(), Some("any+display"));
+    let leases = fixture.barge.machine_status().unwrap().leases;
+    assert_eq!(leases.len(), 1);
+    assert_eq!(leases[0].machine, "host display");
+    assert!(!record.exists(), "the remote failure is not the record");
+
+    // While the host display lease is held, a second `any+display` fallback
+    // must see `host busy` and refuse rather than stealing the display.
+    let fake_second = Fake::fails();
+    let lock_second = SequenceDisplayLock::new(vec![LockState::Locked, LockState::Unlocked]);
+    let mut setup_second = Setup::new(&fake_second);
+    setup_second.display_lock = Some(&lock_second);
+    let busy = setup_second.run(
+        &fixture,
+        &invocation("check", &["--platform", "any+display"]),
+    );
+    assert_eq!(busy.code(), 75, "{}", busy.stderr);
+    assert!(
+        busy.stderr
+            .contains("local fallback unavailable: no display available (host busy)"),
+        "{}",
+        busy.stderr
+    );
+
+    local
+        .record
+        .take()
+        .unwrap()
+        .finish(RunOutcome::Exited { code: 0 }, Some(Instant::now()))
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    assert_eq!(json["requested_platform"], "any+display");
+    assert_eq!(recorded(&record).machine, "local");
+
+    local.display.take().unwrap().give_back();
+    assert_eq!(fixture.leases(), 0, "host display lease returned after run");
+}
