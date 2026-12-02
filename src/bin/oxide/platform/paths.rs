@@ -117,7 +117,7 @@ pub(super) fn rebase(root: &Path, cwd: &Path, flag: &str, value: &str) -> Result
         Some("") => Ok(".".to_owned()),
         Some(relative) => Ok(relative.to_owned()),
         None => Err(format!(
-            "--platform needs {flag} inside the checkout; the local path {} is not",
+            "{flag} names a local path outside the checkout ({})",
             crate::config::bounded(value)
         )),
     }
@@ -153,7 +153,7 @@ fn resolve(path: &Path) -> PathBuf {
 pub(super) fn from_cwd(root: &Path, cwd: &Path, relative: &str) -> Result<String, String> {
     let nested = cwd
         .strip_prefix(root)
-        .map_err(|_| "--platform working directory is outside the checkout")?;
+        .map_err(|_| "working directory is outside the checkout")?;
     let mut path = PathBuf::new();
     for _ in nested.components() {
         path.push("..");
@@ -161,7 +161,7 @@ pub(super) fn from_cwd(root: &Path, cwd: &Path, relative: &str) -> Result<String
     path.push(relative);
     path.to_str()
         .map(str::to_owned)
-        .ok_or_else(|| "--platform needs a UTF-8 path".to_owned())
+        .ok_or_else(|| "remote path is not valid UTF-8".to_owned())
 }
 
 /// Whether a value names a path that means something only here: an absolute

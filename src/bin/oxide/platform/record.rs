@@ -131,6 +131,7 @@ impl LocalRecord {
                 tree: source.tree.clone(),
                 toolchain: rustc_version(),
                 command,
+                cwd: None,
                 started_ms: 0,
                 finished_ms: 0,
                 waking_ms: None,

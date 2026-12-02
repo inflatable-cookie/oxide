@@ -179,7 +179,6 @@ pub(super) struct RemoteCommand {
     /// The prepare phase's Cargo argv, before its launcher.
     pub(super) prepare: Vec<String>,
     pub(super) env: BTreeMap<String, String>,
-    pub(super) cwd: String,
     /// Why the machine was not told a toolchain. Printed once per run.
     pub(super) note: Option<String>,
 }
@@ -205,15 +204,43 @@ impl From<String> for BuildError {
     }
 }
 
+const PATH_REFUSAL_ADVICE: &str = "use paths inside the checkout, or run without a platform";
+
+/// The repository root for a caller whose current directory is inside Git's
+/// metadata directory. Git commands cannot discover the worktree from there,
+/// but Barge can still give the more useful cwd refusal.
+pub(super) fn git_metadata_root(cwd: &Path) -> Option<PathBuf> {
+    cwd.ancestors()
+        .find(|path| path.file_name().is_some_and(|name| name == ".git"))
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+}
+
+/// The checkout-relative directory Barge must use for both remote phases.
+pub(super) fn working_directory(root: &Path, cwd: &Path) -> Result<Option<String>, BuildError> {
+    let nested = cwd.strip_prefix(root).map_err(|_| BuildError::Refused {
+        reason: "working directory is outside the checkout".to_owned(),
+        advice: "change into the checkout first".to_owned(),
+    })?;
+    let nested = nested.to_str().ok_or_else(|| BuildError::Refused {
+        reason: "working directory is not valid UTF-8".to_owned(),
+        advice: "use a UTF-8 path inside the checkout".to_owned(),
+    })?;
+    let cwd = (!nested.is_empty()).then_some(nested);
+    barge::run::validate_cwd(cwd).map_err(|error| BuildError::Refused {
+        reason: error.to_string(),
+        advice: "choose a working directory inside the checkout and outside .git".to_owned(),
+    })
+}
+
 /// Wrap Cargo argv in a launcher that exports Barge's places as Cargo's
-/// variables. The request's `env` map holds literal values only, so `sh`
-/// expands the paths on the machine.
-pub(super) fn launch(argv: &[String], cwd: &str) -> Vec<String> {
-    let script = "export CARGO_TARGET_DIR=\"$BARGE_CACHE_DIR/target\" CARGO_HOME=\"$BARGE_SHARED_CACHE_DIR/cargo\" CARGO_NET_GIT_FETCH_WITH_CLI=true; cd -- \"$1\" || exit; shift; exec \"$@\"";
+/// variables. Barge starts each phase in `RunRequest.cwd`; the request's `env`
+/// map holds literal values, so `sh` expands the paths on the machine.
+pub(super) fn launch(argv: &[String]) -> Vec<String> {
+    let script = "export CARGO_TARGET_DIR=\"$BARGE_CACHE_DIR/target\" CARGO_HOME=\"$BARGE_SHARED_CACHE_DIR/cargo\" CARGO_NET_GIT_FETCH_WITH_CLI=true; exec \"$@\"";
     ["sh", "-c", script, "sh"]
         .into_iter()
         .map(str::to_owned)
-        .chain(std::iter::once(cwd.to_owned()))
         .chain(argv.iter().cloned())
         .collect()
 }
@@ -223,17 +250,21 @@ pub(super) fn build(
     exec: Option<&ExecCargo>,
     caller: &Caller<'_>,
 ) -> Result<RemoteCommand, BuildError> {
-    let nested = caller.cwd.strip_prefix(caller.root).map_err(|_| {
-        "--platform runs from inside the checkout it verifies; change into it first".to_owned()
-    })?;
-    let cwd = nested
-        .to_str()
-        .ok_or_else(|| "--platform needs a UTF-8 working directory".to_owned())?;
-    let cwd = if cwd.is_empty() { "." } else { cwd };
+    working_directory(caller.root, caller.cwd)?;
+    let nested = caller
+        .cwd
+        .strip_prefix(caller.root)
+        .map_err(|_| BuildError::Refused {
+            reason: "working directory is outside the checkout".to_owned(),
+            advice: "change into the checkout first".to_owned(),
+        })?;
     refuse_directory_settings(caller.root, nested, caller.uploaded)?;
     let (name, args) = cargo(invocation, exec);
     if exec.is_some() {
-        cli::refuse_storage_overrides(args)?;
+        cli::refuse_storage_overrides(args).map_err(|reason| BuildError::Refused {
+            reason,
+            advice: "remove the Oxide-only storage option, or run without a platform".to_owned(),
+        })?;
     }
     let args = args
         .iter()
@@ -241,7 +272,10 @@ pub(super) fn build(
             argument
                 .to_str()
                 .map(str::to_owned)
-                .ok_or_else(|| "--platform needs UTF-8 arguments".to_owned())
+                .ok_or_else(|| BuildError::Refused {
+                    reason: "platform arguments must be UTF-8".to_owned(),
+                    advice: "use UTF-8 arguments, or run without a platform".to_owned(),
+                })
         })
         .collect::<Result<Vec<_>, _>>()?;
     let separator = args
@@ -250,27 +284,38 @@ pub(super) fn build(
         .unwrap_or(args.len());
     let (options, trailing) = args.split_at(separator);
     if name == "clippy" && options.iter().any(|argument| argument == "--fix") {
-        return Err(BuildError::Failed(
-            "--platform cannot take clippy --fix: the fixes would stay on the machine".to_owned(),
-        ));
+        return Err(BuildError::Refused {
+            reason: "clippy --fix would leave its changes on the machine".to_owned(),
+            advice: "run without a platform".to_owned(),
+        });
     }
     if name == "nextest"
         && options.iter().any(|argument| {
             argument.starts_with("-R") || argument == "--rerun" || argument.starts_with("--rerun=")
         })
     {
-        return Err(BuildError::Failed(
-            "--platform cannot take nextest --rerun: its recorded runs are on this host".to_owned(),
-        ));
+        return Err(BuildError::Refused {
+            reason: "nextest --rerun uses run records on this host".to_owned(),
+            advice: "run without a platform".to_owned(),
+        });
     }
 
     let selector = exec.and_then(|exec| exec.toolchain.clone());
     let mut argv = vec!["cargo".to_owned()];
     argv.extend(selector.clone());
-    let given = options_for_machine(name, options, caller, &mut argv)?;
+    let given = options_for_machine(name, options, caller, &mut argv).map_err(|reason| {
+        BuildError::Refused {
+            reason,
+            advice: PATH_REFUSAL_ADVICE.to_owned(),
+        }
+    })?;
     let manifest = match given.manifest {
         Some(manifest) => Some(manifest),
-        None => nearest_manifest(caller.uploaded, nested)?
+        None => nearest_manifest(caller.uploaded, nested)
+            .map_err(|reason| BuildError::Refused {
+                reason,
+                advice: "use a workspace manifest in the uploaded checkout".to_owned(),
+            })?
             .map(|path| path.to_string_lossy().into_owned()),
     };
     let mut config = invocation.profile.config_recipe().to_vec();
@@ -288,16 +333,28 @@ pub(super) fn build(
         argv.push(value.to_owned());
     }
     for argument in trailing {
-        refuse_local_path("argument", argument, argument)?;
+        refuse_local_path("argument", argument, argument).map_err(|reason| {
+            BuildError::Refused {
+                reason,
+                advice: PATH_REFUSAL_ADVICE.to_owned(),
+            }
+        })?;
         argv.push(argument.clone());
     }
 
-    let mut env = environment(invocation.profile, caller)?;
+    let mut env =
+        environment(invocation.profile, caller).map_err(|reason| BuildError::Refused {
+            reason,
+            advice: PATH_REFUSAL_ADVICE.to_owned(),
+        })?;
     // The prepare phase fetches what this command resolves: the same toolchain
     // selector, manifest and `--config` values (a patch or source replacement
     // changes what is fetched), and the lock Cargo uses for that manifest.
     let selected = manifest.clone().unwrap_or_else(|| "Cargo.toml".to_owned());
-    let locked = lock_for(caller.uploaded, &selected)?;
+    let locked = lock_for(caller.uploaded, &selected).map_err(|reason| BuildError::Refused {
+        reason,
+        advice: "fix the selected workspace manifest or run without a platform".to_owned(),
+    })?;
     let mut prepare = vec!["cargo".to_owned()];
     prepare.extend(selector);
     prepare.push("fetch".to_owned());
@@ -315,7 +372,6 @@ pub(super) fn build(
         argv,
         prepare,
         env,
-        cwd: cwd.to_owned(),
         note,
     })
 }
@@ -482,7 +538,7 @@ fn environment(profile: Profile, caller: &Caller<'_>) -> Result<BTreeMap<String,
 fn refuse_local_path(what: &str, name: &str, value: &str) -> Result<(), String> {
     if paths::names_local_path(value) {
         return Err(format!(
-            "--platform cannot send the local path in {what} {}; use a path relative to the checkout",
+            "the local path in {what} {} cannot be sent to a machine",
             crate::config::bounded(name)
         ));
     }
@@ -529,9 +585,7 @@ fn refuse_directory_settings(
                     .ok_or_else(|| "--platform needs a UTF-8 nested setting path".to_owned())?;
                 if !uploaded.holds(name)? {
                     return Err(BuildError::Refused {
-                        reason: format!(
-                            "--platform cannot use nested setting {name}: it is not in the uploaded checkout"
-                        ),
+                        reason: format!("nested setting {name} is not in the uploaded checkout"),
                         advice: "run from the root if the setting is not needed".to_owned(),
                     });
                 }

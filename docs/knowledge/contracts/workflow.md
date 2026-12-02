@@ -420,7 +420,7 @@ and executes a remote run; Oxide builds the request and maps the result
 ([`platform/`](../../../src/bin/oxide/platform/mod.rs)).
 
 - Barge parses `<platform>[+<need>]...` through `PlatformRequirement::parse`
-  (see [Barge's platform strings](https://github.com/inflatable-cookie/barge/blob/68afa145f0de7c3d886f4c9af6b1d222b08b9f81/docs/knowledge/runs.md#platform-strings)
+  (see [Barge's platform strings](https://github.com/inflatable-cookie/barge/blob/d1245026cd59d32255d3bf4a095cdc0681edf78f/docs/knowledge/runs.md#platform-strings)
   for the need suffixes and units). The base `<platform>` takes `os-arch`,
   `os-any`, `any-arch` and `any`; bare `linux`, `darwin` or `macos` means that
   OS on any architecture, `arm64`/`aarch64` means `any-arm64`, `amd64`/`x86_64`
@@ -430,8 +430,8 @@ and executes a remote run; Oxide builds the request and maps the result
   without a Barge lease; `local` with needs passes those needs to Barge for
   host validation. Parsed needs travel in `RunRequest.needs`.
 - Target and machine registries are forward-compatible with newer Barge schemas
-  (see [Barge's targets](https://github.com/inflatable-cookie/barge/blob/68afa145f0de7c3d886f4c9af6b1d222b08b9f81/docs/knowledge/runs.md#targets)
-  and [consumption contract](https://github.com/inflatable-cookie/barge/blob/68afa145f0de7c3d886f4c9af6b1d222b08b9f81/docs/knowledge/contracts/consumption.md)):
+  (see [Barge's targets](https://github.com/inflatable-cookie/barge/blob/d1245026cd59d32255d3bf4a095cdc0681edf78f/docs/knowledge/runs.md#targets)
+  and [consumption contract](https://github.com/inflatable-cookie/barge/blob/d1245026cd59d32255d3bf4a095cdc0681edf78f/docs/knowledge/contracts/consumption.md)):
   `run-targets.json` ignores unknown top-level keys and skips target entries
   that carry unknown fields, and `machines.json` ignores unknown fields and
   keeps them when rewritten.
@@ -454,7 +454,7 @@ and executes a remote run; Oxide builds the request and maps the result
   qualifies and uses that same reservation for local slot admission. Joined runs
   use their outer session's permit route. Display runs resolve through Barge's
   display order without reserving a local permit ahead of time.
-  [Barge's placement order and live-state filters](https://github.com/inflatable-cookie/barge/blob/68afa145f0de7c3d886f4c9af6b1d222b08b9f81/docs/knowledge/runs.md#resolution-order)
+  [Barge's placement order and live-state filters](https://github.com/inflatable-cookie/barge/blob/d1245026cd59d32255d3bf4a095cdc0681edf78f/docs/knowledge/runs.md#resolution-order)
 - Oxide shows wait positions for the host or machine and prints Barge's
   explanation once as `oxide: placement: …`, including any skipped-target notes
   (such as a `run-targets.json` entry skipped for an unknown field). Ctrl-C
@@ -491,10 +491,17 @@ Submodules and Git LFS cannot travel in the source upload. When the host
 satisfies the requested platform and capability needs, Barge verifies a local
 fallback; otherwise the refusal stands before remote placement.
 
+Pre-send refusals for unsupported source, paths, arguments, checkout
+directories and Barge `cwd` validation use `oxide: refused --platform <spec>:
+<reason>; <what to do>`.
+
 ### The remote command
 
-Remote runs are Barge version 2. Each run has a `prepare` phase and a command,
-both starting at the caller's directory relative to the machine's checkout root.
+Remote runs are Barge version 2. `RunRequest.cwd` carries the caller's
+checkout-relative directory; the checkout root is sent as no value. Barge
+validates the directory and starts both the `prepare` phase and the command
+there. Placement skips awake daemons that do not advertise the `cwd`
+capability.
 
 - The command's Cargo argv is `cargo` with the arguments Oxide would use here.
   The profile recipe travels as `--config` values. The machine places build
@@ -505,8 +512,9 @@ both starting at the caller's directory relative to the machine's checkout root.
   places as Cargo's variables: `CARGO_TARGET_DIR=$BARGE_CACHE_DIR/target`,
   `CARGO_HOME=$BARGE_SHARED_CACHE_DIR/cargo` and
   `CARGO_NET_GIT_FETCH_WITH_CLI=true`, so Barge's Git URL rewrite applies. The
-  request's `env` map holds literal values only, so the paths expand on the
-  machine.
+  launcher does not change directory; Barge applies `RunRequest.cwd` to both
+  phases. The request's `env` map holds literal values only, so the paths expand
+  on the machine.
 - The prepare argv is `cargo fetch`, with the command's toolchain selector,
   manifest and `--config` values, so a patch or source replacement applies.
   `net.offline` is left out, because prepare has network access. It adds
@@ -610,9 +618,9 @@ the run, and the remote machine does not keep it. The client must stay connected
 through `prepare` to answer relay requests. A denied or unavailable credential
 fails preparation and follows the matching-host fallback or exits 75 as above.
 
-See Barge's [version 2 places and phases](https://github.com/inflatable-cookie/barge/blob/68afa145f0de7c3d886f4c9af6b1d222b08b9f81/docs/knowledge/runs.md#version-2-places-and-phases),
-its [remote execution contract](https://github.com/inflatable-cookie/barge/blob/68afa145f0de7c3d886f4c9af6b1d222b08b9f81/docs/knowledge/runs.md#remote-execution)
-and the [migration example](https://github.com/inflatable-cookie/barge/blob/68afa145f0de7c3d886f4c9af6b1d222b08b9f81/docs/knowledge/contracts/consumption.md#migrating-remote-runs-to-v2).
+See Barge's [version 2 places and phases](https://github.com/inflatable-cookie/barge/blob/d1245026cd59d32255d3bf4a095cdc0681edf78f/docs/knowledge/runs.md#version-2-places-and-phases),
+its [remote execution contract](https://github.com/inflatable-cookie/barge/blob/d1245026cd59d32255d3bf4a095cdc0681edf78f/docs/knowledge/runs.md#remote-execution)
+and the [migration example](https://github.com/inflatable-cookie/barge/blob/d1245026cd59d32255d3bf4a095cdc0681edf78f/docs/knowledge/contracts/consumption.md#migrating-remote-runs-to-v2).
 
 Output streams live to stdout and stderr. Barge sends a keepalive after 15
 seconds of quiet; the client enforces a 60-second idle timeout for daemons that
