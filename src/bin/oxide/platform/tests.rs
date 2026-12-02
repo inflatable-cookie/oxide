@@ -1240,6 +1240,52 @@ fn only_an_official_release_names_the_local_toolchain() {
     );
 }
 
+/// One script serves as `rustc` or `rustup`, chosen by the name it runs under.
+const FAKE_TOOLS: &str = "#!/bin/sh
+case \"$(basename \"$0\")\" in
+  rustc)
+    case \"$1\" in
+      --version) echo \"rustc 1.100.0 (fake 2026-11-09)\" ;;
+      -vV) printf 'rustc 1.100.0 (fake 2026-11-09)\\nhost: aarch64-apple-darwin\\n' ;;
+    esac ;;
+  rustup) echo \"1.100.0-aarch64-apple-darwin (default)\" ;;
+esac
+";
+
+/// A compiler outside rustup that reports a plain release.
+const CUSTOM_RUSTC: &str = "#!/bin/sh
+case \"$1\" in
+  --version) echo \"rustc 1.100.0 (custom 2026-11-09)\" ;;
+  -vV) printf 'rustc 1.100.0 (custom 2026-11-09)\\nhost: aarch64-apple-darwin\\n' ;;
+esac
+";
+
+fn write_tool(path: &Path, script: &str) {
+    std::fs::write(path, script).unwrap();
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+}
+
+/// The local command finds `rustc` on PATH. A custom compiler there must not be
+/// named as the official release that rustup reports, even when they agree.
+#[test]
+fn a_custom_rustc_on_path_is_not_named_even_when_rustup_names_an_official_release() {
+    let fixture = Fixture::new();
+    let proxy = fixture.root.join("proxy");
+    std::fs::create_dir_all(&proxy).unwrap();
+    write_tool(&proxy.join("rustup"), FAKE_TOOLS);
+    // Rustup's proxy is the same file under the name `rustc`.
+    std::fs::hard_link(proxy.join("rustup"), proxy.join("rustc")).unwrap();
+    let path = std::env::join_paths([&proxy]).unwrap();
+    assert_eq!(record::portable_release_on(Some(&path)).unwrap(), "1.100.0");
+
+    let custom = fixture.root.join("custom");
+    std::fs::create_dir_all(&custom).unwrap();
+    write_tool(&custom.join("rustc"), CUSTOM_RUSTC);
+    let path = std::env::join_paths([&custom, &proxy]).unwrap();
+    let why = record::portable_release_on(Some(&path)).unwrap_err();
+    assert!(why.contains("not rustup's proxy"), "{why}");
+}
+
 #[test]
 fn a_remote_run_says_once_when_the_machine_is_not_told_a_toolchain() {
     let fixture = Fixture::new();

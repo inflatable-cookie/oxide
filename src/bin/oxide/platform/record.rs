@@ -5,6 +5,8 @@ use super::constraint;
 use super::source::Snapshot;
 use crate::cli::Invocation;
 use barge::run::{LogRef, RunOutcome, RunResult};
+use std::ffi::OsStr;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
@@ -160,21 +162,49 @@ pub(super) fn rustc_version() -> Option<String> {
     output_text(Command::new(compiler()).arg("--version"))
 }
 
-/// The release a machine can name for the local toolchain, or why none can
-/// be named. Only an official toolchain qualifies: rustup must name the active
-/// toolchain `<release>-<host triple>` (or `stable-<host triple>`), and
-/// `RUSTC` must be unset.
+/// The release a machine can name for the local toolchain, or why none can be
+/// named. Only an official toolchain qualifies: `RUSTC` must be unset, the
+/// `rustc` that PATH resolves must be rustup's proxy, and rustup must name the
+/// active toolchain `<release>-<host triple>` (or `stable-<host triple>`).
 pub(super) fn portable_release() -> Result<String, String> {
     if std::env::var_os("RUSTC").is_some_and(|value| !value.is_empty()) {
         return Err("RUSTC names a compiler the machine cannot have".to_owned());
     }
-    let line = rustc_version().ok_or("the local rustc version cannot be read")?;
-    let verbose =
-        output_text(Command::new(compiler()).arg("-vV")).ok_or("rustc -vV cannot be read")?;
-    let active = output_text(Command::new("rustup").args(["show", "active-toolchain"]))
+    portable_release_on(std::env::var_os("PATH").as_deref())
+}
+
+/// [`portable_release`] for a given PATH, where the local command finds `rustc`.
+pub(super) fn portable_release_on(path: Option<&OsStr>) -> Result<String, String> {
+    let rustc = on_path(path, "rustc").ok_or("rustc is not on PATH")?;
+    let rustup = on_path(path, "rustup").ok_or("rustup is not on PATH")?;
+    if !same_file(&rustc, &rustup) {
+        return Err(
+            "the rustc on PATH is not rustup's proxy, so it is not an official toolchain"
+                .to_owned(),
+        );
+    }
+    let line = output_text(Command::new(&rustc).arg("--version"))
+        .ok_or("the local rustc version cannot be read")?;
+    let verbose = output_text(Command::new(&rustc).arg("-vV")).ok_or("rustc -vV cannot be read")?;
+    let active = output_text(Command::new(&rustup).args(["show", "active-toolchain"]))
         .and_then(|text| text.split_whitespace().next().map(str::to_owned))
         .ok_or("rustup cannot name the active toolchain")?;
     release_of(&line, &verbose, &active)
+}
+
+/// The file `name` resolves to on `path`, which is how the command finds it.
+fn on_path(path: Option<&OsStr>, name: &str) -> Option<PathBuf> {
+    std::env::split_paths(path?)
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+/// Whether two paths name the same file, so a hard link or symlink counts.
+fn same_file(first: &Path, second: &Path) -> bool {
+    match (std::fs::metadata(first), std::fs::metadata(second)) {
+        (Ok(first), Ok(second)) => first.dev() == second.dev() && first.ino() == second.ino(),
+        _ => false,
+    }
 }
 
 /// The pure decision behind [`portable_release`]: `version_line` is
