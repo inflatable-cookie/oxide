@@ -13,6 +13,7 @@ mod remote;
 mod source;
 #[cfg(test)]
 mod tests;
+mod workspace;
 
 pub(crate) use record::LocalRecord;
 

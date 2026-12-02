@@ -6,6 +6,7 @@
 
 use super::paths::{self, Kind};
 use super::source;
+use super::workspace;
 use crate::cli::{self, Invocation, Profile};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -263,16 +264,19 @@ pub(super) fn build(
     // Cargo picks the package from the working directory; the machine starts
     // at the root, so name the same manifest.
     if manifest.is_none() && !nested.as_os_str().is_empty() {
-        let found = nearest_manifest(caller.root, caller.cwd)
+        let found = nearest_manifest(caller.uploaded, nested)?
             .ok_or("no Cargo.toml between this directory and the checkout root")?;
-        if found.parent() != Some(caller.root) {
+        if found
+            .parent()
+            .is_some_and(|parent| !parent.as_os_str().is_empty())
+        {
             let found = found
                 .to_str()
-                .ok_or("--platform needs a UTF-8 manifest path")?;
-            let rebased = paths::rebase(caller.root, caller.cwd, "--manifest-path", found)?;
+                .ok_or("--platform needs a UTF-8 manifest path")?
+                .to_owned();
             argv.push("--manifest-path".to_owned());
-            argv.push(rebased.clone());
-            manifest = Some(rebased);
+            argv.push(found.clone());
+            manifest = Some(found);
         }
     }
     let mut config = invocation.profile.config_recipe().to_vec();
@@ -299,7 +303,7 @@ pub(super) fn build(
     // selector, manifest and `--config` values (a patch or source replacement
     // changes what is fetched), and the lock Cargo uses for that manifest.
     let selected = manifest.clone().unwrap_or_else(|| "Cargo.toml".to_owned());
-    let locked = lock_for(caller.root, caller.uploaded, &selected)?;
+    let locked = lock_for(caller.uploaded, &selected)?;
     let mut prepare = vec!["cargo".to_owned()];
     prepare.extend(selector);
     prepare.push("fetch".to_owned());
@@ -426,42 +430,14 @@ fn options_for_machine(
 /// Whether the lock Cargo reads for the manifest at `manifest` (relative to the
 /// root) is in the uploaded tree. Cargo reads it beside the workspace root it
 /// selects for that manifest.
-fn lock_for(root: &Path, uploaded: &source::Tree<'_>, manifest: &str) -> Result<bool, String> {
-    let lock = workspace_dir(root, manifest)?.join("Cargo.lock");
-    let lock = lock
-        .to_str()
-        .ok_or("--platform needs a UTF-8 manifest path")?;
-    uploaded.holds(lock)
-}
-
-/// The directory, relative to the root, of the workspace Cargo selects for
-/// `manifest`. Cargo answers from the checkout's manifests, which stand in for
-/// the upload: they differ only in ignored files. Exclusions, membership and an
-/// explicit `package.workspace` all come from Cargo's own rules. The command
-/// reads nothing else and writes no lock.
-fn workspace_dir(root: &Path, manifest: &str) -> Result<PathBuf, String> {
-    let mut command = std::process::Command::new("cargo");
-    command
-        .current_dir(root)
-        .args(["locate-project", "--workspace", "--manifest-path", manifest]);
-    let output = crate::budget::output(&mut command)
-        .map_err(|error| format!("cannot run cargo locate-project: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "cargo cannot place {manifest} in a workspace: {}",
-            crate::config::bounded(String::from_utf8_lossy(&output.stderr).trim())
-        ));
-    }
-    let located: serde_json::Value = serde_json::from_slice(&output.stdout)
-        .map_err(|error| format!("cargo locate-project answered unreadably: {error}"))?;
-    let workspace = located["root"]
-        .as_str()
-        .and_then(|path| Path::new(path).parent())
-        .ok_or("cargo locate-project named no workspace root")?;
-    workspace
-        .strip_prefix(root)
-        .map(Path::to_path_buf)
-        .map_err(|_| "cargo's workspace root is outside the checkout".to_owned())
+fn lock_for(uploaded: &source::Tree<'_>, manifest: &str) -> Result<bool, String> {
+    let root = workspace::root_of(uploaded, manifest)?;
+    let lock = if root.is_empty() {
+        "Cargo.lock".to_owned()
+    } else {
+        format!("{root}/Cargo.lock")
+    };
+    uploaded.holds(&lock)
 }
 
 fn environment(profile: Profile, caller: &Caller<'_>) -> Result<BTreeMap<String, String>, String> {
@@ -514,11 +490,19 @@ fn refuse_local_path(what: &str, name: &str, value: &str) -> Result<(), String> 
     Ok(())
 }
 
-fn nearest_manifest(root: &Path, cwd: &Path) -> Option<PathBuf> {
-    cwd.ancestors()
-        .take_while(|directory| directory.starts_with(root))
-        .map(|directory| directory.join("Cargo.toml"))
-        .find(|manifest| manifest.is_file())
+/// The nearest `Cargo.toml` from `nested` up to the root, as the upload holds
+/// it, relative to the root.
+fn nearest_manifest(uploaded: &source::Tree<'_>, nested: &Path) -> Result<Option<PathBuf>, String> {
+    for directory in nested.ancestors() {
+        let manifest = directory.join("Cargo.toml");
+        let name = manifest
+            .to_str()
+            .ok_or("--platform needs a UTF-8 manifest path")?;
+        if uploaded.holds(name)? {
+            return Ok(Some(manifest));
+        }
+    }
+    Ok(None)
 }
 
 /// Cargo and rustup read these from the working directory up. Below the root

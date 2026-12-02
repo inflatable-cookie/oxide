@@ -2626,6 +2626,109 @@ fn a_package_cargo_cannot_place_is_refused_before_the_run() {
 }
 
 #[test]
+fn a_toolchain_the_local_machine_lacks_still_selects_the_lock() {
+    // The lock is chosen from the upload with no local Cargo, so a pinned
+    // toolchain that is not installed here does not stop the run.
+    let fixture = Fixture::new();
+    fixture.machine(FOREIGN);
+    fixture.write(
+        "nested/Cargo.toml",
+        "[package]\nname = \"nested\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+    );
+    fixture.write("nested/src/lib.rs", "");
+    fixture.write("nested/Cargo.lock", "version = 4\n");
+    let mut options = args(&["--"]);
+    options.extend(args(&[
+        "cargo",
+        "+1.999.0",
+        "check",
+        "--manifest-path",
+        "nested/Cargo.toml",
+    ]));
+    let invocation = parse_exec(&options).unwrap().unwrap();
+    let fake = Fake::exits(0);
+    let mut setup = Setup::new(&fake);
+    setup.environment = environment(&[(PLATFORM_ENV, FOREIGN)]);
+    let ran = setup.run(&fixture, &invocation);
+    assert_eq!(ran.code(), 0, "{}", ran.stderr);
+    let requests = fake.requests.borrow();
+    assert_eq!(
+        requests[0].0.prepare,
+        Some(sent(
+            Phase::Prepare,
+            &[
+                "cargo",
+                "+1.999.0",
+                "fetch",
+                "--locked",
+                "--manifest-path",
+                "nested/Cargo.toml"
+            ]
+        ))
+    );
+}
+
+#[test]
+fn an_ignored_root_manifest_is_not_a_workspace_the_machine_sees() {
+    // The root manifest is ignored, so the upload lacks it. Its empty
+    // `[workspace]` would refuse `nested` if the checkout were consulted; the
+    // machine sees `nested` as its own package and reads its own lock.
+    let fixture = Fixture::new();
+    fixture.git(&["rm", "--cached", "--quiet", "Cargo.toml"]);
+    fixture.write(".gitignore", "ignored.txt\ntarget/\n/Cargo.toml\n");
+    fixture.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = []\n\n[package]\nname = \"app\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write(
+        "nested/Cargo.toml",
+        "[package]\nname = \"nested\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write("nested/src/lib.rs", "");
+    fixture.commit();
+    let selected = |fixture: &Fixture| {
+        build_in(
+            fixture,
+            "",
+            &invocation("check", &["--manifest-path", "nested/Cargo.toml"]),
+            &[],
+        )
+        .unwrap()
+        .prepare
+    };
+    assert_eq!(
+        selected(&fixture),
+        ["cargo", "fetch", "--manifest-path", "nested/Cargo.toml"]
+    );
+    fixture.write("nested/Cargo.lock", "version = 4\n");
+    assert_eq!(
+        selected(&fixture),
+        [
+            "cargo",
+            "fetch",
+            "--locked",
+            "--manifest-path",
+            "nested/Cargo.toml"
+        ]
+    );
+}
+
+#[test]
+fn a_run_below_an_ignored_manifest_names_the_manifest_the_upload_holds() {
+    // `nested/Cargo.toml` is ignored, so the machine has only the root manifest.
+    // Naming the ignored file would point the machine at nothing.
+    let fixture = Fixture::new();
+    fixture.write(".gitignore", "ignored.txt\ntarget/\nnested/Cargo.toml\n");
+    fixture.write(
+        "nested/Cargo.toml",
+        "[package]\nname = \"nested\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write("nested/src/lib.rs", "");
+    let built = build_in(&fixture, "nested/src", &invocation("check", &[]), &[]).unwrap();
+    assert_eq!(built.prepare, ["cargo", "fetch"]);
+}
+
+#[test]
 fn an_unconfirmed_result_is_reported_and_never_repeated() {
     let fixture = Fixture::new();
     let platform = host_platform();

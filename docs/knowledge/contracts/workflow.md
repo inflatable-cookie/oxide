@@ -482,19 +482,22 @@ both starting at the machine's checkout root.
 - The prepare argv is `cargo fetch`, with the command's toolchain selector,
   manifest and `--config` values, so a patch or source replacement applies.
   `net.offline` is left out, because prepare has network access. It adds
-  `--locked` exactly when the `Cargo.lock` beside the workspace root that Cargo
-  selects for the manifest is in the uploaded tree. Oxide asks
-  `cargo locate-project --workspace` in the checkout, so membership, `exclude`
-  and `package.workspace` follow Cargo's own rules. The checkout's manifests
-  stand in for the upload; they differ only in ignored files, which the upload
-  omits. A package Cargo cannot place is refused before the run, as the command
-  would refuse it. Cargo is a rustup proxy, so prepare also installs the
-  toolchain that `RUSTUP_TOOLCHAIN` names or the checkout pins. No separate
-  toolchain step runs.
+  `--locked` exactly when the `Cargo.lock` beside the workspace root is in the
+  uploaded tree. Oxide finds that root from the manifests in the upload, by
+  Cargo's rule: an explicit `package.workspace`, a package that is its own
+  workspace, or the nearest ancestor `[workspace]` that lists the package as a
+  member and does not exclude it. Globs in `members` and `exclude` match whole
+  path components (`*`, `?`, `[...]`, `**`). No local Cargo runs, so the
+  requested toolchain need not be installed here, and an ignored manifest
+  neither joins nor blocks a workspace. A package the upload's manifests place
+  in no workspace is refused before the run, as the command would refuse it.
+  Cargo is a rustup proxy, so prepare also installs the toolchain that
+  `RUSTUP_TOOLCHAIN` names or the checkout pins. No separate toolchain step
+  runs.
 - The machine starts at its checkout root. A run from outside the checkout
   refuses, as does one with `.cargo/config*` or `rust-toolchain*` between the
-  working directory and the root. A subdirectory adds the manifest Cargo would
-  select there.
+  working directory and the root. A subdirectory adds the nearest `Cargo.toml`
+  the upload holds, so an ignored manifest is never named.
 - Path options are rewritten relative to the root, and refuse a path outside
   the checkout: `--manifest-path` (and `-m`), a `--target` or
   `CARGO_BUILD_TARGET` specification file, `--lockfile-path`, `--artifact-dir`,

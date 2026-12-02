@@ -88,9 +88,8 @@ pub(super) fn root(directory: &Path) -> Result<PathBuf, String> {
         .map_err(|error| format!("cannot resolve the checkout {top}: {error}"))
 }
 
-/// Whether the uploaded `tree` holds `name` at its root. A file the checkout
-/// ignores is not uploaded, so the machine does not see it either.
-/// The uploaded tree, read through Git: what the machine will see.
+/// The uploaded tree, read through Git: what the machine will see. A file the
+/// checkout ignores is not in it, so the machine does not see it either.
 pub(super) struct Tree<'a> {
     root: &'a Path,
     id: &'a str,
@@ -111,6 +110,18 @@ impl<'a> Tree<'a> {
         Ok(listed
             .split(|byte| *byte == 0)
             .any(|name| name == path.as_bytes()))
+    }
+
+    /// The text of the file at `path`, or `None` when the tree does not hold it.
+    pub(super) fn text(&self, path: &str) -> Result<Option<String>, String> {
+        if !self.holds(path)? {
+            return Ok(None);
+        }
+        let object = format!("{}:{path}", self.id);
+        let bytes = git(self.root, None, &["cat-file", "blob", object.as_str()])?;
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| format!("{path} in the upload is not UTF-8"))
     }
 }
 
