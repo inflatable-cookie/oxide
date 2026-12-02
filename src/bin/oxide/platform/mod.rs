@@ -23,8 +23,9 @@ use crate::session_broker::{JoinedSession, SessionWatch};
 use crate::store::{HostPermit, PlacementCapacity, Store};
 use crate::{budget, process, wrapper};
 use barge::run::{
-    Capabilities, DenyReason, DisplayUnavailable, Fallback, HostCapacity, PlatformConstraint,
-    Resolution, RunOwner, RunRequest, RunSource, RunVersion, Waiting,
+    CandidateStatus, Capabilities, DenyReason, DisplayLease, DisplayUnavailable, Fallback,
+    HostCapacity, PlatformConstraint, PlatformRequirement, Resolution, RunOwner, RunRequest,
+    RunSource, RunVersion, Waiting,
 };
 use barge::Barge;
 use std::ffi::OsString;
@@ -43,17 +44,64 @@ const SESSION_ENDED: &str = "the outer Oxide session ended";
 /// What a verification command asked for.
 #[derive(Debug)]
 pub(crate) struct Selection {
-    /// The constraint and the text it came from.
-    platform: Option<(String, PlatformConstraint)>,
+    /// The requirement and the text it came from.
+    platform: Option<(String, PlatformRequirement)>,
     run_result: Option<PathBuf>,
     exec: Option<command::ExecCargo>,
+}
+
+/// Local execution details carried from placement to the local runner.
+#[derive(Debug)]
+pub(crate) struct LocalDispatch {
+    pub record: Option<Box<LocalRecord>>,
+    pub reserved: Option<Box<ReservedLocal>>,
+    pub display: Option<Box<HeldDisplay>>,
+    pub requested_platform: Option<String>,
+}
+
+/// A host display reservation held until the local command finishes.
+#[derive(Debug)]
+pub(crate) struct HeldDisplay {
+    barge: Barge,
+    lease: DisplayLease,
+    returned: bool,
+}
+
+impl HeldDisplay {
+    fn new(barge: Barge, lease: DisplayLease) -> Self {
+        Self {
+            barge,
+            lease,
+            returned: false,
+        }
+    }
+
+    /// Return the display reservation once the local command has stopped.
+    pub(crate) fn give_back(&mut self) {
+        if self.returned {
+            return;
+        }
+        self.returned = true;
+        if let Err(error) = self.barge.machine_return(self.lease.id()) {
+            eprintln!(
+                "oxide: WARNING: could not return host display lease {}: {error}; see `barge run status`",
+                self.lease.id()
+            );
+        }
+    }
+}
+
+impl Drop for HeldDisplay {
+    fn drop(&mut self) {
+        self.give_back();
+    }
 }
 
 /// Where the command goes next.
 #[derive(Debug)]
 pub(crate) enum Dispatch {
-    /// Run here, carrying a permit if placement reserved one.
-    Local(Option<Box<LocalRecord>>, Option<Box<ReservedLocal>>),
+    /// Run here, carrying any host permit or display reservation from placement.
+    Local(LocalDispatch),
     /// The command is finished.
     Exit(u8),
 }
@@ -113,11 +161,14 @@ pub(crate) fn select(
                 .into_string()
                 .map_err(|_| format!("{source} must be valid UTF-8"))?;
             constraint::parse(&value)
-                .map(|constraint| (value, constraint))
+                .map(|requirement| (value, requirement))
                 .map_err(|error| format!("{source}: {error}"))
         })
         .transpose()?
-        .filter(|(_, constraint)| *constraint != PlatformConstraint::Local);
+        .filter(|(_, requirement)| {
+            requirement.platform != PlatformConstraint::Local
+                || requirement.needs != Capabilities::default()
+        });
     let run_result = invocation
         .run_result
         .clone()
@@ -177,6 +228,8 @@ struct Host<'a> {
     #[cfg(test)]
     probe: Option<&'a dyn barge::run::RemoteStateProbe>,
     #[cfg(test)]
+    display_lock: Option<&'a dyn barge::run::DisplayLock>,
+    #[cfg(test)]
     admission_now: &'a dyn Fn() -> Instant,
     stdout: &'a mut dyn Write,
     stderr: &'a mut dyn Write,
@@ -224,6 +277,8 @@ pub(crate) fn run(
         #[cfg(test)]
         probe: None,
         #[cfg(test)]
+        display_lock: None,
+        #[cfg(test)]
         admission_now: &Instant::now,
         stdout: &mut std::io::stdout(),
         stderr: &mut std::io::stderr(),
@@ -265,16 +320,26 @@ fn dispatch(
     let directory = command::manifest(invocation, selection.exec.as_ref())
         .and_then(|manifest| host.cwd.join(manifest).parent().map(Path::to_path_buf))
         .unwrap_or_else(|| host.cwd.clone());
-    let Some((text, constraint)) = selection.platform else {
-        let record = admitted!(local_record(selection.run_result, invocation, &directory));
-        return Ok(Dispatch::Local(record, None));
+    let Some((text, requirement)) = selection.platform else {
+        let record = admitted!(local_record(
+            selection.run_result,
+            invocation,
+            &directory,
+            None,
+        ));
+        return Ok(Dispatch::Local(LocalDispatch {
+            record,
+            reserved: None,
+            display: None,
+            requested_platform: None,
+        }));
     };
     let root = admitted!(source::root(&directory));
     let snapshot = admitted!(source::snapshot(&root, source::Purpose::Platform));
     let barge = account()?;
     let mut request = RunRequest {
-        platform: constraint,
-        needs: Capabilities::default(),
+        platform: requirement.platform,
+        needs: requirement.needs,
         source: RunSource {
             repo: snapshot.repo.clone(),
             base: snapshot.base.clone(),
@@ -317,12 +382,15 @@ fn dispatch(
             )));
         }
     };
-    let _ = writeln!(host.stderr, "oxide: placement: {}", resolution.why());
+    let why = placement_why(&resolution);
+    let _ = writeln!(host.stderr, "oxide: placement: {why}");
     let waited = waited.map(|since: Instant| since.elapsed());
     if let Some(waited) = waited {
         let (capacity, ending) = match &resolution {
             Resolution::Remote { .. } => ("remote", "remote slot ready"),
-            Resolution::LocalNative { .. } => ("placement", "host ready"),
+            Resolution::LocalNative { .. } | Resolution::LocalDisplay { .. } => {
+                ("placement", "host ready")
+            }
             _ => ("remote", "no remote slot"),
         };
         let _ = writeln!(
@@ -333,8 +401,18 @@ fn dispatch(
     }
     match resolution {
         Resolution::LocalNative { .. } => {
-            let record = admitted!(local_record(selection.run_result, invocation, &directory));
-            Ok(Dispatch::Local(record, reserved))
+            let record = admitted!(local_record(
+                selection.run_result,
+                invocation,
+                &directory,
+                Some(&text),
+            ));
+            Ok(Dispatch::Local(LocalDispatch {
+                record,
+                reserved,
+                display: None,
+                requested_platform: Some(text),
+            }))
         }
         Resolution::LocalContainer { lease, .. } => {
             barge.container_return(lease.id()).map_err(|error| {
@@ -359,6 +437,7 @@ fn dispatch(
                 exec: selection.exec.as_ref(),
                 root: &root,
                 run_result: selection.run_result.as_deref(),
+                requested_platform: &text,
                 started,
                 waited,
             };
@@ -366,17 +445,35 @@ fn dispatch(
                 remote::Ended::Exit(code) => Ok(Dispatch::Exit(code)),
                 remote::Ended::FallBack => {
                     // The local run reads the files as they are now.
-                    let record =
-                        admitted!(local_record(selection.run_result, invocation, &directory));
-                    Ok(Dispatch::Local(record, None))
+                    let record = admitted!(local_record(
+                        selection.run_result,
+                        invocation,
+                        &directory,
+                        Some(&text),
+                    ));
+                    Ok(Dispatch::Local(LocalDispatch {
+                        record,
+                        reserved: None,
+                        display: None,
+                        requested_platform: Some(text),
+                    }))
                 }
             }
         }
         Resolution::LocalDisplay { lease, .. } => {
-            let _ = barge.machine_return(lease.id());
-            Err(format!(
-                "--platform {text} resolved to a display, which no command asks for"
-            ))
+            let held_display = HeldDisplay::new(barge, lease);
+            let record = admitted!(local_record(
+                selection.run_result,
+                invocation,
+                &directory,
+                Some(&text),
+            ));
+            Ok(Dispatch::Local(LocalDispatch {
+                record,
+                reserved: None,
+                display: Some(Box::new(held_display)),
+                requested_platform: Some(text),
+            }))
         }
         _ => Err(format!(
             "--platform {text} resolved to a placement this Oxide does not know"
@@ -388,13 +485,41 @@ fn local_record(
     path: Option<PathBuf>,
     invocation: &Invocation,
     directory: &Path,
+    requested_platform: Option<&str>,
 ) -> Result<Option<Box<LocalRecord>>, String> {
     path.map(|path| {
         let root = source::root(directory)?;
         let snapshot = source::snapshot(&root, source::Purpose::Record)?;
-        Ok(Box::new(LocalRecord::prepare(path, invocation, &snapshot)))
+        Ok(Box::new(LocalRecord::prepare(
+            path,
+            invocation,
+            &snapshot,
+            requested_platform,
+        )))
     })
     .transpose()
+}
+
+/// Include any skipped candidate notes (such as unreadable `run-targets.json`
+/// entries) on the `oxide: placement:` line without duplicating notes Barge
+/// already formatted in `why()`.
+fn placement_why(resolution: &Resolution) -> String {
+    let why = resolution.why();
+    let extra: Vec<String> = resolution
+        .candidates()
+        .iter()
+        .filter(|candidate| candidate.status == CandidateStatus::Skipped)
+        .filter_map(|candidate| {
+            let skipped = format!("{} skipped ({})", candidate.target, candidate.note);
+            let filtered = format!("{}: {}", candidate.target, candidate.note);
+            (!why.contains(&skipped) && !why.contains(&filtered)).then_some(skipped)
+        })
+        .collect();
+    if extra.is_empty() {
+        why.to_owned()
+    } else {
+        format!("{why}; {}", extra.join(", "))
+    }
 }
 
 enum Resolved {
@@ -418,6 +543,9 @@ fn resolve(
         request.fallback == Fallback::LocalAllowed
             && request.platform != PlatformConstraint::Local
             && !request.needs.display
+            && request.needs.labels.is_empty()
+            && !request.needs.gpu
+            && request.needs.min_vram_bytes.unwrap_or_default() == 0
             && request.platform.matches(&constraint::host())
     });
     // The first probe can choose a remote without opening any local pool.
@@ -445,6 +573,10 @@ fn resolve(
         let probe = host.probe;
         #[cfg(not(test))]
         let probe = None;
+        #[cfg(test)]
+        let display_lock = host.display_lock;
+        #[cfg(not(test))]
+        let display_lock = None;
         let poll_started = Instant::now();
         let mut progress = |waiting: Waiting| {
             waited.get_or_insert_with(Instant::now);
@@ -463,8 +595,17 @@ fn resolve(
                 shown = Some(waiting);
             }
         };
-        let mut resolution = resolve_slice(barge, request, slice, &mut progress, gate, probe)
-            .map_err(|error| format!("Barge could not resolve the platform: {error}"))?;
+        let mut resolution = resolve_slice(
+            barge,
+            request,
+            slice,
+            &mut progress,
+            gate,
+            probe,
+            display_lock,
+        )
+        .map_err(|error| format!("Barge could not resolve the platform: {error}"))?;
+        let expired_why = placement_why(&resolution);
         match &mut resolution {
             Resolution::Denied {
                 reason: DenyReason::MachinesFull,
@@ -475,7 +616,6 @@ fn resolve(
             }
             Resolution::Denied {
                 reason: reason @ DenyReason::MachinesFiltered { .. },
-                why,
                 ..
             } if request.fallback == Fallback::LocalAllowed => {
                 // Like a full slot, a live filter can clear on the next poll.
@@ -488,7 +628,7 @@ fn resolve(
                     );
                     shown = None;
                 }
-                filtered = Some((reason.clone(), std::mem::take(why)));
+                filtered = Some((reason.clone(), expired_why));
                 continue;
             }
             Resolution::LocalNative { reservation, .. } => {
@@ -550,7 +690,21 @@ fn resolve_slice(
     progress: &mut dyn FnMut(Waiting),
     capacity: Option<&dyn HostCapacity>,
     probe: Option<&dyn barge::run::RemoteStateProbe>,
+    display_lock: Option<&dyn barge::run::DisplayLock>,
 ) -> barge::Result<Resolution> {
+    #[cfg(test)]
+    if let Some(lock) = display_lock {
+        return barge.run_resolve_with(
+            request,
+            Some(slice),
+            progress,
+            lock,
+            &barge::run::DefaultDisplay,
+            probe.unwrap_or(&barge::run::NoRemoteStateProbe),
+        );
+    }
+    #[cfg(not(test))]
+    let _ = display_lock;
     if let Some(probe) = probe {
         return barge.run_resolve_with_capacity(request, Some(slice), progress, probe, capacity);
     }

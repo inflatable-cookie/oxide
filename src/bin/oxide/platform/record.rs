@@ -41,27 +41,42 @@ pub(super) fn clear(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Publish the whole record or none of it.
-pub(super) fn write(path: &Path, result: &RunResult) -> Result<(), String> {
-    let bytes = serde_json::to_vec_pretty(result).map_err(|error| failed(path, &error))?;
+/// Publish the whole record or none of it, with Oxide's extra fields when set.
+fn write_with_extras(
+    path: &Path,
+    result: &RunResult,
+    requested_toolchain: Option<Option<&str>>,
+    requested_platform: Option<&str>,
+) -> Result<(), String> {
+    let mut value = serde_json::to_value(result).map_err(|error| failed(path, &error))?;
+    if let Some(object) = value.as_object_mut() {
+        if let Some(toolchain) = requested_toolchain {
+            let toolchain = toolchain.map_or(serde_json::Value::Null, serde_json::Value::from);
+            object.insert("requested_toolchain".to_owned(), toolchain);
+        }
+        if let Some(platform) = requested_platform {
+            object.insert(
+                "requested_platform".to_owned(),
+                serde_json::Value::from(platform),
+            );
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(&value).map_err(|error| failed(path, &error))?;
     publish(path, bytes)
 }
 
-/// A remote run's record: Barge's result plus `requested_toolchain`, the
-/// `RUSTUP_TOOLCHAIN` the request sent, or null when the checkout or the machine
-/// chose it. Barge's `toolchain` stays the compiler the machine reported.
+/// A remote run's record: Barge's result plus `requested_toolchain` (the
+/// `RUSTUP_TOOLCHAIN` the request sent, or null when the checkout or the
+/// machine chose it) and `requested_platform` (the requested platform string,
+/// including any `+need` suffixes). Barge's `toolchain` stays the compiler the
+/// machine reported, and `platform` stays its concrete platform.
 pub(super) fn write_remote(
     path: &Path,
     result: &RunResult,
     requested: Option<&str>,
+    requested_platform: &str,
 ) -> Result<(), String> {
-    let mut value = serde_json::to_value(result).map_err(|error| failed(path, &error))?;
-    if let Some(object) = value.as_object_mut() {
-        let requested = requested.map_or(serde_json::Value::Null, serde_json::Value::from);
-        object.insert("requested_toolchain".to_owned(), requested);
-    }
-    let bytes = serde_json::to_vec_pretty(&value).map_err(|error| failed(path, &error))?;
-    publish(path, bytes)
+    write_with_extras(path, result, Some(requested), Some(requested_platform))
 }
 
 fn failed(path: &Path, error: &dyn std::fmt::Display) -> String {
@@ -87,10 +102,16 @@ fn publish(path: &Path, mut bytes: Vec<u8>) -> Result<(), String> {
 pub(crate) struct LocalRecord {
     path: PathBuf,
     result: RunResult,
+    requested_platform: Option<String>,
 }
 
 impl LocalRecord {
-    pub(super) fn prepare(path: PathBuf, invocation: &Invocation, source: &Snapshot) -> Self {
+    pub(super) fn prepare(
+        path: PathBuf,
+        invocation: &Invocation,
+        source: &Snapshot,
+        requested_platform: Option<&str>,
+    ) -> Self {
         let cargo = crate::runner::cargo_build_command(invocation);
         let command = std::iter::once("cargo".to_owned())
             .chain(
@@ -126,6 +147,7 @@ impl LocalRecord {
                 mode: None,
                 labels: Vec::new(),
             },
+            requested_platform: requested_platform.map(str::to_owned),
         }
     }
 
@@ -141,7 +163,12 @@ impl LocalRecord {
         self.result.started_ms = now.saturating_sub(elapsed);
         self.result.finished_ms = now;
         self.result.outcome = outcome;
-        write(&self.path, &self.result)
+        write_with_extras(
+            &self.path,
+            &self.result,
+            None,
+            self.requested_platform.as_deref(),
+        )
     }
 }
 

@@ -88,17 +88,31 @@ fn run_session(
     }) {
         return Ok(code);
     }
-    let (record, reserved) = match platform {
+    let (record, reserved, mut display, requested_platform) = match platform {
         Some(selection) => match timing::timed(Phase::Placement, || {
             platform::run(&invocation, selection, joined)
         })? {
             platform::Dispatch::Exit(code) => return Ok(code),
-            platform::Dispatch::Local(record, reserved) => (record, reserved),
+            platform::Dispatch::Local(local) => (
+                local.record,
+                local.reserved,
+                local.display,
+                local.requested_platform,
+            ),
         },
-        None => (None, None),
+        None => (None, None, None, None),
     };
     oxide_storage::lease::admission_cost::start_summary();
-    let outcome = run_invocation_inner(invocation, joined, record, reserved);
+    let outcome = run_invocation_inner(
+        invocation,
+        joined,
+        record,
+        reserved,
+        requested_platform.as_deref(),
+    );
+    if let Some(display) = display.as_deref_mut() {
+        display.give_back();
+    }
     if let Some(summary) = oxide_storage::lease::admission_cost::take_summary() {
         eprintln!("oxide: {summary}");
     }
@@ -241,6 +255,7 @@ fn run_invocation_inner(
     joined: Option<&JoinedSession>,
     record: Option<Box<platform::LocalRecord>>,
     reserved: Option<Box<platform::ReservedLocal>>,
+    requested_platform: Option<&str>,
 ) -> Result<u8, String> {
     let (selected, permit) = match reserved {
         Some(reserved) => (Some(reserved.pool), Some(reserved.permit)),
@@ -327,6 +342,7 @@ fn run_invocation_inner(
         primary.wrapper_note,
         output_note,
         &primary.chosen_temp,
+        requested_platform,
     );
     let origin = oxide_storage::release_trace::phase("freshness finish", || {
         timing::timed(Phase::Freshness, || {
@@ -1111,12 +1127,16 @@ fn compose_summary_note(
     wrapper_note: Option<String>,
     output_note: Option<String>,
     chosen_temp: &child_temp::Chosen,
+    requested_platform: Option<&str>,
 ) -> Option<String> {
     let mut notes = [gate.describe(), wrapper_note, output_note]
         .into_iter()
         .flatten()
         .collect::<Vec<_>>();
     notes.push(chosen_temp.note());
+    if let Some(platform) = requested_platform {
+        notes.push(format!("platform {platform}"));
+    }
     if prepared.selection_mode == Some(removable::DriveMode::Permanent) {
         if let Some(reason) = prepared.fallback_reason.as_deref() {
             notes.push(format!(

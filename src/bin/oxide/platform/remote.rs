@@ -105,6 +105,7 @@ pub(super) struct Run<'a> {
     pub(super) exec: Option<&'a command::ExecCargo>,
     pub(super) root: &'a Path,
     pub(super) run_result: Option<&'a Path>,
+    pub(super) requested_platform: &'a str,
     pub(super) started: Instant,
     /// Time spent waiting for a machine.
     pub(super) waited: Option<Duration>,
@@ -180,6 +181,11 @@ pub(super) fn run(
     let machine = lease.machine().to_owned();
     let slot = lease.slot();
     let platform = constraint::shown(lease.platform());
+    let platform = if run.requested_platform == platform {
+        platform
+    } else {
+        format!("{platform} ({})", run.requested_platform)
+    };
     let mut held = Held {
         barge,
         lease,
@@ -318,7 +324,7 @@ pub(super) fn run(
     };
 
     let written = run.run_result.map_or(Ok(()), |path| {
-        record::write_remote(path, &result, requested.as_deref())
+        record::write_remote(path, &result, requested.as_deref(), run.requested_platform)
     });
     let _ = writeln!(
         host.stderr,

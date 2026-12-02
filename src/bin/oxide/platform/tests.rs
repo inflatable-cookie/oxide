@@ -10,8 +10,8 @@ use crate::identity::SlotKey;
 use crate::store::tests::{init_lease_fixture, permit_snapshot};
 use crate::store::{Acquired, Admission, Lease, WaitAccounting};
 use barge::run::{
-    LogRef, MachineLease, NoRemoteStateProbe, Platform, RemoteLiveState, RemoteLoad,
-    RemoteStateProbe, RunOutcome, RunResult, RunSourceMode, RunStage, RunVersion,
+    DisplayLock, LockState, LogRef, MachineLease, NoRemoteStateProbe, Platform, RemoteLiveState,
+    RemoteLoad, RemoteStateProbe, RunOutcome, RunResult, RunSourceMode, RunStage, RunVersion,
 };
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
@@ -372,6 +372,7 @@ struct Setup<'a> {
     environment: Vec<(OsString, OsString)>,
     open_pool: Option<&'a dyn Fn() -> Result<Selected, String>>,
     probe: &'a dyn RemoteStateProbe,
+    display_lock: Option<&'a dyn DisplayLock>,
     admission_now: &'a dyn Fn() -> Instant,
     local_release: &'a dyn Fn() -> Result<String, String>,
 }
@@ -386,6 +387,7 @@ impl<'a> Setup<'a> {
             environment: Vec::new(),
             open_pool: None,
             probe: &NoRemoteStateProbe,
+            display_lock: None,
             admission_now: &Instant::now,
             local_release: &|| Ok(LOCAL_RELEASE.to_owned()),
         }
@@ -420,6 +422,7 @@ impl<'a> Setup<'a> {
                 outer_ended: self.outer_ended,
                 open_pool: self.open_pool,
                 probe: Some(self.probe),
+                display_lock: self.display_lock,
                 admission_now: self.admission_now,
                 transport: self.transport.map(|fake| fake as &dyn Transport),
                 local_release: self.local_release,
@@ -445,14 +448,20 @@ fn recorded(path: &Path) -> RunResult {
 #[test]
 fn constraints_take_barges_forms_and_equivalences() {
     let matches = |text: &str, os: &str, arch: &str| {
-        constraint::parse(text).unwrap().matches(&Platform {
-            os: os.to_owned(),
-            arch: arch.to_owned(),
-        })
+        constraint::parse(text)
+            .unwrap()
+            .platform
+            .matches(&Platform {
+                os: os.to_owned(),
+                arch: arch.to_owned(),
+            })
     };
-    assert_eq!(constraint::parse("any").unwrap(), PlatformConstraint::Any);
     assert_eq!(
-        constraint::parse("linux-any").unwrap(),
+        constraint::parse("any").unwrap().platform,
+        PlatformConstraint::Any
+    );
+    assert_eq!(
+        constraint::parse("linux-any").unwrap().platform,
         PlatformConstraint::Os("linux".to_owned())
     );
     assert!(matches("linux-x86_64", "linux", "x86_64"));
@@ -470,6 +479,7 @@ fn constraints_take_barges_forms_and_equivalences() {
         "Linux-x86_64",
         "linux x86_64",
         "21",
+        "any+dispaly",
     ] {
         let error = constraint::parse(text).unwrap_err();
         assert!(!error.is_empty(), "{text}");
@@ -495,6 +505,8 @@ fn both_inputs_use_barges_grammar() {
         "linux",
         "darwin",
         "macos",
+        "any+display",
+        "linux+label=oxide",
     ] {
         let expected = constraint::parse(value).unwrap();
         let flag = invocation("check", &["--platform", value]);
@@ -502,7 +514,7 @@ fn both_inputs_use_barges_grammar() {
             select(&flag, |_| None).unwrap(),
             select(&plain, |name| (name == PLATFORM_ENV).then(|| value.into())).unwrap(),
         ] {
-            if expected == PlatformConstraint::Local {
+            if expected == PlatformRequirement::default() {
                 assert!(selected.is_none(), "{value}");
             } else {
                 assert_eq!(selected.unwrap().platform.unwrap().1, expected, "{value}");
@@ -530,7 +542,7 @@ fn both_inputs_use_barges_grammar() {
         constraint::parse("any-x86_64").unwrap()
     );
 
-    for value in ["unknown", "invalid"] {
+    for value in ["unknown", "invalid", "any+dispaly"] {
         let flag = invocation("check", &["--platform", value]);
         let error = select(&flag, |_| None).unwrap_err();
         assert!(error.contains("--platform"), "{error}");
@@ -608,13 +620,21 @@ fn an_explicit_local_resolution_uses_ordinary_admission() {
         &fixture,
         &invocation("check", &["--platform", "local"]),
         Selection {
-            platform: Some(("local".to_owned(), PlatformConstraint::Local)),
+            platform: Some(("local".to_owned(), PlatformRequirement::default())),
             run_result: None,
             exec: None,
         },
     );
     assert!(
-        matches!(ran.result, Ok(Dispatch::Local(None, None))),
+        matches!(
+            ran.result,
+            Ok(Dispatch::Local(LocalDispatch {
+                record: None,
+                reserved: None,
+                display: None,
+                ..
+            }))
+        ),
         "{:?}",
         ran.result
     );
@@ -676,7 +696,13 @@ fn a_full_matching_machine_yields_when_a_host_permit_frees() {
     setup.open_pool = Some(&open);
     setup.interrupted = &free_host;
     let ran = setup.run(&fixture, &invocation("check", &["--platform", &platform]));
-    let Ok(Dispatch::Local(None, Some(reserved))) = ran.result else {
+    let Ok(Dispatch::Local(LocalDispatch {
+        record: None,
+        reserved: Some(reserved),
+        display: None,
+        ..
+    })) = ran.result
+    else {
         panic!("{:?}\n{}", ran.result, ran.stderr);
     };
     assert!(
@@ -2231,7 +2257,12 @@ fn infrastructure_falls_back_only_on_a_matching_host() {
         0,
         "the lease goes back before the local run"
     );
-    let Ok(Dispatch::Local(Some(local), None)) = ran.result else {
+    let Ok(Dispatch::Local(LocalDispatch {
+        record: Some(local),
+        reserved: None,
+        ..
+    })) = ran.result
+    else {
         panic!("expected a recorded local run");
     };
     assert!(!record.exists(), "the remote failure is not the record");
@@ -2289,7 +2320,12 @@ fn a_fetching_failure_falls_back_to_a_matching_host() {
         .contains("failed at Fetching: private dependency fetch failed; running locally instead"));
     assert_eq!(fake.requests.borrow().len(), 1);
     assert!(!record.exists(), "the remote failure is not the run record");
-    let Ok(Dispatch::Local(Some(local), None)) = ran.result else {
+    let Ok(Dispatch::Local(LocalDispatch {
+        record: Some(local),
+        reserved: None,
+        ..
+    })) = ran.result
+    else {
         panic!("expected a recorded local fallback: {:?}", ran.result);
     };
     local
@@ -2330,7 +2366,12 @@ fn a_prepare_failure_falls_back_to_a_matching_host_and_never_reports_its_status_
     );
     assert_eq!(fake.requests.borrow().len(), 1);
     assert!(!record.exists(), "the remote failure is not the run record");
-    let Ok(Dispatch::Local(Some(local), None)) = ran.result else {
+    let Ok(Dispatch::Local(LocalDispatch {
+        record: Some(local),
+        reserved: None,
+        ..
+    })) = ran.result
+    else {
         panic!("expected a recorded local fallback: {:?}", ran.result);
     };
     local
@@ -3204,7 +3245,15 @@ fn containers_and_denials_are_refused_and_matching_hosts_run_locally() {
     for platform in ["any", &host_platform()] {
         let ran = run(platform);
         assert!(
-            matches!(ran.result, Ok(Dispatch::Local(None, None))),
+            matches!(
+                ran.result,
+                Ok(Dispatch::Local(LocalDispatch {
+                    record: None,
+                    reserved: None,
+                    display: None,
+                    ..
+                }))
+            ),
             "{platform}: {:?}",
             ran.result
         );
@@ -3252,7 +3301,12 @@ fn a_record_replaces_only_an_earlier_record() {
     let invocation = invocation("test", &["--run-result", path.to_str().unwrap()]);
     let fake = Fake::exits(0);
     let ran = Setup::new(&fake).run(&fixture, &invocation);
-    let Ok(Dispatch::Local(Some(local), None)) = ran.result else {
+    let Ok(Dispatch::Local(LocalDispatch {
+        record: Some(local),
+        reserved: None,
+        ..
+    })) = ran.result
+    else {
         panic!("expected a recorded local run: {:?}", ran.result);
     };
     local
@@ -3274,4 +3328,307 @@ fn a_record_replaces_only_an_earlier_record() {
     assert!(written.finished_ms >= written.started_ms);
     record::clear(&path).unwrap();
     assert!(!path.exists());
+}
+
+struct FixedDisplayLock(LockState);
+
+impl DisplayLock for FixedDisplayLock {
+    fn lock_state(&self) -> LockState {
+        self.0
+    }
+}
+
+struct LabeledProbe {
+    labels: Vec<String>,
+}
+
+impl RemoteStateProbe for LabeledProbe {
+    fn probe(&self, _: &str) -> RemoteLiveState {
+        RemoteLiveState::Awake {
+            load: Some(RemoteLoad {
+                mem_available_bytes: Some(16 << 30),
+                ..RemoteLoad::default()
+            }),
+            labels: self.labels.clone(),
+        }
+    }
+}
+
+#[test]
+fn need_suffixes_parse_reach_requests_and_record_requested_platform() {
+    assert!(
+        crate::cli::refuse_unleased_platform("fmt", &args(&["--platform", "any+display"])).is_err()
+    );
+    let refused = parse_leased("ndk", &args(&["--platform", "any+display", "build"])).unwrap_err();
+    assert!(refused.contains("--platform"), "{refused}");
+    let tool = invocation("ndk", &["--platform", "21", "build"]);
+    assert_eq!(tool.platform, None);
+
+    // `--platform any+display` reaches RunRequest, avoids non-display remotes,
+    // and records the full suffixed string in the summary and `--run-result`.
+    let fixture = Fixture::new();
+    fixture.targets(serde_json::json!({
+        "remote": [
+            {"machine": "plain", "platform": FOREIGN, "max": 1},
+            {"machine": "display-vm", "platform": FOREIGN, "max": 1, "display_only": true, "capabilities": {"display": true}}
+        ]
+    }));
+    let record = fixture.root.join("display-result.json");
+    let fake = Fake::exits(0);
+    let mut setup = Setup::new(&fake);
+    setup.display_lock = Some(&FixedDisplayLock(LockState::Locked));
+    let ran = setup.run(
+        &fixture,
+        &invocation(
+            "check",
+            &[
+                "--platform",
+                "any+display",
+                "--run-result",
+                record.to_str().unwrap(),
+            ],
+        ),
+    );
+    assert_eq!(ran.code(), 0, "{}", ran.stderr);
+    let requests = fake.requests.borrow();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].0.platform, PlatformConstraint::Any);
+    assert!(requests[0].0.needs.display);
+    drop(requests);
+    let line = ran
+        .stderr
+        .lines()
+        .find(|line| line.starts_with("oxide: remote "))
+        .unwrap();
+    assert!(
+        line.starts_with(&format!(
+            "oxide: remote {FOREIGN} (any+display) on display-vm slot 0,"
+        )),
+        "{line}"
+    );
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    assert_eq!(json["requested_platform"], "any+display");
+    assert_eq!(recorded(&record).machine, "display-vm");
+
+    // `OXIDE_PLATFORM=linux+label=oxide` parses through env and exec forms
+    // and forwards the label requirement into placement.
+    let linux_fixture = Fixture::new();
+    linux_fixture.targets(serde_json::json!({
+        "remote": [
+            {"machine": "labeled", "platform": "linux-x86_64", "max": 1}
+        ]
+    }));
+    let plain_probe = LabeledProbe { labels: Vec::new() };
+    let mut setup = Setup::new(&fake);
+    setup.environment = environment(&[(PLATFORM_ENV, "linux+label=oxide")]);
+    setup.probe = &plain_probe;
+    let exec_invocation = parse_exec(&args(&["--", "cargo", "test"]))
+        .unwrap()
+        .unwrap();
+    let denied = setup.run(&linux_fixture, &exec_invocation).result;
+    assert!(denied.is_err(), "{denied:?}");
+
+    let fake = Fake::exits(0);
+    let oxide_probe = LabeledProbe {
+        labels: vec!["oxide".to_owned()],
+    };
+    let mut setup = Setup::new(&fake);
+    setup.environment = environment(&[(PLATFORM_ENV, "linux+label=oxide")]);
+    setup.probe = &oxide_probe;
+    let ran = setup.run(&linux_fixture, &exec_invocation);
+    assert_eq!(ran.code(), 0, "{}", ran.stderr);
+    let requests = fake.requests.borrow();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].0.platform,
+        PlatformConstraint::Os("linux".to_owned())
+    );
+    assert_eq!(requests[0].0.needs.labels, vec!["oxide".to_owned()]);
+    assert!(
+        ran.stderr.contains("linux-x86_64 (linux+label=oxide)"),
+        "{}",
+        ran.stderr
+    );
+}
+
+#[test]
+fn host_display_placement_holds_display_lease_and_records_suffixed_platform() {
+    let fixture = Fixture::new();
+    fixture.targets(serde_json::json!({
+        "host": {"display": true}
+    }));
+    let path = fixture.root.join("host-display.json");
+    let fake = Fake::exits(0);
+    let mut setup = Setup::new(&fake);
+    setup.display_lock = Some(&FixedDisplayLock(LockState::Unlocked));
+    let ran = setup.run(
+        &fixture,
+        &invocation(
+            "check",
+            &[
+                "--platform",
+                "any+display",
+                "--run-result",
+                path.to_str().unwrap(),
+            ],
+        ),
+    );
+    assert!(
+        ran.stderr.contains("oxide: placement: local display"),
+        "{}",
+        ran.stderr
+    );
+    let Ok(Dispatch::Local(mut local)) = ran.result else {
+        panic!("expected host display placement");
+    };
+    assert_eq!(local.requested_platform.as_deref(), Some("any+display"));
+    assert!(local.display.is_some());
+    assert_eq!(
+        fixture.leases(),
+        1,
+        "host display lease stays held during run"
+    );
+    local
+        .record
+        .take()
+        .unwrap()
+        .finish(RunOutcome::Exited { code: 0 }, Some(Instant::now()))
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(json["requested_platform"], "any+display");
+    assert_eq!(recorded(&path).machine, "local");
+
+    local.display.take().unwrap().give_back();
+    assert_eq!(fixture.leases(), 0, "host display lease returned after run");
+
+    // When the host console is locked and no remote display exists, placement denies.
+    let mut locked_setup = Setup::new(&fake);
+    locked_setup.display_lock = Some(&FixedDisplayLock(LockState::Locked));
+    let denied = locked_setup
+        .run(
+            &fixture,
+            &invocation("check", &["--platform", "any+display"]),
+        )
+        .result
+        .unwrap_err();
+    assert!(
+        denied.contains("no display available (host locked)"),
+        "{denied}"
+    );
+}
+
+#[test]
+fn display_only_target_with_unknown_field_is_skipped_and_named_in_placement_why() {
+    let fixture = Fixture::new();
+    fixture.targets(serde_json::json!({
+        "future_top_level": {"enabled": true},
+        "remote": [
+            {
+                "machine": "display-vm",
+                "platform": FOREIGN,
+                "max": 1,
+                "display_only": true,
+                "capabilities": {"display": true},
+                "wake_timeout_s": 90
+            },
+            {"machine": "worker", "platform": FOREIGN, "max": 1}
+        ]
+    }));
+    let fake = Fake::exits(0);
+    let ran = Setup::new(&fake).run(&fixture, &invocation("check", &["--platform", "any"]));
+    assert_eq!(ran.code(), 0, "{}", ran.stderr);
+    assert_eq!(fake.requests.borrow().len(), 1);
+    let placement = ran
+        .stderr
+        .lines()
+        .find(|line| line.starts_with("oxide: placement: "))
+        .unwrap();
+    assert!(placement.contains("worker: 1 of 1 free"), "{placement}");
+    assert!(placement.contains("display-vm"), "{placement}");
+    assert!(
+        placement.contains("run-targets field \"wake_timeout_s\" needs a newer Barge"),
+        "{placement}"
+    );
+
+    // When only the unreadable display-only target exists, `any` resolves to host
+    // and still names the skipped entry once on `oxide: placement:`.
+    fixture.targets(serde_json::json!({
+        "remote": [
+            {
+                "machine": "display-vm",
+                "platform": FOREIGN,
+                "max": 1,
+                "display_only": true,
+                "capabilities": {"display": true},
+                "wake_timeout_s": 90
+            }
+        ]
+    }));
+    let ran = Setup::new(&fake).run(&fixture, &invocation("check", &["--platform", "any"]));
+    assert!(
+        matches!(ran.result, Ok(Dispatch::Local(_))),
+        "{}",
+        ran.stderr
+    );
+    let placement = ran
+        .stderr
+        .lines()
+        .find(|line| line.starts_with("oxide: placement: "))
+        .unwrap();
+    assert_eq!(placement.matches("display-vm").count(), 1, "{placement}");
+    assert!(
+        placement.contains("run-targets field \"wake_timeout_s\" needs a newer Barge"),
+        "{placement}"
+    );
+}
+
+#[cfg(feature = "remote-runs")]
+#[test]
+fn machines_json_with_unknown_fields_loads_and_preserves_them_on_rewrite() {
+    let fixture = Fixture::new();
+    let machines_path = fixture.barge.state_dir().join("machines.json");
+    std::fs::write(
+        &machines_path,
+        serde_json::json!({
+            "schema": barge_machine::REGISTRY_SCHEMA,
+            "future_registry_setting": {"mode": "auto"},
+            "machines": [
+                {
+                    "name": "bazzite",
+                    "hostname": "bazzite.local",
+                    "tailscale_name": null,
+                    "mac": "00:11:22:33:44:55",
+                    "broadcast": "255.255.255.255",
+                    "port": 9,
+                    "wake_timeout_s": 90,
+                    "future_machine_field": {"keep": true}
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let registry = barge_machine::Registry::open_read_only(fixture.barge.state_dir()).unwrap();
+    let listed = registry.list().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name(), "bazzite");
+    assert_eq!(listed[0].wake_timeout_s(), Some(90));
+
+    registry
+        .update("bazzite", |machine| {
+            *machine = machine.clone().with_daemon_port(7422)?;
+            Ok(())
+        })
+        .unwrap();
+    let rewritten: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&machines_path).unwrap()).unwrap();
+    assert_eq!(
+        rewritten["future_registry_setting"],
+        serde_json::json!({"mode": "auto"})
+    );
+    assert_eq!(
+        rewritten["machines"][0]["future_machine_field"],
+        serde_json::json!({"keep": true})
+    );
+    assert_eq!(rewritten["machines"][0]["daemon_port"], 7422);
 }
