@@ -50,7 +50,6 @@ pub(crate) enum AccountingSubPhase {
     BargeHold,
     EntryStat,
     InventoryListing,
-    ByteWalk,
     LedgerWrite,
 }
 
@@ -80,6 +79,10 @@ pub(crate) struct AccountingBreakdown {
     #[serde(skip_serializing_if = "is_zero_u64")]
     pub(crate) byte_walk_us: u64,
     #[serde(skip_serializing_if = "is_zero_u64")]
+    pub(crate) walk_entries: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub(crate) walk_files: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
     pub(crate) ledger_write_us: u64,
     #[serde(skip_serializing_if = "is_zero_usize")]
     pub(crate) ledger_reads: usize,
@@ -104,7 +107,6 @@ impl AccountingBreakdown {
             AccountingSubPhase::BargeHold => &mut self.barge_hold_us,
             AccountingSubPhase::EntryStat => &mut self.entry_stat_us,
             AccountingSubPhase::InventoryListing => &mut self.inventory_listing_us,
-            AccountingSubPhase::ByteWalk => &mut self.byte_walk_us,
             AccountingSubPhase::LedgerWrite => &mut self.ledger_write_us,
         };
         *slot = slot.saturating_add(elapsed);
@@ -406,6 +408,13 @@ pub(crate) fn walked(roots: usize) {
     observe(|cost| cost.walked = cost.walked.saturating_add(roots));
 }
 
+pub(crate) fn counted_walk_entries(entries: u64, files: u64) {
+    observe_accounting(|cost| {
+        cost.walk_entries = cost.walk_entries.saturating_add(entries);
+        cost.walk_files = cost.walk_files.saturating_add(files);
+    });
+}
+
 pub(crate) fn listed(roots: usize) {
     observe(|cost| cost.listed = cost.listed.saturating_add(roots));
 }
@@ -543,6 +552,23 @@ pub(super) fn latest(pool: &Path) -> (u64, usize, usize, bool) {
 pub(super) fn latest_breakdown(pool: &Path) -> AccountingBreakdown {
     let history = read(&pool.join(MANAGED_NAME)).unwrap();
     history.last().unwrap().accounting
+}
+
+#[cfg(test)]
+pub(super) fn recent_walk_counts(pool: &Path, limit: usize) -> Vec<(usize, u64, u64)> {
+    read(&pool.join(MANAGED_NAME))
+        .unwrap()
+        .iter()
+        .rev()
+        .take(limit)
+        .map(|sample| {
+            (
+                sample.walked(),
+                sample.accounting.walk_entries,
+                sample.accounting.walk_files,
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]

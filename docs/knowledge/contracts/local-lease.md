@@ -174,11 +174,16 @@ single-slot hold/pin/marker checks; any concurrent change (including a config
 change) drops the pool lock before releasing unused holds or discarding unused
 roots and retries up to a fixed bound before falling back. Barge holds dropped
 during recovery are also released after the pool lock drops so
-`barge::Hold::drop`'s sizing walk never holds the pool lock. Fresh-slot
-admission (`admission_charges`) still runs a bounded byte walk under the pool
-lock for any idle slot lacking a recorded size (for example, a crashed slot
-whose recovery cleared its recorded observation) until a complete observation is
-persisted, reported under `byte-walk`.
+`barge::Hold::drop`'s sizing walk never holds the pool lock. Fresh-slot admission
+also measures idle roots without a recorded size outside the pool lock, under
+their Barge holds or after establishing that a plain legacy directory's
+Oxide holder is absent. This includes roots being recovered from a crash. Oxide
+keeps the exclusive Barge hold through the locked recheck of the idle row,
+lease generation and root identity and through the ledger write. A changed
+candidate is retried. Admission prepares its next attempt after releasing
+both locks, so measurement holds cannot change victim selection. If a
+surviving idle slot still has an unknown size, admission refuses before
+byte-pressure eviction. Count and free-space eviction use their own checks.
 
 Count one byte walk per root submitted to a sizing traversal, including incomplete
 or later-failed walks. Barge's eviction counts reclaimed bytes during deletion,

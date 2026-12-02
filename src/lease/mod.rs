@@ -597,8 +597,7 @@ pub struct PassiveSnapshot {
     pub recorded_total: Option<u64>,
     /// Slots whose record is current.
     pub recorded_slots: usize,
-    /// Slots with no current record: they make `recorded_total` a stated
-    /// lower bound and are walked by the next admission that needs them.
+    /// Slots with no current record. They make `recorded_total` a lower bound.
     pub unrecorded_slots: usize,
 }
 

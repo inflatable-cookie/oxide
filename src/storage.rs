@@ -1311,7 +1311,7 @@ fn verify_slot_marker_in(
     path: &Path,
     folder: Option<&str>,
     id: &str,
-) -> Result<(), ()> {
+) -> Result<std::fs::File, ()> {
     use crate::fs_util::open_directory_at;
     use std::ffi::{CString, OsStr};
     use std::fs::File;
@@ -1332,7 +1332,24 @@ fn verify_slot_marker_in(
     if marker["id"].as_str() != Some(id) || marker["area"].as_str() != Some(area.as_str()) {
         return Err(());
     }
-    Ok(())
+    Ok(root)
+}
+
+/// Identify a known Barge root without listing its area or walking the tree.
+pub(crate) fn slot_root_identity(
+    path: &Path,
+    folder: Option<&str>,
+    id: &str,
+) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+
+    admission_cost::counted_entry_stat(1);
+    admission_cost::in_accounting_sub_phase(admission_cost::AccountingSubPhase::EntryStat, || {
+        let parent = open_slot_parent_dir(path).ok()?;
+        let root = verify_slot_marker_in(&parent, path, folder, id).ok()?;
+        let metadata = root.metadata().ok()?;
+        Some((metadata.dev(), metadata.ino()))
+    })
 }
 
 fn slot_hold_is_locked_in(parent: &std::fs::File, id: &str) -> Result<bool, ()> {

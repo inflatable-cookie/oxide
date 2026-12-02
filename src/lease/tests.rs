@@ -1527,24 +1527,38 @@ fn admission_release_and_status_only_walk_the_roots_they_need() {
 }
 
 #[test]
-fn an_unmeasurable_slot_is_charged_without_publishing_zero() {
+fn an_unmeasurable_idle_slot_refuses_byte_admission_without_evicting() {
+    use std::os::unix::fs::PermissionsExt;
+
     let fixture = Fixture::new("unknown-charge");
     let pool = fixture.pool();
     let project = fixture.dir("project");
     let workspace = fixture.dir("workspace");
-    write_legacy_ledger(&pool, "idle", None, 63, project.to_str().unwrap());
+    populate_barge_owned_slots(&pool, &project, &fixture.dir("recorded"), &workspace, 2);
+    let row = &managed::snapshot(&pool).unwrap().slots[0];
+    let path = pool.join("payload/slots").join(row.dir.as_deref().unwrap());
+    let blocked = path.join("build/no-access");
+    fs::create_dir(&blocked).unwrap();
+    update_ledger(&pool, |ledger| {
+        ledger["slots"][0]["recorded"] = serde_json::Value::Null
+    });
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
     let other = fixture.dir("other");
-    let mut admission = request(&pool, &other, &workspace, "new");
-    admission.budget_bytes = Some(1);
-    let (outcome, walks) = count_pool_walks(|| managed::lease(admission));
-    assert!(matches!(outcome, Err(LeaseError::Full)));
+    let (outcome, walks) =
+        count_pool_walks(|| managed::lease(request(&pool, &other, &workspace, "new")));
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(matches!(outcome, Err(LeaseError::Full)), "{outcome:?}");
     assert_eq!(
-        walks,
-        vec![PoolWalk::Measure(pool.join("payload/slots/63"))]
+        walks
+            .iter()
+            .filter(|walk| matches!(walk, PoolWalk::Measure(_)))
+            .collect::<Vec<_>>(),
+        [&PoolWalk::Measure(path)]
     );
     let snapshot = managed::snapshot(&pool).unwrap();
     assert_eq!(snapshot.unrecorded_slots, 1);
-    assert_eq!(snapshot.recorded_total, None);
+    // Cleanup can evict the ungranted fresh root, which never joined the ledger.
+    assert_eq!(snapshot.slots.len(), 2);
 }
 
 #[test]
@@ -2369,7 +2383,7 @@ fn retry_exhaustion_falls_back_cleanly_without_self_contending_hold() {
 }
 
 #[test]
-fn unrecorded_recovered_slot_at_ceiling_walks_only_that_slot_and_tracks_byte_walk() {
+fn fresh_admission_at_ceiling_records_idle_and_recovered_sizes_without_locked_walks() {
     let fixture = Fixture::new("ceiling-recovered-unrecorded");
     let pool = fixture.pool();
     let warm_project = fixture.dir("warm");
@@ -2385,48 +2399,158 @@ fn unrecorded_recovered_slot_at_ceiling_walks_only_that_slot_and_tracks_byte_wal
         super::MAX_SLOTS,
     );
 
-    // Simulate a crashed held slot (slot 2) with no live Barge hold: recovery
-    // transitions it to Idle with `recorded = None`, so the next fresh-slot
-    // admission walks only that one slot under `byte-walk`.
+    // Slot 1 is already idle and slot 2 is recovered. The oldest slot is
+    // unrecorded too, so a measurement hold must leave it eligible for LRU.
+    let before = managed::snapshot(&pool).unwrap();
+    let oldest = before.slots.last().unwrap();
+    let expected_walks = [&before.slots[0], &before.slots[1], oldest].map(|slot| {
+        PoolWalk::Measure(
+            pool.join("payload/slots")
+                .join(slot.dir.as_deref().unwrap()),
+        )
+    });
     update_ledger(&pool, |ledger| {
-        let slot = ledger["slots"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|slot| slot["id"].as_u64() == Some(2))
-            .unwrap();
+        ledger["slots"][0]["recorded"] = serde_json::Value::Null;
+        let slot = &mut ledger["slots"][1];
         slot["state"] = "held".into();
         slot["lease_id"] = slot["last_lease_id"].clone();
         slot["recorded"] = serde_json::Value::Null;
+        ledger["slots"][super::MAX_SLOTS - 1]["recorded"] = serde_json::Value::Null;
     });
 
     let _ = super::pool::take_deferred_hold_drops_unlocked();
-    let first = managed::lease(request(&pool, &new_project, &workspace, "fresh-1")).unwrap();
+    let (first, walks) = count_pool_walks(|| {
+        managed::lease(request(&pool, &new_project, &workspace, "fresh-1")).unwrap()
+    });
     assert!(!first.grant.reused_slot);
+    assert_eq!(walks, expected_walks);
     let (_, walked, listed, opaque) = super::admission_cost::latest(&pool);
     let breakdown = super::admission_cost::latest_breakdown(&pool);
+    assert_eq!((walked, listed, opaque), (0, 0, false));
     assert_eq!(
-        walked, 1,
-        "only the one unrecorded recovered slot is walked"
+        super::admission_cost::recent_walk_counts(&pool, 2),
+        [(0, 0, 0); 2],
+        "both the size commit and the subsequent admission are free of locked walks"
     );
-    assert_eq!((listed, opaque), (0, false));
     assert_eq!(breakdown.barge_listings, 0);
     assert_eq!(breakdown.barge_holds, 0);
     assert_eq!(breakdown.inventory_listings, 0);
-    assert!(breakdown.entry_stats <= 2, "{breakdown:?}");
+    assert!(breakdown.entry_stats <= 5, "{breakdown:?}");
     assert!(
-        super::pool::take_deferred_hold_drops_unlocked() >= 1,
-        "recovered hold must drop outside the pool lock"
+        super::pool::take_deferred_hold_drops_unlocked() >= 3,
+        "recovery and measurement holds must drop outside the pool lock"
     );
 
-    // Now that slot 2's size was persisted, a subsequent fresh admission walks 0 slots.
-    let second = managed::lease(request(&pool, &second_project, &workspace, "fresh-2")).unwrap();
-    let (_, walked_after, listed_after, opaque_after) = super::admission_cost::latest(&pool);
-    assert_eq!((walked_after, listed_after, opaque_after), (0, 0, false));
+    let snapshot = managed::snapshot(&pool).unwrap();
+    assert_eq!(snapshot.recorded_slots, super::MAX_SLOTS - 1);
+    assert!(!snapshot
+        .slots
+        .iter()
+        .any(|slot| slot.slot_id == oldest.slot_id));
+    let (second, walks) = count_pool_walks(|| {
+        managed::lease(request(&pool, &second_project, &workspace, "fresh-2")).unwrap()
+    });
+    assert!(walks.is_empty(), "{walks:?}");
 
     managed::release(&pool, &second.grant.lease_id).unwrap();
     drop(second);
     managed::release(&pool, &first.grant.lease_id).unwrap();
     drop(first);
     let _ = managed::settle_pending_evictions(&pool).unwrap();
+}
+
+#[test]
+fn a_barge_writer_cannot_change_a_root_between_measurement_and_size_commit() {
+    let fixture = Fixture::new("admission-size-writer");
+    let pool = fixture.pool();
+    let workspace = fixture.dir("workspace");
+    let idle = managed::lease(request(&pool, &fixture.dir("old"), &workspace, "old")).unwrap();
+    managed::release(&pool, &idle.grant.lease_id).unwrap();
+    drop(idle);
+
+    let expected_size = managed::snapshot(&pool).unwrap().recorded_total.unwrap();
+    update_ledger(&pool, |ledger| {
+        ledger["slots"][0]["recorded"] = serde_json::Value::Null
+    });
+    let writer = fixture_storage(&pool);
+    let (folder, root) = writer.all_roots().unwrap().remove(0);
+    let competing_artifact = root.path.join("build/competing-writer");
+    let artifact_for_hook = competing_artifact.clone();
+    let mut admission = request(&pool, &fixture.dir("fresh"), &workspace, "fresh");
+    admission.budget_bytes = Some(expected_size + 1);
+    let leased = super::pool::with_before_lock_hook(
+        move || {
+            // On a custody gap this writer can grow the tree without changing
+            // the Oxide ledger, including the lease ID and incarnation.
+            if let Some(_hold) = writer
+                .try_hold_once_in(folder.as_deref(), &root.id)
+                .unwrap()
+            {
+                fs::write(artifact_for_hook, b"larger than the remaining budget").unwrap();
+            }
+        },
+        || managed::lease(admission).unwrap(),
+    );
+
+    assert!(
+        !competing_artifact.exists(),
+        "the competing writer acquired custody"
+    );
+    assert_eq!(
+        managed::snapshot(&pool).unwrap().recorded_total,
+        Some(expected_size)
+    );
+    managed::release(&pool, &leased.grant.lease_id).unwrap();
+}
+
+#[test]
+fn fresh_admission_remeasures_after_the_slot_lease_changes() {
+    let fixture = Fixture::new("concurrent-admission-size");
+    let pool = fixture.pool();
+    let workspace = fixture.dir("workspace");
+    let old_project = fixture.dir("old");
+    let idle = managed::lease(request(&pool, &old_project, &workspace, "old")).unwrap();
+    managed::release(&pool, &idle.grant.lease_id).unwrap();
+    drop(idle);
+    let storage = fixture_storage(&pool);
+    let root = storage.area().list_without_bytes().unwrap().roots.remove(0);
+    storage
+        .pin_in(None, &root.id, "keep the accounting candidate")
+        .unwrap();
+    update_ledger(&pool, |ledger| {
+        ledger["slots"][0]["recorded"] = serde_json::Value::Null
+    });
+
+    let changed_pool = pool.clone();
+    let path = root.path.clone();
+    let mut admission = request(&pool, &fixture.dir("fresh"), &workspace, "fresh");
+    admission.budget_bytes = Some(8192);
+    let (outcome, walks) = count_pool_walks(|| {
+        super::pool::with_before_lock_hook(
+            move || {
+                // A warm lease and release can change the last lease ID
+                // while preserving the slot incarnation and root identity.
+                fs::write(path.join("build/larger"), vec![0; 16384]).unwrap();
+                update_ledger(&changed_pool, |ledger| {
+                    let last_lease = ledger["slots"][0]["last_lease_id"].as_str().unwrap();
+                    let (prefix, _) = last_lease.rsplit_once('.').unwrap();
+                    ledger["slots"][0]["last_lease_id"] = format!("{prefix}.999").into();
+                });
+            },
+            || managed::lease(admission),
+        )
+    });
+    let measured_paths: Vec<_> = walks
+        .iter()
+        .filter_map(|walk| match walk {
+            PoolWalk::Measure(path) => Some(path),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(measured_paths, [&root.path, &root.path]);
+    assert!(matches!(outcome, Err(LeaseError::Full)), "{outcome:?}");
+    let snapshot = managed::snapshot(&pool).unwrap();
+    assert_eq!(snapshot.slots.len(), 1);
+    assert!(snapshot.recorded_total.unwrap() >= 16384);
+    assert_eq!(super::admission_cost::latest(&pool).1, 0);
 }

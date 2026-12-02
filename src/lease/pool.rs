@@ -413,8 +413,8 @@ pub(super) struct Pool {
     /// so Rust drops the pool lock first and runs `barge::Hold::drop` outside
     /// the lock.
     _lock: Option<PoolLock>,
-    /// Barge holds released during reconciliation whose `Drop` (which walks
-    /// the root tree to cache its size) must run after `_lock` is released.
+    /// Reconciliation and measurement holds whose `Drop` walks the root
+    /// tree and must run after `_lock` is released.
     deferred_hold_drops: Vec<barge::Hold>,
     root: PathBuf,
     config: PoolConfig,
