@@ -6,6 +6,7 @@
 
 use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,6 +22,27 @@ pub(super) enum Purpose {
     Platform,
     /// Evidence for a local run, which may use anything the checkout holds.
     Record,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum SnapshotError {
+    Refused(String),
+    Failed(String),
+}
+
+impl fmt::Display for SnapshotError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused(reason) => write!(formatter, "{reason}; run without a platform"),
+            Self::Failed(error) => formatter.write_str(error),
+        }
+    }
+}
+
+impl From<String> for SnapshotError {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
 }
 
 #[derive(Debug)]
@@ -140,7 +162,7 @@ impl<'a> Tree<'a> {
     }
 }
 
-pub(super) fn snapshot(root: &Path, purpose: Purpose) -> Result<Snapshot, String> {
+pub(super) fn snapshot(root: &Path, purpose: Purpose) -> Result<Snapshot, SnapshotError> {
     let base = line(root, None, &["rev-parse", "--verify", "HEAD^{commit}"])
         .map_err(|error| format!("the checkout has no commit to run from: {error}"))?;
     let base_tree = line(root, None, &["rev-parse", "--verify", "HEAD^{tree}"])?;
@@ -263,10 +285,10 @@ fn watch_every_file(root: &Path, index: &Path) -> Result<(), String> {
 }
 
 /// Barge refuses these on the machine; say so before asking it for one.
-fn refuse_unsupported(root: &Path, index: &Path) -> Result<(), String> {
+fn refuse_unsupported(root: &Path, index: &Path) -> Result<(), SnapshotError> {
     let refused = |what: &str, path: &[u8]| {
-        Err(format!(
-            "--platform does not support {what} ({}); run without a platform",
+        SnapshotError::Refused(format!(
+            "--platform does not support {what} ({})",
             crate::config::bounded(&String::from_utf8_lossy(path))
         ))
     };
@@ -274,8 +296,8 @@ fn refuse_unsupported(root: &Path, index: &Path) -> Result<(), String> {
     for entry in staged.split(|byte| *byte == 0) {
         let path = entry.splitn(2, |byte| *byte == b'\t').nth(1);
         match path {
-            Some(path) if entry.starts_with(b"160000 ") => return refused("submodules", path),
-            Some(b".gitmodules") => return refused("submodules", b".gitmodules"),
+            Some(path) if entry.starts_with(b"160000 ") => return Err(refused("submodules", path)),
+            Some(b".gitmodules") => return Err(refused("submodules", b".gitmodules")),
             _ => {}
         }
     }
@@ -288,7 +310,7 @@ fn refuse_unsupported(root: &Path, index: &Path) -> Result<(), String> {
         .split(|byte| *byte == 0)
         .find(|path| !path.is_empty())
     {
-        return refused("Git LFS", path);
+        return Err(refused("Git LFS", path));
     }
     // A committed pointer without its attribute is refused by Barge too.
     let mut search = command(root, Some(index));
@@ -322,7 +344,7 @@ fn refuse_unsupported(root: &Path, index: &Path) -> Result<(), String> {
             )?
             .starts_with(LFS_POINTER.as_bytes())
         {
-            return refused("Git LFS", path);
+            return Err(refused("Git LFS", path));
         }
     }
     Ok(())
@@ -330,7 +352,7 @@ fn refuse_unsupported(root: &Path, index: &Path) -> Result<(), String> {
 
 /// A name for the repository that carries no local path: Barge keys its mirror
 /// and warm slots by it.
-fn repository(root: &Path) -> String {
+pub(super) fn repository(root: &Path) -> String {
     let origin = line(root, None, &["config", "--get", "remote.origin.url"]).ok();
     if let Some(origin) = origin.filter(|origin| names_a_server(origin)) {
         return crate::identity::normalize_origin(&origin);

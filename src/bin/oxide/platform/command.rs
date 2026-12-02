@@ -10,6 +10,7 @@ use super::workspace;
 use crate::cli::{self, Invocation, Profile};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 /// The only caller variables sent, besides `CARGO_PROFILE_*`.
@@ -183,6 +184,27 @@ pub(super) struct RemoteCommand {
     pub(super) note: Option<String>,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum BuildError {
+    Refused { reason: String, advice: String },
+    Failed(String),
+}
+
+impl fmt::Display for BuildError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused { reason, advice } => write!(formatter, "{reason}; {advice}"),
+            Self::Failed(error) => formatter.write_str(error),
+        }
+    }
+}
+
+impl From<String> for BuildError {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
+
 /// Wrap Cargo argv in a launcher that exports Barge's places as Cargo's
 /// variables. The request's `env` map holds literal values only, so `sh`
 /// expands the paths on the machine.
@@ -200,14 +222,15 @@ pub(super) fn build(
     invocation: &Invocation,
     exec: Option<&ExecCargo>,
     caller: &Caller<'_>,
-) -> Result<RemoteCommand, String> {
+) -> Result<RemoteCommand, BuildError> {
     let nested = caller.cwd.strip_prefix(caller.root).map_err(|_| {
         "--platform runs from inside the checkout it verifies; change into it first".to_owned()
     })?;
     let cwd = nested
         .to_str()
-        .ok_or("--platform needs a UTF-8 working directory")?;
+        .ok_or_else(|| "--platform needs a UTF-8 working directory".to_owned())?;
     let cwd = if cwd.is_empty() { "." } else { cwd };
+    refuse_directory_settings(caller.root, nested, caller.uploaded)?;
     let (name, args) = cargo(invocation, exec);
     if exec.is_some() {
         cli::refuse_storage_overrides(args)?;
@@ -227,18 +250,18 @@ pub(super) fn build(
         .unwrap_or(args.len());
     let (options, trailing) = args.split_at(separator);
     if name == "clippy" && options.iter().any(|argument| argument == "--fix") {
-        return Err(
+        return Err(BuildError::Failed(
             "--platform cannot take clippy --fix: the fixes would stay on the machine".to_owned(),
-        );
+        ));
     }
     if name == "nextest"
         && options.iter().any(|argument| {
             argument.starts_with("-R") || argument == "--rerun" || argument.starts_with("--rerun=")
         })
     {
-        return Err(
+        return Err(BuildError::Failed(
             "--platform cannot take nextest --rerun: its recorded runs are on this host".to_owned(),
-        );
+        ));
     }
 
     let selector = exec.and_then(|exec| exec.toolchain.clone());
@@ -479,4 +502,41 @@ fn nearest_manifest(uploaded: &source::Tree<'_>, nested: &Path) -> Result<Option
         }
     }
     Ok(None)
+}
+
+/// A local setting below the root is usable remotely only when it travels in
+/// the uploaded tree. The remote command starts in the caller's directory, so
+/// settings that are uploaded apply there as usual.
+fn refuse_directory_settings(
+    root: &Path,
+    nested: &Path,
+    uploaded: &source::Tree<'_>,
+) -> Result<(), BuildError> {
+    for relative in nested.ancestors() {
+        if relative.as_os_str().is_empty() {
+            break;
+        }
+        for name in [
+            ".cargo/config.toml",
+            ".cargo/config",
+            "rust-toolchain.toml",
+            "rust-toolchain",
+        ] {
+            let path = relative.join(name);
+            if root.join(&path).exists() {
+                let name = path
+                    .to_str()
+                    .ok_or_else(|| "--platform needs a UTF-8 nested setting path".to_owned())?;
+                if !uploaded.holds(name)? {
+                    return Err(BuildError::Refused {
+                        reason: format!(
+                            "--platform cannot use nested setting {name}: it is not in the uploaded checkout"
+                        ),
+                        advice: "run from the root if the setting is not needed".to_owned(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
 }

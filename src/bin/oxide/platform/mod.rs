@@ -331,21 +331,19 @@ fn dispatch(
             requested_platform: None,
         }));
     };
-    let root =
-        admitted!(source::root(&directory).map_err(|error| format!("refused --platform: {error}")));
-    let snapshot = admitted!(source::snapshot(&root, source::Purpose::Platform)
-        .map_err(|error| format!("refused --platform: {error}")));
-    let barge = account()?;
+    let root = admitted!(source::root(&directory));
     let mut request = RunRequest {
         platform: requirement.platform,
         needs: requirement.needs,
+        // A source refusal only needs local placement verification; this is
+        // replaced with the snapshot before any normal placement request.
         source: RunSource {
-            repo: snapshot.repo.clone(),
-            base: snapshot.base.clone(),
-            tree: snapshot.tree.clone(),
+            repo: String::new(),
+            base: String::new(),
+            tree: String::new(),
             bundle: None,
             archive: None,
-            patch: snapshot.patch.as_ref().map(|patch| patch.path.clone()),
+            patch: None,
         },
         // Placement reads none of these three; a machine's command and the
         // time it has left are set once one is held, so a local placement is
@@ -365,6 +363,37 @@ fn dispatch(
         prepare: None,
         command_offline: false,
     };
+    let snapshot = match source::snapshot(&root, source::Purpose::Platform) {
+        Ok(snapshot) => snapshot,
+        Err(source::SnapshotError::Refused(reason)) => {
+            let refusal = source::SnapshotError::Refused(reason.clone()).to_string();
+            if !request.platform.matches(&constraint::host()) {
+                return Err(refusal);
+            }
+            request.source.repo = source::repository(&root);
+            let barge = account()?;
+            match resolve_local_fallback(host, &barge, &request)? {
+                LocalFallback::Eligible(display) => {
+                    let _ = writeln!(host.stderr, "oxide: {reason}; running locally instead");
+                    let display = display.map(|lease| HeldDisplay::new(barge, lease));
+                    return finish_local_dispatch(
+                        run_result, invocation, &directory, text, None, display,
+                    );
+                }
+                LocalFallback::Unavailable(_) => return Err(refusal),
+            }
+        }
+        Err(source::SnapshotError::Failed(error)) => admitted!(Err(error)),
+    };
+    request.source = RunSource {
+        repo: snapshot.repo.clone(),
+        base: snapshot.base.clone(),
+        tree: snapshot.tree.clone(),
+        bundle: None,
+        archive: None,
+        patch: snapshot.patch.as_ref().map(|patch| patch.path.clone()),
+    };
+    let barge = account()?;
     let mut waited = None;
     let (resolution, reserved) = match resolve(host, &barge, &request, &mut waited)? {
         Resolved::Placed(resolution, reserved) => (resolution, reserved),
@@ -539,7 +568,8 @@ fn local_record(
 ) -> Result<Option<Box<LocalRecord>>, String> {
     path.map(|path| {
         let root = source::root(directory)?;
-        let snapshot = source::snapshot(&root, source::Purpose::Record)?;
+        let snapshot =
+            source::snapshot(&root, source::Purpose::Record).map_err(|error| error.to_string())?;
         Ok(Box::new(LocalRecord::prepare(
             path,
             invocation,

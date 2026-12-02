@@ -366,6 +366,7 @@ impl Ran {
 
 struct Setup<'a> {
     transport: Option<&'a Fake>,
+    cwd: Option<PathBuf>,
     windows: Windows,
     interrupted: &'a (dyn Fn() -> Option<i32> + Sync),
     outer_ended: &'a (dyn Fn() -> bool + Sync),
@@ -381,6 +382,7 @@ impl<'a> Setup<'a> {
     fn new(transport: &'a Fake) -> Self {
         Self {
             transport: Some(transport),
+            cwd: None,
             windows: Windows::default(),
             interrupted: &|| None,
             outer_ended: &|| false,
@@ -391,6 +393,11 @@ impl<'a> Setup<'a> {
             admission_now: &Instant::now,
             local_release: &|| Ok(LOCAL_RELEASE.to_owned()),
         }
+    }
+
+    fn in_directory(mut self, cwd: &Path) -> Self {
+        self.cwd = Some(cwd.to_path_buf());
+        self
     }
 
     fn run(self, fixture: &Fixture, invocation: &Invocation) -> Ran {
@@ -414,7 +421,7 @@ impl<'a> Setup<'a> {
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         let result = {
             let mut host = Host {
-                cwd: fixture.repo.clone(),
+                cwd: self.cwd.clone().unwrap_or_else(|| fixture.repo.clone()),
                 environment: self.environment,
                 bypass_wrapper: true,
                 windows: self.windows,
@@ -1038,6 +1045,7 @@ fn build_with(
             uploaded: &uploaded,
         },
     )
+    .map_err(|error| error.to_string())
 }
 
 #[test]
@@ -1528,6 +1536,7 @@ fn the_remote_command_holds_no_local_path() {
         },
     )
     .unwrap_err();
+    let error = error.to_string();
     assert!(error.contains("inside the checkout"), "{error}");
 }
 
@@ -1891,6 +1900,205 @@ fn submodules_and_lfs_are_refused_before_barge() {
         "A pointer starts `version https://git-lfs.github.com/spec/v1`.\n",
     );
     source::snapshot(&fixture.repo, Purpose::Platform).unwrap();
+}
+
+#[test]
+fn unshippable_sources_fall_back_only_when_the_host_matches() {
+    let check = |prepare: &dyn Fn(&Fixture), reason: &str| {
+        let fixture = Fixture::new();
+        prepare(&fixture);
+        fixture.machine(FOREIGN);
+        let fake = Fake::exits(0);
+        let ran = Setup::new(&fake).run(&fixture, &invocation("check", &["--platform", "any"]));
+        assert!(
+            matches!(ran.result, Ok(Dispatch::Local(_))),
+            "{}",
+            ran.stderr
+        );
+        assert!(
+            ran.stderr
+                .contains(&format!("{reason}; running locally instead")),
+            "{}",
+            ran.stderr
+        );
+        assert_eq!(ran.stderr.matches("running locally instead").count(), 1);
+        assert!(fake.requests.borrow().is_empty());
+        assert_eq!(fixture.leases(), 0);
+
+        let fixture = Fixture::new();
+        prepare(&fixture);
+        fixture.machine(FOREIGN);
+        let fake = Fake::exits(0);
+        let ran = Setup::new(&fake).run(&fixture, &invocation("check", &["--platform", FOREIGN]));
+        let error = ran.result.unwrap_err();
+        assert!(error.contains(reason), "{error}");
+        assert!(!ran.stderr.contains("running locally instead"));
+        assert!(fake.requests.borrow().is_empty());
+        assert_eq!(fixture.leases(), 0);
+    };
+
+    check(
+        &|fixture| fixture.write(".gitmodules", ""),
+        "submodules (.gitmodules)",
+    );
+    check(
+        &|fixture| {
+            fixture.write(".gitattributes", "*.big filter=lfs\n");
+            fixture.write("asset.big", "bytes");
+        },
+        "Git LFS (asset.big)",
+    );
+}
+
+#[test]
+fn ignored_nested_checkout_settings_fall_back_only_when_the_host_matches() {
+    for setting in [".cargo/config.toml", "rust-toolchain.toml"] {
+        let prepare = |fixture: &Fixture| {
+            fixture.write(
+                "member/Cargo.toml",
+                "[package]\nname = \"member\"\nversion = \"0.0.0\"\n",
+            );
+            fixture.write("member/src/lib.rs", "");
+            fixture.write(
+                ".gitignore",
+                format!("ignored.txt\ntarget/\n/member/{setting}\n"),
+            );
+            fixture.commit();
+            let contents = if setting.starts_with(".cargo/") {
+                "[build]\njobs = 1\n"
+            } else {
+                "[toolchain]\nchannel = \"1.100.0\"\n"
+            };
+            fixture.write(&format!("member/{setting}"), contents);
+        };
+
+        let fixture = Fixture::new();
+        prepare(&fixture);
+        fixture.machine(&host_platform());
+        let fake = Fake::exits(0);
+        let cwd = fixture.repo.join("member");
+        let ran = Setup::new(&fake)
+            .in_directory(&cwd)
+            .run(&fixture, &invocation("check", &["--platform", "any"]));
+        assert!(
+            matches!(ran.result, Ok(Dispatch::Local(_))),
+            "{}",
+            ran.stderr
+        );
+        assert!(
+            ran.stderr.contains(&format!("member/{setting}")),
+            "{}",
+            ran.stderr
+        );
+        assert!(
+            ran.stderr.contains("running locally instead"),
+            "{}",
+            ran.stderr
+        );
+        assert!(fake.requests.borrow().is_empty());
+        assert_eq!(fixture.leases(), 0);
+
+        let fixture = Fixture::new();
+        prepare(&fixture);
+        fixture.machine(FOREIGN);
+        let fake = Fake::exits(0);
+        let cwd = fixture.repo.join("member");
+        let ran = Setup::new(&fake)
+            .in_directory(&cwd)
+            .run(&fixture, &invocation("check", &["--platform", FOREIGN]));
+        let error = ran.result.unwrap_err();
+        assert!(error.contains(&format!("member/{setting}")), "{error}");
+        assert!(!ran.stderr.contains("running locally instead"));
+        assert!(fake.requests.borrow().is_empty());
+        assert_eq!(fixture.leases(), 0);
+    }
+}
+
+#[test]
+fn an_admission_deadline_during_source_snapshot_stops_as_admission() {
+    struct RestoreBudget;
+
+    impl Drop for RestoreBudget {
+        fn drop(&mut self) {
+            budget::clear();
+        }
+    }
+
+    struct RestoreEnvironment {
+        path: Option<OsString>,
+        real_git: Option<OsString>,
+        marker: Option<OsString>,
+    }
+
+    impl Drop for RestoreEnvironment {
+        fn drop(&mut self) {
+            for (name, value) in [
+                ("PATH", self.path.take()),
+                ("OXIDE_TEST_REAL_GIT", self.real_git.take()),
+                ("OXIDE_TEST_GIT_MARKER", self.marker.take()),
+            ] {
+                if let Some(value) = value {
+                    std::env::set_var(name, value);
+                } else {
+                    std::env::remove_var(name);
+                }
+            }
+        }
+    }
+
+    let fixture = Fixture::new();
+    fixture.write(".gitmodules", "");
+    fixture.commit();
+    let path = std::env::var_os("PATH").unwrap();
+    let real_git = std::env::split_paths(&path)
+        .map(|directory| directory.join("git"))
+        .find(|candidate| candidate.is_file())
+        .unwrap();
+    let shim = fixture.root.join("git-shim");
+    std::fs::create_dir(&shim).unwrap();
+    let marker = fixture.root.join("git-add-started");
+    let script = shim.join("git");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nif [ \"$3\" = add ] && [ \"$4\" = -A ]; then\n  : > \"$OXIDE_TEST_GIT_MARKER\"\n  /bin/sleep 10\nfi\nexec \"$OXIDE_TEST_REAL_GIT\" \"$@\"\n",
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+    use std::os::unix::fs::PermissionsExt;
+    permissions.set_mode(0o700);
+    std::fs::set_permissions(&script, permissions).unwrap();
+    let _restore = RestoreEnvironment {
+        path: Some(path.clone()),
+        real_git: std::env::var_os("OXIDE_TEST_REAL_GIT"),
+        marker: std::env::var_os("OXIDE_TEST_GIT_MARKER"),
+    };
+    let mut paths = vec![shim];
+    paths.extend(std::env::split_paths(&path));
+    std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
+    std::env::set_var("OXIDE_TEST_REAL_GIT", real_git);
+    std::env::set_var("OXIDE_TEST_GIT_MARKER", &marker);
+
+    let _restore_budget = RestoreBudget;
+    budget::clear();
+    budget::install(budget::Options {
+        admission: Some(Duration::from_secs(5)),
+        execution: None,
+        events: None,
+    })
+    .unwrap();
+    let fake = Fake::exits(0);
+    let ran = Setup::new(&fake).run(&fixture, &invocation("check", &["--platform", "any"]));
+    let expired = budget::admission_expired();
+    budget::clear();
+
+    assert!(marker.exists(), "the source snapshot did not reach git add");
+    assert!(expired, "the admission window did not expire");
+    assert!(
+        matches!(ran.result, Ok(Dispatch::Exit(124))),
+        "{:?}\n{}",
+        ran.result,
+        ran.stderr
+    );
 }
 
 #[test]
