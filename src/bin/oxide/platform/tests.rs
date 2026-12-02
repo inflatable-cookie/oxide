@@ -348,6 +348,7 @@ struct Setup<'a> {
     open_pool: Option<&'a dyn Fn() -> Result<Selected, String>>,
     probe: &'a dyn RemoteStateProbe,
     admission_now: &'a dyn Fn() -> Instant,
+    rustc_version: &'a dyn Fn() -> Option<String>,
 }
 
 impl<'a> Setup<'a> {
@@ -361,6 +362,7 @@ impl<'a> Setup<'a> {
             open_pool: None,
             probe: &NoRemoteStateProbe,
             admission_now: &Instant::now,
+            rustc_version: &|| Some(LOCAL_RUSTC.to_owned()),
         }
     }
 
@@ -388,6 +390,7 @@ impl<'a> Setup<'a> {
                 probe: Some(self.probe),
                 admission_now: self.admission_now,
                 transport: self.transport.map(|fake| fake as &dyn Transport),
+                rustc_version: self.rustc_version,
                 stdout: &mut stdout,
                 stderr: &mut stderr,
             };
@@ -927,11 +930,24 @@ fn flags_win_over_variables_and_neither_changes_nothing() {
     assert!(error.starts_with("OXIDE_PLATFORM: "), "{error}");
 }
 
+/// The local `rustc --version` most tests run with.
+const LOCAL_RUSTC: &str = "rustc 1.100.0 (0ef1bc386 2026-11-09)";
+
 fn build_in(
     fixture: &Fixture,
     cwd: &str,
     invocation: &Invocation,
     variables: &[(&str, &str)],
+) -> Result<RemoteCommand, String> {
+    build_with(fixture, cwd, invocation, variables, Some(LOCAL_RUSTC))
+}
+
+fn build_with(
+    fixture: &Fixture,
+    cwd: &str,
+    invocation: &Invocation,
+    variables: &[(&str, &str)],
+    rustc_version: Option<&str>,
 ) -> Result<RemoteCommand, String> {
     let variables = environment(variables);
     command::build(
@@ -941,6 +957,7 @@ fn build_in(
             cwd: &fixture.repo.join(cwd).canonicalize().unwrap(),
             environment: &variables,
             bypass_wrapper: true,
+            rustc_version: rustc_version.map(str::to_owned),
         },
     )
 }
@@ -1074,6 +1091,7 @@ fn only_allowlisted_variables_travel() {
             ("CARGO_PROFILE_RELEASE_LTO", "true"),
             ("RUSTC_WRAPPER", ""),
             ("RUSTFLAGS", "-D warnings"),
+            ("RUSTUP_TOOLCHAIN", "1.100.0"),
         ])
     );
     // Release leaves the caller's dev settings alone, as it does locally.
@@ -1085,6 +1103,99 @@ fn only_allowlisted_variables_travel() {
     )
     .unwrap();
     assert_eq!(release.env["CARGO_PROFILE_DEV_DEBUG"], "full");
+}
+
+#[test]
+fn an_unpinned_checkout_names_the_local_release() {
+    let fixture = Fixture::new();
+    // Rustup's release form, without the host triple a machine cannot use.
+    let sent = build_in(&fixture, "", &invocation("check", &[]), &[]).unwrap();
+    assert_eq!(sent.env["RUSTUP_TOOLCHAIN"], "1.100.0");
+    assert_eq!(sent.note, None);
+    let newer = "rustc 1.101.2 (abc 2027-01-02)";
+    let sent = build_with(&fixture, "", &invocation("check", &[]), &[], Some(newer)).unwrap();
+    assert_eq!(sent.env["RUSTUP_TOOLCHAIN"], "1.101.2");
+    // An empty caller variable names nothing, so the release replaces it.
+    let sent = build_in(
+        &fixture,
+        "",
+        &invocation("check", &[]),
+        &[("RUSTUP_TOOLCHAIN", "")],
+    )
+    .unwrap();
+    assert_eq!(sent.env["RUSTUP_TOOLCHAIN"], "1.100.0");
+}
+
+#[test]
+fn a_pinned_checkout_or_a_named_toolchain_is_left_alone() {
+    for file in ["rust-toolchain.toml", "rust-toolchain"] {
+        let fixture = Fixture::new();
+        fixture.write(file, "[toolchain]\nchannel = \"1.99.0\"\n");
+        let sent = build_in(&fixture, "", &invocation("check", &[]), &[]).unwrap();
+        assert!(!sent.env.contains_key("RUSTUP_TOOLCHAIN"), "{file}");
+        assert_eq!(sent.note, None, "{file}");
+    }
+    let fixture = Fixture::new();
+    let sent = build_in(
+        &fixture,
+        "",
+        &invocation("check", &[]),
+        &[("RUSTUP_TOOLCHAIN", "stable")],
+    )
+    .unwrap();
+    assert_eq!(sent.env["RUSTUP_TOOLCHAIN"], "stable");
+    assert_eq!(sent.note, None);
+}
+
+#[test]
+fn a_nightly_or_unreadable_local_toolchain_sends_nothing_and_says_why() {
+    let fixture = Fixture::new();
+    for line in [
+        "rustc 1.102.0-nightly (1a2b3c4d5 2026-12-01)",
+        "rustc 1.101.0-beta.3 (aaaa 2026-11-20)",
+        "rustc 1.100.0-dev",
+        "rustc 1.100 (abc)",
+        "cargo 1.100.0",
+    ] {
+        let sent = build_with(&fixture, "", &invocation("check", &[]), &[], Some(line)).unwrap();
+        assert!(!sent.env.contains_key("RUSTUP_TOOLCHAIN"), "{line}");
+        let note = sent.note.unwrap();
+        assert!(
+            note.starts_with("--platform sent no RUSTUP_TOOLCHAIN:"),
+            "{note}"
+        );
+        assert!(note.contains(line), "{note}");
+    }
+    let sent = build_with(&fixture, "", &invocation("check", &[]), &[], None).unwrap();
+    assert!(!sent.env.contains_key("RUSTUP_TOOLCHAIN"));
+    assert!(sent.note.unwrap().contains("cannot be read"));
+}
+
+#[test]
+fn a_remote_run_says_once_when_the_machine_is_not_told_a_toolchain() {
+    let fixture = Fixture::new();
+    fixture.machine(FOREIGN);
+    let fake = Fake::exits(0);
+    let nightly = || Some("rustc 1.102.0-nightly (1a2b3c4d5 2026-12-01)".to_owned());
+    let mut setup = Setup::new(&fake);
+    setup.rustc_version = &nightly;
+
+    let ran = setup.run(&fixture, &invocation("check", &["--platform", FOREIGN]));
+
+    assert_eq!(ran.code(), 0, "{}", ran.stderr);
+    assert_eq!(
+        ran.stderr.matches("sent no RUSTUP_TOOLCHAIN").count(),
+        1,
+        "{}",
+        ran.stderr
+    );
+    let requests = fake.requests.borrow();
+    assert!(!requests[0].0.env.contains_key("RUSTUP_TOOLCHAIN"));
+    assert!(
+        ran.stderr.contains("toolchain checkout or machine default"),
+        "{}",
+        ran.stderr
+    );
 }
 
 #[test]
@@ -1157,6 +1268,7 @@ fn the_remote_command_holds_no_local_path() {
             cwd: &fixture.root,
             environment: &[],
             bypass_wrapper: false,
+            rustc_version: None,
         },
     )
     .unwrap_err();
@@ -1621,7 +1733,7 @@ fn a_remote_run_streams_records_summarises_and_returns_the_lease() {
         );
         assert!(
             line.ends_with(&format!(
-                "s, wake 4.1s, log {LOG}, quick profile, build+execute strategy"
+                "s, wake 4.1s, log {LOG}, quick profile, build+execute strategy, toolchain 1.100.0"
             )),
             "{line}"
         );

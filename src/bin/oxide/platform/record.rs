@@ -84,7 +84,7 @@ impl LocalRecord {
                 base: source.base.clone(),
                 patch_digest: source.patch.as_ref().map(|patch| patch.digest.clone()),
                 tree: source.tree.clone(),
-                toolchain: toolchain(),
+                toolchain: rustc_version(),
                 command,
                 started_ms: 0,
                 finished_ms: 0,
@@ -117,8 +117,9 @@ impl LocalRecord {
     }
 }
 
-/// `rustc --version` as the command's own directory resolves it.
-fn toolchain() -> Option<String> {
+/// `rustc --version` as the command's own directory resolves it, which is also
+/// the toolchain a remote run names when the checkout pins none.
+pub(super) fn rustc_version() -> Option<String> {
     let rustc = std::env::var_os("RUSTC")
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "rustc".into());

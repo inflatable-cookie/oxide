@@ -196,10 +196,19 @@ pub(super) fn run(
             cwd: &host.cwd,
             environment: &host.environment,
             bypass_wrapper: host.bypass_wrapper,
+            rustc_version: (host.rustc_version)(),
         },
     )?;
     request.command = command.argv;
     request.env = command.env;
+    if let Some(note) = command.note {
+        let _ = writeln!(host.stderr, "oxide: {note}");
+    }
+    let requested = request
+        .env
+        .get("RUSTUP_TOOLCHAIN")
+        .map_or("checkout or machine default", String::as_str)
+        .to_owned();
     // Taken now: preparing and waiting have already used part of an inherited
     // deadline, and the machine must not get that part again.
     let windows = host.windows;
@@ -320,6 +329,7 @@ pub(super) fn run(
             &platform,
             &machine,
             slot,
+            &requested,
             &result
         )
     );
@@ -494,6 +504,7 @@ fn summary(
     platform: &str,
     machine: &str,
     slot: u32,
+    toolchain: &str,
     result: &RunResult,
 ) -> String {
     let outcome = match &result.outcome {
@@ -514,7 +525,7 @@ fn summary(
         format!(", waited {:.1}s", waited.as_secs_f64())
     });
     format!(
-        "oxide: remote {platform} on {machine} slot {slot}, tree {}, {outcome}, {:.1}s{wake}, log {log}, {} profile, {} strategy{waited}",
+        "oxide: remote {platform} on {machine} slot {slot}, tree {}, {outcome}, {:.1}s{wake}, log {log}, {} profile, {} strategy, toolchain {toolchain}{waited}",
         short(tree),
         run.started.elapsed().as_secs_f64(),
         run.invocation.profile.label(),

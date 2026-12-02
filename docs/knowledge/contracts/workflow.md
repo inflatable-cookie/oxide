@@ -486,6 +486,15 @@ Submodules and Git LFS refuse any platform request before Barge is asked.
   relative path that climbs out with `..`. Other URLs pass, as do nextest
   filtersets, where `/…/` is a regex. A path on the machine therefore cannot be
   named either.
+- Toolchain. A checkout with `rust-toolchain.toml` or `rust-toolchain` at its
+  root, and a caller that sets `RUSTUP_TOOLCHAIN`, send that as it is. Otherwise
+  the machine gets `RUSTUP_TOOLCHAIN` set to the release in the local
+  `rustc --version`, such as `1.100.0`, without a host triple, so both machines
+  compile with the same Rust. A nightly, beta or unreadable local toolchain sends
+  nothing. Oxide prints one `oxide:` note, and the machine's default or the local
+  fallback applies. The run summary names the toolchain the request asked for.
+  Rustup installs a named toolchain that is missing on demand on the Mac, but
+  whether a machine's rustup does the same is Barge's to confirm.
 - The caller's Cargo configuration files and rustup directory overrides do not
   travel. `clippy --fix` and nextest `--rerun` refuse.
 

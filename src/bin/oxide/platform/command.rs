@@ -26,6 +26,10 @@ const ALLOWED: [&str; 11] = [
 ];
 const PROFILE_PREFIX: &str = "CARGO_PROFILE_";
 const TARGET_VARIABLE: &str = "CARGO_BUILD_TARGET";
+const TOOLCHAIN_VARIABLE: &str = "RUSTUP_TOOLCHAIN";
+/// Files that pin a checkout's toolchain. Rustup reads them from the working
+/// directory up, and a remote run starts at the root.
+const TOOLCHAIN_FILES: [&str; 2] = ["rust-toolchain.toml", "rust-toolchain"];
 
 /// What the caller's side knows.
 pub(super) struct Caller<'a> {
@@ -36,12 +40,16 @@ pub(super) struct Caller<'a> {
     pub(super) environment: &'a [(OsString, OsString)],
     /// Oxide's rustc-wrapper policy bypasses inherited wrappers.
     pub(super) bypass_wrapper: bool,
+    /// `rustc --version` as the local command resolves it, if it can be read.
+    pub(super) rustc_version: Option<String>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
 pub(super) struct RemoteCommand {
     pub(super) argv: Vec<String>,
     pub(super) env: BTreeMap<String, String>,
+    /// Why the machine was not told a toolchain. Printed once per run.
+    pub(super) note: Option<String>,
 }
 
 pub(super) fn build(invocation: &Invocation, caller: &Caller<'_>) -> Result<RemoteCommand, String> {
@@ -125,8 +133,58 @@ pub(super) fn build(invocation: &Invocation, caller: &Caller<'_>) -> Result<Remo
         argv.push(argument.clone());
     }
 
-    let env = environment(invocation.profile, caller)?;
-    Ok(RemoteCommand { argv, env })
+    let mut env = environment(invocation.profile, caller)?;
+    let note = unpinned_toolchain(&mut env, caller);
+    Ok(RemoteCommand { argv, env, note })
+}
+
+/// A checkout that pins no toolchain, and a caller that names none, gets the
+/// local release as `RUSTUP_TOOLCHAIN`, so the machine compiles with the same
+/// Rust. Returns the note when no release can be named.
+fn unpinned_toolchain(env: &mut BTreeMap<String, String>, caller: &Caller<'_>) -> Option<String> {
+    let named = env
+        .get(TOOLCHAIN_VARIABLE)
+        .is_some_and(|value| !value.is_empty());
+    if named
+        || TOOLCHAIN_FILES
+            .iter()
+            .any(|file| caller.root.join(file).exists())
+    {
+        return None;
+    }
+    let Some(line) = caller.rustc_version.as_deref() else {
+        return Some(
+            "--platform sent no RUSTUP_TOOLCHAIN: the local rustc version cannot be read, so the machine's default applies"
+                .to_owned(),
+        );
+    };
+    match release(line) {
+        Some(version) => {
+            env.insert(TOOLCHAIN_VARIABLE.to_owned(), version.to_owned());
+            None
+        }
+        None => Some(format!(
+            "--platform sent no RUSTUP_TOOLCHAIN: the local toolchain {} cannot be named on the machine, so its default applies",
+            crate::config::bounded(line)
+        )),
+    }
+}
+
+/// The release in `rustc --version` output (`rustc 1.100.0 (hash date)`).
+/// Nightly, beta and other pre-release builds have none that another machine
+/// can name, so they return `None`.
+fn release(line: &str) -> Option<&str> {
+    let mut words = line.split_whitespace();
+    if words.next()? != "rustc" {
+        return None;
+    }
+    let version = words.next()?;
+    let parts: Vec<&str> = version.split('.').collect();
+    let plain = parts.len() == 3
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()));
+    plain.then_some(version)
 }
 
 /// Add Cargo's options as the machine must read them, and report whether they
