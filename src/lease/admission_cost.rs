@@ -50,6 +50,7 @@ pub(crate) enum AccountingSubPhase {
     BargeHold,
     EntryStat,
     InventoryListing,
+    ByteWalk,
     LedgerWrite,
 }
 
@@ -77,6 +78,8 @@ pub(crate) struct AccountingBreakdown {
     #[serde(skip_serializing_if = "is_zero_u64")]
     pub(crate) inventory_listing_us: u64,
     #[serde(skip_serializing_if = "is_zero_u64")]
+    pub(crate) byte_walk_us: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
     pub(crate) ledger_write_us: u64,
     #[serde(skip_serializing_if = "is_zero_usize")]
     pub(crate) ledger_reads: usize,
@@ -88,6 +91,8 @@ pub(crate) struct AccountingBreakdown {
     pub(crate) entry_stats: usize,
     #[serde(skip_serializing_if = "is_zero_usize")]
     pub(crate) inventory_listings: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub(crate) fallbacks: usize,
 }
 
 impl AccountingBreakdown {
@@ -99,25 +104,30 @@ impl AccountingBreakdown {
             AccountingSubPhase::BargeHold => &mut self.barge_hold_us,
             AccountingSubPhase::EntryStat => &mut self.entry_stat_us,
             AccountingSubPhase::InventoryListing => &mut self.inventory_listing_us,
+            AccountingSubPhase::ByteWalk => &mut self.byte_walk_us,
             AccountingSubPhase::LedgerWrite => &mut self.ledger_write_us,
         };
         *slot = slot.saturating_add(elapsed);
     }
 
     fn format_sub_phases(&self) -> Option<String> {
-        let parts: Vec<String> = [
+        let mut parts: Vec<String> = [
             ("ledger-read", self.ledger_read_us),
             ("barge-open", self.barge_open_us),
             ("barge-listing", self.barge_listing_us),
             ("barge-hold", self.barge_hold_us),
             ("entry-stats", self.entry_stat_us),
             ("inventory-listing", self.inventory_listing_us),
+            ("byte-walk", self.byte_walk_us),
             ("ledger-write", self.ledger_write_us),
         ]
         .into_iter()
         .filter(|(_, us)| *us > 0)
         .map(|(name, us)| format!("{name} {:.1} ms", us as f64 / 1000.0))
         .collect();
+        if self.fallbacks > 0 {
+            parts.push(format!("fallbacks {}", self.fallbacks));
+        }
         (!parts.is_empty()).then(|| parts.join(", "))
     }
 }
@@ -375,6 +385,12 @@ pub(crate) fn counted_entry_stat(count: usize) {
 pub(crate) fn counted_inventory_listing() {
     observe_accounting(|detail| {
         detail.inventory_listings = detail.inventory_listings.saturating_add(1);
+    });
+}
+
+pub(crate) fn counted_fallback() {
+    observe_accounting(|detail| {
+        detail.fallbacks = detail.fallbacks.saturating_add(1);
     });
 }
 

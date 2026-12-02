@@ -1421,7 +1421,10 @@ fn admission_cost_and_protection_at_the_256_slot_ceiling() {
     assert_eq!((walked, listed, opaque), (0, 0, false));
     assert_eq!(refused_breakdown.barge_listings, 0);
     assert_eq!(refused_breakdown.inventory_listings, 0);
-    assert_eq!(refused_breakdown.entry_stats, 0);
+    assert_eq!(
+        refused_breakdown.entry_stats, 1,
+        "only the single O(1) oldest-candidate recheck runs under the pool lock"
+    );
 
     let ((), walks) = count_pool_walks(|| {
         assert_eq!(managed::status(&pool).unwrap().slots.len(), 256);
@@ -2283,4 +2286,147 @@ fn concurrent_inventory_change_between_prelock_and_lock_retries_without_stale_ad
         );
         assert_eq!(view.slots[0].state, SlotOccupancy::Held);
     }
+}
+
+#[test]
+fn config_mismatch_between_prelock_and_lock_defers_hold_drop_outside_lock() {
+    let fixture = Fixture::new("concurrent-config-mismatch");
+    let pool = fixture.pool();
+    let project = fixture.dir("project");
+    let workspace = fixture.dir("workspace");
+    let held = managed::lease(request(&pool, &project, &workspace, "crashed")).unwrap();
+    // Simulate a crashed holder so `prepare_open` acquires a recovered Barge hold.
+    drop(held);
+
+    let _ = super::pool::take_deferred_hold_drops_unlocked();
+    let pool_for_hook = pool.clone();
+    let new_store_id = "store-reconfigured";
+    let view = super::pool::with_before_lock_hook(
+        move || {
+            let config_path = pool_for_hook.join("config.json");
+            let mut config: serde_json::Value =
+                serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+            config["store_id"] = new_store_id.into();
+            fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+            update_ledger(&pool_for_hook, |ledger| {
+                ledger["store_id"] = new_store_id.into();
+            });
+        },
+        || managed::ledger_view(&pool).unwrap(),
+    );
+    assert_eq!(view.store_id, new_store_id);
+    assert_eq!(view.slots[0].state, SlotOccupancy::Idle);
+    // Pool::drop asserts `!pool_lock_is_held` before dropping every deferred
+    // hold; the config-mismatch attempt and the successful retry each drop one.
+    let deferred = super::pool::take_deferred_hold_drops_unlocked();
+    assert!(
+        deferred >= 2,
+        "expected mismatched and retried recovered holds to drop outside the pool lock, got {deferred}"
+    );
+}
+
+#[test]
+fn retry_exhaustion_falls_back_cleanly_without_self_contending_hold() {
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    };
+
+    let fixture = Fixture::new("retry-exhaustion");
+    let pool = fixture.pool();
+    let project = fixture.dir("project");
+    let workspace = fixture.dir("workspace");
+    let first = managed::lease(request(&pool, &project, &workspace, "first")).unwrap();
+    managed::release(&pool, &first.grant.lease_id).unwrap();
+    drop(first);
+
+    // Bump incarnation on every pre-lock attempt so all bounded retries fail
+    // their under-lock incarnation check and the explicit post-loop fallback
+    // runs after all pre-acquired holds have been released.
+    let next_incarnation = Arc::new(AtomicU64::new(2));
+    let pool_for_hook = pool.clone();
+    let inc_for_hook = Arc::clone(&next_incarnation);
+    let leased = super::pool::with_repeating_before_lock_hook(
+        move || {
+            let inc = inc_for_hook.fetch_add(1, Ordering::SeqCst);
+            update_ledger(&pool_for_hook, |ledger| {
+                ledger["slots"][0]["incarnation"] = inc.into();
+            });
+        },
+        || managed::lease(request(&pool, &project, &workspace, "exhausted")).unwrap(),
+    );
+    assert!(
+        leased.grant.reused_slot,
+        "fallback must reuse the slot instead of self-contending as BargeHeld"
+    );
+    let breakdown = super::admission_cost::latest_breakdown(&pool);
+    assert_eq!(
+        breakdown.fallbacks, 1,
+        "exhausted retries must record the explicit fallback: {breakdown:?}"
+    );
+    managed::release(&pool, &leased.grant.lease_id).unwrap();
+    drop(leased);
+}
+
+#[test]
+fn unrecorded_recovered_slot_at_ceiling_walks_only_that_slot_and_tracks_byte_walk() {
+    let fixture = Fixture::new("ceiling-recovered-unrecorded");
+    let pool = fixture.pool();
+    let warm_project = fixture.dir("warm");
+    let other_project = fixture.dir("other");
+    let new_project = fixture.dir("new");
+    let second_project = fixture.dir("second");
+    let workspace = fixture.dir("workspace");
+    populate_barge_owned_slots(
+        &pool,
+        &warm_project,
+        &other_project,
+        &workspace,
+        super::MAX_SLOTS,
+    );
+
+    // Simulate a crashed held slot (slot 2) with no live Barge hold: recovery
+    // transitions it to Idle with `recorded = None`, so the next fresh-slot
+    // admission walks only that one slot under `byte-walk`.
+    update_ledger(&pool, |ledger| {
+        let slot = ledger["slots"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|slot| slot["id"].as_u64() == Some(2))
+            .unwrap();
+        slot["state"] = "held".into();
+        slot["lease_id"] = slot["last_lease_id"].clone();
+        slot["recorded"] = serde_json::Value::Null;
+    });
+
+    let _ = super::pool::take_deferred_hold_drops_unlocked();
+    let first = managed::lease(request(&pool, &new_project, &workspace, "fresh-1")).unwrap();
+    assert!(!first.grant.reused_slot);
+    let (_, walked, listed, opaque) = super::admission_cost::latest(&pool);
+    let breakdown = super::admission_cost::latest_breakdown(&pool);
+    assert_eq!(
+        walked, 1,
+        "only the one unrecorded recovered slot is walked"
+    );
+    assert_eq!((listed, opaque), (0, false));
+    assert_eq!(breakdown.barge_listings, 0);
+    assert_eq!(breakdown.barge_holds, 0);
+    assert_eq!(breakdown.inventory_listings, 0);
+    assert!(breakdown.entry_stats <= 2, "{breakdown:?}");
+    assert!(
+        super::pool::take_deferred_hold_drops_unlocked() >= 1,
+        "recovered hold must drop outside the pool lock"
+    );
+
+    // Now that slot 2's size was persisted, a subsequent fresh admission walks 0 slots.
+    let second = managed::lease(request(&pool, &second_project, &workspace, "fresh-2")).unwrap();
+    let (_, walked_after, listed_after, opaque_after) = super::admission_cost::latest(&pool);
+    assert_eq!((walked_after, listed_after, opaque_after), (0, 0, false));
+
+    managed::release(&pool, &second.grant.lease_id).unwrap();
+    drop(second);
+    managed::release(&pool, &first.grant.lease_id).unwrap();
+    drop(first);
+    let _ = managed::settle_pending_evictions(&pool).unwrap();
 }

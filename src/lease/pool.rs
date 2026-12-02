@@ -70,8 +70,9 @@ pub(super) use allocate::check_ample_reserve;
 #[cfg(test)]
 pub(super) use injected::{
     create_injected, fail_next_adoption, lease_injected, prune_injected, release_injected,
-    rewrite_removable_backend_injected, tamper_idle_generations_injected, with_before_lock_hook,
-    with_passive_open_delay,
+    rewrite_removable_backend_injected, take_deferred_hold_drops_unlocked,
+    tamper_idle_generations_injected, with_before_lock_hook, with_passive_open_delay,
+    with_repeating_before_lock_hook,
 };
 #[cfg(test)]
 pub(super) use lock::{fail_next_trash_sweep, last_settle_held_no_pool_lock};
@@ -439,4 +440,22 @@ pub(super) struct Pool {
     /// so it kept that object out of service instead of refusing every
     /// command. [`LedgerView::reconciliation_blocked`] reports it.
     reconciliation_blocked: bool,
+}
+
+#[cfg(test)]
+impl Drop for Pool {
+    fn drop(&mut self) {
+        // Release the pool lock before dropping any deferred Barge holds, and
+        // assert the lock is actually released before `barge::Hold::drop` runs.
+        drop(self._lock.take());
+        let count = self.deferred_hold_drops.len();
+        if count > 0 {
+            assert!(
+                !lock::pool_lock_is_held(&self.root),
+                "deferred Barge holds must drop only after the pool lock is released"
+            );
+            injected::record_deferred_hold_drop_unlocked(count);
+            self.deferred_hold_drops.clear();
+        }
+    }
 }

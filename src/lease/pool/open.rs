@@ -352,13 +352,29 @@ impl Pool {
         Self::open_inner(root, false, None, true, Some(phase))
     }
 
+    pub(super) fn open_observed_fallback(root: &Path, phase: Phase) -> Result<Self, LeaseError> {
+        match Self::open_with_prelock(root, false, None, true, Some(phase), None, false, true)? {
+            prelock::LockedOutcome::Done(pool) => Ok(pool),
+            prelock::LockedOutcome::Retry => unreachable!("fallback open never retries"),
+        }
+    }
+
     pub(super) fn open_observed_with_prelock(
         root: &Path,
         phase: Phase,
         pre_open: Option<prelock::PreOpen>,
         allow_retry: bool,
     ) -> Result<prelock::LockedOutcome<Self>, LeaseError> {
-        Self::open_with_prelock(root, false, None, true, Some(phase), pre_open, allow_retry)
+        Self::open_with_prelock(
+            root,
+            false,
+            None,
+            true,
+            Some(phase),
+            pre_open,
+            allow_retry,
+            false,
+        )
     }
 
     pub(super) fn open_for_release(
@@ -388,14 +404,14 @@ impl Pool {
                 observed_phase,
                 None,
                 false,
+                false,
             )? {
                 prelock::LockedOutcome::Done(pool) => Ok(pool),
                 prelock::LockedOutcome::Retry => unreachable!("non-reconciling open never retries"),
             };
         }
-        for attempt in 0..prelock::MAX_CONCURRENT_RETRIES {
+        for _ in 0..prelock::MAX_CONCURRENT_RETRIES {
             let pre_open = prelock::prepare_open(root, releasing);
-            let allow_retry = attempt + 1 < prelock::MAX_CONCURRENT_RETRIES;
             match Self::open_with_prelock(
                 root,
                 trace_release,
@@ -403,12 +419,15 @@ impl Pool {
                 true,
                 observed_phase,
                 pre_open,
-                allow_retry,
+                true,
+                false,
             )? {
                 prelock::LockedOutcome::Done(pool) => return Ok(pool),
                 prelock::LockedOutcome::Retry => continue,
             }
         }
+        // Exhausted retries: run one explicit under-lock fallback with no
+        // pre-acquired holds in scope.
         match Self::open_with_prelock(
             root,
             trace_release,
@@ -417,12 +436,14 @@ impl Pool {
             observed_phase,
             None,
             false,
+            true,
         )? {
             prelock::LockedOutcome::Done(pool) => Ok(pool),
             prelock::LockedOutcome::Retry => unreachable!("final fallback open never retries"),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_with_prelock(
         root: &Path,
         trace_release: bool,
@@ -431,6 +452,7 @@ impl Pool {
         observed_phase: Option<Phase>,
         mut pre_open: Option<prelock::PreOpen>,
         allow_retry: bool,
+        record_fallback: bool,
     ) -> Result<prelock::LockedOutcome<Self>, LeaseError> {
         let _timing = crate::timing::span(crate::timing::Phase::PoolOpen);
         let root = canonical_existing_dir(root, true)?;
@@ -448,6 +470,9 @@ impl Pool {
             lock_pool_inner(&root, false, false)?
         };
         let lock = PoolLock::new(lock, &root, observed_phase);
+        if record_fallback {
+            admission_cost::counted_fallback();
+        }
         let pending = if reconcile {
             held_eviction::HeldEvictionIntent::read(&root)?
         } else {
@@ -506,49 +531,58 @@ impl Pool {
                     pool.reconciliation_blocked = true;
                 }
             }
-            let matching_pre = pre_open.take().filter(|pre| pre.config == pool.config);
-            if let Some(mut pre) = matching_pre {
-                pool.storage = match pre.storage.take() {
-                    Some(storage) => Some(storage),
-                    None => admission_cost::in_accounting_sub_phase(
+            match pre_open.take() {
+                Some(mut pre) if pre.config == pool.config => {
+                    pool.storage = match pre.storage.take() {
+                        Some(storage) => Some(storage),
+                        None => admission_cost::in_accounting_sub_phase(
+                            admission_cost::AccountingSubPhase::BargeOpen,
+                            || pool_storage(&pool.root, &pool.config),
+                        )?,
+                    };
+                    let outcome = admission_cost::in_phase(Phase::Accounting, || {
+                        pool.apply_pre_recovered_holds(
+                            releasing,
+                            pre.recovered,
+                            &pre.checked_held,
+                            allow_retry,
+                        )
+                    })?;
+                    if matches!(outcome, prelock::LockedOutcome::Retry) {
+                        return Ok(prelock::LockedOutcome::Retry);
+                    }
+                    admission_cost::in_phase(Phase::Eviction, || {
+                        pool.retire_missing_idle_roots_with_prelock(
+                            &pre.missing,
+                            &pre.checked_idle,
+                        )?;
+                        pool.reconcile_pending_evictions()
+                    })?;
+                }
+                other => {
+                    // Move any pre-acquired holds to `deferred_hold_drops`
+                    // before dropping `other`, so `barge::Hold::drop`'s sizing
+                    // walk never runs while `pool._lock` is held.
+                    if let Some(pre) = other {
+                        for rec in pre.recovered {
+                            pool.deferred_hold_drops.push(rec.hold);
+                        }
+                        if allow_retry {
+                            return Ok(prelock::LockedOutcome::Retry);
+                        }
+                    }
+                    pool.storage = admission_cost::in_accounting_sub_phase(
                         admission_cost::AccountingSubPhase::BargeOpen,
                         || pool_storage(&pool.root, &pool.config),
-                    )?,
-                };
-                let outcome = admission_cost::in_phase(Phase::Accounting, || {
-                    pool.apply_pre_recovered_holds(
-                        releasing,
-                        pre.recovered,
-                        &pre.checked_held,
-                        allow_retry,
-                    )
-                })?;
-                if matches!(outcome, prelock::LockedOutcome::Retry) {
-                    return Ok(prelock::LockedOutcome::Retry);
+                    )?;
+                    admission_cost::in_phase(Phase::Accounting, || {
+                        pool.recover_abandoned_holds(releasing)
+                    })?;
+                    admission_cost::in_phase(Phase::Eviction, || {
+                        pool.retire_missing_idle_roots()?;
+                        pool.reconcile_pending_evictions()
+                    })?;
                 }
-                admission_cost::in_phase(Phase::Eviction, || {
-                    pool.retire_missing_idle_roots_with_prelock(&pre.missing, &pre.checked_idle)?;
-                    pool.reconcile_pending_evictions()
-                })?;
-            } else {
-                // Move any pre-acquired holds to `deferred_hold_drops` so they
-                // drop after the pool lock releases.
-                if let Some(pre) = pre_open.take() {
-                    for rec in pre.recovered {
-                        pool.deferred_hold_drops.push(rec.hold);
-                    }
-                }
-                pool.storage = admission_cost::in_accounting_sub_phase(
-                    admission_cost::AccountingSubPhase::BargeOpen,
-                    || pool_storage(&pool.root, &pool.config),
-                )?;
-                admission_cost::in_phase(Phase::Accounting, || {
-                    pool.recover_abandoned_holds(releasing)
-                })?;
-                admission_cost::in_phase(Phase::Eviction, || {
-                    pool.retire_missing_idle_roots()?;
-                    pool.reconcile_pending_evictions()
-                })?;
             }
         }
         Ok(prelock::LockedOutcome::Done(pool))

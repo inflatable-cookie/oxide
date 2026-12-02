@@ -137,6 +137,10 @@ fn passive_payload_root(root: &Path, config: &PoolConfig) -> Option<PathBuf> {
 /// and report the exact error.
 pub(super) fn prepare_open(root: &Path, releasing: Option<&str>) -> Option<PreOpen> {
     let root = canonical_existing_dir(root, true).ok()?;
+    // Match `Pool::open`'s refusal order: never touch Barge state under a
+    // foreign or retired pool directory.
+    refuse_foreign_pool_entries(&root).ok()?;
+    refuse_retired_image_pool(&root).ok()?;
     // Respect the writer-generation fence before touching Barge state.
     check_control_writer(&root.join(MANAGED_NAME)).ok()?;
     let (config, ledger) = read_consistent_pair(&root).ok()?;

@@ -301,7 +301,18 @@ impl Pool {
                             && slot.profile == request.profile
                             && slot.root.is_some()
                     });
-                if same_candidates {
+                let still_held = same_candidates
+                    && self.slot(slot_id).is_some_and(|slot| {
+                        slot.root.as_deref().is_some_and(|root_id| {
+                            self.slot_path(slot_id).ok().is_none_or(|path| {
+                                !matches!(
+                                    crate::storage::slot_hold_is_locked(&path, root_id),
+                                    Ok(false)
+                                )
+                            })
+                        })
+                    });
+                if still_held {
                     return Err(LeaseError::BargeHeld(slot_id));
                 }
                 if allow_retry {
@@ -319,7 +330,25 @@ impl Pool {
                 let has_compatible_idle = self.ledger.slots.iter().any(|slot| {
                     slot.is_idle() && slot.project == project && slot.profile == request.profile
                 });
+                let oldest_became_evictable = self
+                    .ledger
+                    .slots
+                    .iter()
+                    .filter(|slot| slot.is_idle() && slot.owned && slot.root.is_some())
+                    .min_by_key(|slot| (slot.rank, slot.id))
+                    .is_some_and(|slot| {
+                        slot.root.as_deref().is_some_and(|root_id| {
+                            self.slot_path(slot.id).ok().is_some_and(|path| {
+                                crate::storage::slot_is_unprotected(
+                                    &path,
+                                    slot.area_folder(),
+                                    root_id,
+                                )
+                            })
+                        })
+                    });
                 let unchanged = !has_compatible_idle
+                    && !oldest_became_evictable
                     && self.ledger.slots.len() >= MAX_SLOTS
                     && self.ledger.slots.len() == snapshot.len()
                     && self.ledger.slots.iter().zip(snapshot.iter()).all(
@@ -984,10 +1013,12 @@ impl Pool {
         for index in 0..self.ledger.slots.len() {
             let slot = &self.ledger.slots[index];
             if slot.is_idle() && slot.recorded_size().is_none() && Instant::now() < deadline {
-                let record = self
-                    .slot_path(slot.id)
-                    .ok()
-                    .and_then(|path| observed_size(slot, &path, deadline));
+                let record = self.slot_path(slot.id).ok().and_then(|path| {
+                    admission_cost::in_accounting_sub_phase(
+                        admission_cost::AccountingSubPhase::ByteWalk,
+                        || observed_size(slot, &path, deadline),
+                    )
+                });
                 if let Some(record) = record {
                     self.ledger.slots[index].recorded = Some(record);
                     changed = true;

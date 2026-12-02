@@ -386,23 +386,18 @@ pub fn lease_measured(request: LeaseRequest) -> Result<Leased, LeaseError> {
         discard_unused_pre_lease, prepare_lease, prepare_open, LockedOutcome, PreLease,
         MAX_CONCURRENT_RETRIES,
     };
-    for attempt in 0..MAX_CONCURRENT_RETRIES {
+    for _ in 0..MAX_CONCURRENT_RETRIES {
         let pre_open = prepare_open(&request.pool, None);
         let cleanup_storage = pre_open.as_ref().and_then(|pre| pre.storage.clone());
         let mut pre_lease = match pre_open.as_ref() {
             Some(pre) => prepare_lease(&request, pre)?,
             None => PreLease::None,
         };
-        let allow_retry = attempt + 1 < MAX_CONCURRENT_RETRIES;
         let outcome = {
-            match Pool::open_observed_with_prelock(
-                &request.pool,
-                Phase::Accounting,
-                pre_open,
-                allow_retry,
-            ) {
+            match Pool::open_observed_with_prelock(&request.pool, Phase::Accounting, pre_open, true)
+            {
                 Ok(LockedOutcome::Done(mut pool)) => {
-                    pool.lease_with_prelock(&request, &mut pre_lease, allow_retry)
+                    pool.lease_with_prelock(&request, &mut pre_lease, true)
                 }
                 Ok(LockedOutcome::Retry) => Ok(LockedOutcome::Retry),
                 Err(error) => Err(error),
@@ -416,7 +411,10 @@ pub fn lease_measured(request: LeaseRequest) -> Result<Leased, LeaseError> {
             LockedOutcome::Retry => continue,
         }
     }
-    Pool::open_observed(&request.pool, Phase::Accounting)?.lease(&request)
+    // Exhausted bounded retries: all pre-acquired holds and roots have already
+    // been cleaned up outside the pool lock, so the explicit fallback cannot
+    // self-contend on its own hold.
+    Pool::open_observed_fallback(&request.pool, Phase::Accounting)?.lease(&request)
 }
 
 pub fn release(pool: &Path, lease_id: &str) -> Result<ReleaseReceipt, LeaseError> {
