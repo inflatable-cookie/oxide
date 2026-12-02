@@ -2015,6 +2015,93 @@ fn ignored_nested_checkout_settings_fall_back_only_when_the_host_matches() {
 }
 
 #[test]
+fn an_admission_deadline_during_source_snapshot_stops_as_admission() {
+    struct RestoreBudget;
+
+    impl Drop for RestoreBudget {
+        fn drop(&mut self) {
+            budget::clear();
+        }
+    }
+
+    struct RestoreEnvironment {
+        path: Option<OsString>,
+        real_git: Option<OsString>,
+        marker: Option<OsString>,
+    }
+
+    impl Drop for RestoreEnvironment {
+        fn drop(&mut self) {
+            for (name, value) in [
+                ("PATH", self.path.take()),
+                ("OXIDE_TEST_REAL_GIT", self.real_git.take()),
+                ("OXIDE_TEST_GIT_MARKER", self.marker.take()),
+            ] {
+                if let Some(value) = value {
+                    std::env::set_var(name, value);
+                } else {
+                    std::env::remove_var(name);
+                }
+            }
+        }
+    }
+
+    let fixture = Fixture::new();
+    fixture.write(".gitmodules", "");
+    fixture.commit();
+    let path = std::env::var_os("PATH").unwrap();
+    let real_git = std::env::split_paths(&path)
+        .map(|directory| directory.join("git"))
+        .find(|candidate| candidate.is_file())
+        .unwrap();
+    let shim = fixture.root.join("git-shim");
+    std::fs::create_dir(&shim).unwrap();
+    let marker = fixture.root.join("git-add-started");
+    let script = shim.join("git");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nif [ \"$3\" = add ] && [ \"$4\" = -A ]; then\n  : > \"$OXIDE_TEST_GIT_MARKER\"\n  /bin/sleep 10\nfi\nexec \"$OXIDE_TEST_REAL_GIT\" \"$@\"\n",
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+    use std::os::unix::fs::PermissionsExt;
+    permissions.set_mode(0o700);
+    std::fs::set_permissions(&script, permissions).unwrap();
+    let _restore = RestoreEnvironment {
+        path: Some(path.clone()),
+        real_git: std::env::var_os("OXIDE_TEST_REAL_GIT"),
+        marker: std::env::var_os("OXIDE_TEST_GIT_MARKER"),
+    };
+    let mut paths = vec![shim];
+    paths.extend(std::env::split_paths(&path));
+    std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
+    std::env::set_var("OXIDE_TEST_REAL_GIT", real_git);
+    std::env::set_var("OXIDE_TEST_GIT_MARKER", &marker);
+
+    let _restore_budget = RestoreBudget;
+    budget::clear();
+    budget::install(budget::Options {
+        admission: Some(Duration::from_secs(5)),
+        execution: None,
+        events: None,
+    })
+    .unwrap();
+    let fake = Fake::exits(0);
+    let ran = Setup::new(&fake).run(&fixture, &invocation("check", &["--platform", "any"]));
+    let expired = budget::admission_expired();
+    budget::clear();
+
+    assert!(marker.exists(), "the source snapshot did not reach git add");
+    assert!(expired, "the admission window did not expire");
+    assert!(
+        matches!(ran.result, Ok(Dispatch::Exit(124))),
+        "{:?}\n{}",
+        ran.result,
+        ran.stderr
+    );
+}
+
+#[test]
 fn outcomes_map_to_exit_codes() {
     for (outcome, code) in [
         (RunOutcome::Exited { code: 0 }, 0),

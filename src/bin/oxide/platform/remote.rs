@@ -211,16 +211,14 @@ pub(super) fn run(
         },
     ) {
         Ok(command) => command,
-        Err(command::BuildError::Refused(reason)) => {
+        Err(command::BuildError::Refused { reason, advice }) => {
             match super::resolve_local_fallback(host, barge, request)? {
                 super::LocalFallback::Eligible(display) => {
                     held.give_back();
                     let _ = writeln!(host.stderr, "oxide: {reason}; running locally instead");
                     return Ok(Ended::FallBack(display));
                 }
-                super::LocalFallback::Unavailable(_) => {
-                    return Err(format!("refused --platform: {reason}"));
-                }
+                super::LocalFallback::Unavailable(_) => return Err(format!("{reason}; {advice}")),
             }
         }
         Err(command::BuildError::Failed(error)) => return Err(error),

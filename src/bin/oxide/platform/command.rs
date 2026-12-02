@@ -186,14 +186,15 @@ pub(super) struct RemoteCommand {
 
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum BuildError {
-    Refused(String),
+    Refused { reason: String, advice: String },
     Failed(String),
 }
 
 impl fmt::Display for BuildError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Refused(reason) | Self::Failed(reason) => formatter.write_str(reason),
+            Self::Refused { reason, advice } => write!(formatter, "{reason}; {advice}"),
+            Self::Failed(error) => formatter.write_str(error),
         }
     }
 }
@@ -229,8 +230,7 @@ pub(super) fn build(
         .to_str()
         .ok_or_else(|| "--platform needs a UTF-8 working directory".to_owned())?;
     let cwd = if cwd.is_empty() { "." } else { cwd };
-    refuse_directory_settings(caller.root, nested, caller.uploaded)
-        .map_err(BuildError::Refused)?;
+    refuse_directory_settings(caller.root, nested, caller.uploaded)?;
     let (name, args) = cargo(invocation, exec);
     if exec.is_some() {
         cli::refuse_storage_overrides(args)?;
@@ -511,7 +511,7 @@ fn refuse_directory_settings(
     root: &Path,
     nested: &Path,
     uploaded: &source::Tree<'_>,
-) -> Result<(), String> {
+) -> Result<(), BuildError> {
     for relative in nested.ancestors() {
         if relative.as_os_str().is_empty() {
             break;
@@ -526,11 +526,14 @@ fn refuse_directory_settings(
             if root.join(&path).exists() {
                 let name = path
                     .to_str()
-                    .ok_or("--platform needs a UTF-8 nested setting path")?;
+                    .ok_or_else(|| "--platform needs a UTF-8 nested setting path".to_owned())?;
                 if !uploaded.holds(name)? {
-                    return Err(format!(
-                        "--platform cannot use nested setting {name}: it is not in the uploaded checkout"
-                    ));
+                    return Err(BuildError::Refused {
+                        reason: format!(
+                            "--platform cannot use nested setting {name}: it is not in the uploaded checkout"
+                        ),
+                        advice: "run from the root if the setting is not needed".to_owned(),
+                    });
                 }
             }
         }

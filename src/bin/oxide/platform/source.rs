@@ -352,7 +352,7 @@ fn refuse_unsupported(root: &Path, index: &Path) -> Result<(), SnapshotError> {
 
 /// A name for the repository that carries no local path: Barge keys its mirror
 /// and warm slots by it.
-fn repository(root: &Path) -> String {
+pub(super) fn repository(root: &Path) -> String {
     let origin = line(root, None, &["config", "--get", "remote.origin.url"]).ok();
     if let Some(origin) = origin.filter(|origin| names_a_server(origin)) {
         return crate::identity::normalize_origin(&origin);

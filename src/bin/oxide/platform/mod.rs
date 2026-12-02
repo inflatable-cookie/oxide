@@ -370,6 +370,7 @@ fn dispatch(
             if !request.platform.matches(&constraint::host()) {
                 return Err(refusal);
             }
+            request.source.repo = source::repository(&root);
             let barge = account()?;
             match resolve_local_fallback(host, &barge, &request)? {
                 LocalFallback::Eligible(display) => {
@@ -382,7 +383,7 @@ fn dispatch(
                 LocalFallback::Unavailable(_) => return Err(refusal),
             }
         }
-        Err(error) => return Err(error.to_string()),
+        Err(source::SnapshotError::Failed(error)) => admitted!(Err(error)),
     };
     request.source = RunSource {
         repo: snapshot.repo.clone(),
