@@ -209,9 +209,10 @@ pub(super) fn run(
             release: host.local_release,
             uploaded: &uploaded,
         },
-    )?;
-    request.command = command::launch(&command.argv);
-    request.prepare = Some(command::launch(&command.prepare));
+    )
+    .map_err(|error| format!("refused --platform: {error}"))?;
+    request.command = command::launch(&command.argv, &command.cwd);
+    request.prepare = Some(command::launch(&command.prepare, &command.cwd));
     request.env = command.env;
     if let Some(note) = command.note {
         let _ = writeln!(host.stderr, "oxide: {note}");

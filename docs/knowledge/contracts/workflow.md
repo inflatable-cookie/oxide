@@ -492,7 +492,7 @@ Submodules and Git LFS refuse any platform request before Barge is asked.
 ### The remote command
 
 Remote runs are Barge version 2. Each run has a `prepare` phase and a command,
-both starting at the machine's checkout root.
+both starting at the caller's directory relative to the machine's checkout root.
 
 - The command's Cargo argv is `cargo` with the arguments Oxide would use here.
   The profile recipe travels as `--config` values. The machine places build
@@ -528,20 +528,17 @@ both starting at the machine's checkout root.
   directories, with `PATH` and `RUSTUP_HOME` set by the machine. A requested
   toolchain must already be installed there. If it is missing, the run fails at
   `Preparing` and follows the matching-host fallback.
-- The machine starts at its checkout root. A run from outside the checkout
-  refuses, as does one with `.cargo/config*` or `rust-toolchain*` between the
-  working directory and the root. A subdirectory adds the nearest `Cargo.toml`
-  the upload holds, so an ignored manifest is never named.
-- Path options are rewritten relative to the root, and refuse a path outside
+- A run from outside the checkout refuses. Both phases start in the caller's
+  directory, so nested `.cargo/config*` and `rust-toolchain*` files apply.
+  Lockfile selection uses the nearest manifest in the uploaded tree.
+- Path options are rewritten relative to the caller’s directory, and refuse a path outside
   the checkout: `--manifest-path` (and `-m`), a `--target` or
   `CARGO_BUILD_TARGET` specification file, `--lockfile-path`, `--artifact-dir`,
   `--out-dir`, and nextest's `--archive-file`, `--binaries-metadata`,
   `--build-dir-remap`, `--cargo-metadata`, `--config-file`, `--extract-to`,
   `--target-dir-remap`, `--user-config-file` (`none` stays) and
   `--workspace-remap`.
-- A relative path in `--config` starts at the working directory. From a
-  subdirectory only `net.*`, `profile.*`, `term.*`, `build.jobs`,
-  `build.incremental` and the `rustflags` and `rustdocflags` keys are sent.
+- A relative path in `--config` starts at the working directory.
 - Only these caller variables are sent: `CARGO_BUILD_TARGET`,
   `CARGO_ENCODED_RUSTFLAGS`, `CARGO_INCREMENTAL`, `CARGO_PROFILE_*` (except
   those the recipe sets), `CARGO_TERM_COLOR`, `NEXTEST_PROFILE`,
@@ -556,7 +553,8 @@ both starting at the machine's checkout root.
   filtersets, where `/…/` is a regex. A path on the machine therefore cannot be
   named either.
 - Toolchain. A checkout with `rust-toolchain.toml` or `rust-toolchain` at its
-  root, and a caller that sets `RUSTUP_TOOLCHAIN`, send that as it is. Otherwise
+  caller’s directory or an ancestor up to the root uses that pin. A caller that
+  sets `RUSTUP_TOOLCHAIN` sends it as it is. Otherwise
   the machine gets `RUSTUP_TOOLCHAIN` set to the local release, such as `1.100.0`,
   without a host triple, so both machines compile with the same Rust. Only an
   official toolchain has a release to send: `RUSTC` must be unset, the `rustc`
