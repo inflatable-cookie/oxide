@@ -76,6 +76,103 @@ fn resolve_legacy_root(area: &barge::Area, id: &str) -> Result<barge::Root, barg
 }
 
 impl Pool {
+    /// Validate and commit abandoned holds acquired out-of-lock, checking any
+    /// newly-appeared held slots in O(1) via their Barge lock files.
+    pub(super) fn apply_pre_recovered_holds(
+        &mut self,
+        releasing: Option<&str>,
+        recovered: Vec<prelock::RecoveredHold>,
+        checked_held: &std::collections::BTreeSet<(u64, u64, Option<String>, Option<String>)>,
+        allow_retry: bool,
+    ) -> Result<prelock::LockedOutcome<()>, LeaseError> {
+        let mut changed = false;
+        for rec in recovered {
+            if let Some(slot) = self.ledger.slots.iter_mut().find(|slot| {
+                slot.id == rec.slot_id
+                    && slot.incarnation == rec.incarnation
+                    && slot.state == SlotPersistState::Held
+                    && slot.owned
+                    && releasing != slot.lease_id.as_deref()
+                    && slot.lease_id == rec.lease_id
+                    && slot.root.as_deref() == Some(rec.root_id.as_str())
+            }) {
+                slot.state = SlotPersistState::Idle;
+                slot.lease_id = None;
+                slot.recorded = None;
+                slot.hold_intent = None;
+                slot.owned = true;
+                changed = true;
+            }
+            // Drop the Barge hold only after the pool lock releases so
+            // `barge::Hold::drop`'s sizing walk never runs under the pool lock.
+            self.deferred_hold_drops.push(rec.hold);
+        }
+
+        let mut newly_abandoned = Vec::new();
+        for slot in &self.ledger.slots {
+            if slot.state != SlotPersistState::Held
+                || releasing == slot.lease_id.as_deref()
+                || !slot.owned
+            {
+                continue;
+            }
+            let Some(root_id) = slot.root.as_deref() else {
+                continue;
+            };
+            let key = (
+                slot.id,
+                slot.incarnation,
+                slot.lease_id.clone(),
+                slot.root.clone(),
+            );
+            if checked_held.contains(&key) {
+                continue;
+            }
+            let Ok(path) = self.slot_path(slot.id) else {
+                continue;
+            };
+            if matches!(
+                crate::storage::slot_hold_is_locked(&path, root_id),
+                Ok(false)
+            ) {
+                newly_abandoned.push((
+                    slot.id,
+                    slot.area_folder().map(str::to_owned),
+                    root_id.to_owned(),
+                ));
+            }
+        }
+
+        if !newly_abandoned.is_empty() {
+            if changed {
+                self.persist()?;
+            }
+            if allow_retry {
+                return Ok(prelock::LockedOutcome::Retry);
+            }
+            if let Some(storage) = self.storage.clone() {
+                for (slot_id, folder, root_id) in newly_abandoned {
+                    if let Ok(Some(hold)) = storage.try_hold_in(folder.as_deref(), &root_id) {
+                        self.deferred_hold_drops.push(hold);
+                        if let Some(slot) = self.slot_mut(slot_id) {
+                            slot.state = SlotPersistState::Idle;
+                            slot.lease_id = None;
+                            slot.recorded = None;
+                            slot.hold_intent = None;
+                            slot.owned = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if changed {
+            self.persist()?;
+        }
+        Ok(prelock::LockedOutcome::Done(()))
+    }
+
     /// A held row whose Barge root can be held again has no live holder: the
     /// process that held it is gone and the kernel released its lock. Mark it
     /// idle so the next compatible command reuses it. A row something still
@@ -90,9 +187,8 @@ impl Pool {
         let Some(storage) = self.storage.clone() else {
             return Ok(());
         };
-        let mut changed = false;
-        let mut held_by_area = BTreeMap::new();
-        for slot in &mut self.ledger.slots {
+        let mut candidates = Vec::new();
+        for slot in &self.ledger.slots {
             if slot.state != SlotPersistState::Held || releasing == slot.lease_id.as_deref() {
                 continue;
             }
@@ -102,30 +198,34 @@ impl Pool {
                 // recovery settles it.
                 continue;
             }
-            let Some(root) = slot.root.clone() else {
+            let Some(root) = slot.root.as_deref() else {
                 continue;
             };
-            let project = slot
-                .dir
-                .as_deref()
-                .and_then(|dir| dir.split_once('/'))
-                .map(|(folder, _)| folder.to_owned());
-            // A held snapshot is conservative; only potentially abandoned
-            // rows need the retried hold that proves recovery is safe.
-            let held = held_by_area
-                .entry(project.clone())
-                .or_insert_with(|| storage.held_root_ids_in(project.as_deref()).ok());
-            if held.as_ref().is_none_or(|ids| ids.contains(&root)) {
+            let Ok(path) = self.slot_path(slot.id) else {
                 continue;
+            };
+            // O(1) flock probe on this held slot's lock file. Unknown (`Err`)
+            // is treated conservatively as held.
+            if matches!(crate::storage::slot_hold_is_locked(&path, root), Ok(false)) {
+                candidates.push((
+                    slot.id,
+                    slot.area_folder().map(str::to_owned),
+                    root.to_owned(),
+                ));
             }
-            if let Ok(Some(hold)) = storage.try_hold_in(project.as_deref(), &root) {
-                drop(hold);
-                slot.state = SlotPersistState::Idle;
-                slot.lease_id = None;
-                slot.recorded = None;
-                slot.hold_intent = None;
-                slot.owned = true;
-                changed = true;
+        }
+        let mut changed = false;
+        for (slot_id, folder, root) in candidates {
+            if let Ok(Some(hold)) = storage.try_hold_in(folder.as_deref(), &root) {
+                self.deferred_hold_drops.push(hold);
+                if let Some(slot) = self.slot_mut(slot_id) {
+                    slot.state = SlotPersistState::Idle;
+                    slot.lease_id = None;
+                    slot.recorded = None;
+                    slot.hold_intent = None;
+                    slot.owned = true;
+                    changed = true;
+                }
             }
         }
         if changed {
@@ -235,22 +335,84 @@ impl Pool {
         Ok(())
     }
 
+    /// Revalidate only the idle slots observed missing out-of-lock plus any
+    /// idle slot that appeared after the pre-lock snapshot.
+    pub(super) fn retire_missing_idle_roots_with_prelock(
+        &mut self,
+        pre_missing: &[prelock::MissingIdle],
+        checked_idle: &std::collections::BTreeSet<(u64, u64, Option<String>)>,
+    ) -> Result<(), LeaseError> {
+        let missing = admission_cost::in_accounting_sub_phase(
+            admission_cost::AccountingSubPhase::EntryStat,
+            || -> Result<Vec<u64>, LeaseError> {
+                let mut missing = Vec::new();
+                for item in pre_missing {
+                    let Some(slot) = self.slot(item.slot_id) else {
+                        continue;
+                    };
+                    if slot.owned
+                        && slot.is_idle()
+                        && slot.incarnation == item.incarnation
+                        && slot.dir == item.dir
+                        && slot.root.as_deref() == Some(item.root_id.as_str())
+                    {
+                        admission_cost::counted_entry_stat(1);
+                        if fs::symlink_metadata(self.slot_path(slot.id)?)
+                            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                        {
+                            missing.push(slot.id);
+                        }
+                    }
+                }
+                for slot in &self.ledger.slots {
+                    if !(slot.owned && slot.root.is_some() && slot.is_idle()) {
+                        continue;
+                    }
+                    if checked_idle.contains(&(slot.id, slot.incarnation, slot.dir.clone())) {
+                        continue;
+                    }
+                    admission_cost::counted_entry_stat(1);
+                    if fs::symlink_metadata(self.slot_path(slot.id)?)
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                    {
+                        missing.push(slot.id);
+                    }
+                }
+                Ok(missing)
+            },
+        )?;
+        if !missing.is_empty() {
+            self.ledger.slots.retain(|slot| !missing.contains(&slot.id));
+            self.persist_revised()?;
+        }
+        Ok(())
+    }
+
     /// A completed Barge rename may precede the workflow ledger write. Only a
     /// positively absent, transitioned Barge root can retire its idle row;
     /// existing or unreadable paths stay recorded and are never re-adopted.
     pub(super) fn retire_missing_idle_roots(&mut self) -> Result<(), LeaseError> {
-        let mut missing = Vec::new();
-        for slot in &self.ledger.slots {
-            if slot.owned
-                && slot.root.is_some()
-                && slot.state == SlotPersistState::Idle
-                && slot.lease_id.is_none()
-                && fs::symlink_metadata(self.slot_path(slot.id)?)
-                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-            {
-                missing.push(slot.id);
-            }
-        }
+        let missing = admission_cost::in_accounting_sub_phase(
+            admission_cost::AccountingSubPhase::EntryStat,
+            || -> Result<Vec<u64>, LeaseError> {
+                let mut missing = Vec::new();
+                for slot in &self.ledger.slots {
+                    if slot.owned
+                        && slot.root.is_some()
+                        && slot.state == SlotPersistState::Idle
+                        && slot.lease_id.is_none()
+                    {
+                        admission_cost::counted_entry_stat(1);
+                        if fs::symlink_metadata(self.slot_path(slot.id)?)
+                            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                        {
+                            missing.push(slot.id);
+                        }
+                    }
+                }
+                Ok(missing)
+            },
+        )?;
         if !missing.is_empty() {
             self.ledger.slots.retain(|slot| !missing.contains(&slot.id));
             self.persist_revised()?;
@@ -448,12 +610,16 @@ impl Pool {
         }
         // Barge refuses a held or pinned root only when its eviction runs, and
         // that now runs after this lock is released. Decide the same fact here
-        // with a bytes-free listing, so a protected candidate is still skipped
-        // for the next one instead of being committed to a record that can
-        // never finish.
+        // in O(1) for this single candidate (or from a caller-supplied listing)
+        // so a protected candidate is still skipped for the next one instead
+        // of being committed to a record that can never finish.
         match protection {
             Some(protection) => require_unprotected(protection, &path, &root)?,
-            None => self.require_evictable(&path, &root)?,
+            None => {
+                if !crate::storage::slot_is_unprotected(&path, area_folder.as_deref(), &root) {
+                    return Err(LeaseError::Busy);
+                }
+            }
         }
         match pending::push(&self.root, &self.config.store_id, record.clone()) {
             Ok(()) => {
@@ -534,13 +700,6 @@ impl Pool {
             .collect())
     }
 
-    /// A candidate Barge would refuse right now: held by another writer, or
-    /// pinned. A root this listing cannot identify is not a candidate.
-    fn require_evictable(&self, path: &Path, root: &str) -> Result<(), LeaseError> {
-        let protection = self.protection_listing()?;
-        require_unprotected(&protection, path, root)
-    }
-
     /// Retire one idle slot named by its numeric id. The returned messages are
     /// the trash a done eviction could not delete, so `oxide clean` reports
     /// what it kept instead of claiming the bytes came back.
@@ -591,6 +750,58 @@ impl Pool {
         if let Some(kept) = kept {
             self.eviction_notes.push(kept);
         }
+    }
+
+    /// Make one slot of room at `MAX_SLOTS` using O(1) under-lock checks on
+    /// the pre-selected victim (and at most a small bounded fallback before
+    /// dropping the lock to refresh out-of-lock).
+    pub(super) fn make_slot_room_with_prelock(
+        &mut self,
+        pre_victim: Option<&prelock::VictimCandidate>,
+        allow_retry: bool,
+    ) -> Result<prelock::LockedOutcome<()>, LeaseError> {
+        const INLINE_CANDIDATE_BUDGET: usize = 4;
+        if let Some(victim) = pre_victim {
+            let still_matches = self.slot(victim.slot_id).is_some_and(|slot| {
+                slot.is_idle()
+                    && slot.owned
+                    && slot.incarnation == victim.incarnation
+                    && slot.root.as_deref() == Some(victim.root_id.as_str())
+            });
+            if still_matches {
+                match self.retire_idle_slot_known(victim.slot_id, None, true) {
+                    Ok(kept) => {
+                        self.note_eviction(kept);
+                        return Ok(prelock::LockedOutcome::Done(()));
+                    }
+                    Err(LeaseError::Busy) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        let candidates = self.ranked_idle(|_| true);
+        let limit = if allow_retry {
+            INLINE_CANDIDATE_BUDGET
+        } else {
+            candidates.len()
+        };
+        for (_, id) in candidates.iter().take(limit) {
+            if pre_victim.is_some_and(|victim| victim.slot_id == *id) {
+                continue;
+            }
+            match self.retire_idle_slot_known(*id, None, true) {
+                Ok(kept) => {
+                    self.note_eviction(kept);
+                    return Ok(prelock::LockedOutcome::Done(()));
+                }
+                Err(LeaseError::Busy) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if allow_retry {
+            return Ok(prelock::LockedOutcome::Retry);
+        }
+        self.make_slot_room().map(prelock::LockedOutcome::Done)
     }
 
     pub(super) fn make_slot_room(&mut self) -> Result<(), LeaseError> {
@@ -673,9 +884,6 @@ impl Pool {
             return Ok(Evicted::None);
         }
         let defer = phase != Phase::Reserve;
-        if defer && protection.is_none() {
-            *protection = Some(self.protection_listing()?);
-        }
         for (_, id) in candidates {
             match admission_cost::in_phase(phase, || {
                 self.retire_idle_slot_known(id, protection.as_ref(), defer)

@@ -156,11 +156,29 @@ reports reconciliation-blocked.
 ### Admission observations (oxide#317)
 
 Oxide times each admission lock hold, including front-door preparation and refused
-attempts. A private sidecar keeps the last 32 observations. The writer publishes
-after the pool lock is dropped. The build summary names the phase for holds over
-two seconds, holds with more than one byte walk, and holds with an unavailable
-Barge listing count. Default status reads recent per-pool maxima without taking
-the pool lock.
+attempts. A private sidecar keeps the last 32 observations, including the
+`accounting` sub-phase breakdown (`ledger-read`, `barge-open`, `barge-listing`,
+`barge-hold`, `entry-stats`, `inventory-listing`, `byte-walk`, `ledger-write`)
+and under-lock operation and fallback counts. The writer publishes after the
+pool lock is dropped. The build summary names the phase for holds over two
+seconds, holds with more than one byte walk, and holds with an unavailable Barge
+listing count. Default status reads recent per-pool maxima without taking the
+pool lock.
+
+Inventory-scaling admission work runs outside the pool lock (oxide#405):
+abandoned-hold probing and acquisition, idle-root existence scans, warm-reuse
+and fresh-root Barge hold acquisition, ceiling victim selection, and ceiling
+refusal diagnosis are prepared before taking the pool lock. Under the pool lock,
+Oxide re-validates only the affected slot identities, ledger rows, and O(1)
+single-slot hold/pin/marker checks; any concurrent change (including a config
+change) drops the pool lock before releasing unused holds or discarding unused
+roots and retries up to a fixed bound before falling back. Barge holds dropped
+during recovery are also released after the pool lock drops so
+`barge::Hold::drop`'s sizing walk never holds the pool lock. Fresh-slot
+admission (`admission_charges`) still runs a bounded byte walk under the pool
+lock for any idle slot lacking a recorded size (for example, a crashed slot
+whose recovery cleared its recorded observation) until a complete observation is
+persisted, reported under `byte-walk`.
 
 Count one byte walk per root submitted to a sizing traversal, including incomplete
 or later-failed walks. Barge's eviction counts reclaimed bytes during deletion,
@@ -173,12 +191,13 @@ reports the kept tree. Held rows are never walked under the pool lock — their 
 is still being written — so admission charges them the largest current observation
 instead of publishing a mid-build figure.
 
-At the slot ceiling, one bytes-free inventory identifies held or pinned candidates
-before any candidate is committed, and the oldest eligible row is retired; the
-other candidates are tried in rank order without a second inventory. A refusal
-reports held and pinned counts, other unavailable rows, pending legacy adoption and
-pin reasons. Default status reads bounded pin records at the ledger's known paths
-without enumerating directories.
+At the slot ceiling, an out-of-lock LRU scan selects the oldest unprotected
+candidate (or diagnoses a full-ceiling refusal without holding the pool lock),
+and under the pool lock an O(1) marker/pin/hold re-check confirms the victim
+before committing its deferred eviction record; a refusal reports held and pinned
+counts, other unavailable rows, pending legacy adoption and pin reasons. Default
+status reads bounded pin records at the ledger's known paths without enumerating
+directories.
 
 ## Warm reuse
 

@@ -1,0 +1,564 @@
+//! Out-of-lock admission preparation and under-lock revalidation.
+//!
+//! At the 256-slot ceiling, Barge root listings (`list_without_bytes`),
+//! Barge hold resolution (`try_hold` / `hold`, which scan every root marker),
+//! and per-slot existence checks scale with the pool's inventory size.
+//! Running them before acquiring the exclusive pool lock — and re-checking
+//! only the specific slot identities and ledger state under the lock — keeps
+//! pool-lock holds O(1) in inventory size while preserving every admission,
+//! eviction, and unknown-accounting invariant.
+
+use super::*;
+use std::collections::BTreeSet;
+
+/// Maximum retries when a concurrent ledger or protection change invalidates
+/// an out-of-lock preparation before the under-lock commit.
+pub(super) const MAX_CONCURRENT_RETRIES: usize = 4;
+
+/// A previously held slot whose Barge hold was acquired out-of-lock because
+/// its owner died. The hold stays alive until after the pool lock drops so
+/// `barge::Hold::drop`'s sizing walk never runs under the pool lock.
+pub(super) struct RecoveredHold {
+    pub(super) slot_id: u64,
+    pub(super) incarnation: u64,
+    pub(super) lease_id: Option<String>,
+    pub(super) root_id: String,
+    pub(super) hold: barge::Hold,
+}
+
+/// An idle owned slot observed positively absent before taking the pool lock.
+pub(super) struct MissingIdle {
+    pub(super) slot_id: u64,
+    pub(super) incarnation: u64,
+    pub(super) dir: Option<String>,
+    pub(super) root_id: String,
+}
+
+/// Out-of-lock preparation for a reconciling pool open.
+pub(super) struct PreOpen {
+    pub(super) config: PoolConfig,
+    pub(super) payload_root: PathBuf,
+    pub(super) storage: Option<crate::storage::PoolStorage>,
+    pub(super) recovered: Vec<RecoveredHold>,
+    pub(super) missing: Vec<MissingIdle>,
+    /// `(slot_id, incarnation, lease_id, root_id)` of `Held` owned slots
+    /// checked before taking the pool lock.
+    pub(super) checked_held: BTreeSet<(u64, u64, Option<String>, Option<String>)>,
+    /// `(slot_id, incarnation, dir)` of `Idle` owned slots checked for
+    /// existence before taking the pool lock.
+    pub(super) checked_idle: BTreeSet<(u64, u64, Option<String>)>,
+    /// Passive ledger as read before the lock, with `recovered` and `missing`
+    /// applied virtually for pre-lease planning.
+    pub(super) planned_ledger: Ledger,
+}
+
+/// One candidate idle slot chosen out-of-lock for ceiling eviction.
+#[derive(Clone, Debug)]
+pub(super) struct VictimCandidate {
+    pub(super) slot_id: u64,
+    pub(super) incarnation: u64,
+    pub(super) root_id: String,
+}
+
+/// Out-of-lock preparation for [`managed::lease_measured`].
+pub(super) enum PreLease {
+    /// A compatible idle owned slot whose Barge hold was already acquired.
+    Warm {
+        slot_id: u64,
+        incarnation: u64,
+        root_id: String,
+        hold: barge::Hold,
+    },
+    /// Every compatible idle owned slot for `(project, profile)` was Barge-held.
+    BargeHeld {
+        slot_id: u64,
+        checked: BTreeSet<(u64, u64)>,
+    },
+    /// A fresh Barge root created and held out-of-lock, with an optional
+    /// pre-selected ceiling victim.
+    Fresh {
+        root: barge::Root,
+        hold: barge::Hold,
+        ceiling_victim: Option<VictimCandidate>,
+    },
+    /// Every slot at `MAX_SLOTS` was held or pinned when diagnosed out-of-lock.
+    CeilingRefusal {
+        diagnosis: String,
+        snapshot: Vec<(u64, u64, SlotPersistState)>,
+    },
+    /// No out-of-lock lease work was needed (e.g. busy, legacy pending, or
+    /// passive read unavailable so the locked path will report the error).
+    None,
+}
+
+/// Outcome of an under-lock open or commit attempt that may retry after a
+/// concurrent inventory or ledger change.
+pub(super) enum LockedOutcome<T> {
+    Done(T),
+    Retry,
+}
+
+/// Compute a slot's path from a payload root without holding the pool lock.
+pub(super) fn slot_path_under(
+    payload_root: &Path,
+    id: u64,
+    dir: Option<&str>,
+) -> Result<PathBuf, LeaseError> {
+    if id == 0 {
+        return Err(LeaseError::UnknownAccounting);
+    }
+    let slots = payload_root.join(SLOTS_NAME);
+    match dir {
+        None => Ok(slots.join(id.to_string())),
+        Some(dir) => {
+            let (folder, leaf) = split_slot_dir(dir, id).ok_or(LeaseError::UnknownAccounting)?;
+            Ok(slots.join(folder).join(leaf))
+        }
+    }
+}
+
+fn passive_payload_root(root: &Path, config: &PoolConfig) -> Option<PathBuf> {
+    let paths = BackingPaths::under(root);
+    match config.backend.as_str() {
+        BUDGET_BACKEND_DIRECTORY_V1 => Some(paths.mount),
+        VOLUME_BACKEND_APFS_V1 => {
+            let volume = config.volume.as_ref()?;
+            crate::volume::relative_components(&volume.payload_dir).ok()?;
+            Some(volume.mount_point.join(&volume.payload_dir))
+        }
+        _ => None,
+    }
+}
+
+/// Run the inventory-scaling parts of `Pool::open` before acquiring the pool
+/// lock: O(1) per-held-slot lock probes, abandoned-hold acquisition, and
+/// idle-slot existence checks. Returns `None` when the pool cannot be read
+/// passively (e.g. brand-new or corrupt pool), letting the locked open handle
+/// and report the exact error.
+pub(super) fn prepare_open(root: &Path, releasing: Option<&str>) -> Option<PreOpen> {
+    let root = canonical_existing_dir(root, true).ok()?;
+    // Match `Pool::open`'s refusal order: never touch Barge state under a
+    // foreign or retired pool directory.
+    refuse_foreign_pool_entries(&root).ok()?;
+    refuse_retired_image_pool(&root).ok()?;
+    // Respect the writer-generation fence before touching Barge state.
+    check_control_writer(&root.join(MANAGED_NAME)).ok()?;
+    let (config, ledger) = read_consistent_pair(&root).ok()?;
+    let payload_root = passive_payload_root(&root, &config)?;
+    // Only open Barge storage out-of-lock when the control directory already
+    // exists, so a refused open never creates `oxide-managed`.
+    let storage = if root.join(MANAGED_NAME).is_dir() {
+        pool_storage(&root, &config).ok().flatten()
+    } else {
+        None
+    };
+
+    let mut recovered = Vec::new();
+    let mut checked_held = BTreeSet::new();
+    for slot in &ledger.slots {
+        if slot.state != SlotPersistState::Held
+            || releasing == slot.lease_id.as_deref()
+            || !slot.owned
+        {
+            continue;
+        }
+        let Some(root_id) = slot.root.as_deref() else {
+            continue;
+        };
+        checked_held.insert((
+            slot.id,
+            slot.incarnation,
+            slot.lease_id.clone(),
+            slot.root.clone(),
+        ));
+        let Ok(path) = slot_path_under(&payload_root, slot.id, slot.dir.as_deref()) else {
+            continue;
+        };
+        // O(1) flock probe on this held slot's lock file: a live holder skips
+        // any Barge listing or retried hold. Unknown (`Err`) stays conservative.
+        if !matches!(
+            crate::storage::slot_hold_is_locked(&path, root_id),
+            Ok(false)
+        ) {
+            continue;
+        }
+        if let Some(storage) = storage.as_ref() {
+            if let Ok(Some(hold)) = storage.try_hold_in(slot.area_folder(), root_id) {
+                recovered.push(RecoveredHold {
+                    slot_id: slot.id,
+                    incarnation: slot.incarnation,
+                    lease_id: slot.lease_id.clone(),
+                    root_id: root_id.to_owned(),
+                    hold,
+                });
+            }
+        }
+    }
+
+    let mut missing = Vec::new();
+    let mut checked_idle = BTreeSet::new();
+    for slot in &ledger.slots {
+        if !(slot.owned && slot.is_idle()) {
+            continue;
+        }
+        let Some(root_id) = slot.root.as_deref() else {
+            continue;
+        };
+        checked_idle.insert((slot.id, slot.incarnation, slot.dir.clone()));
+        let Ok(path) = slot_path_under(&payload_root, slot.id, slot.dir.as_deref()) else {
+            continue;
+        };
+        if fs::symlink_metadata(&path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            missing.push(MissingIdle {
+                slot_id: slot.id,
+                incarnation: slot.incarnation,
+                dir: slot.dir.clone(),
+                root_id: root_id.to_owned(),
+            });
+        }
+    }
+
+    let mut planned_ledger = ledger;
+    for rec in &recovered {
+        if let Some(slot) = planned_ledger.slots.iter_mut().find(|slot| {
+            slot.id == rec.slot_id
+                && slot.incarnation == rec.incarnation
+                && slot.state == SlotPersistState::Held
+                && slot.lease_id == rec.lease_id
+                && slot.root.as_deref() == Some(rec.root_id.as_str())
+        }) {
+            slot.state = SlotPersistState::Idle;
+            slot.lease_id = None;
+            slot.recorded = None;
+            slot.hold_intent = None;
+        }
+    }
+    if !missing.is_empty() {
+        planned_ledger.slots.retain(|slot| {
+            !missing
+                .iter()
+                .any(|item| item.slot_id == slot.id && item.incarnation == slot.incarnation)
+        });
+    }
+
+    Some(PreOpen {
+        config,
+        payload_root,
+        storage,
+        recovered,
+        missing,
+        checked_held,
+        checked_idle,
+        planned_ledger,
+    })
+}
+
+/// Prepare warm reuse, ceiling eviction selection, or fresh root creation
+/// before acquiring the pool lock.
+pub(super) fn prepare_lease(
+    request: &LeaseRequest,
+    pre_open: &PreOpen,
+) -> Result<PreLease, LeaseError> {
+    let Some(storage) = pre_open.storage.as_ref() else {
+        return Ok(PreLease::None);
+    };
+    let Ok(project) = canonical_existing_dir(&request.project, false) else {
+        return Ok(PreLease::None);
+    };
+    if canonical_existing_dir(&request.workspace, false).is_err()
+        || require_holder(&request.holder).is_err()
+    {
+        return Ok(PreLease::None);
+    }
+    if request.budget_bytes == Some(0) {
+        return Ok(PreLease::None);
+    }
+    let ledger = &pre_open.planned_ledger;
+    if ledger
+        .slots
+        .iter()
+        .any(|slot| slot.holder == request.holder && slot.state == SlotPersistState::Held)
+    {
+        return Ok(PreLease::None);
+    }
+    if ledger.slots.iter().any(|slot| {
+        slot.state == SlotPersistState::Held
+            && slot.project == project
+            && slot.profile == request.profile
+    }) {
+        return Ok(PreLease::None);
+    }
+
+    // 1. Try warm reuse outside the pool lock.
+    match takeable_idle_compatible_out_of_lock(storage, ledger, &project, request.profile)? {
+        PreIdleCompatible::Ready {
+            slot_id,
+            incarnation,
+            root_id,
+            hold,
+        } => {
+            return Ok(PreLease::Warm {
+                slot_id,
+                incarnation,
+                root_id,
+                hold,
+            });
+        }
+        PreIdleCompatible::BargeHeld { slot_id, checked } => {
+            return Ok(PreLease::BargeHeld { slot_id, checked });
+        }
+        PreIdleCompatible::None => {}
+    }
+
+    // Legacy idle compatible slot will refuse under the lock; no fresh root needed.
+    if ledger.slots.iter().any(|slot| {
+        slot.is_idle()
+            && !slot.owned
+            && !slot.adoption_refused
+            && slot.project == project
+            && slot.profile == request.profile
+    }) {
+        return Ok(PreLease::None);
+    }
+
+    if let Some(layout) = &request.layout {
+        if !valid_slot_name(&layout.profile) {
+            return Ok(PreLease::None);
+        }
+    }
+
+    // 2. If at the slot ceiling (after any explicit `replace_slot`), select an
+    //    unprotected LRU victim or diagnose the ceiling refusal out-of-lock.
+    let effective_slots = ledger
+        .slots
+        .len()
+        .saturating_sub(usize::from(request.replace_slot.is_some()));
+    let mut ceiling_victim = None;
+    if effective_slots >= MAX_SLOTS {
+        let mut candidates: Vec<(u64, &SlotRecord)> = ledger
+            .slots
+            .iter()
+            .filter(|slot| {
+                slot.is_idle()
+                    && slot.owned
+                    && slot.root.is_some()
+                    && Some(slot.id) != request.replace_slot
+            })
+            .map(|slot| (slot.rank, slot))
+            .collect();
+        candidates.sort_unstable_by_key(|(rank, slot)| (*rank, slot.id));
+        for (_, slot) in candidates {
+            let Some(root_id) = slot.root.as_deref() else {
+                continue;
+            };
+            let Ok(path) = slot_path_under(&pre_open.payload_root, slot.id, slot.dir.as_deref())
+            else {
+                continue;
+            };
+            if crate::storage::slot_is_unprotected(&path, slot.area_folder(), root_id) {
+                ceiling_victim = Some(VictimCandidate {
+                    slot_id: slot.id,
+                    incarnation: slot.incarnation,
+                    root_id: root_id.to_owned(),
+                });
+                break;
+            }
+        }
+        if ceiling_victim.is_none() {
+            let diagnosis =
+                diagnose_ceiling_refusal_out_of_lock(storage, ledger, &pre_open.payload_root)?;
+            let snapshot = ledger
+                .slots
+                .iter()
+                .map(|slot| (slot.id, slot.incarnation, slot.state))
+                .collect();
+            return Ok(PreLease::CeilingRefusal {
+                diagnosis,
+                snapshot,
+            });
+        }
+    }
+
+    // 3. Pre-create and pre-hold the fresh Barge root outside the pool lock.
+    let slots_dir = pre_open.payload_root.join(SLOTS_NAME);
+    if !slots_dir.is_dir() {
+        return Ok(PreLease::None);
+    }
+    let budget = max_barge_label_bytes(&slots_dir);
+    let root = storage
+        .create(&barge_label(request.layout.as_ref(), budget))
+        .map_err(LeaseError::Barge)?;
+    let prepare_result = ensure_private_dir(&root.path.join("build"))
+        .and_then(|()| storage.hold(&root.id).map_err(LeaseError::Barge));
+    match prepare_result {
+        Ok(hold) => Ok(PreLease::Fresh {
+            root,
+            hold,
+            ceiling_victim,
+        }),
+        Err(error) => {
+            let _ = storage.evict_in(None, &root.id);
+            Err(error)
+        }
+    }
+}
+
+/// Release any out-of-lock hold or unused fresh root **after** the pool lock
+/// has been dropped. A fresh root is evicted only when the durable ledger does
+/// not name it, matching `Pool::discard_unrecorded_root`.
+pub(super) fn discard_unused_pre_lease(
+    pool_root: &Path,
+    storage: Option<&crate::storage::PoolStorage>,
+    pre_lease: PreLease,
+) {
+    match pre_lease {
+        PreLease::Warm { hold, .. } => drop(hold),
+        PreLease::Fresh { root, hold, .. } => {
+            drop(hold);
+            let recorded = match read_ledger(pool_root) {
+                Ok(ledger) => ledger
+                    .slots
+                    .iter()
+                    .any(|slot| slot.root.as_deref() == Some(root.id.as_str())),
+                Err(_) => true,
+            };
+            if !recorded {
+                if let Some(storage) = storage {
+                    let _ = storage.evict_in(None, &root.id);
+                }
+            }
+        }
+        PreLease::BargeHeld { .. } | PreLease::CeilingRefusal { .. } | PreLease::None => {}
+    }
+}
+
+enum PreIdleCompatible {
+    Ready {
+        slot_id: u64,
+        incarnation: u64,
+        root_id: String,
+        hold: barge::Hold,
+    },
+    BargeHeld {
+        slot_id: u64,
+        checked: BTreeSet<(u64, u64)>,
+    },
+    None,
+}
+
+fn takeable_idle_compatible_out_of_lock(
+    storage: &crate::storage::PoolStorage,
+    ledger: &Ledger,
+    project: &Path,
+    profile: Profile,
+) -> Result<PreIdleCompatible, LeaseError> {
+    let mut held_by_area: BTreeMap<Option<&str>, Option<BTreeSet<String>>> = BTreeMap::new();
+    let mut barge_held = None;
+    let mut checked = BTreeSet::new();
+    for slot in &ledger.slots {
+        if !(slot.is_idle() && slot.owned && slot.project == project && slot.profile == profile) {
+            continue;
+        }
+        let Some(root) = slot.root.as_deref() else {
+            continue;
+        };
+        checked.insert((slot.id, slot.incarnation));
+        let folder = slot.area_folder();
+        if held_by_area
+            .get(&folder)
+            .and_then(|ids| ids.as_ref())
+            .is_some_and(|ids| ids.contains(root))
+        {
+            barge_held.get_or_insert(slot.id);
+            continue;
+        }
+        let hold = if barge_held.is_some() {
+            storage.try_hold_once_in(folder, root)
+        } else {
+            storage.try_hold_in(folder, root)
+        }
+        .map_err(LeaseError::Barge)?;
+        match hold {
+            Some(hold) => {
+                return Ok(PreIdleCompatible::Ready {
+                    slot_id: slot.id,
+                    incarnation: slot.incarnation,
+                    root_id: root.to_owned(),
+                    hold,
+                });
+            }
+            None => {
+                barge_held.get_or_insert(slot.id);
+                if held_by_area.is_empty() {
+                    for candidate in &ledger.slots {
+                        if !(candidate.is_idle()
+                            && candidate.owned
+                            && candidate.project == project
+                            && candidate.profile == profile
+                            && candidate.root.is_some())
+                        {
+                            continue;
+                        }
+                        let candidate_folder = candidate.area_folder();
+                        if !held_by_area.contains_key(&candidate_folder) {
+                            let held = storage.held_root_ids_in(candidate_folder).ok();
+                            held_by_area.insert(candidate_folder, held);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(match barge_held {
+        Some(slot_id) => PreIdleCompatible::BargeHeld { slot_id, checked },
+        None => PreIdleCompatible::None,
+    })
+}
+
+fn diagnose_ceiling_refusal_out_of_lock(
+    storage: &crate::storage::PoolStorage,
+    ledger: &Ledger,
+    payload_root: &Path,
+) -> Result<String, LeaseError> {
+    let protection: BTreeMap<PathBuf, barge::RootInfo> = storage
+        .list_protection()
+        .map_err(LeaseError::EvictionIncomplete)?
+        .into_iter()
+        .map(|info| (info.path.clone(), info))
+        .collect();
+    let mut held = 0;
+    let mut pinned = 0;
+    let mut unavailable = 0;
+    let mut pending = 0;
+    let mut pins = BTreeMap::new();
+    for slot in &ledger.slots {
+        let path = slot_path_under(payload_root, slot.id, slot.dir.as_deref())?;
+        let info = protection
+            .get(&path)
+            .filter(|info| slot.root.as_deref() == Some(&info.id));
+        let is_held = slot.state == SlotPersistState::Held || info.is_some_and(|info| info.held);
+        let is_pinned = info.is_some_and(|info| info.pinned);
+        held += usize::from(is_held);
+        pinned += usize::from(is_pinned);
+        unavailable += usize::from(!is_held && !is_pinned);
+        pending += usize::from(
+            !slot.owned
+                && !slot.adoption_refused
+                && slot.is_idle()
+                && legacy_writer_absent(&slot.holder),
+        );
+        if let Some(info) = info.filter(|info| info.pinned) {
+            let reason = crate::storage::slot_pin_reason(&path, slot.area_folder(), &info.id)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| "unknown".to_owned());
+            *pins.entry(reason).or_insert(0) += 1;
+        }
+    }
+    let reasons = describe_pins(&pins, 8);
+    Ok(format!(
+        "{MAX_SLOTS}-slot ceiling: {held} held, {pinned} pinned, {unavailable} other unavailable ({pending} pending legacy adoption); pin reasons {reasons}"
+    ))
+}

@@ -150,6 +150,332 @@ impl Pool {
         self.pending_hold = None;
         let mut leased = self.lease_inner(request)?;
         leased.hold = self.pending_hold.take();
+        self.attach_eviction_notes(&mut leased);
+        Ok(leased)
+    }
+
+    /// Commit a lease using out-of-lock preparation (`pre_lease`), re-checking
+    /// every ledger and protection invariant under the pool lock. On concurrent
+    /// change, leaves any unused hold or fresh root in `pre_lease` so the
+    /// caller drops the pool lock before releasing or discarding it.
+    pub(super) fn lease_with_prelock(
+        &mut self,
+        request: &LeaseRequest,
+        pre_lease: &mut prelock::PreLease,
+        allow_retry: bool,
+    ) -> Result<prelock::LockedOutcome<Leased>, LeaseError> {
+        self.pending_hold = None;
+        if let Some(budget) = request.budget_bytes {
+            if budget == 0 {
+                return Err(LeaseError::InvalidInput("budget must be positive"));
+            }
+            self.budget = budget;
+        }
+        if let (Some(storage), Some(reserve)) = (self.storage.as_ref(), request.reserve_bytes) {
+            admission_cost::in_phase(Phase::Reserve, || storage.set_reserve(reserve))
+                .map_err(LeaseError::Barge)?;
+        }
+        let project = canonical_existing_dir(&request.project, false)?;
+        let workspace = canonical_existing_dir(&request.workspace, false)?;
+        require_holder(&request.holder)?;
+        if let Some(existing) = self.find_holder_lease(&request.holder) {
+            if existing.state == SlotPersistState::Held {
+                return Err(LeaseError::Busy);
+            }
+        }
+        if let Some(held) = self
+            .ledger
+            .slots
+            .iter()
+            .find(|slot| {
+                slot.state == SlotPersistState::Held
+                    && slot.project == project
+                    && slot.profile == request.profile
+            })
+            .cloned()
+        {
+            if !held.owned {
+                return Err(LeaseError::LegacyWriterUnverified(held.id));
+            }
+            if held.holder != request.holder {
+                return Err(LeaseError::Busy);
+            }
+        }
+
+        let prepared = std::mem::replace(pre_lease, prelock::PreLease::None);
+        match prepared {
+            prelock::PreLease::Warm {
+                slot_id,
+                incarnation,
+                root_id,
+                hold,
+            } => {
+                let still_matches = self.slot(slot_id).is_some_and(|slot| {
+                    slot.is_idle()
+                        && slot.owned
+                        && slot.incarnation == incarnation
+                        && slot.root.as_deref() == Some(root_id.as_str())
+                        && slot.project == project
+                        && slot.profile == request.profile
+                });
+                if !still_matches {
+                    *pre_lease = prelock::PreLease::Warm {
+                        slot_id,
+                        incarnation,
+                        root_id,
+                        hold,
+                    };
+                    if allow_retry {
+                        return Ok(prelock::LockedOutcome::Retry);
+                    }
+                    let mut leased = self.lease_inner(request)?;
+                    leased.hold = self.pending_hold.take();
+                    self.attach_eviction_notes(&mut leased);
+                    return Ok(prelock::LockedOutcome::Done(leased));
+                }
+                if self
+                    .storage
+                    .as_ref()
+                    .is_some_and(crate::storage::PoolStorage::is_removable)
+                {
+                    if let Err(error) = admission_cost::in_phase(Phase::Reserve, || {
+                        self.evict_for_reserve(Some(slot_id))
+                    }) {
+                        *pre_lease = prelock::PreLease::Warm {
+                            slot_id,
+                            incarnation,
+                            root_id,
+                            hold,
+                        };
+                        return Err(error);
+                    }
+                }
+                let grant = match self.take_idle_with_hold(
+                    slot_id,
+                    incarnation,
+                    hold,
+                    project,
+                    workspace,
+                    request,
+                ) {
+                    Ok(grant) => grant,
+                    Err(error) => {
+                        if let Some(hold) = self.pending_hold.take() {
+                            *pre_lease = prelock::PreLease::Warm {
+                                slot_id,
+                                incarnation,
+                                root_id,
+                                hold,
+                            };
+                        }
+                        return Err(error);
+                    }
+                };
+                let mut leased = Leased {
+                    grant,
+                    hold: self.pending_hold.take(),
+                    measured: None,
+                    admission_note: None,
+                    unmeasured: Vec::new(),
+                };
+                self.attach_eviction_notes(&mut leased);
+                Ok(prelock::LockedOutcome::Done(leased))
+            }
+            prelock::PreLease::BargeHeld { slot_id, checked } => {
+                let same_candidates = self
+                    .ledger
+                    .slots
+                    .iter()
+                    .filter(|slot| {
+                        slot.is_idle()
+                            && slot.owned
+                            && slot.project == project
+                            && slot.profile == request.profile
+                            && slot.root.is_some()
+                    })
+                    .all(|slot| checked.contains(&(slot.id, slot.incarnation)))
+                    && self.slot(slot_id).is_some_and(|slot| {
+                        slot.is_idle()
+                            && slot.owned
+                            && slot.project == project
+                            && slot.profile == request.profile
+                            && slot.root.is_some()
+                    });
+                let still_held = same_candidates
+                    && self.slot(slot_id).is_some_and(|slot| {
+                        slot.root.as_deref().is_some_and(|root_id| {
+                            self.slot_path(slot_id).ok().is_none_or(|path| {
+                                !matches!(
+                                    crate::storage::slot_hold_is_locked(&path, root_id),
+                                    Ok(false)
+                                )
+                            })
+                        })
+                    });
+                if still_held {
+                    return Err(LeaseError::BargeHeld(slot_id));
+                }
+                if allow_retry {
+                    return Ok(prelock::LockedOutcome::Retry);
+                }
+                let mut leased = self.lease_inner(request)?;
+                leased.hold = self.pending_hold.take();
+                self.attach_eviction_notes(&mut leased);
+                Ok(prelock::LockedOutcome::Done(leased))
+            }
+            prelock::PreLease::CeilingRefusal {
+                diagnosis,
+                snapshot,
+            } => {
+                let has_compatible_idle = self.ledger.slots.iter().any(|slot| {
+                    slot.is_idle() && slot.project == project && slot.profile == request.profile
+                });
+                let oldest_became_evictable = self
+                    .ledger
+                    .slots
+                    .iter()
+                    .filter(|slot| slot.is_idle() && slot.owned && slot.root.is_some())
+                    .min_by_key(|slot| (slot.rank, slot.id))
+                    .is_some_and(|slot| {
+                        slot.root.as_deref().is_some_and(|root_id| {
+                            self.slot_path(slot.id).ok().is_some_and(|path| {
+                                crate::storage::slot_is_unprotected(
+                                    &path,
+                                    slot.area_folder(),
+                                    root_id,
+                                )
+                            })
+                        })
+                    });
+                let unchanged = !has_compatible_idle
+                    && !oldest_became_evictable
+                    && self.ledger.slots.len() >= MAX_SLOTS
+                    && self.ledger.slots.len() == snapshot.len()
+                    && self.ledger.slots.iter().zip(snapshot.iter()).all(
+                        |(slot, (id, inc, state))| {
+                            slot.id == *id && slot.incarnation == *inc && slot.state == *state
+                        },
+                    );
+                if unchanged {
+                    if self
+                        .storage
+                        .as_ref()
+                        .is_some_and(crate::storage::PoolStorage::is_removable)
+                    {
+                        admission_cost::in_phase(Phase::Reserve, || self.evict_for_reserve(None))?;
+                        if self.ledger.slots.len() < MAX_SLOTS {
+                            return Ok(if allow_retry {
+                                prelock::LockedOutcome::Retry
+                            } else {
+                                let mut leased = self.lease_inner(request)?;
+                                leased.hold = self.pending_hold.take();
+                                self.attach_eviction_notes(&mut leased);
+                                prelock::LockedOutcome::Done(leased)
+                            });
+                        }
+                    }
+                    return Err(LeaseError::SlotCeiling(diagnosis));
+                }
+                if allow_retry {
+                    return Ok(prelock::LockedOutcome::Retry);
+                }
+                let mut leased = self.lease_inner(request)?;
+                leased.hold = self.pending_hold.take();
+                self.attach_eviction_notes(&mut leased);
+                Ok(prelock::LockedOutcome::Done(leased))
+            }
+            prelock::PreLease::Fresh {
+                root,
+                hold,
+                ceiling_victim,
+            } => {
+                let has_compatible_owned = self.ledger.slots.iter().any(|slot| {
+                    slot.is_idle()
+                        && slot.owned
+                        && slot.project == project
+                        && slot.profile == request.profile
+                        && slot.root.is_some()
+                });
+                if has_compatible_owned {
+                    *pre_lease = prelock::PreLease::Fresh {
+                        root,
+                        hold,
+                        ceiling_victim,
+                    };
+                    if allow_retry {
+                        return Ok(prelock::LockedOutcome::Retry);
+                    }
+                    let mut leased = self.lease_inner(request)?;
+                    leased.hold = self.pending_hold.take();
+                    self.attach_eviction_notes(&mut leased);
+                    return Ok(prelock::LockedOutcome::Done(leased));
+                }
+                if let Some(legacy) = self.ledger.slots.iter().find(|slot| {
+                    slot.is_idle()
+                        && !slot.owned
+                        && !slot.adoption_refused
+                        && slot.project == project
+                        && slot.profile == request.profile
+                }) {
+                    *pre_lease = prelock::PreLease::Fresh {
+                        root,
+                        hold,
+                        ceiling_victim,
+                    };
+                    return Err(if legacy_writer_absent(&legacy.holder) {
+                        LeaseError::LegacyAdoptionPending(legacy.id)
+                    } else {
+                        LeaseError::LegacyWriterUnverified(legacy.id)
+                    });
+                }
+                if self
+                    .storage
+                    .as_ref()
+                    .is_some_and(crate::storage::PoolStorage::is_removable)
+                {
+                    if let Err(error) =
+                        admission_cost::in_phase(Phase::Reserve, || self.evict_for_reserve(None))
+                    {
+                        *pre_lease = prelock::PreLease::Fresh {
+                            root,
+                            hold,
+                            ceiling_victim,
+                        };
+                        return Err(error);
+                    }
+                }
+                if let Err(error) = self
+                    .ensure_capacity_policy()
+                    .and_then(|()| self.next_rank().map(|_| ()))
+                {
+                    *pre_lease = prelock::PreLease::Fresh {
+                        root,
+                        hold,
+                        ceiling_victim,
+                    };
+                    return Err(error);
+                }
+                self.allocate_with_prelock(
+                    project,
+                    workspace,
+                    request,
+                    root,
+                    hold,
+                    ceiling_victim,
+                    pre_lease,
+                    allow_retry,
+                )
+            }
+            prelock::PreLease::None => {
+                let mut leased = self.lease_inner(request)?;
+                leased.hold = self.pending_hold.take();
+                self.attach_eviction_notes(&mut leased);
+                Ok(prelock::LockedOutcome::Done(leased))
+            }
+        }
+    }
+
+    fn attach_eviction_notes(&mut self, leased: &mut Leased) {
         if !self.eviction_notes.is_empty() {
             let note = self.eviction_notes.join("; ");
             leased.admission_note = Some(match leased.admission_note.take() {
@@ -157,7 +483,6 @@ impl Pool {
                 None => note,
             });
         }
-        Ok(leased)
     }
 
     fn lease_inner(&mut self, request: &LeaseRequest) -> Result<Leased, LeaseError> {
@@ -364,6 +689,153 @@ impl Pool {
         self.grant_from(slot, true)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn allocate_with_prelock(
+        &mut self,
+        project: PathBuf,
+        workspace: PathBuf,
+        request: &LeaseRequest,
+        root: barge::Root,
+        hold: barge::Hold,
+        ceiling_victim: Option<prelock::VictimCandidate>,
+        pre_lease: &mut prelock::PreLease,
+        allow_retry: bool,
+    ) -> Result<prelock::LockedOutcome<Leased>, LeaseError> {
+        let mut stash = Some((root, hold));
+        let restore = |pre_lease: &mut prelock::PreLease,
+                       stash: &mut Option<(barge::Root, barge::Hold)>| {
+            if let Some((root, hold)) = stash.take() {
+                *pre_lease = prelock::PreLease::Fresh {
+                    root,
+                    hold,
+                    ceiling_victim: None,
+                };
+            }
+        };
+        if let Some(victim) = request.replace_slot {
+            match self.retire_idle_slot(victim) {
+                Ok(kept) => self.note_eviction(kept),
+                Err(error) => {
+                    restore(pre_lease, &mut stash);
+                    return Err(error);
+                }
+            }
+        }
+        if self.ledger.slots.len() >= MAX_SLOTS {
+            match admission_cost::in_phase(Phase::Eviction, || {
+                self.make_slot_room_with_prelock(ceiling_victim.as_ref(), allow_retry)
+            }) {
+                Ok(prelock::LockedOutcome::Done(())) => {}
+                Ok(prelock::LockedOutcome::Retry) => {
+                    restore(pre_lease, &mut stash);
+                    return Ok(prelock::LockedOutcome::Retry);
+                }
+                Err(error) => {
+                    restore(pre_lease, &mut stash);
+                    return Err(error);
+                }
+            }
+        }
+        let (charges, unmeasured) = match self.admission_charges() {
+            Ok(result) => result,
+            Err(error) => {
+                restore(pre_lease, &mut stash);
+                return Err(error);
+            }
+        };
+        let mut protection: Option<BTreeMap<PathBuf, barge::RootInfo>> = None;
+        while self
+            .ledger
+            .slots
+            .iter()
+            .map(|slot| charges[&slot.id])
+            .fold(0, u64::saturating_add)
+            >= self.budget
+        {
+            match self.evict_one_idle_listed(Phase::Eviction, &mut protection, |id| {
+                !unmeasured.iter().any(|slot| slot.slot_id == id.to_string())
+            }) {
+                Ok(Evicted::None) => {
+                    restore(pre_lease, &mut stash);
+                    return Err(LeaseError::Full);
+                }
+                Ok(Evicted::Retired) => {}
+                Ok(Evicted::KeptTrash(kept)) => self.note_eviction(Some(kept)),
+                Err(error) => {
+                    restore(pre_lease, &mut stash);
+                    return Err(error);
+                }
+            }
+        }
+        let slot_id = self.ledger.next_slot;
+        if slot_id == 0 {
+            restore(pre_lease, &mut stash);
+            return Err(LeaseError::UnknownAccounting);
+        }
+        let incarnation = 1_u64;
+        let lease_id = match self.mint_lease_id(slot_id, incarnation) {
+            Ok(id) => id,
+            Err(error) => {
+                restore(pre_lease, &mut stash);
+                return Err(error);
+            }
+        };
+        if let Some(layout) = &request.layout {
+            if !valid_slot_name(&layout.profile) {
+                restore(pre_lease, &mut stash);
+                return Err(LeaseError::InvalidInput("invalid slot profile name"));
+            }
+        }
+        let (root, hold) = stash.take().expect("fresh root stashed before commit");
+        let root_id = Some(root.id.clone());
+        let dir = Some(root.folder.clone());
+        self.ledger.slots.push(SlotRecord {
+            id: slot_id,
+            incarnation,
+            state: SlotPersistState::Held,
+            project,
+            workspace,
+            profile: request.profile,
+            holder: request.holder.clone(),
+            lease_id: Some(lease_id.clone()),
+            last_lease_id: lease_id,
+            dir,
+            root: root_id,
+            owned: true,
+            adoption_refused: false,
+            rank: 0,
+            recorded: None,
+            capture: None,
+            hold_intent: None,
+        });
+        let record = (|| -> Result<(), LeaseError> {
+            self.ledger.next_slot = slot_id.checked_add(1).ok_or(LeaseError::LedgerExhausted)?;
+            self.stamp_rank(slot_id)?;
+            self.persist_revised()
+        })();
+        if let Err(error) = record {
+            // Put the unused fresh root back so it is discarded AFTER the pool
+            // lock drops (checked against the durable ledger).
+            *pre_lease = prelock::PreLease::Fresh {
+                root,
+                hold,
+                ceiling_victim: None,
+            };
+            return Err(error);
+        }
+        let slot = self.slot(slot_id).ok_or(LeaseError::UnknownAccounting)?;
+        let grant = self.grant_from(slot, false)?;
+        let mut leased = Leased {
+            grant,
+            hold: Some(hold),
+            measured: None,
+            admission_note: self.admission_note.take(),
+            unmeasured,
+        };
+        self.attach_eviction_notes(&mut leased);
+        Ok(prelock::LockedOutcome::Done(leased))
+    }
+
     pub(super) fn allocate(
         &mut self,
         project: PathBuf,
@@ -541,10 +1013,12 @@ impl Pool {
         for index in 0..self.ledger.slots.len() {
             let slot = &self.ledger.slots[index];
             if slot.is_idle() && slot.recorded_size().is_none() && Instant::now() < deadline {
-                let record = self
-                    .slot_path(slot.id)
-                    .ok()
-                    .and_then(|path| observed_size(slot, &path, deadline));
+                let record = self.slot_path(slot.id).ok().and_then(|path| {
+                    admission_cost::in_accounting_sub_phase(
+                        admission_cost::AccountingSubPhase::ByteWalk,
+                        || observed_size(slot, &path, deadline),
+                    )
+                });
                 if let Some(record) = record {
                     self.ledger.slots[index].recorded = Some(record);
                     changed = true;
