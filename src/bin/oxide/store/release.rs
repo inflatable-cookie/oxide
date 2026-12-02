@@ -35,7 +35,7 @@ impl Store {
     ) -> Result<ReleaseDisposition, String> {
         let _timing = timing::span(timing::Phase::Release);
         let _admission =
-            oxide_storage::release_trace::phase("admission lock", || self.release_admission())?;
+            oxide_storage::release_trace::phase("admission lock", || self.release_admission(None))?;
         if !oxide_storage::release_trace::phase("temporary directory removal", || {
             self.discard_scratch(&held)
         }) || !oxide_storage::release_trace::phase("removable flush", || {
@@ -65,7 +65,7 @@ impl Store {
     /// release it and give it back, origin unchanged.
     pub fn unshare(&self, held: Lease) -> Result<(), String> {
         let _timing = timing::span(timing::Phase::Release);
-        let _admission = self.release_admission()?;
+        let _admission = self.release_admission(Some(crate::budget::UNBUDGETED_LOCK_BOUND))?;
         if !self.discard_scratch(&held) || !self.flush_before_idle(&held.slot_id, held.record)? {
             return Ok(());
         }
@@ -115,7 +115,7 @@ impl Store {
     /// whole, so the command builds cold instead of reusing it unchecked.
     pub fn discard(&self, mut held: Lease) -> Result<(), String> {
         let _timing = timing::span(timing::Phase::Release);
-        let _admission = self.release_admission()?;
+        let _admission = self.release_admission(Some(crate::budget::UNBUDGETED_LOCK_BOUND))?;
         // Barge refuses to evict a root that is still held. This command is
         // discarding its own generation, so its cooperative hold is dropped
         // before the eviction; any child that kept the inherited descriptor

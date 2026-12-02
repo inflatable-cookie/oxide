@@ -86,7 +86,7 @@ fn timing_is_opt_in_and_partitions_the_wall_time_of_a_waiting_command() {
         std::thread::sleep(Duration::from_millis(20));
     }
     let waiter = command(root, &bin, &second)
-        .arg("check")
+        .args(["check", "--admission-budget", "60s"])
         .env("OXIDE_TIMING", "1")
         .output()
         .unwrap();
@@ -106,6 +106,17 @@ fn timing_is_opt_in_and_partitions_the_wall_time_of_a_waiting_command() {
         "{text}"
     );
     assert!(ms("child_setup") > 0.0 && ms("release") > 0.0, "{text}");
+    let admission = &timing["admission"];
+    let ns = |name: &str| admission[name].as_u64().unwrap();
+    assert_eq!(
+        ns("elapsed_ns"),
+        ns("queue_ns") + ns("other_wait_ns") + ns("lock_wait_ns") + ns("work_ns")
+    );
+    assert!(
+        admission["lock_holds"]["count"].as_u64().unwrap()
+            < timing["admission_lock_holds"]["count"].as_u64().unwrap(),
+        "post-child release adds to the whole-command holds only"
+    );
     // `waited` is exactly the wait phases, to its printed tenth of a second.
     let waited: f64 = text
         .lines()

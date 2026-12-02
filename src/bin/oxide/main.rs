@@ -177,8 +177,13 @@ fn main() -> ExitCode {
         return ExitCode::from(code);
     }
     process::started_ms();
-    if std::env::var_os("OXIDE_TIMING").as_deref() == Some(OsStr::new("1")) {
-        oxide_storage::timing::start();
+    match std::env::var_os("OXIDE_TIMING")
+        .as_deref()
+        .and_then(OsStr::to_str)
+    {
+        Some("1") => oxide_storage::timing::start(),
+        Some("trace") => oxide_storage::timing::start_lock_trace(),
+        _ => {}
     }
     let result = run(std::env::args_os().skip(1).collect());
     runner::print_timing();

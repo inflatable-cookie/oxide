@@ -30,7 +30,8 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use super::control_io::{
-    bounded_read, ensure_private_dir, lease_error, open_admission_file, probe_lock, Probe,
+    bounded_read, ensure_private_dir, lease_error, open_admission_file, probe_lock, try_admission,
+    Probe,
 };
 use super::status::{Observation, ObservationSource};
 
@@ -603,8 +604,10 @@ impl PlacementCapacity {
 
     /// Keep crash recovery outside Barge's non-blocking capacity callback.
     pub(crate) fn recover(&self) -> Result<(), String> {
-        if let Some(store) = &self.store {
-            store.recover_placement_capacity()?;
+        if let (Some(store), Some(ticket)) = (&self.store, self.waiter.borrow().as_ref()) {
+            if !store.placement_queued(ticket)? {
+                store.recover_placement_capacity()?;
+            }
         }
         Ok(())
     }
@@ -669,6 +672,11 @@ struct BorrowTicket<'a> {
     ticket: Option<(u64, File)>,
 }
 
+struct PermitLocks {
+    _admission: timing::AdmissionLock,
+    _internal: Option<timing::AdmissionLock>,
+}
+
 impl Drop for BorrowTicket<'_> {
     fn drop(&mut self) {
         if self.ticket.take().is_some() {
@@ -708,6 +716,11 @@ impl ExecPermits {
         // A live grant can share immediately, even during another admission.
         if let Some(active) = self.active_permit()? {
             return Ok(Some(active));
+        }
+        if let Some((id, _)) = &ticket.ticket {
+            if self.store.queued_behind_live_ticket(*id)?.is_some() {
+                return Ok(None);
+            }
         }
         let Some(_locks) = self.store.try_permit_admission()? else {
             return Ok(None);
@@ -842,21 +855,11 @@ impl Store {
 
     /// Use the slot admission gates in the same order. A pending borrower
     /// must be free to notice disconnects even while another writer holds them.
-    fn try_permit_admission(&self) -> Result<Option<(Option<File>, File)>, String> {
-        self.try_permit_locks(|file| {
-            oxide_storage::lock_retry::exclusive(file)
-                .map_err(|error| format!("cannot lock the control file: {error}"))
-        })
-    }
-
-    fn try_permit_locks(
-        &self,
-        lock: impl Fn(&File) -> Result<bool, String>,
-    ) -> Result<Option<(Option<File>, File)>, String> {
-        let try_lock = |control: &Path| -> Result<Option<File>, String> {
+    fn try_permit_admission(&self) -> Result<Option<PermitLocks>, String> {
+        let try_lock = |control: &Path| -> Result<Option<timing::AdmissionLock>, String> {
             let file = open_admission_file(control)?
                 .ok_or_else(|| format!("{} does not exist", control.display()))?;
-            Ok(lock(&file)?.then_some(file))
+            try_admission(control, file)
         };
 
         let internal = if let Some(sibling) = self.sibling.as_ref().filter(|s| s.barrier) {
@@ -871,14 +874,22 @@ impl Store {
             return Ok(None);
         };
         self.fence_admission_state()?;
-        Ok(Some((internal, admission)))
+        Ok(Some(PermitLocks {
+            _admission: admission,
+            _internal: internal,
+        }))
     }
 
     fn try_reserve_placement(
         &self,
         pending: &mut Option<PlacementTicket>,
     ) -> Result<Option<HostPermit>, String> {
-        let Some(_locks) = self.try_permit_locks(flock_nonblocking)? else {
+        if let Some(ticket) = pending.as_ref() {
+            if self.placement_queued(ticket)? {
+                return Ok(None);
+            }
+        }
+        let Some(_locks) = self.try_permit_admission()? else {
             return Ok(None);
         };
         // In internal fallback, slot admission normally needs only the
@@ -886,12 +897,14 @@ impl Store {
         // gate, in the same internal-first order as the removable route.
         let _removable = if let Some(sibling) = self.sibling.as_ref().filter(|s| !s.barrier) {
             let file = open_admission_file(&sibling.control)?;
-            if let Some(file) = file.as_ref() {
-                if !flock_nonblocking(file)? {
+            if let Some(file) = file {
+                let Some(lock) = try_admission(&sibling.control, file)? else {
                     return Ok(None);
-                }
+                };
+                Some(lock)
+            } else {
+                None
             }
-            file
         } else {
             None
         };
@@ -965,6 +978,14 @@ impl Store {
         Ok(pending.take().map(HostPermit))
     }
 
+    fn placement_queued(&self, ticket: &PlacementTicket) -> Result<bool, String> {
+        Ok(self.queued_behind_live_ticket(ticket.id)?.is_some()
+            || self.earlier_sibling_waiter(
+                self.checked_sibling_state()?.as_ref(),
+                ticket.sibling_waiter_through,
+            )?)
+    }
+
     fn earlier_sibling_waiter(
         &self,
         state: Option<&State>,
@@ -992,7 +1013,7 @@ impl Store {
     }
 
     fn recover_placement_capacity(&self) -> Result<(), String> {
-        let Some(_locks) = self.try_permit_locks(flock_nonblocking)? else {
+        let Some(_locks) = self.try_permit_admission()? else {
             return Ok(());
         };
         let mut state = self.load()?;
@@ -1021,7 +1042,7 @@ impl Store {
     }
 
     fn reap_placement(&self, id: u64, reserved: bool) -> Result<(), String> {
-        let Some(_locks) = self.try_permit_locks(flock_nonblocking)? else {
+        let Some(_locks) = self.try_permit_admission()? else {
             return Ok(());
         };
         let mut state = self.load()?;
@@ -1105,9 +1126,7 @@ impl Store {
             let attempt_started = Instant::now();
             let attempt = joined
                 .map_or(Ok(()), JoinedSession::check_live)
-                .and_then(|()| {
-                    self.attempt_with_permit(ticket, key, profile, permit, share, label)
-                });
+                .and_then(|()| self.poll_slot(ticket, key, profile, permit, share, label));
             let blocked = matches!(attempt, Ok(Err(_)));
             if blocked {
                 attempting.rename(timing::Phase::AdmissionPoll);
@@ -1187,6 +1206,39 @@ impl Store {
         label: Option<&str>,
     ) -> Result<Result<Lease, Wait>, String> {
         let permit = independent_limit.map_or(Permit::Inherited, Permit::Independent);
+        self.attempt_with_permit(ticket, key, profile, permit, share, label)
+    }
+
+    #[cfg(test)]
+    pub(super) fn poll_host(
+        &self,
+        ticket: u64,
+        key: &SlotKey,
+    ) -> Result<Result<Lease, Wait>, String> {
+        self.poll_slot(
+            ticket,
+            key,
+            Profile::Quick,
+            Permit::Independent(self.max_active),
+            false,
+            None,
+        )
+    }
+
+    fn poll_slot(
+        &self,
+        ticket: u64,
+        key: &SlotKey,
+        profile: Profile,
+        permit: Permit,
+        share: bool,
+        label: Option<&str>,
+    ) -> Result<Result<Lease, Wait>, String> {
+        if matches!(permit, Permit::Independent(_)) {
+            if let Some(wait) = self.queued_behind_live_ticket(ticket)? {
+                return Ok(Err(wait));
+            }
+        }
         self.attempt_with_permit(ticket, key, profile, permit, share, label)
     }
 
@@ -1389,6 +1441,26 @@ impl Store {
             }
         }
         Err("Oxide wait ticket was lost".to_owned())
+    }
+
+    /// A lock-free queue snapshot can tell us to sleep for another poll. It
+    /// never authorizes a grant: eligibility is checked again with admission
+    /// held. A crashed or checkout-blocked predecessor can't strand the queue.
+    fn queued_behind_live_ticket(&self, ticket: u64) -> Result<Option<Wait>, String> {
+        let state = self.load()?;
+        let mut ahead = 0;
+        for entry in &state.tickets {
+            if entry.id == ticket {
+                return Ok((ahead > 0).then_some(Wait::Queue(ahead + 1)));
+            }
+            if !self.is_ticket_blocked(entry.id)?
+                && matches!(probe_lock(&self.ticket_path(entry.id), false)?, Probe::Held)
+            {
+                ahead += 1;
+            }
+        }
+        // Let the locked path diagnose a missing or concurrently removed ticket.
+        Ok(None)
     }
 
     fn host_limit(&self, state: &State, limit: usize) -> Result<Option<Wait>, String> {
@@ -2015,7 +2087,7 @@ impl Store {
     /// Removing a queue entry is a release: it runs even when the admission
     /// budget has already expired, so it takes the release lock.
     pub(super) fn remove_ticket(&self, id: u64) -> Result<(), String> {
-        let _admission = self.release_admission()?;
+        let _admission = self.release_admission(Some(crate::budget::UNBUDGETED_LOCK_BOUND))?;
         let mut state = self.load()?;
         self.remove_waiter(&mut state, id)
     }

@@ -12,6 +12,8 @@
 
 use std::cell::RefCell;
 use std::fmt::Write as _;
+use std::fs::File;
+use std::os::unix::fs::MetadataExt;
 use std::time::{Duration, Instant};
 
 macro_rules! phases {
@@ -84,6 +86,70 @@ struct Recorder {
     attempts: u64,
     blocked: u64,
     blocked_time: Duration,
+    admission_holds: Holds,
+    lock_trace: Option<LockTrace>,
+    admission_clock: Option<AdmissionClock>,
+    admission: Option<AdmissionTiming>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Waits {
+    queue: Duration,
+    other: Duration,
+    locks: Duration,
+}
+
+struct AdmissionClock {
+    started: Instant,
+    baseline: Waits,
+    holds: Holds,
+}
+
+struct AdmissionTiming {
+    elapsed: Duration,
+    waited: Waits,
+    holds: Holds,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Holds {
+    count: u64,
+    total: Duration,
+    longest: Duration,
+}
+
+impl Holds {
+    fn record(&mut self, hold: Duration) {
+        self.count += 1;
+        self.total += hold;
+        self.longest = self.longest.max(hold);
+    }
+}
+
+// A bounded opt-in trace aligns processes on the same monotonic clock.
+const LOCK_TRACE_LIMIT: usize = 4096;
+
+struct LockTrace {
+    origin_ns: u128,
+    entries: Vec<[u128; 5]>,
+}
+
+impl LockTrace {
+    fn new() -> Option<Self> {
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: time is writable and CLOCK_MONOTONIC is supported on Unix.
+        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) } != 0 {
+            return None;
+        }
+        Some(Self {
+            origin_ns: Duration::new(time.tv_sec.try_into().ok()?, time.tv_nsec.try_into().ok()?)
+                .as_nanos(),
+            entries: Vec::new(),
+        })
+    }
 }
 
 impl Recorder {
@@ -101,6 +167,10 @@ impl Recorder {
             attempts: 0,
             blocked: 0,
             blocked_time: Duration::ZERO,
+            admission_holds: Holds::default(),
+            lock_trace: None,
+            admission_clock: None,
+            admission: None,
         }
     }
 
@@ -112,6 +182,53 @@ impl Recorder {
             Some(frame) => frame.own += elapsed,
             None => self.totals[Phase::Other as usize] += elapsed,
         }
+    }
+
+    fn waits(&mut self, now: Instant) -> Waits {
+        self.settle(now);
+        let sum = |phases: &[Phase]| {
+            let closed: Duration = phases
+                .iter()
+                .map(|phase| self.totals[*phase as usize])
+                .sum();
+            let open: Duration = self
+                .open
+                .iter()
+                .filter(|frame| phases.contains(&frame.phase))
+                .map(|frame| frame.own)
+                .sum();
+            closed + open
+        };
+        Waits {
+            queue: sum(&[Phase::Queue, Phase::HostLimit]),
+            other: sum(&[Phase::OtherWait, Phase::PermitBorrow]),
+            locks: sum(&LOCKS),
+        }
+    }
+
+    fn start_admission(&mut self, now: Instant) {
+        self.admission = None;
+        self.admission_clock = Some(AdmissionClock {
+            started: now,
+            baseline: self.waits(now),
+            holds: Holds::default(),
+        });
+    }
+
+    fn finish_admission(&mut self, now: Instant) {
+        let Some(clock) = self.admission_clock.take() else {
+            return;
+        };
+        let waited = self.waits(now);
+        self.admission = Some(AdmissionTiming {
+            elapsed: now.saturating_duration_since(clock.started),
+            waited: Waits {
+                queue: waited.queue.saturating_sub(clock.baseline.queue),
+                other: waited.other.saturating_sub(clock.baseline.other),
+                locks: waited.locks.saturating_sub(clock.baseline.locks),
+            },
+            holds: clock.holds,
+        });
     }
 
     /// Open a span and return the depth that closes it. A lock wait inside
@@ -176,8 +293,56 @@ impl Recorder {
                 ms(self.longest[*phase as usize])
             );
         }
-        line.push_str("}}");
+        line.push('}');
+        self.admission_holds
+            .write_json(&mut line, "admission_lock_holds");
+        if let Some(admission) = self.admission {
+            let Waits {
+                queue,
+                other,
+                locks,
+            } = admission.waited;
+            let work = admission.elapsed.saturating_sub(queue + other + locks);
+            let _ = write!(line,
+                ",\"admission\":{{\"elapsed_ns\":{},\"queue_ns\":{},\"other_wait_ns\":{},\"lock_wait_ns\":{},\"work_ns\":{}",
+                admission.elapsed.as_nanos(), queue.as_nanos(), other.as_nanos(), locks.as_nanos(),
+                work.as_nanos());
+            admission.holds.write_json(&mut line, "lock_holds");
+            line.push('}');
+        }
+        if let Some(trace) = self.lock_trace {
+            let _ = write!(
+                line,
+                ",\"admission_lock_trace\":{{\"dropped\":{},\"intervals\":[",
+                self.admission_holds
+                    .count
+                    .saturating_sub(trace.entries.len() as u64)
+            );
+            for (index, [device, inode, waiting, acquired, released]) in
+                trace.entries.into_iter().enumerate()
+            {
+                let separator = if index == 0 { "" } else { "," };
+                let _ = write!(
+                    line,
+                    "{separator}[{device},{inode},{waiting},{acquired},{released}]"
+                );
+            }
+            line.push_str("]}");
+        }
+        line.push('}');
         line
+    }
+}
+
+impl Holds {
+    fn write_json(self, line: &mut String, name: &str) {
+        let _ = write!(
+            line,
+            ",\"{name}\":{{\"count\":{},\"total_ms\":{:.3},\"longest_ms\":{:.3}}}",
+            self.count,
+            self.total.as_secs_f64() * 1000.0,
+            self.longest.as_secs_f64() * 1000.0,
+        );
     }
 }
 
@@ -194,6 +359,88 @@ fn with<R>(action: impl FnOnce(&mut Recorder) -> R) -> Option<R> {
 pub fn start() {
     let startup = since_process_creation();
     RECORDER.with(|cell| *cell.borrow_mut() = Some(Recorder::new(startup, Instant::now())));
+}
+
+/// Start the pre-child measurement at the same instant as the admission budget.
+pub fn admission_started(now: Instant) {
+    with(|recorder| recorder.start_admission(now));
+}
+
+/// Freeze the pre-child measurement before any execution or release work.
+pub fn admission_finished(now: Instant) {
+    with(|recorder| recorder.finish_admission(now));
+}
+
+/// Also record individual wait and hold intervals for cross-process comparison.
+pub fn start_lock_trace() {
+    let startup = since_process_creation();
+    let mut recorder = Recorder::new(startup, Instant::now());
+    recorder.lock_trace = LockTrace::new();
+    RECORDER.with(|cell| *cell.borrow_mut() = Some(recorder));
+}
+
+/// Own an admission flock and record its lifetime, including work in nested
+/// timing phases. The descriptor is closed before the hold is recorded.
+#[derive(Debug)]
+pub struct AdmissionLock {
+    _file: File,
+    _sample: Option<LockSample>,
+}
+
+#[derive(Debug)]
+struct LockSample {
+    waiting: Instant,
+    acquired: Instant,
+    identity: Option<(u64, u64)>,
+}
+
+impl AdmissionLock {
+    pub fn acquired(file: File, waiting: Instant) -> Self {
+        let sample = with(|recorder| {
+            let acquired = Instant::now();
+            let identity = recorder.lock_trace.as_ref().and_then(|_| {
+                let metadata = file.metadata().ok()?;
+                Some((metadata.dev(), metadata.ino()))
+            });
+            LockSample {
+                waiting,
+                acquired,
+                identity,
+            }
+        });
+        Self {
+            _file: file,
+            _sample: sample,
+        }
+    }
+}
+
+impl Drop for LockSample {
+    fn drop(&mut self) {
+        let released = Instant::now();
+        with(|recorder| {
+            let held = released.saturating_duration_since(self.acquired);
+            recorder.admission_holds.record(held);
+            if let Some(clock) = &mut recorder.admission_clock {
+                clock.holds.record(held);
+            }
+            if let (Some(trace), Some((device, inode))) = (&mut recorder.lock_trace, self.identity)
+            {
+                if trace.entries.len() < LOCK_TRACE_LIMIT {
+                    let ns = |at: Instant| {
+                        trace.origin_ns + at.saturating_duration_since(recorder.started).as_nanos()
+                    };
+                    trace.entries.push([
+                        device.into(),
+                        inode.into(),
+                        ns(self.waiting),
+                        ns(self.acquired),
+                        ns(released),
+                    ]);
+                }
+            }
+        });
+    }
 }
 
 /// Stop recording and return the report line, once. `None` when nothing was
@@ -372,5 +619,37 @@ mod tests {
         for (index, (phase, _)) in PHASES.iter().enumerate() {
             assert_eq!(*phase as usize, index);
         }
+    }
+
+    #[test]
+    fn admission_counts_only_waits_and_holds_between_budget_and_child_start() {
+        let base = Instant::now();
+        let mut recorder = Recorder::new(Duration::ZERO, base);
+        let front_door = recorder.push(Phase::FrontDoor, base);
+        let lock = recorder.push(Phase::AdmissionLock, at(base, 2));
+        recorder.close(lock, at(base, 4));
+        recorder.start_admission(at(base, 10));
+        let queue = recorder.push(Phase::Queue, at(base, 11));
+        recorder.close(queue, at(base, 15));
+        let lock = recorder.push(Phase::AdmissionLock, at(base, 16));
+        recorder.close(lock, at(base, 19));
+        recorder
+            .admission_clock
+            .as_mut()
+            .unwrap()
+            .holds
+            .record(Duration::from_millis(1));
+        recorder.finish_admission(at(base, 21));
+        recorder.close(front_door, at(base, 22));
+        let release = recorder.push(Phase::AdmissionLock, at(base, 30));
+        recorder.close(release, at(base, 40));
+
+        let value = report(&recorder.finish(at(base, 45)));
+        assert_eq!(value["phases_ms"]["admission_lock"], 15.0);
+        assert_eq!(value["admission"]["elapsed_ns"], 11_000_000);
+        assert_eq!(value["admission"]["queue_ns"], 4_000_000);
+        assert_eq!(value["admission"]["lock_wait_ns"], 3_000_000);
+        assert_eq!(value["admission"]["work_ns"], 4_000_000);
+        assert_eq!(value["admission"]["lock_holds"]["longest_ms"], 1.0);
     }
 }

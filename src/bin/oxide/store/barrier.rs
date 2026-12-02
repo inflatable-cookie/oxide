@@ -9,6 +9,7 @@
 use super::*;
 use crate::identity;
 use crate::process;
+use oxide_storage::timing;
 use std::fs::{self, File};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -16,8 +17,8 @@ use std::time::Instant;
 
 use super::admission::{Wait, WaitAccounting, WAIT_POLL};
 use super::control_io::{
-    ensure_private_dir, lock_admission, private_file, probe_lock, publish_writer_generation,
-    read_control_state_if_present, Probe,
+    ensure_private_dir, lock_admission, lock_named_admission, private_file, probe_lock,
+    publish_writer_generation, read_control_state_if_present, Probe,
 };
 use super::recovery::{boot_session, closed_by_boot};
 
@@ -121,7 +122,7 @@ pub(super) fn custody_verdict(
 pub(crate) struct PublicationGuard {
     control: PathBuf,
     nested: bool,
-    _file: Option<File>,
+    _file: Option<timing::AdmissionLock>,
 }
 
 thread_local! {
@@ -231,26 +232,27 @@ impl Store {
 
     /// The sibling pool's admission lock, when this store is the removable
     /// one. Always internal first, as slot attempts and cleans do.
-    pub(super) fn sibling_admission(&self) -> Result<Option<File>, String> {
+    pub(super) fn sibling_admission(&self) -> Result<Option<timing::AdmissionLock>, String> {
         let Some(sibling) = self.sibling.as_ref().filter(|sibling| sibling.barrier) else {
             return Ok(None);
         };
-        let file = private_file(&sibling.control.join("admission.lock"), true)?
-            .ok_or("the internal admission lock is missing")?;
-        crate::budget::lock(&file, "internal admission")?;
-        Ok(Some(file))
+        Ok(Some(lock_named_admission(
+            &sibling.control,
+            "internal admission",
+        )?))
     }
 
     /// The internal pool's admission lock, for the removable store's slot
     /// attempts, plus whether a live internal clean covers `checkout`. A
     /// clean mark counts while its lock is held or its Cargo group lives.
-    pub(super) fn sibling_barrier(&self, checkout: &Path) -> Result<(Option<File>, bool), String> {
+    pub(super) fn sibling_barrier(
+        &self,
+        checkout: &Path,
+    ) -> Result<(Option<timing::AdmissionLock>, bool), String> {
+        let admission = self.sibling_admission()?;
         let Some(sibling) = self.sibling.as_ref().filter(|sibling| sibling.barrier) else {
             return Ok((None, false));
         };
-        let file = private_file(&sibling.control.join("admission.lock"), true)?
-            .ok_or("the internal admission lock is missing")?;
-        crate::budget::lock(&file, "internal admission")?;
         let cleaning = match self.checked_sibling_state()? {
             None => false,
             Some(state) => {
@@ -275,7 +277,7 @@ impl Store {
                 live
             }
         };
-        Ok((Some(file), cleaning))
+        Ok((admission, cleaning))
     }
 
     /// Wait until no live or unsettled command for this checkout holds a
