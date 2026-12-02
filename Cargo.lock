@@ -11,7 +11,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 [[package]]
 name = "barge"
 version = "0.1.0"
-source = "git+https://github.com/inflatable-cookie/barge?rev=3ee255bd97f997ce8e7533a2c1796d926cca22f8#3ee255bd97f997ce8e7533a2c1796d926cca22f8"
+source = "git+https://github.com/inflatable-cookie/barge?rev=2b5980e97858d25ef86c58b6a6763878654cfa76#2b5980e97858d25ef86c58b6a6763878654cfa76"
 dependencies = [
  "libc",
  "serde",
@@ -22,7 +22,7 @@ dependencies = [
 [[package]]
 name = "barge-machine"
 version = "0.1.0"
-source = "git+https://github.com/inflatable-cookie/barge?rev=3ee255bd97f997ce8e7533a2c1796d926cca22f8#3ee255bd97f997ce8e7533a2c1796d926cca22f8"
+source = "git+https://github.com/inflatable-cookie/barge?rev=2b5980e97858d25ef86c58b6a6763878654cfa76#2b5980e97858d25ef86c58b6a6763878654cfa76"
 dependencies = [
  "barge",
  "flate2",

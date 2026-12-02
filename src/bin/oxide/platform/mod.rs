@@ -23,7 +23,7 @@ use crate::store::{HostPermit, PlacementCapacity, Store};
 use crate::{budget, process, wrapper};
 use barge::run::{
     Capabilities, DenyReason, DisplayUnavailable, Fallback, HostCapacity, PlatformConstraint,
-    Resolution, RunOwner, RunRequest, RunSource, Waiting,
+    Resolution, RunOwner, RunRequest, RunSource, RunVersion, Waiting,
 };
 use barge::Barge;
 use std::ffi::OsString;
@@ -293,6 +293,11 @@ fn dispatch(
         owner: RunOwner::Checkout(root.clone()),
         outputs: Vec::new(),
         outputs_max_bytes: None,
+        // Every remote run is version 2. Its prepare argv and the command's
+        // launchers are set once a machine is held, in `remote::run`.
+        version: RunVersion::V2,
+        prepare: None,
+        command_offline: false,
     };
     let mut waited = None;
     let (resolution, reserved) = match resolve(host, &barge, &request, &mut waited)? {

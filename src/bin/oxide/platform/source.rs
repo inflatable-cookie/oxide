@@ -88,6 +88,12 @@ pub(super) fn root(directory: &Path) -> Result<PathBuf, String> {
         .map_err(|error| format!("cannot resolve the checkout {top}: {error}"))
 }
 
+/// Whether the uploaded `tree` holds `name` at its root. A file the checkout
+/// ignores is not uploaded, so the machine does not see it either.
+pub(super) fn tree_holds(root: &Path, tree: &str, name: &str) -> Result<bool, String> {
+    Ok(!line(root, None, &["ls-tree", "--name-only", tree, "--", name])?.is_empty())
+}
+
 pub(super) fn snapshot(root: &Path, purpose: Purpose) -> Result<Snapshot, String> {
     let base = line(root, None, &["rev-parse", "--verify", "HEAD^{commit}"])
         .map_err(|error| format!("the checkout has no commit to run from: {error}"))?;

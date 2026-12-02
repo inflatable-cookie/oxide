@@ -165,14 +165,45 @@ pub(super) struct Caller<'a> {
     /// The local release, read only when the checkout pins none and the caller
     /// names none. An error says why no release can be named.
     pub(super) release: &'a dyn Fn() -> Result<String, String>,
+    /// Whether the uploaded tree holds a `Cargo.lock` at its root.
+    pub(super) lockfile: bool,
 }
 
 #[derive(Debug, Eq, PartialEq)]
 pub(super) struct RemoteCommand {
+    /// The command phase's Cargo argv, before its launcher.
     pub(super) argv: Vec<String>,
+    /// The prepare phase's Cargo argv, before its launcher.
+    pub(super) prepare: Vec<String>,
     pub(super) env: BTreeMap<String, String>,
     /// Why the machine was not told a toolchain. Printed once per run.
     pub(super) note: Option<String>,
+}
+
+/// The two phases of a remote run. Both start in the checkout root.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Phase {
+    Prepare,
+    Command,
+}
+
+/// Wrap a phase's Cargo argv in a launcher that exports Barge's places as
+/// Cargo's variables. The request's `env` map holds literal values only, so
+/// `sh` expands the paths on the machine. Only the command runs offline: the
+/// prepare phase is the one that fetches.
+pub(super) fn launch(phase: Phase, argv: &[String]) -> Vec<String> {
+    let offline = match phase {
+        Phase::Prepare => "",
+        Phase::Command => " CARGO_NET_OFFLINE=true",
+    };
+    let script = format!(
+        "export CARGO_TARGET_DIR=\"$BARGE_CACHE_DIR/target\" CARGO_HOME=\"$BARGE_SHARED_CACHE_DIR/cargo\" CARGO_NET_GIT_FETCH_WITH_CLI=true{offline}; exec \"$@\""
+    );
+    ["sh", "-c", script.as_str(), "sh"]
+        .into_iter()
+        .map(str::to_owned)
+        .chain(argv.iter().cloned())
+        .collect()
 }
 
 pub(super) fn build(
@@ -217,11 +248,10 @@ pub(super) fn build(
         );
     }
 
+    let selector = exec.and_then(|exec| exec.toolchain.clone());
     let mut argv = vec!["cargo".to_owned()];
-    if let Some(toolchain) = exec.and_then(|exec| exec.toolchain.as_ref()) {
-        argv.push(toolchain.clone());
-    }
-    let manifest_given = options_for_machine(
+    argv.extend(selector.clone());
+    let mut manifest = options_for_machine(
         name,
         options,
         caller,
@@ -230,21 +260,30 @@ pub(super) fn build(
     )?;
     // Cargo picks the package from the working directory; the machine starts
     // at the root, so name the same manifest.
-    if !manifest_given && !nested.as_os_str().is_empty() {
-        let manifest = nearest_manifest(caller.root, caller.cwd)
+    if manifest.is_none() && !nested.as_os_str().is_empty() {
+        let found = nearest_manifest(caller.root, caller.cwd)
             .ok_or("no Cargo.toml between this directory and the checkout root")?;
-        if manifest.parent() != Some(caller.root) {
-            let manifest = manifest
+        if found.parent() != Some(caller.root) {
+            let found = found
                 .to_str()
                 .ok_or("--platform needs a UTF-8 manifest path")?;
+            let rebased = paths::rebase(caller.root, caller.cwd, "--manifest-path", found)?;
             argv.push("--manifest-path".to_owned());
-            argv.push(paths::rebase(
-                caller.root,
-                caller.cwd,
-                "--manifest-path",
-                manifest,
-            )?);
+            argv.push(rebased.clone());
+            manifest = Some(rebased);
         }
+    }
+    // The prepare phase fetches what this command resolves: the same
+    // toolchain selector and manifest, and the lock the uploaded tree holds.
+    let mut prepare = vec!["cargo".to_owned()];
+    prepare.extend(selector);
+    prepare.push("fetch".to_owned());
+    if caller.lockfile {
+        prepare.push("--locked".to_owned());
+    }
+    if let Some(manifest) = manifest {
+        prepare.push("--manifest-path".to_owned());
+        prepare.push(manifest);
     }
 
     let mut config = invocation.profile.config_recipe().to_vec();
@@ -268,7 +307,12 @@ pub(super) fn build(
 
     let mut env = environment(invocation.profile, caller)?;
     let note = unpinned_toolchain(&mut env, caller);
-    Ok(RemoteCommand { argv, env, note })
+    Ok(RemoteCommand {
+        argv,
+        prepare,
+        env,
+        note,
+    })
 }
 
 /// A checkout that pins no toolchain, and a caller that names none, gets the
@@ -296,16 +340,16 @@ fn unpinned_toolchain(env: &mut BTreeMap<String, String>, caller: &Caller<'_>) -
     }
 }
 
-/// Add Cargo's options as the machine must read them, and report whether they
-/// name a manifest.
+/// Add Cargo's options as the machine must read them, and return the manifest
+/// they name, rebased to the checkout root.
 fn options_for_machine(
     command: &str,
     options: &[String],
     caller: &Caller<'_>,
     below_root: bool,
     argv: &mut Vec<String>,
-) -> Result<bool, String> {
-    let mut manifest_given = false;
+) -> Result<Option<String>, String> {
+    let mut manifest = None;
     let mut options = options.iter();
     while let Some(argument) = options.next() {
         let Some((kind, flag, written)) = paths::option(command, argument) else {
@@ -322,13 +366,16 @@ fn options_for_machine(
         match kind {
             Kind::Manifest | Kind::Path => {
                 let flag = if kind == Kind::Manifest {
-                    manifest_given = true;
                     "--manifest-path"
                 } else {
                     flag
                 };
+                let rebased = paths::rebase(caller.root, caller.cwd, flag, value)?;
                 argv.push(flag.to_owned());
-                argv.push(paths::rebase(caller.root, caller.cwd, flag, value)?);
+                if kind == Kind::Manifest {
+                    manifest = Some(rebased.clone());
+                }
+                argv.push(rebased);
             }
             Kind::Target if paths::is_target_path(value) => {
                 argv.push(flag.to_owned());
@@ -351,7 +398,7 @@ fn options_for_machine(
             }
         }
     }
-    Ok(manifest_given)
+    Ok(manifest)
 }
 
 fn environment(profile: Profile, caller: &Caller<'_>) -> Result<BTreeMap<String, String>, String> {

@@ -1,7 +1,7 @@
 //! Platform runs against a real Barge account on fixtures and a fake machine
 //! transport: nothing here contacts a machine.
 
-use super::command::{self, Caller, RemoteCommand};
+use super::command::{self, Caller, Phase, RemoteCommand};
 use super::remote::{self, Event, Pipe, Transport};
 use super::source::{self, Purpose};
 use super::*;
@@ -11,7 +11,7 @@ use crate::store::tests::{init_lease_fixture, permit_snapshot};
 use crate::store::{Acquired, Admission, Lease, WaitAccounting};
 use barge::run::{
     LogRef, MachineLease, NoRemoteStateProbe, Platform, RemoteLiveState, RemoteLoad,
-    RemoteStateProbe, RunOutcome, RunResult, RunSourceMode, RunStage,
+    RemoteStateProbe, RunOutcome, RunResult, RunSourceMode, RunStage, RunVersion,
 };
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
@@ -29,6 +29,15 @@ const LOG: &str = "barge://fake/v1/runs/logs/0123";
 
 fn args(values: &[&str]) -> Vec<OsString> {
     values.iter().map(OsString::from).collect()
+}
+
+/// The words a launcher adds before a phase's Cargo argv.
+const LAUNCHER: usize = 4;
+
+/// What a remote phase sends for the Cargo argv `argv`.
+fn sent(phase: Phase, argv: &[&str]) -> Vec<String> {
+    let argv: Vec<String> = argv.iter().map(|word| (*word).to_owned()).collect();
+    command::launch(phase, &argv)
 }
 
 fn invocation(command: &str, rest: &[&str]) -> Invocation {
@@ -178,6 +187,9 @@ impl Fixture {
             owner: RunOwner::Checkout(self.repo.clone()),
             outputs: Vec::new(),
             outputs_max_bytes: None,
+            version: RunVersion::V2,
+            prepare: None,
+            command_offline: false,
         };
         match self.barge.run_resolve(&request, None, &mut |_| {}).unwrap() {
             Resolution::Remote { lease, .. } => lease,
@@ -215,6 +227,8 @@ struct Fake {
     /// What the machine's compiler probe reports.
     toolchain: Option<&'static str>,
     image: Option<&'static str>,
+    /// Barge's stage that ended the run before its command, when one did.
+    failed_stage: Option<RunStage>,
 }
 
 impl Fake {
@@ -228,6 +242,7 @@ impl Fake {
             fetched: Cell::new(0),
             toolchain: Some("rustc 1.100.0"),
             image: None,
+            failed_stage: None,
         }
     }
 
@@ -311,6 +326,7 @@ impl Transport for Fake {
             finished_ms: 2,
             waking_ms: Some(4_100),
             outcome,
+            failed_stage: self.failed_stage,
             log: LogRef {
                 digest: digest(&self.retained()),
                 location: LOG.to_owned(),
@@ -987,6 +1003,7 @@ fn build_with(
             environment: &variables,
             bypass_wrapper: true,
             release,
+            lockfile: false,
         },
     )
 }
@@ -1472,6 +1489,7 @@ fn the_remote_command_holds_no_local_path() {
             environment: &[],
             bypass_wrapper: false,
             release: &unreadable("the local rustc version cannot be read"),
+            lockfile: false,
         },
     )
     .unwrap_err();
@@ -1914,7 +1932,16 @@ fn a_remote_run_streams_records_summarises_and_returns_the_lease() {
         );
         let requests = fake.requests.borrow();
         let (request, patch) = &requests[0];
-        assert_eq!(request.command[..2], ["cargo", "test"]);
+        assert_eq!(request.version, RunVersion::V2);
+        assert_eq!(
+            request.command[..LAUNCHER],
+            sent(Phase::Command, &[])[..LAUNCHER]
+        );
+        assert_eq!(request.command[LAUNCHER..][..2], ["cargo", "test"]);
+        assert_eq!(
+            request.prepare,
+            Some(sent(Phase::Prepare, &["cargo", "fetch"]))
+        );
         assert_eq!(request.env["RUSTFLAGS"], "-D warnings");
         assert!(!request.env.contains_key("SECRET"));
         assert_eq!(request.budget, Duration::from_secs(90));
@@ -1993,7 +2020,7 @@ fn exec_cargo_verification_uses_the_remote_command_builder() {
     fixture.write("specs/machine.json", "{}");
     let target_spec = fixture.repo.join("specs/machine.json");
     let quick = r#"profile.dev.debug="line-tables-only""#;
-    for (tool, expected) in [
+    for (tool, expected, fetch) in [
         (
             &[
                 "cargo",
@@ -2017,6 +2044,7 @@ fn exec_cargo_verification_uses_the_remote_command_builder() {
                 "--config",
                 quick,
             ],
+            vec!["cargo", "fetch"],
         ),
         (
             &["cargo", "test", "--workspace", "--", "--test-threads=1"],
@@ -2029,10 +2057,12 @@ fn exec_cargo_verification_uses_the_remote_command_builder() {
                 "--",
                 "--test-threads=1",
             ],
+            vec!["cargo", "fetch"],
         ),
         (
             &["cargo", "+1.97.1", "check", "--offline"],
             vec!["cargo", "+1.97.1", "check", "--offline", "--config", quick],
+            vec!["cargo", "+1.97.1", "fetch"],
         ),
         (
             &[
@@ -2052,6 +2082,7 @@ fn exec_cargo_verification_uses_the_remote_command_builder() {
                 "--config",
                 quick,
             ],
+            vec!["cargo", "+1.97.1", "fetch"],
         ),
     ] {
         let mut options = args(&["--"]);
@@ -2070,7 +2101,12 @@ fn exec_cargo_verification_uses_the_remote_command_builder() {
         let requests = fake.requests.borrow();
         assert_eq!(requests.len(), 1, "{tool:?}");
         let request = &requests[0].0;
-        assert_eq!(request.command, expected, "{tool:?}");
+        assert_eq!(request.command, sent(Phase::Command, &expected), "{tool:?}");
+        assert_eq!(
+            request.prepare,
+            Some(sent(Phase::Prepare, &fetch)),
+            "{tool:?}"
+        );
         assert_eq!(request.env["RUSTFLAGS"], "-D warnings");
         assert!(!request.env.contains_key("CARGO_TARGET_DIR"));
         assert!(!request.env.contains_key("RUSTUP_HOME"));
@@ -2251,6 +2287,168 @@ fn a_fetching_failure_falls_back_to_a_matching_host() {
     let written = recorded(&record);
     assert_eq!(written.machine, "local");
     assert_eq!(written.image, None);
+}
+
+#[test]
+fn a_prepare_failure_falls_back_to_a_matching_host_and_never_reports_its_status_as_the_commands() {
+    let fixture = Fixture::new();
+    let platform = host_platform();
+    fixture.machine(&platform);
+    let record = fixture.root.join("result.json");
+    let mut fake = Fake::exits(101);
+    fake.failed_stage = Some(RunStage::Preparing);
+
+    let ran = Setup::new(&fake).run(
+        &fixture,
+        &invocation(
+            "check",
+            &[
+                "--platform",
+                &platform,
+                "--run-result",
+                record.to_str().unwrap(),
+            ],
+        ),
+    );
+
+    assert!(
+        ran.stderr
+            .contains("failed at Preparing: exited 101; running locally instead"),
+        "{}",
+        ran.stderr
+    );
+    assert_eq!(fake.requests.borrow().len(), 1);
+    assert!(!record.exists(), "the remote failure is not the run record");
+    let Ok(Dispatch::Local(Some(local), None)) = ran.result else {
+        panic!("expected a recorded local fallback: {:?}", ran.result);
+    };
+    local
+        .finish(RunOutcome::Exited { code: 0 }, Some(Instant::now()))
+        .unwrap();
+    assert_eq!(recorded(&record).machine, "local");
+
+    // Off a matching host the failure stands: the command never ran, so the
+    // prepare's status 101 is not reported as its own.
+    fixture.machine(FOREIGN);
+    let mut fake = Fake::exits(101);
+    fake.failed_stage = Some(RunStage::Preparing);
+    let ran = Setup::new(&fake).run(
+        &fixture,
+        &invocation(
+            "check",
+            &[
+                "--platform",
+                FOREIGN,
+                "--run-result",
+                record.to_str().unwrap(),
+            ],
+        ),
+    );
+    assert_eq!(ran.code(), 75, "{}", ran.stderr);
+    assert!(
+        ran.stderr.contains("failed at Preparing: exited 101\n"),
+        "{}",
+        ran.stderr
+    );
+    assert!(
+        ran.stderr.contains(" toolchain 1.100.0") && ran.stderr.contains(", failed at Preparing, "),
+        "{}",
+        ran.stderr
+    );
+    let written = recorded(&record);
+    assert_eq!(written.failed_stage, Some(RunStage::Preparing));
+    assert_eq!(written.outcome, RunOutcome::Exited { code: 101 });
+    assert_eq!(fixture.leases(), 0);
+}
+
+#[test]
+fn the_launchers_export_barges_places_and_only_the_command_runs_offline() {
+    const EXPORTS: &str = "export CARGO_TARGET_DIR=\"$BARGE_CACHE_DIR/target\" CARGO_HOME=\"$BARGE_SHARED_CACHE_DIR/cargo\" CARGO_NET_GIT_FETCH_WITH_CLI=true";
+    assert_eq!(
+        sent(Phase::Prepare, &["cargo", "fetch"]),
+        [
+            "sh",
+            "-c",
+            &format!("{EXPORTS}; exec \"$@\""),
+            "sh",
+            "cargo",
+            "fetch"
+        ]
+    );
+    assert_eq!(
+        sent(Phase::Command, &["cargo", "check"]),
+        [
+            "sh",
+            "-c",
+            &format!("{EXPORTS} CARGO_NET_OFFLINE=true; exec \"$@\""),
+            "sh",
+            "cargo",
+            "check",
+        ]
+    );
+}
+
+#[test]
+fn prepare_locks_exactly_when_the_uploaded_tree_holds_a_lock() {
+    let fixture = Fixture::new();
+    fixture.machine(FOREIGN);
+    let prepared = |fixture: &Fixture| {
+        let fake = Fake::exits(0);
+        let ran = Setup::new(&fake).run(fixture, &invocation("check", &["--platform", FOREIGN]));
+        assert_eq!(ran.code(), 0, "{}", ran.stderr);
+        let requests = fake.requests.borrow();
+        requests[0].0.prepare.clone().unwrap()
+    };
+    assert_eq!(
+        prepared(&fixture),
+        sent(Phase::Prepare, &["cargo", "fetch"])
+    );
+
+    // An untracked lock is uploaded with the tree, so the machine locks to it.
+    fixture.write("Cargo.lock", "version = 4\n");
+    assert_eq!(
+        prepared(&fixture),
+        sent(Phase::Prepare, &["cargo", "fetch", "--locked"])
+    );
+
+    // A lock the checkout ignores is not uploaded, so the machine has none.
+    fixture.write(".gitignore", "ignored.txt\ntarget/\nCargo.lock\n");
+    assert_eq!(
+        prepared(&fixture),
+        sent(Phase::Prepare, &["cargo", "fetch"])
+    );
+}
+
+#[test]
+fn prepare_fetches_the_manifest_the_command_names() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "member/Cargo.toml",
+        "[package]\nname = \"member\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write("member/src/lib.rs", "pub fn two() -> u8 { 2 }\n");
+
+    let below = build_in(&fixture, "member", &invocation("check", &[]), &[]).unwrap();
+    assert_eq!(
+        below.prepare,
+        ["cargo", "fetch", "--manifest-path", "member/Cargo.toml"]
+    );
+    assert_eq!(
+        below.argv[..4],
+        ["cargo", "check", "--manifest-path", "member/Cargo.toml"]
+    );
+
+    let given = build_in(
+        &fixture,
+        "",
+        &invocation("check", &["--manifest-path", "member/Cargo.toml"]),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        given.prepare,
+        ["cargo", "fetch", "--manifest-path", "member/Cargo.toml"]
+    );
 }
 
 #[test]
