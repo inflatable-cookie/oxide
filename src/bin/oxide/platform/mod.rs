@@ -157,8 +157,8 @@ struct Host<'a> {
     open_pool: Option<&'a dyn Fn() -> Result<Selected, String>>,
     /// `None` in a build without the `remote-runs` feature.
     transport: Option<&'a dyn remote::Transport>,
-    /// The local `rustc --version`, which a remote run names on the machine.
-    rustc_version: &'a dyn Fn() -> Option<String>,
+    /// The local release a remote run names on the machine, or why none can be named.
+    local_release: &'a dyn Fn() -> Result<String, String>,
     #[cfg(test)]
     probe: Option<&'a dyn barge::run::RemoteStateProbe>,
     #[cfg(test)]
@@ -195,7 +195,7 @@ pub(crate) fn run(
     let watch = joined.map(JoinedSession::watch).transpose()?;
     let outer_ended = || watch.as_ref().is_some_and(SessionWatch::ended);
     let open_pool = || removable::select(Store::open_or_create()?);
-    let rustc_version = record::rustc_version;
+    let local_release = record::portable_release;
     let mut host = Host {
         cwd,
         environment: std::env::vars_os().collect(),
@@ -205,7 +205,7 @@ pub(crate) fn run(
         outer_ended: &outer_ended,
         open_pool: joined.is_none().then_some(&open_pool),
         transport: remote::transport(),
-        rustc_version: &rustc_version,
+        local_release: &local_release,
         #[cfg(test)]
         probe: None,
         #[cfg(test)]

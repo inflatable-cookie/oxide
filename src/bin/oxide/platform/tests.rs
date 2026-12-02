@@ -212,6 +212,8 @@ struct Fake {
     log: Option<&'static [u8]>,
     requests: RefCell<Vec<(RunRequest, Option<Vec<u8>>)>>,
     fetched: Cell<u32>,
+    /// What the machine's compiler probe reports.
+    toolchain: Option<&'static str>,
 }
 
 impl Fake {
@@ -223,6 +225,7 @@ impl Fake {
             log: None,
             requests: RefCell::default(),
             fetched: Cell::new(0),
+            toolchain: Some("rustc 1.100.0"),
         }
     }
 
@@ -300,7 +303,7 @@ impl Transport for Fake {
             base: request.source.base.clone(),
             patch_digest: None,
             tree: request.source.tree.clone(),
-            toolchain: Some("rustc 1.100.0".to_owned()),
+            toolchain: self.toolchain.map(str::to_owned),
             command: request.command.clone(),
             started_ms: 1,
             finished_ms: 2,
@@ -348,7 +351,7 @@ struct Setup<'a> {
     open_pool: Option<&'a dyn Fn() -> Result<Selected, String>>,
     probe: &'a dyn RemoteStateProbe,
     admission_now: &'a dyn Fn() -> Instant,
-    rustc_version: &'a dyn Fn() -> Option<String>,
+    local_release: &'a dyn Fn() -> Result<String, String>,
 }
 
 impl<'a> Setup<'a> {
@@ -362,7 +365,7 @@ impl<'a> Setup<'a> {
             open_pool: None,
             probe: &NoRemoteStateProbe,
             admission_now: &Instant::now,
-            rustc_version: &|| Some(LOCAL_RUSTC.to_owned()),
+            local_release: &|| Ok(LOCAL_RELEASE.to_owned()),
         }
     }
 
@@ -390,7 +393,7 @@ impl<'a> Setup<'a> {
                 probe: Some(self.probe),
                 admission_now: self.admission_now,
                 transport: self.transport.map(|fake| fake as &dyn Transport),
-                rustc_version: self.rustc_version,
+                local_release: self.local_release,
                 stdout: &mut stdout,
                 stderr: &mut stderr,
             };
@@ -930,8 +933,16 @@ fn flags_win_over_variables_and_neither_changes_nothing() {
     assert!(error.starts_with("OXIDE_PLATFORM: "), "{error}");
 }
 
-/// The local `rustc --version` most tests run with.
-const LOCAL_RUSTC: &str = "rustc 1.100.0 (0ef1bc386 2026-11-09)";
+/// The local release most tests run with.
+const LOCAL_RELEASE: &str = "1.100.0";
+
+fn released(version: &str) -> impl Fn() -> Result<String, String> + '_ {
+    move || Ok(version.to_owned())
+}
+
+fn unreadable(why: &str) -> impl Fn() -> Result<String, String> + '_ {
+    move || Err(why.to_owned())
+}
 
 fn build_in(
     fixture: &Fixture,
@@ -939,7 +950,13 @@ fn build_in(
     invocation: &Invocation,
     variables: &[(&str, &str)],
 ) -> Result<RemoteCommand, String> {
-    build_with(fixture, cwd, invocation, variables, Some(LOCAL_RUSTC))
+    build_with(
+        fixture,
+        cwd,
+        invocation,
+        variables,
+        &released(LOCAL_RELEASE),
+    )
 }
 
 fn build_with(
@@ -947,7 +964,7 @@ fn build_with(
     cwd: &str,
     invocation: &Invocation,
     variables: &[(&str, &str)],
-    rustc_version: Option<&str>,
+    release: &dyn Fn() -> Result<String, String>,
 ) -> Result<RemoteCommand, String> {
     let variables = environment(variables);
     command::build(
@@ -957,7 +974,7 @@ fn build_with(
             cwd: &fixture.repo.join(cwd).canonicalize().unwrap(),
             environment: &variables,
             bypass_wrapper: true,
-            rustc_version: rustc_version.map(str::to_owned),
+            release,
         },
     )
 }
@@ -1108,12 +1125,18 @@ fn only_allowlisted_variables_travel() {
 #[test]
 fn an_unpinned_checkout_names_the_local_release() {
     let fixture = Fixture::new();
-    // Rustup's release form, without the host triple a machine cannot use.
+    // The release, without the host triple a machine cannot use.
     let sent = build_in(&fixture, "", &invocation("check", &[]), &[]).unwrap();
     assert_eq!(sent.env["RUSTUP_TOOLCHAIN"], "1.100.0");
     assert_eq!(sent.note, None);
-    let newer = "rustc 1.101.2 (abc 2027-01-02)";
-    let sent = build_with(&fixture, "", &invocation("check", &[]), &[], Some(newer)).unwrap();
+    let sent = build_with(
+        &fixture,
+        "",
+        &invocation("check", &[]),
+        &[],
+        &released("1.101.2"),
+    )
+    .unwrap();
     assert_eq!(sent.env["RUSTUP_TOOLCHAIN"], "1.101.2");
     // An empty caller variable names nothing, so the release replaces it.
     let sent = build_in(
@@ -1128,19 +1151,22 @@ fn an_unpinned_checkout_names_the_local_release() {
 
 #[test]
 fn a_pinned_checkout_or_a_named_toolchain_is_left_alone() {
+    // The release is never read here: this one fails the test if it is.
+    let unread = || -> Result<String, String> { panic!("the release is read only when needed") };
     for file in ["rust-toolchain.toml", "rust-toolchain"] {
         let fixture = Fixture::new();
         fixture.write(file, "[toolchain]\nchannel = \"1.99.0\"\n");
-        let sent = build_in(&fixture, "", &invocation("check", &[]), &[]).unwrap();
+        let sent = build_with(&fixture, "", &invocation("check", &[]), &[], &unread).unwrap();
         assert!(!sent.env.contains_key("RUSTUP_TOOLCHAIN"), "{file}");
         assert_eq!(sent.note, None, "{file}");
     }
     let fixture = Fixture::new();
-    let sent = build_in(
+    let sent = build_with(
         &fixture,
         "",
         &invocation("check", &[]),
         &[("RUSTUP_TOOLCHAIN", "stable")],
+        &unread,
     )
     .unwrap();
     assert_eq!(sent.env["RUSTUP_TOOLCHAIN"], "stable");
@@ -1148,27 +1174,70 @@ fn a_pinned_checkout_or_a_named_toolchain_is_left_alone() {
 }
 
 #[test]
-fn a_nightly_or_unreadable_local_toolchain_sends_nothing_and_says_why() {
+fn a_local_toolchain_that_is_not_a_release_sends_nothing_and_says_why() {
     let fixture = Fixture::new();
-    for line in [
-        "rustc 1.102.0-nightly (1a2b3c4d5 2026-12-01)",
-        "rustc 1.101.0-beta.3 (aaaa 2026-11-20)",
-        "rustc 1.100.0-dev",
-        "rustc 1.100 (abc)",
-        "cargo 1.100.0",
+    for why in [
+        "the local compiler rustc 1.102.0-nightly (1a2b3c4d5 2026-12-01) is not a release",
+        "the active toolchain my-linked is not an official release",
+        "the local rustc version cannot be read",
     ] {
-        let sent = build_with(&fixture, "", &invocation("check", &[]), &[], Some(line)).unwrap();
-        assert!(!sent.env.contains_key("RUSTUP_TOOLCHAIN"), "{line}");
-        let note = sent.note.unwrap();
-        assert!(
-            note.starts_with("--platform sent no RUSTUP_TOOLCHAIN:"),
-            "{note}"
+        let sent = build_with(
+            &fixture,
+            "",
+            &invocation("check", &[]),
+            &[],
+            &unreadable(why),
+        )
+        .unwrap();
+        assert!(!sent.env.contains_key("RUSTUP_TOOLCHAIN"), "{why}");
+        assert_eq!(
+            sent.note.as_deref(),
+            Some(
+                format!(
+                    "--platform sent no RUSTUP_TOOLCHAIN: {why}; the machine's default applies"
+                )
+                .as_str()
+            )
         );
-        assert!(note.contains(line), "{note}");
     }
-    let sent = build_with(&fixture, "", &invocation("check", &[]), &[], None).unwrap();
-    assert!(!sent.env.contains_key("RUSTUP_TOOLCHAIN"));
-    assert!(sent.note.unwrap().contains("cannot be read"));
+}
+
+/// Only an official release names the local toolchain. A linked toolchain can
+/// report a plain release, so the active name decides.
+#[test]
+fn only_an_official_release_names_the_local_toolchain() {
+    let host = "host: aarch64-apple-darwin";
+    let official =
+        |active: &str| record::release_of("rustc 1.100.0 (0ef1bc386 2026-11-09)", host, active);
+    assert_eq!(official("1.100.0-aarch64-apple-darwin").unwrap(), "1.100.0");
+    assert_eq!(official("stable-aarch64-apple-darwin").unwrap(), "1.100.0");
+    assert!(official("my-linked").unwrap_err().contains("my-linked"));
+    assert!(official("1.100.0").is_err(), "no host triple");
+    assert!(
+        official("1.99.0-aarch64-apple-darwin").is_err(),
+        "name and compiler disagree"
+    );
+    assert!(
+        official("1.100.0-x86_64-apple-darwin").is_err(),
+        "another host's triple"
+    );
+    assert!(official("nightly-aarch64-apple-darwin").is_err());
+    assert!(record::release_of(
+        "rustc 1.102.0-nightly (1a2b3c4d5 2026-12-01)",
+        host,
+        "nightly-aarch64-apple-darwin"
+    )
+    .is_err());
+    assert!(record::release_of("cargo 1.100.0", host, "1.100.0-aarch64-apple-darwin").is_err());
+    assert!(
+        record::release_of(
+            "rustc 1.100.0 (abc)",
+            "release: 1.100.0",
+            "1.100.0-aarch64-apple-darwin"
+        )
+        .is_err(),
+        "no host line"
+    );
 }
 
 #[test]
@@ -1176,9 +1245,11 @@ fn a_remote_run_says_once_when_the_machine_is_not_told_a_toolchain() {
     let fixture = Fixture::new();
     fixture.machine(FOREIGN);
     let fake = Fake::exits(0);
-    let nightly = || Some("rustc 1.102.0-nightly (1a2b3c4d5 2026-12-01)".to_owned());
+    let nightly = unreadable(
+        "the local compiler rustc 1.102.0-nightly (1a2b3c4d5 2026-12-01) is not a release",
+    );
     let mut setup = Setup::new(&fake);
-    setup.rustc_version = &nightly;
+    setup.local_release = &nightly;
 
     let ran = setup.run(&fixture, &invocation("check", &["--platform", FOREIGN]));
 
@@ -1196,6 +1267,79 @@ fn a_remote_run_says_once_when_the_machine_is_not_told_a_toolchain() {
         "{}",
         ran.stderr
     );
+}
+
+/// The record names the request's toolchain, whether the machine's compiler
+/// probe succeeded or failed.
+#[test]
+fn a_remote_record_names_the_toolchain_the_request_asked_for() {
+    let cases: [(
+        Option<&str>,
+        Option<&str>,
+        serde_json::Value,
+        serde_json::Value,
+    ); 3] = [
+        (
+            Some("stable"),
+            Some("rustc 1.100.0"),
+            serde_json::json!("stable"),
+            serde_json::json!("rustc 1.100.0"),
+        ),
+        (
+            None,
+            Some("rustc 1.100.0"),
+            serde_json::json!("1.100.0"),
+            serde_json::json!("rustc 1.100.0"),
+        ),
+        (
+            None,
+            None,
+            serde_json::json!("1.100.0"),
+            serde_json::Value::Null,
+        ),
+    ];
+    for (named, reported, requested, observed) in cases {
+        let fixture = Fixture::new();
+        fixture.machine(FOREIGN);
+        let mut fake = if reported.is_some() {
+            Fake::exits(0)
+        } else {
+            Fake::new(Script::Finish(RunOutcome::Infrastructure {
+                stage: RunStage::Toolchain,
+                reason: "toolchain setup failed".to_owned(),
+            }))
+        };
+        fake.toolchain = reported;
+        let record = fixture.root.join("result.json");
+        let mut setup = Setup::new(&fake);
+        if let Some(name) = named {
+            setup.environment = environment(&[("RUSTUP_TOOLCHAIN", name)]);
+        }
+
+        let ran = setup.run(
+            &fixture,
+            &invocation(
+                "check",
+                &[
+                    "--platform",
+                    FOREIGN,
+                    "--run-result",
+                    record.to_str().unwrap(),
+                ],
+            ),
+        );
+
+        assert!(ran.result.is_ok(), "{}", ran.stderr);
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+        assert_eq!(
+            json["requested_toolchain"], requested,
+            "{named:?}/{reported:?}"
+        );
+        assert_eq!(json["toolchain"], observed, "{named:?}/{reported:?}");
+        // The record still reads back as Barge's result.
+        assert_eq!(recorded(&record).toolchain, reported.map(str::to_owned));
+    }
 }
 
 #[test]
@@ -1268,7 +1412,7 @@ fn the_remote_command_holds_no_local_path() {
             cwd: &fixture.root,
             environment: &[],
             bypass_wrapper: false,
-            rustc_version: None,
+            release: &unreadable("the local rustc version cannot be read"),
         },
     )
     .unwrap_err();

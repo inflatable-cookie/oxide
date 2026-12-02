@@ -196,7 +196,7 @@ pub(super) fn run(
             cwd: &host.cwd,
             environment: &host.environment,
             bypass_wrapper: host.bypass_wrapper,
-            rustc_version: (host.rustc_version)(),
+            release: host.local_release,
         },
     )?;
     request.command = command.argv;
@@ -204,11 +204,7 @@ pub(super) fn run(
     if let Some(note) = command.note {
         let _ = writeln!(host.stderr, "oxide: {note}");
     }
-    let requested = request
-        .env
-        .get("RUSTUP_TOOLCHAIN")
-        .map_or("checkout or machine default", String::as_str)
-        .to_owned();
+    let requested = request.env.get("RUSTUP_TOOLCHAIN").cloned();
     // Taken now: preparing and waiting have already used part of an inherited
     // deadline, and the machine must not get that part again.
     let windows = host.windows;
@@ -317,9 +313,9 @@ pub(super) fn run(
         _ => exit_code(&result.outcome),
     };
 
-    let written = run
-        .run_result
-        .map_or(Ok(()), |path| record::write(path, &result));
+    let written = run.run_result.map_or(Ok(()), |path| {
+        record::write_remote(path, &result, requested.as_deref())
+    });
     let _ = writeln!(
         host.stderr,
         "{}",
@@ -329,7 +325,9 @@ pub(super) fn run(
             &platform,
             &machine,
             slot,
-            &requested,
+            requested
+                .as_deref()
+                .unwrap_or("checkout or machine default"),
             &result
         )
     );

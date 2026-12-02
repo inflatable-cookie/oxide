@@ -40,8 +40,9 @@ pub(super) struct Caller<'a> {
     pub(super) environment: &'a [(OsString, OsString)],
     /// Oxide's rustc-wrapper policy bypasses inherited wrappers.
     pub(super) bypass_wrapper: bool,
-    /// `rustc --version` as the local command resolves it, if it can be read.
-    pub(super) rustc_version: Option<String>,
+    /// The local release, read only when the checkout pins none and the caller
+    /// names none. An error says why no release can be named.
+    pub(super) release: &'a dyn Fn() -> Result<String, String>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -140,7 +141,7 @@ pub(super) fn build(invocation: &Invocation, caller: &Caller<'_>) -> Result<Remo
 
 /// A checkout that pins no toolchain, and a caller that names none, gets the
 /// local release as `RUSTUP_TOOLCHAIN`, so the machine compiles with the same
-/// Rust. Returns the note when no release can be named.
+/// Rust. When no release can be named, returns the note that says why.
 fn unpinned_toolchain(env: &mut BTreeMap<String, String>, caller: &Caller<'_>) -> Option<String> {
     let named = env
         .get(TOOLCHAIN_VARIABLE)
@@ -152,39 +153,15 @@ fn unpinned_toolchain(env: &mut BTreeMap<String, String>, caller: &Caller<'_>) -
     {
         return None;
     }
-    let Some(line) = caller.rustc_version.as_deref() else {
-        return Some(
-            "--platform sent no RUSTUP_TOOLCHAIN: the local rustc version cannot be read, so the machine's default applies"
-                .to_owned(),
-        );
-    };
-    match release(line) {
-        Some(version) => {
-            env.insert(TOOLCHAIN_VARIABLE.to_owned(), version.to_owned());
+    match (caller.release)() {
+        Ok(version) => {
+            env.insert(TOOLCHAIN_VARIABLE.to_owned(), version);
             None
         }
-        None => Some(format!(
-            "--platform sent no RUSTUP_TOOLCHAIN: the local toolchain {} cannot be named on the machine, so its default applies",
-            crate::config::bounded(line)
+        Err(why) => Some(format!(
+            "--platform sent no RUSTUP_TOOLCHAIN: {why}; the machine's default applies"
         )),
     }
-}
-
-/// The release in `rustc --version` output (`rustc 1.100.0 (hash date)`).
-/// Nightly, beta and other pre-release builds have none that another machine
-/// can name, so they return `None`.
-fn release(line: &str) -> Option<&str> {
-    let mut words = line.split_whitespace();
-    if words.next()? != "rustc" {
-        return None;
-    }
-    let version = words.next()?;
-    let parts: Vec<&str> = version.split('.').collect();
-    let plain = parts.len() == 3
-        && parts
-            .iter()
-            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()));
-    plain.then_some(version)
 }
 
 /// Add Cargo's options as the machine must read them, and report whether they

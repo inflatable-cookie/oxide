@@ -488,13 +488,21 @@ Submodules and Git LFS refuse any platform request before Barge is asked.
   named either.
 - Toolchain. A checkout with `rust-toolchain.toml` or `rust-toolchain` at its
   root, and a caller that sets `RUSTUP_TOOLCHAIN`, send that as it is. Otherwise
-  the machine gets `RUSTUP_TOOLCHAIN` set to the release in the local
-  `rustc --version`, such as `1.100.0`, without a host triple, so both machines
-  compile with the same Rust. A nightly, beta or unreadable local toolchain sends
-  nothing. Oxide prints one `oxide:` note, and the machine's default or the local
-  fallback applies. The run summary names the toolchain the request asked for.
-  Rustup installs a named toolchain that is missing on demand on the Mac, but
-  whether a machine's rustup does the same is Barge's to confirm.
+  the machine gets `RUSTUP_TOOLCHAIN` set to the local release, such as `1.100.0`,
+  without a host triple, so both machines compile with the same Rust. Only an
+  official toolchain has a release to send: rustup must name the active toolchain
+  `<release>-<host triple>` (or `stable-<host triple>`), and `RUSTC` must be
+  unset. A linked or custom toolchain, even one that reports a plain release,
+  a nightly or beta, or an unreadable compiler sends nothing. Oxide prints one
+  `oxide:` note, and the machine's default or the local fallback applies.
+- The `--run-result` record of a remote run carries Barge's result plus
+  `requested_toolchain`: the `RUSTUP_TOOLCHAIN` the request sent, or null when
+  the checkout or the machine chose it. Barge's `toolchain` is the compiler the
+  machine reported, which can be null when its probe failed. The run summary
+  names the requested toolchain too.
+- Named toolchains that a machine lacks are fetched on demand. Bazzite's rustup
+  attempts the fetch (observed on 2026-12-02 with a nonexistent version, which
+  failed at download); a failed fetch is a Toolchain-stage failure.
 - The caller's Cargo configuration files and rustup directory overrides do not
   travel. `clippy --fix` and nextest `--rerun` refuse.
 
