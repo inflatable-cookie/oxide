@@ -62,8 +62,8 @@ Rules:
 
 ### Barge in-slot execution
 
-For leased commands, `BARGE_IN_SLOT=1` or a non-empty `BARGE_CACHE_DIR`
-selects direct execution inside a Barge slot. `BARGE_CACHE_DIR` must name an
+For leased commands, non-empty `BARGE_WORK_DIR` and `BARGE_CACHE_DIR`
+select direct execution inside a Barge slot. `BARGE_CACHE_DIR` must name an
 existing directory. Oxide skips placement and local pool custody, ignores
 `OXIDE_PLATFORM`, and refuses an explicit non-local `--platform`.
 `CARGO_TARGET_DIR` is `<BARGE_CACHE_DIR>/target`; Cargo's build and target

@@ -508,11 +508,7 @@ pub fn parse_leased(command: &str, args: &[OsString]) -> Result<Invocation, Stri
     // Oxide's platform flags come out first, wherever they sit before `--`, so
     // the budget prefix keeps working around them.
     let known = classify(command) == Class::Modelled || is_building_builtin(command);
-    let (platform, run_result) = if known
-        || command == "nextest"
-        || tool_platform_value(&args)
-        || crate::runner::in_barge_slot_env()
-    {
+    let (platform, run_result) = if known || command == "nextest" || tool_platform_value(&args) {
         (
             take_platform(&mut args)?,
             take_value_flag(&mut args, RUN_RESULT)?,

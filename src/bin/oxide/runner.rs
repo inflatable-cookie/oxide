@@ -75,26 +75,27 @@ pub(crate) fn run_invocation(invocation: Invocation) -> Result<u8, String> {
 }
 
 pub(crate) fn in_barge_slot_env() -> bool {
-    std::env::var_os("BARGE_IN_SLOT").is_some_and(|value| value == "1")
-        || std::env::var_os("BARGE_CACHE_DIR").is_some_and(|value| !value.is_empty())
+    slot_vars(
+        std::env::var_os("BARGE_WORK_DIR"),
+        std::env::var_os("BARGE_CACHE_DIR"),
+    )
+    .is_some()
+}
+
+fn slot_vars(work: Option<OsString>, cache: Option<OsString>) -> Option<PathBuf> {
+    work.filter(|value| !value.is_empty())?;
+    cache.filter(|value| !value.is_empty()).map(PathBuf::from)
 }
 
 fn barge_slot() -> Result<Option<PathBuf>, String> {
-    let required = std::env::var_os("BARGE_IN_SLOT").is_some_and(|value| value == "1");
-    let cache = std::env::var_os("BARGE_CACHE_DIR").filter(|value| !value.is_empty());
-    match cache {
-        Some(cache) => {
-            let cache = PathBuf::from(cache);
-            if !cache.is_dir() {
-                return Err("BARGE_CACHE_DIR must name an existing directory".to_owned());
-            }
-            Ok(Some(cache))
-        }
-        None if required => {
-            Err("BARGE_IN_SLOT=1 requires an existing BARGE_CACHE_DIR directory".to_owned())
-        }
-        None => Ok(None),
+    let cache = slot_vars(
+        std::env::var_os("BARGE_WORK_DIR"),
+        std::env::var_os("BARGE_CACHE_DIR"),
+    );
+    if cache.as_ref().is_some_and(|path| !path.is_dir()) {
+        return Err("BARGE_CACHE_DIR must name an existing directory".to_owned());
     }
+    Ok(cache)
 }
 
 fn run_barge_slot(mut invocation: Invocation, cache: &Path) -> Result<u8, String> {
@@ -158,16 +159,36 @@ fn run_barge_slot(mut invocation: Invocation, cache: &Path) -> Result<u8, String
                 "oxide: could not start {}: {error}",
                 invocation.tool[0].to_string_lossy()
             );
-            return Ok(if error.kind() == std::io::ErrorKind::NotFound {
+            let code = if error.kind() == std::io::ErrorKind::NotFound {
                 127
             } else {
                 126
-            });
+            };
+            budget::finished(
+                budget::Outcome::SpawnFailure,
+                None,
+                None,
+                budget::Drain::NotReached,
+                budget::Lease::Released,
+                code,
+            );
+            return Ok(code);
         }
-        Err(error) => return Err(format!("could not start Cargo: {error}")),
+        Err(error) => {
+            budget::finished(
+                budget::Outcome::SpawnFailure,
+                None,
+                None,
+                budget::Drain::NotReached,
+                budget::Lease::Released,
+                1,
+            );
+            return Err(format!("could not start Cargo: {error}"));
+        }
     };
+    let started = Instant::now();
     budget::arm_execution(
-        Instant::now(),
+        started,
         if exec {
             budget::Phase::ExecTool
         } else {
@@ -176,10 +197,37 @@ fn run_barge_slot(mut invocation: Invocation, cache: &Path) -> Result<u8, String
     );
     let mut stop = process::Stop::new();
     let status = process::wait_leader_budgeted(&mut group, &mut stop)?;
-    process::wait_group_empty_budgeted(group.id, &mut stop);
+    let closed = process::wait_group_empty_budgeted(group.id, &mut stop).is_some();
+    if let Some(origin) = budget::origin() {
+        budget::report_stop(origin);
+    }
     let code = status.map_or(1, process::exit_code);
     let code = process::received_signal().map_or(code, process::signal_exit_code);
-    Ok(budget::exit_code(code))
+    let code = budget::exit_code(code);
+    let outcome = if !closed {
+        budget::Outcome::UnconfirmedClosure
+    } else if budget::origin() == Some(budget::Origin::Execution) {
+        budget::Outcome::ExecutionDeadline
+    } else if status
+        .is_some_and(|status| std::os::unix::process::ExitStatusExt::signal(&status).is_some())
+    {
+        budget::Outcome::ChildSignal
+    } else {
+        budget::Outcome::ChildExit
+    };
+    budget::finished(
+        outcome,
+        status,
+        Some(started),
+        budget::Drain::NotReached,
+        if closed {
+            budget::Lease::Released
+        } else {
+            budget::Lease::Held
+        },
+        code,
+    );
+    Ok(code)
 }
 
 fn run_session(
@@ -2548,6 +2596,25 @@ fn report_trash_settle(pool: &Path) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn barge_slot_requires_both_nonempty_variables() {
+        use super::slot_vars;
+        use std::ffi::OsString;
+        for (work, cache, expected) in [
+            (None, None, false),
+            (Some("work"), None, false),
+            (None, Some("cache"), false),
+            (Some(""), Some("cache"), false),
+            (Some("work"), Some(""), false),
+            (Some("work"), Some("cache"), true),
+        ] {
+            assert_eq!(
+                slot_vars(work.map(OsString::from), cache.map(OsString::from)).is_some(),
+                expected
+            );
+        }
+    }
+
     use super::*;
     use std::collections::HashMap;
     use std::ffi::OsStr;
