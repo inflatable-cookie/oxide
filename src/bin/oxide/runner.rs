@@ -31,6 +31,10 @@ pub(crate) fn apply_storage(
         .env("CARGO_BUILD_BUILD_DIR", build_dir)
         .env("CARGO_TARGET_DIR", checkout.join("target"))
         .env_remove("CARGO_BUILD_TARGET_DIR");
+    apply_recipe(command, profile);
+}
+
+fn apply_recipe(command: &mut Command, profile: Profile) {
     for (name, value) in profile.dev_recipe() {
         match value {
             Some(value) => command.env(name, value),
@@ -46,6 +50,9 @@ pub(crate) fn apply_storage(
 pub(crate) fn run_invocation(invocation: Invocation) -> Result<u8, String> {
     LEASED.set(true);
     let front_door = timing::span(Phase::FrontDoor);
+    if let Some(cache) = barge_slot()? {
+        return run_barge_slot(invocation, &cache);
+    }
     // A malformed platform request is refused before any effect.
     let platform = platform::select(&invocation, |name| std::env::var_os(name))?;
     let budgeted = invocation.budget.any();
@@ -65,6 +72,162 @@ pub(crate) fn run_invocation(invocation: Invocation) -> Result<u8, String> {
         let _ = timing::timed(Phase::Session, || joined.release());
     }
     outcome
+}
+
+pub(crate) fn in_barge_slot_env() -> bool {
+    slot_vars(
+        std::env::var_os("BARGE_WORK_DIR"),
+        std::env::var_os("BARGE_CACHE_DIR"),
+    )
+    .is_some()
+}
+
+fn slot_vars(work: Option<OsString>, cache: Option<OsString>) -> Option<PathBuf> {
+    work.filter(|value| !value.is_empty())?;
+    cache.filter(|value| !value.is_empty()).map(PathBuf::from)
+}
+
+fn barge_slot() -> Result<Option<PathBuf>, String> {
+    let cache = slot_vars(
+        std::env::var_os("BARGE_WORK_DIR"),
+        std::env::var_os("BARGE_CACHE_DIR"),
+    );
+    if cache.as_ref().is_some_and(|path| !path.is_dir()) {
+        return Err("BARGE_CACHE_DIR must name an existing directory".to_owned());
+    }
+    Ok(cache)
+}
+
+fn run_barge_slot(mut invocation: Invocation, cache: &Path) -> Result<u8, String> {
+    if let Some(platform) = invocation
+        .platform
+        .as_deref()
+        .filter(|value| *value != "local")
+    {
+        return Err(format!(
+            "refused --platform {platform}: already running inside a Barge slot"
+        ));
+    }
+    if invocation.budget.any() {
+        budget::install(invocation.budget)?;
+    }
+    process::install_signal_handlers()?;
+    if budget::admission_expired() {
+        return Ok(stop_for_admission(budget::Lease::Released));
+    }
+    if let Some(signal) = process::received_signal() {
+        return Ok(process::signal_exit_code(signal));
+    }
+    let exec = invocation.command == "exec";
+    let mut command = if exec {
+        let (program, args) = invocation
+            .tool
+            .split_first()
+            .ok_or("exec requires a command")?;
+        let mut command = Command::new(program);
+        command.args(args);
+        command
+    } else {
+        if invocation.command == "run" {
+            invocation.cargo_args[0] = OsString::from("run");
+            if !invocation.json_messages {
+                invocation.cargo_args.pop();
+            }
+            if !invocation.program_args.is_empty() {
+                invocation.cargo_args.push(OsString::from("--"));
+                invocation
+                    .cargo_args
+                    .extend(invocation.program_args.iter().cloned());
+            }
+        }
+        cargo_build_command(&invocation)
+    };
+    command
+        .env("CARGO_TARGET_DIR", cache.join("target"))
+        .env_remove("CARGO_BUILD_BUILD_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR");
+    if let Some(shared) =
+        std::env::var_os("BARGE_SHARED_CACHE_DIR").filter(|value| !value.is_empty())
+    {
+        command.env("CARGO_HOME", PathBuf::from(shared).join("cargo"));
+    }
+    apply_recipe(&mut command, invocation.profile);
+    let mut group = match process::start_group(&mut command) {
+        Ok(group) => group,
+        Err(error) if exec => {
+            eprintln!(
+                "oxide: could not start {}: {error}",
+                invocation.tool[0].to_string_lossy()
+            );
+            let code = if error.kind() == std::io::ErrorKind::NotFound {
+                127
+            } else {
+                126
+            };
+            budget::finished(
+                budget::Outcome::SpawnFailure,
+                None,
+                None,
+                budget::Drain::NotReached,
+                budget::Lease::Released,
+                code,
+            );
+            return Ok(code);
+        }
+        Err(error) => {
+            budget::finished(
+                budget::Outcome::SpawnFailure,
+                None,
+                None,
+                budget::Drain::NotReached,
+                budget::Lease::Released,
+                1,
+            );
+            return Err(format!("could not start Cargo: {error}"));
+        }
+    };
+    let started = Instant::now();
+    budget::arm_execution(
+        started,
+        if exec {
+            budget::Phase::ExecTool
+        } else {
+            budget::Phase::PrimaryCargo
+        },
+    );
+    let mut stop = process::Stop::new();
+    let status = process::wait_leader_budgeted(&mut group, &mut stop)?;
+    let closed = process::wait_group_empty_budgeted(group.id, &mut stop).is_some();
+    if let Some(origin) = budget::origin() {
+        budget::report_stop(origin);
+    }
+    let code = status.map_or(1, process::exit_code);
+    let code = process::received_signal().map_or(code, process::signal_exit_code);
+    let code = budget::exit_code(code);
+    let outcome = if !closed {
+        budget::Outcome::UnconfirmedClosure
+    } else if budget::origin() == Some(budget::Origin::Execution) {
+        budget::Outcome::ExecutionDeadline
+    } else if status
+        .is_some_and(|status| std::os::unix::process::ExitStatusExt::signal(&status).is_some())
+    {
+        budget::Outcome::ChildSignal
+    } else {
+        budget::Outcome::ChildExit
+    };
+    budget::finished(
+        outcome,
+        status,
+        Some(started),
+        budget::Drain::NotReached,
+        if closed {
+            budget::Lease::Released
+        } else {
+            budget::Lease::Held
+        },
+        code,
+    );
+    Ok(code)
 }
 
 fn run_session(
@@ -2433,6 +2596,25 @@ fn report_trash_settle(pool: &Path) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn barge_slot_requires_both_nonempty_variables() {
+        use super::slot_vars;
+        use std::ffi::OsString;
+        for (work, cache, expected) in [
+            (None, None, false),
+            (Some("work"), None, false),
+            (None, Some("cache"), false),
+            (Some(""), Some("cache"), false),
+            (Some("work"), Some(""), false),
+            (Some("work"), Some("cache"), true),
+        ] {
+            assert_eq!(
+                slot_vars(work.map(OsString::from), cache.map(OsString::from)).is_some(),
+                expected
+            );
+        }
+    }
+
     use super::*;
     use std::collections::HashMap;
     use std::ffi::OsStr;

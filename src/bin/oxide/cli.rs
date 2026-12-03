@@ -699,6 +699,9 @@ fn refuse_artifact_commands(
         (RUN_RESULT, run_result.is_some()),
     ] {
         if given {
+            if flag == PLATFORM && crate::runner::in_barge_slot_env() {
+                continue;
+            }
             if flag == PLATFORM
                 && classify(command) == Class::Building
                 && !is_building_builtin(command)
