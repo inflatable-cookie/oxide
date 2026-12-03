@@ -977,14 +977,14 @@ class PersistedFormatTests(unittest.TestCase):
         cases = (
             ("ledger", "src/lease/mod.rs", "LEDGER_VERSION", "2", "src/lease/pool.rs",
              ("Ledger", "SlotRecord", "SlotPersistState"),
-             "45f102db3b3bbc47ac7425695cd077a9d1f132f24ba8dd4bea9ab80c3d2245b0"),
+             "5f0981c374707dda5b848127ed78e2dca533f3eab394cc3f13bac2df8463167a"),
             ("held-eviction intent", "src/lease/pool/held_eviction.rs", "INTENT_VERSION", "1",
              "src/lease/pool/held_eviction.rs", ("HeldEvictionIntent",),
              "2f1a7984381a9046ccf375e24aa25313aa9e0efab8891aa32020a6f5fccb5e74"),
             ("control", "src/lease/mod.rs", "CONTROL_FENCE_VERSION", "10", "src/lease/control.rs",
              ("State", "Record", "Phase", "Holder", "Lost", "Recovery",
               "Ticket", "Clean", "Flush", "OutputsInit"),
-             "99bb43f34292750d3b49f30eaa3007020fe46644c69911e4611fd570f40ada2e"),
+             "0eee58983b5c87eacab2d16ec3bfba80c7e836c09427849048196b5909bbe729"),
             ("registry", "src/bin/oxide/prune.rs", "REGISTRY_VERSION", '"oxide.outputs.registry/2"',
              "src/bin/oxide/prune.rs", ("Registry", "RegistryDoc", "Row", "Incomplete"),
              "a4d2e9d58c996c060573ac543a7e84693ae230b1f2972d4569e33b0bffee90c2"),
@@ -992,7 +992,7 @@ class PersistedFormatTests(unittest.TestCase):
              '"oxide.outputs.transition/3"', "src/bin/oxide/outputs/receipt.rs",
              ("Doc", "PlacementDoc", "Selected", "Prepared", "Reservation", "RootKind",
               "LayoutKind", "ReceiptState"),
-             "4d261a0e20ce2fd734c1ec56d5b1433a3fd0fd0a7f2bf66546a5fac0b0b8e5e9"),
+             "14519c788dad7ac6ebe48ce4cbe5d798b6b54c8f64bbb5523a18e57e347f8d79"),
             ("removable registration", "src/bin/oxide/removable.rs", "REGISTRATION_VERSION", "3",
              "src/bin/oxide/removable.rs", ("Registration",),
              "5419b1f81c9a1d875921543dce341a10fe2d90b39912ff6e988c9e91f0b691c0"),
@@ -1016,7 +1016,14 @@ class PersistedFormatTests(unittest.TestCase):
                     ))
                     self.assertEqual(len(matches), 2 if name in ("Doc", "PlacementDoc") else 1, name)
                     declarations.extend(match[0] for match in matches)
-                normalized = re.sub(r"\s+", "", re.sub(r"(?m)//.*$", "", "\n".join(declarations)))
+                # Equality derives only affect in-memory comparisons.
+                def wire_derives(match):
+                    traits = (trait.strip() for trait in match[1].split(","))
+                    kept = [trait for trait in traits if trait not in ("Eq", "PartialEq")]
+                    return "#[derive(" + ", ".join(kept) + ")]" if kept else ""
+
+                source = re.sub(r"#\[derive\(([^\n]*)\)\]", wire_derives, "\n".join(declarations))
+                normalized = re.sub(r"\s+", "", re.sub(r"(?m)//.*$", "", source))
                 self.assertEqual(sha256(normalized.encode()), digest,
                                  "Persisted fields changed. Bump the format and cover the previous reader or downgrade.")
 
