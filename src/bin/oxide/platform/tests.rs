@@ -12,6 +12,7 @@ use crate::store::{Acquired, Admission, Lease, WaitAccounting};
 use barge::run::{
     DisplayLock, LockState, LogRef, MachineLease, NoRemoteStateProbe, Platform, RemoteLiveState,
     RemoteLoad, RemoteStateProbe, RunOutcome, RunResult, RunSourceMode, RunStage, RunVersion,
+    SubmoduleMode,
 };
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
@@ -192,6 +193,7 @@ impl Fixture {
             version: RunVersion::V2,
             prepare: None,
             command_offline: false,
+            submodules: None,
         };
         match self.barge.run_resolve(&request, None, &mut |_| {}).unwrap() {
             Resolution::Remote { lease, .. } => lease,
@@ -1885,13 +1887,10 @@ fn submodules_and_lfs_are_refused_before_barge() {
         gitlink.starts_with(&format!("refused --platform {FOREIGN}:")),
         "{gitlink}"
     );
-    assert!(gitlink.contains("submodules (vendor)"), "{gitlink}");
-    let modules = refusal(&|fixture| fixture.write(".gitmodules", ""));
     assert!(
-        modules.starts_with(&format!("refused --platform {FOREIGN}:")),
-        "{modules}"
+        gitlink.contains("submodule vendor is not initialised"),
+        "{gitlink}"
     );
-    assert!(modules.contains("submodules"), "{modules}");
     let attribute = refusal(&|fixture| {
         fixture.write(".gitattributes", "*.big filter=lfs\n");
         fixture.write("asset.big", "bytes");
@@ -1919,6 +1918,307 @@ fn submodules_and_lfs_are_refused_before_barge() {
         "A pointer starts `version https://git-lfs.github.com/spec/v1`.\n",
     );
     source::snapshot(&fixture.repo, Purpose::Platform).unwrap();
+    // A `.gitmodules` that names no gitlink has no submodule to check out.
+    let fixture = Fixture::new();
+    fixture.write(".gitmodules", "");
+    let snapshot = source::snapshot(&fixture.repo, Purpose::Platform).unwrap();
+    assert!(!snapshot.submodules);
+}
+
+/// Commit a submodule named `name` inside the repository at `repo`, built from
+/// its own sibling repository, and commit the gitlink there.
+fn add_submodule(fixture: &Fixture, repo: &Path, name: &str) -> PathBuf {
+    let source = fixture.root.join(format!("{name}-source"));
+    std::fs::create_dir_all(&source).unwrap();
+    fixture.git_in(&source, &["init", "--quiet", "--initial-branch=main"]);
+    std::fs::write(source.join("lib.rs"), format!("pub fn {name}() {{}}\n")).unwrap();
+    fixture.git_in(&source, &["add", "-A"]);
+    fixture.git_in(&source, &["commit", "--quiet", "-m", "submodule"]);
+    fixture.git_in(
+        repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "--quiet",
+            source.to_str().unwrap(),
+            name,
+        ],
+    );
+    fixture.git_in(repo, &["commit", "--quiet", "-m", "add submodule"]);
+    repo.join(name)
+}
+
+/// The refusal a remote run gets when `prepare` leaves the checkout's
+/// submodules unfit to travel. Nothing reaches the machine.
+fn submodule_refusal(prepare: &dyn Fn(&Fixture)) -> String {
+    let fixture = Fixture::new();
+    prepare(&fixture);
+    fixture.machine(FOREIGN);
+    let fake = Fake::exits(0);
+    let ran = Setup::new(&fake).run(&fixture, &invocation("check", &["--platform", FOREIGN]));
+    assert!(fake.requests.borrow().is_empty());
+    assert_eq!(fixture.leases(), 0);
+    ran.result.unwrap_err()
+}
+
+#[test]
+fn a_clean_submodule_at_its_recorded_commit_travels_as_checkout() {
+    let fixture = Fixture::new();
+    add_submodule(&fixture, &fixture.repo, "vendor");
+    let fake = Fake::exits(0);
+    fixture.machine(FOREIGN);
+    let ran = Setup::new(&fake).run(&fixture, &invocation("check", &["--platform", FOREIGN]));
+    assert_eq!(ran.code(), 0, "{}", ran.stderr);
+    let requests = fake.requests.borrow();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].0.submodules, Some(SubmoduleMode::Checkout));
+}
+
+#[test]
+fn a_tree_without_submodules_sends_no_submodule_mode() {
+    let fixture = Fixture::new();
+    let fake = Fake::exits(0);
+    fixture.machine(FOREIGN);
+    let ran = Setup::new(&fake).run(&fixture, &invocation("check", &["--platform", FOREIGN]));
+    assert_eq!(ran.code(), 0, "{}", ran.stderr);
+    assert_eq!(fake.requests.borrow()[0].0.submodules, None);
+}
+
+#[test]
+fn a_submodule_unfit_to_travel_refuses_before_barge() {
+    let uninitialised = submodule_refusal(&|fixture| {
+        let head = fixture.git(&["rev-parse", "HEAD"]);
+        std::fs::create_dir(fixture.repo.join("vendor")).unwrap();
+        fixture.git(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{head},vendor"),
+        ]);
+    });
+    assert!(
+        uninitialised.starts_with(&format!("refused --platform {FOREIGN}:")),
+        "{uninitialised}"
+    );
+    assert!(
+        uninitialised.contains("submodule vendor is not initialised"),
+        "{uninitialised}"
+    );
+
+    let dirty = submodule_refusal(&|fixture| {
+        let vendor = add_submodule(fixture, &fixture.repo, "vendor");
+        std::fs::write(vendor.join("draft.rs"), "pub fn draft() {}\n").unwrap();
+    });
+    assert!(
+        dirty.contains("submodule vendor has uncommitted changes"),
+        "{dirty}"
+    );
+
+    let moved = submodule_refusal(&|fixture| {
+        let vendor = add_submodule(fixture, &fixture.repo, "vendor");
+        std::fs::write(vendor.join("lib.rs"), "pub fn moved() {}\n").unwrap();
+        fixture.git_in(&vendor, &["commit", "--quiet", "-am", "moved"]);
+    });
+    assert!(
+        moved.contains("submodule vendor is not at its recorded commit"),
+        "{moved}"
+    );
+
+    // A submodule inside a submodule is checked by the same rules, by its
+    // path from the top checkout.
+    let nested = submodule_refusal(&|fixture| {
+        let vendor = add_submodule(fixture, &fixture.repo, "vendor");
+        let inner = add_submodule(fixture, &vendor, "inner");
+        std::fs::write(inner.join("draft.rs"), "pub fn draft() {}\n").unwrap();
+        fixture.git(&["add", "vendor"]);
+        fixture.git(&["commit", "--quiet", "-m", "record inner"]);
+    });
+    assert!(
+        nested.contains("submodule vendor/inner has uncommitted changes"),
+        "{nested}"
+    );
+}
+
+#[test]
+fn a_clean_nested_submodule_at_its_recorded_commit_travels() {
+    let fixture = Fixture::new();
+    let vendor = add_submodule(&fixture, &fixture.repo, "vendor");
+    add_submodule(&fixture, &vendor, "inner");
+    fixture.git(&["add", "vendor"]);
+    fixture.git(&["commit", "--quiet", "-m", "record inner"]);
+    let fake = Fake::exits(0);
+    fixture.machine(FOREIGN);
+    let ran = Setup::new(&fake).run(&fixture, &invocation("check", &["--platform", FOREIGN]));
+    assert_eq!(ran.code(), 0, "{}", ran.stderr);
+    assert_eq!(
+        fake.requests.borrow()[0].0.submodules,
+        Some(SubmoduleMode::Checkout)
+    );
+}
+
+/// An embedded repository at `name`, committed, which `git add` records as a
+/// gitlink the caller's index never named.
+fn embedded_repository(fixture: &Fixture, name: &str) -> PathBuf {
+    let path = fixture.repo.join(name);
+    std::fs::create_dir_all(&path).unwrap();
+    fixture.git_in(&path, &["init", "--quiet", "--initial-branch=main"]);
+    std::fs::write(path.join("lib.rs"), "pub fn vendored() {}\n").unwrap();
+    fixture.git_in(&path, &["add", "-A"]);
+    fixture.git_in(&path, &["commit", "--quiet", "-m", "vendored"]);
+    path
+}
+
+#[test]
+fn an_embedded_repository_that_add_records_is_checked_as_a_submodule() {
+    // Clean and named in `.gitmodules`: it travels as a checkout.
+    let fixture = Fixture::new();
+    let vendor = embedded_repository(&fixture, "vendor");
+    fixture.write(
+        ".gitmodules",
+        "[submodule \"vendor\"]\n\tpath = vendor\n\turl = https://example.test/vendor.git\n",
+    );
+    let fake = Fake::exits(0);
+    fixture.machine(FOREIGN);
+    let ran = Setup::new(&fake).run(&fixture, &invocation("check", &["--platform", FOREIGN]));
+    assert_eq!(ran.code(), 0, "{}", ran.stderr);
+    assert_eq!(
+        fake.requests.borrow()[0].0.submodules,
+        Some(SubmoduleMode::Checkout)
+    );
+
+    // Dirty: the untracked change inside it would not travel, so refuse.
+    std::fs::write(vendor.join("draft.rs"), "pub fn draft() {}\n").unwrap();
+    let error = source::snapshot(&fixture.repo, Purpose::Platform)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("submodule vendor has uncommitted changes"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_clean_embedded_repository_outside_gitmodules_refuses() {
+    // Barge checks out only what `.gitmodules` names, so this cannot travel.
+    let fixture = Fixture::new();
+    embedded_repository(&fixture, "vendor");
+    let error = source::snapshot(&fixture.repo, Purpose::Platform)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("submodule vendor is not in .gitmodules"),
+        "{error}"
+    );
+    // The evidence snapshot for a local run accepts it.
+    source::snapshot(&fixture.repo, Purpose::Record).unwrap();
+}
+
+#[test]
+fn a_free_remote_display_target_wins_and_the_host_is_the_fallback() {
+    // A free remote display target beats an unlocked host display.
+    let fixture = Fixture::new();
+    fixture.targets(serde_json::json!({
+        "host": {"display": true},
+        "remote": [{"machine": "fake", "platform": host_platform(), "max": 1, "capabilities": {"display": true}}]
+    }));
+    let fake = Fake::exits(0);
+    let mut setup = Setup::new(&fake);
+    setup.display_lock = Some(&FixedDisplayLock(LockState::Unlocked));
+    let ran = setup.run(
+        &fixture,
+        &invocation("check", &["--platform", "any+display"]),
+    );
+    assert_eq!(ran.code(), 0, "{}", ran.stderr);
+    assert_eq!(fake.requests.borrow().len(), 1);
+    assert!(fake.requests.borrow()[0].0.needs.display);
+
+    // With no remote display target, the unlocked host display takes it.
+    let fixture = Fixture::new();
+    fixture.targets(serde_json::json!({
+        "host": {"display": true},
+        "remote": [{"machine": "fake", "platform": host_platform(), "max": 1}]
+    }));
+    let fake = Fake::exits(0);
+    let mut setup = Setup::new(&fake);
+    setup.display_lock = Some(&FixedDisplayLock(LockState::Unlocked));
+    let Ok(Dispatch::Local(mut local)) = setup
+        .run(
+            &fixture,
+            &invocation("check", &["--platform", "any+display"]),
+        )
+        .result
+    else {
+        panic!("expected the host display");
+    };
+    assert!(local.display.is_some());
+    local.display.take().unwrap().give_back();
+    assert!(fake.requests.borrow().is_empty());
+}
+
+#[test]
+fn remote_only_needs_never_resolve_to_this_host() {
+    let fixture = Fixture::new();
+    fixture.targets(serde_json::json!({"host": {"display": true, "gpu": true}}));
+    let fake = Fake::exits(0);
+    for platform in ["any+display+remote", "any+remote"] {
+        let mut setup = Setup::new(&fake);
+        setup.display_lock = Some(&FixedDisplayLock(LockState::Unlocked));
+        let ran = setup.run(&fixture, &invocation("check", &["--platform", platform]));
+        assert!(
+            ran.result.is_err(),
+            "{platform} resolved to this host: {:?}",
+            ran.result
+        );
+        assert!(fake.requests.borrow().is_empty());
+    }
+    assert_eq!(fixture.leases(), 0);
+}
+
+#[test]
+fn a_gpu_need_resolves_to_a_host_that_declares_a_gpu() {
+    let fixture = Fixture::new();
+    fixture.targets(serde_json::json!({"host": {"display": true, "gpu": true}}));
+    let fake = Fake::exits(0);
+    let mut setup = Setup::new(&fake);
+    setup.display_lock = Some(&FixedDisplayLock(LockState::Unlocked));
+    let Ok(Dispatch::Local(mut local)) = setup
+        .run(
+            &fixture,
+            &invocation("check", &["--platform", "any+display+gpu"]),
+        )
+        .result
+    else {
+        panic!("expected the host display for a gpu need");
+    };
+    assert!(local.display.is_some());
+    local.display.take().unwrap().give_back();
+
+    // Without `gpu: true` the host does not meet the need.
+    fixture.targets(serde_json::json!({"host": {"display": true}}));
+    let fake = Fake::exits(0);
+    let mut setup = Setup::new(&fake);
+    setup.display_lock = Some(&FixedDisplayLock(LockState::Unlocked));
+    let ran = setup.run(
+        &fixture,
+        &invocation("check", &["--platform", "any+display+gpu"]),
+    );
+    assert!(ran.result.is_err(), "{:?}", ran.result);
+    assert_eq!(fixture.leases(), 0);
+}
+
+#[test]
+fn a_host_entry_with_an_unknown_key_still_places_without_display() {
+    let fixture = Fixture::new();
+    fixture.targets(serde_json::json!({"host": {"display": true, "future_key": true}}));
+    let fake = Fake::exits(0);
+    let ran = Setup::new(&fake).run(&fixture, &invocation("check", &["--platform", "any"]));
+    assert!(
+        matches!(ran.result, Ok(Dispatch::Local(_))),
+        "{}",
+        ran.stderr
+    );
 }
 
 #[test]
@@ -2028,8 +2328,17 @@ fn unshippable_sources_fall_back_only_when_the_host_matches() {
     };
 
     check(
-        &|fixture| fixture.write(".gitmodules", ""),
-        "remote runs do not support submodules (.gitmodules)",
+        &|fixture| {
+            let head = fixture.git(&["rev-parse", "HEAD"]);
+            std::fs::create_dir(fixture.repo.join("vendor")).unwrap();
+            fixture.git(&[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{head},vendor"),
+            ]);
+        },
+        "submodule vendor is not initialised",
     );
     check(
         &|fixture| {
@@ -4068,31 +4377,6 @@ fn prestart_failure_refuses_local_fallback_when_needs_are_unmet() {
     assert_eq!(fixture.leases(), 0);
 }
 
-struct SequenceDisplayLock {
-    calls: Cell<usize>,
-    states: Vec<LockState>,
-}
-
-impl SequenceDisplayLock {
-    fn new(states: Vec<LockState>) -> Self {
-        Self {
-            calls: Cell::new(0),
-            states,
-        }
-    }
-}
-
-impl DisplayLock for SequenceDisplayLock {
-    fn lock_state(&self) -> LockState {
-        let index = self.calls.get();
-        self.calls.set(index + 1);
-        self.states
-            .get(index)
-            .copied()
-            .unwrap_or_else(|| *self.states.last().unwrap())
-    }
-}
-
 #[test]
 fn prestart_failure_with_display_acquires_and_holds_host_display_lease() {
     let fixture = Fixture::new();
@@ -4111,13 +4395,12 @@ fn prestart_failure_with_display_acquires_and_holds_host_display_lease() {
     }));
     let record = fixture.root.join("display-fallback.json");
 
-    // Host console starts locked (selecting `display-vm`), then unlocks before
-    // fallback verification after `display-vm` fails at Preparing.
+    // The host console is unlocked, yet `display-vm` is tried first. It fails at
+    // Preparing, and the unlocked host display takes the fallback.
     let mut fake = Fake::exits(101);
     fake.failed_stage = Some(RunStage::Preparing);
-    let lock = SequenceDisplayLock::new(vec![LockState::Locked, LockState::Unlocked]);
     let mut setup = Setup::new(&fake);
-    setup.display_lock = Some(&lock);
+    setup.display_lock = Some(&FixedDisplayLock(LockState::Unlocked));
     let ran = setup.run(
         &fixture,
         &invocation(
@@ -4136,6 +4419,11 @@ fn prestart_failure_with_display_acquires_and_holds_host_display_lease() {
         "{}",
         ran.stderr
     );
+    assert_eq!(
+        fake.requests.borrow().len(),
+        1,
+        "the remote display target goes first"
+    );
     let Ok(Dispatch::Local(mut local)) = ran.result else {
         panic!("expected local display fallback: {:?}", ran.result);
     };
@@ -4149,9 +4437,8 @@ fn prestart_failure_with_display_acquires_and_holds_host_display_lease() {
     // While the host display lease is held, a second `any+display` fallback
     // must see `host busy` and refuse rather than stealing the display.
     let fake_second = Fake::fails();
-    let lock_second = SequenceDisplayLock::new(vec![LockState::Locked, LockState::Unlocked]);
     let mut setup_second = Setup::new(&fake_second);
-    setup_second.display_lock = Some(&lock_second);
+    setup_second.display_lock = Some(&FixedDisplayLock(LockState::Unlocked));
     let busy = setup_second.run(
         &fixture,
         &invocation("check", &["--platform", "any+display"]),

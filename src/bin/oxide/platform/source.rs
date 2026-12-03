@@ -4,6 +4,7 @@
 //! index is never touched. The only thing added to the repository is the loose
 //! objects `git add` writes.
 
+use super::submodule;
 use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
 use std::fmt;
@@ -18,7 +19,8 @@ const LFS_POINTER_BYTES: u64 = 1024;
 /// What the source must satisfy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Purpose {
-    /// A platform request: Barge runs no submodules or Git LFS.
+    /// A platform request: Barge runs no Git LFS, and its submodules are checked
+    /// out only when `submodule::check` accepts them.
     Platform,
     /// Evidence for a local run, which may use anything the checkout holds.
     Record,
@@ -55,6 +57,9 @@ pub(super) struct Snapshot {
     pub(super) tree: String,
     /// The binary diff from `base` to `tree`; `None` for a clean checkout.
     pub(super) patch: Option<Patch>,
+    /// Whether the final tree records submodules. A platform snapshot has
+    /// checked each one is ready to travel; a record snapshot never checks.
+    pub(super) submodules: bool,
 }
 
 /// A patch file that lives as long as its snapshot.
@@ -170,11 +175,22 @@ pub(super) fn snapshot(root: &Path, purpose: Purpose) -> Result<Snapshot, Snapsh
     let index = scratch.0.join("index");
     copy_index(root, &index)?;
     watch_every_file(root, &index)?;
+    // Before `add -A`, which would record each submodule's current HEAD as its
+    // gitlink and so hide a mismatch with the commit the caller's index names.
+    let recorded = match purpose {
+        Purpose::Platform => submodule::check_recorded(root, &index)?,
+        Purpose::Record => Vec::new(),
+    };
     git(
         root,
         Some(&index),
         &["-c", "advice.addEmbeddedRepo=false", "add", "-A"],
     )?;
+    // After it: an embedded repository `add` picked up is a gitlink too.
+    let submodules = match purpose {
+        Purpose::Platform => submodule::check_final(root, &index, &recorded)?,
+        Purpose::Record => false,
+    };
     if purpose == Purpose::Platform {
         refuse_unsupported(root, &index)?;
     }
@@ -214,6 +230,7 @@ pub(super) fn snapshot(root: &Path, purpose: Purpose) -> Result<Snapshot, Snapsh
         base,
         tree,
         patch,
+        submodules,
     })
 }
 
@@ -284,7 +301,7 @@ fn watch_every_file(root: &Path, index: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Barge refuses these on the machine; say so before asking it for one.
+/// Barge refuses Git LFS on the machine; say so before asking it for one.
 fn refuse_unsupported(root: &Path, index: &Path) -> Result<(), SnapshotError> {
     let refused = |what: &str, path: &[u8]| {
         SnapshotError::Refused(format!(
@@ -292,15 +309,6 @@ fn refuse_unsupported(root: &Path, index: &Path) -> Result<(), SnapshotError> {
             crate::config::bounded(&String::from_utf8_lossy(path))
         ))
     };
-    let staged = git(root, Some(index), &["ls-files", "--stage", "-z"])?;
-    for entry in staged.split(|byte| *byte == 0) {
-        let path = entry.splitn(2, |byte| *byte == b'\t').nth(1);
-        match path {
-            Some(path) if entry.starts_with(b"160000 ") => return Err(refused("submodules", path)),
-            Some(b".gitmodules") => return Err(refused("submodules", b".gitmodules")),
-            _ => {}
-        }
-    }
     let filtered = git(
         root,
         Some(index),
@@ -396,14 +404,25 @@ fn command(directory: &Path, index: Option<&Path>) -> Command {
     command
 }
 
-fn git(
+pub(super) fn git(
     directory: &Path,
     index: Option<&Path>,
     args: &[impl AsRef<OsStr>],
 ) -> Result<Vec<u8>, String> {
+    git_accepting(directory, index, args, &[0])
+}
+
+/// [`git`] for a command whose exit codes besides zero are answers, such as
+/// `git config` reporting that no key matched.
+pub(super) fn git_accepting(
+    directory: &Path,
+    index: Option<&Path>,
+    args: &[impl AsRef<OsStr>],
+    accepted: &[i32],
+) -> Result<Vec<u8>, String> {
     let mut command = command(directory, index);
     command.args(args);
-    finish(crate::budget::output(&mut command), &[0])
+    finish(crate::budget::output(&mut command), accepted)
 }
 
 fn finish(
@@ -425,7 +444,11 @@ fn finish(
 }
 
 /// One line of UTF-8 output.
-fn line(directory: &Path, index: Option<&Path>, args: &[&str]) -> Result<String, String> {
+pub(super) fn line(
+    directory: &Path,
+    index: Option<&Path>,
+    args: &[&str],
+) -> Result<String, String> {
     String::from_utf8(git(directory, index, args)?)
         .map(|text| text.trim_end_matches('\n').to_owned())
         .map_err(|_| "git answered with a path that is not UTF-8".to_owned())

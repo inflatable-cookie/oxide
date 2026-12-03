@@ -1,0 +1,1 @@
+Remote runs check out clean, initialised submodules at the commits they record, and Oxide pins Barge at d6020d06. Display runs prefer a free remote display target, `+remote` keeps a run off this host, and a host `gpu` declaration satisfies GPU needs.

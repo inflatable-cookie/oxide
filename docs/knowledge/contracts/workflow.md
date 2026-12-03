@@ -420,7 +420,7 @@ and executes a remote run; Oxide builds the request and maps the result
 ([`platform/`](../../../src/bin/oxide/platform/mod.rs)).
 
 - Barge parses `<platform>[+<need>]...` through `PlatformRequirement::parse`
-  (see [Barge's platform strings](https://github.com/inflatable-cookie/barge/blob/d1245026cd59d32255d3bf4a095cdc0681edf78f/docs/knowledge/runs.md#platform-strings)
+  (see [Barge's platform strings](https://github.com/inflatable-cookie/barge/blob/d6020d06b65f82477a94135259ace271de397e72/docs/knowledge/runs.md#platform-strings)
   for the need suffixes and units). The base `<platform>` takes `os-arch`,
   `os-any`, `any-arch` and `any`; bare `linux`, `darwin` or `macos` means that
   OS on any architecture, `arm64`/`aarch64` means `any-arm64`, `amd64`/`x86_64`
@@ -428,10 +428,16 @@ and executes a remote run; Oxide builds the request and maps the result
   `host-any` and `any-host` fill in the host's values at parse time. Plain
   `local` (with no `+need` suffixes) runs here as if no platform were set,
   without a Barge lease; `local` with needs passes those needs to Barge for
-  host validation. Parsed needs travel in `RunRequest.needs`.
+  host validation. Parsed needs travel in `RunRequest.needs`. `+remote`
+  (`any+display+remote`) excludes this host and its local fallback, as
+  `remote_only` does; a run with it never falls back here.
+  Native runs satisfy a `gpu` need only when the host declares `gpu: true` in
+  Barge's `run-targets.json` (with `vram_gib` for a VRAM need). Declare it only
+  once every installed Oxide and Effigy includes this pin: an older client
+  disables the host display on an unknown `host` key.
 - Target and machine registries are forward-compatible with newer Barge schemas
-  (see [Barge's targets](https://github.com/inflatable-cookie/barge/blob/d1245026cd59d32255d3bf4a095cdc0681edf78f/docs/knowledge/runs.md#targets)
-  and [consumption contract](https://github.com/inflatable-cookie/barge/blob/d1245026cd59d32255d3bf4a095cdc0681edf78f/docs/knowledge/contracts/consumption.md)):
+  (see [Barge's targets](https://github.com/inflatable-cookie/barge/blob/d6020d06b65f82477a94135259ace271de397e72/docs/knowledge/runs.md#targets)
+  and [consumption contract](https://github.com/inflatable-cookie/barge/blob/d6020d06b65f82477a94135259ace271de397e72/docs/knowledge/contracts/consumption.md)):
   `run-targets.json` ignores unknown top-level keys and skips target entries
   that carry unknown fields, and `machines.json` ignores unknown fields and
   keeps them when rewritten.
@@ -452,9 +458,12 @@ and executes a remote run; Oxide builds the request and maps the result
   remote slot wins the poll. When none qualifies, a matching host can reserve
   an Oxide build permit in the usual queue. Oxide waits for both until either
   qualifies and uses that same reservation for local slot admission. Joined runs
-  use their outer session's permit route. Display runs resolve through Barge's
-  display order without reserving a local permit ahead of time.
-  [Barge's placement order and live-state filters](https://github.com/inflatable-cookie/barge/blob/d1245026cd59d32255d3bf4a095cdc0681edf78f/docs/knowledge/runs.md#resolution-order)
+  use their outer session's permit route. Display runs take Barge's display
+  order without reserving a local permit ahead of time: a free remote display
+  target comes first (a sleeping one is woken), and the unlocked host display
+  takes the run only when no remote display target qualifies. A full remote
+  display target is waited for within the capacity wait before the host is used.
+  [Barge's placement order and live-state filters](https://github.com/inflatable-cookie/barge/blob/d6020d06b65f82477a94135259ace271de397e72/docs/knowledge/runs.md#resolution-order)
 - Oxide shows wait positions for the host or machine and prints Barge's
   explanation once as `oxide: placement: …`, including any skipped-target notes
   (such as a `run-targets.json` entry skipped for an unknown field). Ctrl-C
@@ -487,9 +496,26 @@ shallow `.git`; later runs send a boundary bundle. A gzip archive without
 upload limit. On the archive path, build scripts that invoke Git fail, and
 Barge puts a diagnostic at the top of the run log. `.gitattributes` rules that
 change archive contents can also make tree verification fail.
-Submodules and Git LFS cannot travel in the source upload. When the host
-satisfies the requested platform and capability needs, Barge verifies a local
-fallback; otherwise the refusal stands before remote placement.
+Submodules are not uploaded. Oxide sends `submodules = checkout` when the tree
+records any, and Barge checks each gitlink out on the machine at the commit the
+tree records, from the tree's `.gitmodules`, through the credential relay, to
+depth 4 with a size cap, and the gitlink's path must be named in the tree's
+`.gitmodules`. Oxide asks only when every submodule is initialised, clean and at
+its recorded commit, recursively. Otherwise the refusal stands before placement
+and names the submodule: `submodule vendor has uncommitted changes`,
+`submodule vendor is not initialised`, `submodule vendor is not at its recorded
+commit` or `submodule vendor is not in .gitmodules`. The caller's gitlinks are
+checked before `git add`, which would otherwise record a submodule's current HEAD
+and hide the mismatch. An embedded repository that `add` newly records is checked
+after it, under the same rules, so an untracked one is refused unless it is
+clean and named in `.gitmodules`. Awake machines without
+the `submodules` capability are skipped. A checkout that fails at Preparing falls
+back to a matching host like any prestart failure.
+
+Git LFS cannot travel in the source upload. When the host satisfies the
+requested platform and capability needs, Barge verifies a local fallback;
+otherwise the refusal stands before remote placement. A `+remote` run never
+falls back to the host.
 
 Pre-send refusals for unsupported source, paths, arguments, checkout
 directories and Barge `cwd` validation use `oxide: refused --platform <spec>:
@@ -618,9 +644,9 @@ the run, and the remote machine does not keep it. The client must stay connected
 through `prepare` to answer relay requests. A denied or unavailable credential
 fails preparation and follows the matching-host fallback or exits 75 as above.
 
-See Barge's [version 2 places and phases](https://github.com/inflatable-cookie/barge/blob/d1245026cd59d32255d3bf4a095cdc0681edf78f/docs/knowledge/runs.md#version-2-places-and-phases),
-its [remote execution contract](https://github.com/inflatable-cookie/barge/blob/d1245026cd59d32255d3bf4a095cdc0681edf78f/docs/knowledge/runs.md#remote-execution)
-and the [migration example](https://github.com/inflatable-cookie/barge/blob/d1245026cd59d32255d3bf4a095cdc0681edf78f/docs/knowledge/contracts/consumption.md#migrating-remote-runs-to-v2).
+See Barge's [version 2 places and phases](https://github.com/inflatable-cookie/barge/blob/d6020d06b65f82477a94135259ace271de397e72/docs/knowledge/runs.md#version-2-places-and-phases),
+its [remote execution contract](https://github.com/inflatable-cookie/barge/blob/d6020d06b65f82477a94135259ace271de397e72/docs/knowledge/runs.md#remote-execution)
+and the [migration example](https://github.com/inflatable-cookie/barge/blob/d6020d06b65f82477a94135259ace271de397e72/docs/knowledge/contracts/consumption.md#migrating-remote-runs-to-v2).
 
 Output streams live to stdout and stderr. Barge sends a keepalive after 15
 seconds of quiet; the client enforces a 60-second idle timeout for daemons that
