@@ -1,1 +1,0 @@
-Platform runs now support Barge's `+need` suffixes (such as `any+display` and `linux+label=oxide`), hold host display leases through local display runs, surface skipped target notes on `oxide: placement:`, and include forward-compatible `run-targets.json` and `machines.json` handling.

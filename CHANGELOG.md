@@ -2,6 +2,43 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-03
+
+### Added
+- Allow `oxide exec -- cargo` verification commands to run on a Barge machine with `--platform` or `OXIDE_PLATFORM`.
+- Platform runs now support Barge's `+need` suffixes (such as `any+display` and `linux+label=oxide`), hold host display leases through local display runs, surface skipped target notes on `oxide: placement:`, and include forward-compatible `run-targets.json` and `machines.json` handling.
+- Remote runs check out clean, initialised submodules at the commits they record, and Oxide pins Barge at d6020d06. Display runs prefer a free remote display target, `+remote` keeps a run off this host, and a host `gpu` declaration satisfies GPU needs.
+
+### Changed
+- Tidy the Effigy task catalog with descriptions, groups and internal planner tasks.
+- Platform runs use Barge’s grammar and immediately fall back to a matching host when machines are full. Local run-result records now use Barge’s canonical platform names.
+- Accept bare architecture names in platform requests as any-OS constraints.
+- Remote platform runs now use Barge's shallow-checkout source handling and wake retry.
+- Platform runs use Barge's live machine state and wait for a remote slot or an Oxide host permit, showing why the chosen placement won.
+- Added a regression check that ordinary blocked polls for the internal pool take admission once.
+- Remote shallow checkouts can seed Barge's mirror for later boundary-bundle runs.
+- Adopt Barge's remote run image and private-dependency fetch phase.
+- Remote runs use Barge's version 2 places: a prepare phase runs `cargo fetch` with network access, then the command runs offline. Prepare failures fall back to a matching host like other pre-start failures.
+- Remote runs use Barge's credential relay and operator-mounted tools.
+- Allow remote command-phase build scripts to use Cargo's ordinary network behavior.
+- Remote runs now fall back locally when source or nested checkout settings cannot travel and the host satisfies the requested platform and needs.
+- Remote platform runs now pass the caller's working directory to Barge and label pre-send refusals clearly.
+
+### Fixed
+- A command that starts an exec tool no longer fails when a concurrent `oxide status` probe briefly holds the new exec's yield marker. The yield waits a short bounded time for the marker, and still refuses one that stays held.
+- A command whose admission budget expires while it hands a slot back or removes its queue entry now exits 124 with its usual message, not 1. Those release waits ignore the admission budget and keep their 120 s bound.
+- Pin Barge's remote-run keepalive and idle-timeout handling.
+- Cut admission-lock contention under load: blocked queue polls no longer rewrite pool state, and the admission-cost diagnostic is no longer flushed to disk. `OXIDE_TIMING=1` now reports where a leased command's wall time went.
+- A command now releases its slot and host build permit before it waits for an evicted slot's trash deletion, so a large deletion no longer holds up other builds. The command still waits before it exits.
+- A leased command no longer fails to start when its temporary directory is too deep for the session broker's socket. The broker binds in a short, private per-user directory instead, and nested commands join it as before.
+- Report the 256-slot ceiling test's timings as observations while retaining its structural walk assertions.
+- Platform runs send the local Rust release to a machine when the checkout pins no toolchain.
+- Move inventory-scaling admission accounting out of the pool lock and report `accounting` sub-phases in `oxide status`.
+- Keep queued builds off the admission lock until eligible, give slot release priority, and report canary admission work separately from contention.
+- Remote platform runs start in the invoking directory, so nested Cargo configuration and toolchain pins apply.
+- Measure unrecorded idle slots outside the pool lock so other admissions can proceed during the walk.
+- Move slot preparation and crash recovery outside the admission lock, recheck permit-marker changes before granting, and report recent admission-lock costs in `oxide status`.
+
 ## [0.4.0] - 2026-11-30
 
 ### Added

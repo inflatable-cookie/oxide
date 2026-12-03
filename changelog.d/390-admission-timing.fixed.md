@@ -1,1 +1,0 @@
-Cut admission-lock contention under load: blocked queue polls no longer rewrite pool state, and the admission-cost diagnostic is no longer flushed to disk. `OXIDE_TIMING=1` now reports where a leased command's wall time went.

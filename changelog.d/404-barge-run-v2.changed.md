@@ -1,1 +1,0 @@
-Remote runs use Barge's version 2 places: a prepare phase runs `cargo fetch` with network access, then the command runs offline. Prepare failures fall back to a matching host like other pre-start failures.
