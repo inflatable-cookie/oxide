@@ -60,6 +60,18 @@ Rules:
 - Plain `cargo` still works and builds privately. `oxide status` reports that
   output.
 
+### Barge in-slot execution
+
+For leased commands, `BARGE_IN_SLOT=1` or a non-empty `BARGE_CACHE_DIR`
+selects direct execution inside a Barge slot. `BARGE_CACHE_DIR` must name an
+existing directory. Oxide skips placement and local pool custody, ignores
+`OXIDE_PLATFORM`, and refuses an explicit non-local `--platform`.
+`CARGO_TARGET_DIR` is `<BARGE_CACHE_DIR>/target`; Cargo's build and target
+directory overrides are cleared. A non-empty `BARGE_SHARED_CACHE_DIR` sets
+`CARGO_HOME` to its `cargo` child; otherwise the inherited home is kept.
+Oxide still applies its profile recipes and wrapper policy, and runs Cargo or
+the `exec` tool directly with the execution budget and signal handling.
+
 ### `oxide exec`: Cargo-wrapping tools
 
 ```text

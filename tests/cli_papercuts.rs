@@ -11,6 +11,9 @@
 #[path = "cli_papercuts/nested_sessions.rs"]
 mod nested_sessions;
 
+#[path = "cli_papercuts/barge_slot.rs"]
+mod barge_slot;
+
 #[path = "cli_papercuts/no_dep_debug.rs"]
 mod no_dep_debug;
 
