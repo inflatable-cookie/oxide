@@ -32,6 +32,7 @@ mod admission;
 mod barrier;
 mod control_io;
 mod outputs;
+mod permit_watch;
 mod recovery;
 mod release;
 mod relocation;

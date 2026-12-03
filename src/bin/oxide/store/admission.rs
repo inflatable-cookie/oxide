@@ -33,6 +33,7 @@ use super::control_io::{
     bounded_read, ensure_private_dir, file_still_current, lease_error, observe_lock,
     open_admission_file, probe_lock, read_stamped_control, try_admission, FileStamp, Probe,
 };
+use super::permit_watch::PermitWatch;
 use super::status::{Observation, ObservationSource};
 
 /// Slots one project identity may keep; a new checkout or a command with no
@@ -472,6 +473,7 @@ pub(super) struct ClaimedRecord {
 #[cfg(test)]
 thread_local! {
     pub(super) static BEFORE_SLOT_RECHECK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    pub(super) static BEFORE_PERMIT_RECHECK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 struct SlotAttempt<'a> {
@@ -495,6 +497,7 @@ impl SlotAttempt<'_> {
 struct SlotPlan {
     original: State,
     readiness: SlotReadiness,
+    permit_watch: PermitWatch,
     claim: Option<PreparedClaim>,
     released_placement: Option<control_io::StagedWrite>,
     selection: Result<SlotChoice, String>,
@@ -560,6 +563,7 @@ struct PermitQueue {
     sibling: Option<SiblingSnapshot>,
     dead: Vec<u64>,
     active: usize,
+    watch: PermitWatch,
 }
 
 impl PermitQueue {
@@ -615,16 +619,22 @@ pub(crate) enum ExecPermit {
 }
 
 pub(super) fn exec_permit(control: &Path, record: u64) -> Result<Option<ExecPermit>, String> {
-    if !matches!(
-        observe_lock(&exec_permit_path(control, record, "yielded"))?,
-        Probe::Held
-    ) {
+    exec_permit_with(control, record, marker_held)
+}
+
+fn marker_held(path: &Path) -> Result<bool, String> {
+    Ok(matches!(observe_lock(path)?, Probe::Held))
+}
+
+fn exec_permit_with(
+    control: &Path,
+    record: u64,
+    yielded: impl FnOnce(&Path) -> Result<bool, String>,
+) -> Result<Option<ExecPermit>, String> {
+    if !yielded(&exec_permit_path(control, record, "yielded"))? {
         return Ok(None);
     }
-    let borrowed = matches!(
-        observe_lock(&exec_permit_path(control, record, "borrowed"))?,
-        Probe::Held
-    );
+    let borrowed = marker_held(&exec_permit_path(control, record, "borrowed"))?;
     Ok(Some(if borrowed {
         ExecPermit::Borrowed
     } else {
@@ -632,9 +642,14 @@ pub(super) fn exec_permit(control: &Path, record: u64) -> Result<Option<ExecPerm
     }))
 }
 
-pub(super) fn host_permit_count(
-    control: &std::path::Path,
+pub(super) fn host_permit_count(control: &Path, records: &[Record]) -> Result<usize, String> {
+    count_host_permits(control, records, marker_held)
+}
+
+fn count_host_permits(
+    control: &Path,
     records: &[Record],
+    mut exemption_held: impl FnMut(&Path) -> Result<bool, String>,
 ) -> Result<usize, String> {
     front::count(|sample| sample.control_records += records.len());
     let mut count = 0;
@@ -649,16 +664,24 @@ pub(super) fn host_permit_count(
         {
             continue;
         }
-        match exec_permit(control, record.id)? {
+        match exec_permit_with(control, record.id, &mut exemption_held)? {
             Some(ExecPermit::Yielded) => {}
             Some(ExecPermit::Borrowed) => count += 1,
-            None if !matches!(observe_lock(&permit_path(control, record.id))?, Probe::Held) => {
-                count += 1
-            }
+            None if !exemption_held(&permit_path(control, record.id))? => count += 1,
             None => {}
         }
     }
     Ok(count)
+}
+
+fn permit_snapshot_still_current(watch: &PermitWatch) -> Result<bool, String> {
+    #[cfg(test)]
+    BEFORE_PERMIT_RECHECK.with(|hook| {
+        if let Some(hook) = hook.take() {
+            hook();
+        }
+    });
+    watch.still_current()
 }
 
 const PLACEMENT_PERMIT: &str = "platform placement";
@@ -895,7 +918,9 @@ impl ExecPermits {
             ticket.ticket = Some((id, self.store.take_waiter_lock(id, false)?));
         }
         let eligible = self.store.queue_position(&queue.state, id)?.is_none();
-        if let Some(granted) = granted.filter(|_| eligible) {
+        let permit_current =
+            granted.is_some() && eligible && permit_snapshot_still_current(&queue.watch)?;
+        if let Some(granted) = granted.filter(|_| permit_current) {
             let Probe::Free(marker) = probe_lock(
                 &exec_permit_path(&self.store.control, self.record, "borrowed"),
                 true,
@@ -1073,7 +1098,8 @@ impl Store {
         }
         let eligible = queue.active < self.max_active
             && self.queue_position(&queue.state, id)?.is_none()
-            && !self.earlier_sibling_waiter(queue.sibling_state(), sibling_waiter_through)?;
+            && !self.earlier_sibling_waiter(queue.sibling_state(), sibling_waiter_through)?
+            && permit_snapshot_still_current(&queue.watch)?;
         if eligible {
             let granted = granted.ok_or("Oxide control state reached its record limit")?;
             self.check_waiter_pool()?;
@@ -1105,15 +1131,31 @@ impl Store {
         let (mut state, stamp) = self.stamped_writer_state()?;
         let dead = self.prepare_dead_waiters(&mut state)?;
         let sibling = self.sibling_snapshot()?;
-        let active = host_permit_count(&self.control, &state.records)?
-            + sibling.as_ref().map_or(Ok(0), SiblingSnapshot::active)?;
+        let mut watch = PermitWatch::default();
+        let active = self.watch_host_permits(&state, sibling.as_ref(), &mut watch)?;
         Ok(PermitQueue {
             state: fenced_state(state, WRITER_GENERATION)?,
             stamp,
             sibling,
             dead,
             active,
+            watch,
         })
+    }
+
+    fn watch_host_permits(
+        &self,
+        state: &State,
+        sibling: Option<&SiblingSnapshot>,
+        watch: &mut PermitWatch,
+    ) -> Result<usize, String> {
+        let local = count_host_permits(&self.control, &state.records, |path| watch.held(path))?;
+        let other = sibling.map_or(Ok(0), |sibling| {
+            count_host_permits(&sibling.control, &sibling.state.records, |path| {
+                watch.held(path)
+            })
+        })?;
+        Ok(local + other)
     }
 
     fn sibling_snapshot(&self) -> Result<Option<SiblingSnapshot>, String> {
@@ -1473,6 +1515,7 @@ impl Store {
             let mut plan = SlotPlan {
                 original,
                 readiness,
+                permit_watch: PermitWatch::default(),
                 claim,
                 released_placement,
                 selection,
@@ -1490,11 +1533,11 @@ impl Store {
                 request.as_ref(),
                 || {
                     if attempt.independent_limit().is_some() {
-                        plan.readiness.active =
-                            host_permit_count(&self.control, &plan.original.records)?;
-                        if let Some(sibling) = &plan.readiness.sibling {
-                            plan.readiness.active += sibling.active()?;
-                        }
+                        plan.readiness.active = self.watch_host_permits(
+                            &plan.original,
+                            plan.readiness.sibling.as_ref(),
+                            &mut plan.permit_watch,
+                        )?;
                     }
                     Ok::<_, String>(plan)
                 },
@@ -1639,6 +1682,7 @@ impl Store {
         let SlotPlan {
             original,
             readiness,
+            permit_watch,
             claim,
             released_placement,
             selection,
@@ -1720,6 +1764,9 @@ impl Store {
         } else {
             None
         };
+        if attempt.independent_limit().is_some() && !permit_snapshot_still_current(&permit_watch)? {
+            return Ok(None);
+        }
         // Restamp the origin before publishing the mark that trusts it.
         let recorded = if let Some(origin) = origin {
             self.publish_origin(id, origin.staged)?;
@@ -2639,6 +2686,42 @@ impl Store {
 #[cfg(test)]
 mod marker_tests {
     use super::*;
+
+    #[test]
+    fn broker_rejects_a_permit_marker_that_closes_after_the_census() {
+        use super::super::tests::{lease, lease_fixture};
+        use std::os::unix::net::UnixStream;
+
+        let (root, mut store, key) = lease_fixture("broker-permit-recheck");
+        store.max_active = 1;
+        let mut exec = lease(&store, &key, None).unwrap();
+        store.yield_exec_permit(&mut exec).unwrap();
+        let active = lease(&store, &key, None).unwrap();
+        let Probe::Free(marker) =
+            probe_lock(&permit_path(&store.control, active.record_id()), true).unwrap()
+        else {
+            panic!("fixture inherited marker was held");
+        };
+        let permits = store.exec_permits(&exec);
+        let (peer, _open) = UnixStream::pair().unwrap();
+        let wait = BorrowWait::for_tests(&peer);
+        let mut ticket = BorrowTicket {
+            store: &store,
+            ticket: None,
+        };
+        BEFORE_PERMIT_RECHECK.set(Some(Box::new(move || drop(marker))));
+
+        assert!(permits.try_grant(&mut ticket, &wait).unwrap().is_none());
+        assert!(
+            ticket.ticket.is_some(),
+            "the borrower keeps its FIFO ticket"
+        );
+        assert!(permits.active_permit().unwrap().is_none());
+        store.release(active, None).unwrap();
+        assert!(permits.try_grant(&mut ticket, &wait).unwrap().is_some());
+        store.release(exec, None).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
 
     fn marker_path(name: &str) -> PathBuf {
         let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")

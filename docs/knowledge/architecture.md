@@ -54,8 +54,9 @@ control document is unchanged.
 
 The admission lock serializes slot eligibility and control publication. Ticket
 liveness, the host-permit census, slot selection and Barge preparation run
-outside it. The claim verifies the observed control files and rechecks FIFO
-and the selected record locks. Crash recovery keeps the record lock across
+outside it. The claim verifies the observed control files and checks one
+kernel notification queue for changes to the observed permit marks. It also
+rechecks FIFO and the selected record locks. Crash recovery keeps the record lock across
 the journal, volume flush and ledger recovery. Admission is held only to
 publish the control changes. The pool lock keeps the checked ledger
 generation stable across the control claim and ledger grant. A claim that already holds

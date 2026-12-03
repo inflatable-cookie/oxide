@@ -163,7 +163,7 @@ count. The front-door history covers slot acquisition and return. It partitions
 hold time into control and queue work, preparation, sizing, root creation, Barge
 holds, the pool lock wait and section, ledger I/O, flushes, recovery and hold
 cleanup. It counts byte walks, entry probes, inventory operations, control
-records scanned or encoded, and control lock probes. History publication follows lock
+records scanned or encoded, control lock probes, and permit notification checks. History publication follows lock
 release and uses atomic replacement without a disk flush.
 
 Inventory-scaling admission work runs outside the pool lock (oxide#405):
@@ -201,10 +201,13 @@ before the claim, then a fresh attempt selects from that ledger.
 Slot admission samples control records and permit markers before taking
 either lock. It also stages any trusted origin update before the gate and
 checks the previous origin's file identity before replacing it. The permit
-census refreshes after Barge preparation, and the gate verifies the identity
-of each sampled control document. A new
-host permit also publishes a control change. A crashed holder's exemption
-is counted conservatively when its marker is observed unlocked. Recovery
+census refreshes after Barge preparation. It subscribes to kernel notifications
+on the inherited and yielded markers it relies on, then checks those locks
+again. The admission decision verifies the sampled control files and checks
+one notification queue. A marker notification or an unreadable queue prevents
+the grant. A crashed holder's marker closes through the kernel, so a retry
+counts its unsettled record conservatively. A new host permit publishes a
+control change. Recovery
 holds the abandoned command's record lock, publishes a write-ahead event
 under admission and performs the volume flush and ledger recovery outside
 admission. It then publishes the settled record and recovery log.

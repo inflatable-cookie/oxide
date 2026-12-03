@@ -521,11 +521,19 @@ pub fn hold_record_for_tests(store: &Store, checkout: &Path, id: u64) -> File {
 
 /// Open an owner-only regular control file without following symlinks.
 pub(crate) fn private_file(path: &Path, create: bool) -> Result<Option<File>, String> {
+    open_private_file(path, true, create)
+}
+
+pub(super) fn read_private_file(path: &Path) -> Result<Option<File>, String> {
+    open_private_file(path, false, false)
+}
+
+fn open_private_file(path: &Path, writable: bool, create: bool) -> Result<Option<File>, String> {
     let mut options = OpenOptions::new();
     options
         .read(true)
-        .write(true)
-        .custom_flags(libc::O_NOFOLLOW);
+        .write(writable)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     if create {
         options.create(true).mode(0o600);
     }
@@ -763,7 +771,12 @@ pub(super) fn observe_lock(path: &Path) -> Result<Probe, String> {
 
 fn probe_lock_with(path: &Path, create: bool, operation: libc::c_int) -> Result<Probe, String> {
     oxide_storage::lease::admission_cost::front::count(|sample| sample.control_probes += 1);
-    let Some(file) = private_file(path, create)? else {
+    let file = if operation == libc::LOCK_SH {
+        read_private_file(path)?
+    } else {
+        private_file(path, create)?
+    };
+    let Some(file) = file else {
         return Ok(Probe::Missing);
     };
     if flock_try(&file, operation)
@@ -784,6 +797,10 @@ pub(crate) fn flock_blocking(file: &File) -> Result<(), String> {
 /// One nonblocking exclusive `flock` attempt; `true` when the lock was taken.
 pub(crate) fn flock_nonblocking(file: &File) -> Result<bool, String> {
     flock_try(file, libc::LOCK_EX)
+}
+
+pub(super) fn flock_shared_nonblocking(file: &File) -> Result<bool, String> {
+    flock_try(file, libc::LOCK_SH)
 }
 
 fn flock_try(file: &File, operation: libc::c_int) -> Result<bool, String> {

@@ -3734,7 +3734,7 @@ fn write_raw_state(store: &Store, bytes: &[u8]) {
     file.write_all(bytes).unwrap();
 }
 
-fn lease_fixture(label: &str) -> (PathBuf, Store, SlotKey) {
+pub(super) fn lease_fixture(label: &str) -> (PathBuf, Store, SlotKey) {
     lease_fixture_with_budget(label, 1 << 30)
 }
 
@@ -4001,7 +4001,7 @@ fn a_read_only_marker_probe_does_not_exempt_a_record_from_the_host_limit() {
 }
 
 #[test]
-fn a_slot_plan_refreshes_permits_after_preparation() {
+fn a_slot_plan_retries_when_a_permit_marker_closes_after_the_census() {
     let (root, store, key) = lease_fixture("slot-recheck-permits");
     let active = lease(&store, &key, None).unwrap();
     let Probe::Free(marker) = probe_lock(
@@ -4012,13 +4012,52 @@ fn a_slot_plan_refreshes_permits_after_preparation() {
         panic!("fixture inherited permit marker was held");
     };
     let (ticket, _owner) = store.register_ticket().unwrap();
-    BEFORE_SLOT_RECHECK.set(Some(Box::new(move || drop(marker))));
+    BEFORE_PERMIT_RECHECK.set(Some(Box::new(move || drop(marker))));
 
     let result = store.attempt(ticket, &key, Profile::Quick, Some(1), false, None);
     assert!(matches!(result, Ok(Err(Wait::HostLimit(1)))));
+    assert!(BEFORE_PERMIT_RECHECK.with(|hook| hook.borrow().is_none()));
     assert_eq!(snapshot(&store.pool).unwrap().slots.len(), 1);
     store.remove_ticket(ticket).unwrap();
     store.release(active, None).unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn placement_rejects_a_permit_marker_that_closes_after_the_census() {
+    use barge::run::HostCapacity;
+
+    let (root, mut store, key) = lease_fixture("placement-permit-recheck");
+    store.max_active = 1;
+    let active = lease(&store, &key, None).unwrap();
+    let Probe::Free(marker) = probe_lock(
+        &admission::exec_permit_path(&store.control, active.record_id(), "yielded"),
+        true,
+    )
+    .unwrap() else {
+        panic!("fixture yield marker was held");
+    };
+    let mut capacity = PlacementCapacity::default();
+    capacity.set_store(store.clone());
+    BEFORE_PERMIT_RECHECK.set(Some(Box::new(move || drop(marker))));
+
+    assert!(capacity.try_reserve().is_none());
+    assert!(BEFORE_PERMIT_RECHECK.with(|hook| hook.borrow().is_none()));
+    assert!(capacity.take_error().is_none());
+    let (used, state) = permit_snapshot(&store);
+    assert_eq!(used, 1);
+    assert_eq!(state.records.len(), 1);
+    assert_eq!(
+        state.tickets.len(),
+        1,
+        "the placement keeps its FIFO ticket"
+    );
+    store.release(active, None).unwrap();
+    drop(
+        capacity
+            .try_reserve()
+            .expect("the returning slot frees capacity"),
+    );
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -4097,6 +4136,7 @@ fn assert_admission_without_inventory(store: &Store, prior_samples: usize) -> us
             "an admission hold contained storage preparation"
         );
     }
+    assert!(attempt.iter().all(|sample| sample.permit_checks <= 1));
     let probes = attempt
         .iter()
         .map(|sample| sample.control_probes)
@@ -4273,6 +4313,14 @@ fn crash_recovery_keeps_record_probes_outside_admission_at_both_inventory_sizes(
         let prior_samples = front::samples(&store.pool).unwrap().len();
         let fresh = lease_as(&store, &key, false).unwrap();
         probe_counts.push(assert_admission_without_inventory(&store, prior_samples));
+        let samples = front::samples(&store.pool).unwrap();
+        assert_eq!(
+            samples[prior_samples..]
+                .iter()
+                .any(|sample| sample.permit_checks == 1),
+            extras != 0,
+            "one queue check covers the populated exemption set",
+        );
         let state = store.load().unwrap();
         assert!(state
             .records

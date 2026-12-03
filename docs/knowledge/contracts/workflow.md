@@ -260,8 +260,8 @@ digest and the receipt digest are reported under separate labels.
   waiters behind a live, unblocked ticket read the queue without taking the
   admission lock. The first eligible ticket can recover capacity from a dead
   build before competing for admission. Slot, placement and broker grants
-  verify the host-permit census against the current control files and check
-  queue order under admission. `waited` sums the sleeps after blocked
+  verify the current control files and check FIFO order and permit-marker
+  notifications under admission. `waited` sums the sleeps after blocked
   polls. [Phase timing](#phase-timing) shows poll work, lock waits and nested
   permit waits separately.
 - **Slot preparation:** selection, sizing, speculative Barge roots and holds,
