@@ -447,11 +447,12 @@ impl PreparedGrant<'_> {
 /// with the pool lock held only when the selection view still matches.
 /// Size observations are independently verified and published before a
 /// claim, then preparation restarts. `None` asks the caller to retry.
-pub fn with_current_lease<T>(
+pub fn with_current_lease<P, T>(
     pool_root: &Path,
     selection: &LedgerView,
     request: Option<&LeaseRequest>,
-    decide: impl FnOnce(Option<PreparedGrant<'_>>) -> T,
+    prepare_decision: impl FnOnce() -> P,
+    decide: impl FnOnce(P, Option<PreparedGrant<'_>>) -> T,
 ) -> Result<Option<T>, LeaseError> {
     use super::prelock::{
         discard_unused_pre_lease, prepare_lease, prepare_open, LockedOutcome, PreLease,
@@ -468,6 +469,7 @@ pub fn with_current_lease<T>(
         (Some(request), Some(pre)) => prepare_lease(request, pre, true)?,
         _ => PreLease::None,
     };
+    let decision = prepare_decision();
     let outcome = (|| {
         let LockedOutcome::Done(mut pool) =
             Pool::open_observed_with_prelock(pool_root, Phase::Accounting, pre_open, true)?
@@ -490,11 +492,14 @@ pub fn with_current_lease<T>(
             pool.record_prepared_sizes(sizes)?;
             return Ok(None);
         }
-        Ok(Some(decide(request.map(|request| PreparedGrant {
-            pool: &mut pool,
-            request,
-            prepared: &mut prepared,
-        }))))
+        Ok(Some(decide(
+            decision,
+            request.map(|request| PreparedGrant {
+                pool: &mut pool,
+                request,
+                prepared: &mut prepared,
+            }),
+        )))
     })();
     discard_unused_pre_lease(pool_root, cleanup_storage.as_ref(), prepared);
     outcome

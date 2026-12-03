@@ -1131,21 +1131,33 @@ fn writer_state_bytes(control: &Path) -> Result<Option<Vec<u8>>, LeaseError> {
     file.take(control::MAX_STATE_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(io_error)?;
+    if bytes.len() as u64 > control::MAX_STATE_BYTES {
+        return Err(byte_limit());
+    }
+    check_writer_header(&bytes)?;
+    Ok(Some(bytes))
+}
+
+/// Interpret a pinned control file for a writer. A newer writer generation
+/// takes precedence over unsupported control fields, as in a locked read.
+pub fn parse_writer_state(bytes: &[u8]) -> Result<control::State, LeaseError> {
+    check_writer_header(bytes)?;
+    control::parse_state(bytes).map_err(LeaseError::ControlState)
+}
+
+fn check_writer_header(bytes: &[u8]) -> Result<(), LeaseError> {
     #[derive(Deserialize)]
     struct WriterHeader {
         version: u32,
         minimum_writer_generation: u32,
     }
-    if bytes.len() as u64 > control::MAX_STATE_BYTES {
-        return Err(byte_limit());
-    }
-    if serde_json::from_slice::<WriterHeader>(&bytes).is_ok_and(|header| {
+    if serde_json::from_slice::<WriterHeader>(bytes).is_ok_and(|header| {
         header.version >= control::WRITER_STATE_VERSION
             && header.minimum_writer_generation > control::WRITER_GENERATION
     }) {
         return Err(LeaseError::WriterUpdated);
     }
-    Ok(Some(bytes))
+    Ok(())
 }
 
 /// With the admission lock held, publish this generation as the first write.

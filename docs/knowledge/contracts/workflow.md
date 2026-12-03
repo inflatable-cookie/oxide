@@ -258,21 +258,23 @@ digest and the receipt digest are reported under separate labels.
   the last exclusive reason. They are approximate observations.
 - **What a wait covers:** a waiting slot command rechecks every 200 ms. Host
   waiters behind a live, unblocked ticket read the queue without taking the
-  admission lock. The first eligible ticket rechecks under the lock, so it
-  can also recover capacity from a dead build. Every grant still checks queue
-  order and capacity under admission. `waited` sums the sleeps after blocked
+  admission lock. The first eligible ticket can recover capacity from a dead
+  build before competing for admission. Slot, placement and broker grants
+  verify the host-permit census against the current control files and check
+  queue order under admission. `waited` sums the sleeps after blocked
   polls. [Phase timing](#phase-timing) shows poll work, lock waits and nested
   permit waits separately.
-- **Slot preparation:** selection, sizing, and speculative Barge root and hold
-  work use snapshots outside admission. The claim rechecks the control document,
-  FIFO position, clean barriers, host limit and record locks before publishing.
+- **Slot preparation:** selection, sizing, speculative Barge roots and holds,
+  and the census of waiters and active records use snapshots outside admission.
+  The claim checks the control file identities, FIFO position and selected
+  record locks before publishing. Paired pools verify both control files.
   A concurrent control or ledger change restarts preparation. The pool lock
   protects the selection and ledger grant across the claim. If admission is
   busy or a return has announced priority, the claim drops the pool lock before
   retrying. See the [local lease contract](local-lease.md#admission-observations-oxide317).
 - **Idle polls write nothing:** a blocked poll replaces the control document
-  only when the poll changed it. Each replacement holds admission through two
-  disk flushes.
+  only when the poll changed it. Slot admission writes and syncs the replacement
+  before taking the gate. The rename and directory sync commit it under the gate.
 - A command that waited prints `oxide: waited …; slot ready` after its final
   freshness check, before Cargo or the tool starts.
 

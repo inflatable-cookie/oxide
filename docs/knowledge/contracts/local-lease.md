@@ -160,9 +160,10 @@ sidecars. The pool history tracks accounting sub-phases, operation counts and
 fallbacks. The build summary names the phase for pool holds over two seconds,
 holds with more than one byte walk, and holds with an unavailable Barge inventory
 count. The front-door history covers slot acquisition and return. It partitions
-hold time into control and queue work, preparation, sizing, root creation, Barge holds, the pool lock wait
-and section, ledger I/O, flushes, recovery and hold cleanup. It also counts byte
-walks, entry probes and inventory operations. History publication follows lock
+hold time into control and queue work, preparation, sizing, root creation, Barge
+holds, the pool lock wait and section, ledger I/O, flushes, recovery and hold
+cleanup. It counts byte walks, entry probes, inventory operations, control
+records scanned or encoded, and control lock probes. History publication follows lock
 release and uses atomic replacement without a disk flush.
 
 Inventory-scaling admission work runs outside the pool lock (oxide#405):
@@ -194,9 +195,21 @@ releases the pool lock and retries. Once admission verifies the control
 snapshot and publishes its claim, it drops the gate before the ledger commit
 and before releasing any speculative Barge holds or roots. If a final
 protection check asks for a retry, the front door settles the claim and keeps
-the ticket. Verified size observations can be persisted under the pool lock before the claim, then a fresh
-attempt selects from that ledger. [Slots and admission](workflow.md#slots-and-admission)
-covers ticket and host-permit eligibility.
+the ticket. Verified size observations can be persisted under the pool lock
+before the claim, then a fresh attempt selects from that ledger.
+
+Slot admission samples control records and permit markers before taking
+either lock. It also stages any trusted origin update before the gate and
+checks the previous origin's file identity before replacing it. The permit
+census refreshes after Barge preparation, and the gate verifies the identity
+of each sampled control document. A new
+host permit also publishes a control change. A crashed holder's exemption
+is counted conservatively when its marker is observed unlocked. Recovery
+holds the abandoned command's record lock, publishes a write-ahead event
+under admission and performs the volume flush and ledger recovery outside
+admission. It then publishes the settled record and recovery log.
+[Slots and admission](workflow.md#slots-and-admission) covers ticket and
+host-permit eligibility.
 
 Count one byte walk per root submitted to a sizing traversal, including incomplete
 or later-failed walks. Barge's eviction counts reclaimed bytes during deletion,

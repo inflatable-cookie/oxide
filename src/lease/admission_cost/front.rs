@@ -34,6 +34,7 @@ phases! {
 }
 
 #[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Sample {
     pub micros: u64,
     phases: [u64; PHASES.len()],
@@ -43,6 +44,8 @@ pub struct Sample {
     pub pool_sections: usize,
     pub sizing_passes: usize,
     pub creation_attempts: usize,
+    pub control_records: usize,
+    pub control_probes: usize,
 }
 
 struct Trace {
@@ -231,9 +234,10 @@ pub fn recorded(pool: &Path) -> Result<Option<String>, String> {
         .join(", ");
     let max = |get: fn(&Sample) -> usize| history.iter().map(get).max().unwrap_or(0);
     Ok(Some(format!(
-        "recent admission-lock maxima ({} holds): {:.1} ms ({phases}), byte walks {}, entry probes {}, inventory operations {}",
+        "recent admission-lock maxima ({} holds): {:.1} ms ({phases}), byte walks {}, entry probes {}, inventory operations {}, control records {}, control probes {}",
         history.len(), slowest.micros as f64 / 1000.0,
         max(|s| s.walks), max(|s| s.entry_probes), max(|s| s.inventories),
+        max(|s| s.control_records), max(|s| s.control_probes),
     )))
 }
 

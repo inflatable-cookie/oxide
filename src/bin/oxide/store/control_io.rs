@@ -575,12 +575,12 @@ pub(super) fn read_state(path: &Path) -> Result<Option<State>, String> {
 
 /// An open descriptor pins the observed inode across atomic replacements.
 /// Its change time also catches a non-cooperative in-place replacement.
-pub(super) struct StateStamp {
+pub(super) struct FileStamp {
     _file: File,
     fingerprint: (u64, u64, i64, i64, u64),
 }
 
-impl StateStamp {
+impl FileStamp {
     fn fingerprint(file: &File) -> Result<(u64, u64, i64, i64, u64), String> {
         let metadata = file.metadata().map_err(|error| error.to_string())?;
         Ok((
@@ -600,17 +600,43 @@ impl StateStamp {
     }
 }
 
-pub(super) fn read_stamped_state(path: &Path) -> Result<(State, StateStamp), String> {
-    let file = private_file(path, false)?.ok_or("Oxide control state disappeared")?;
-    let fingerprint = StateStamp::fingerprint(&file)?;
-    let state = parse_state(&read_bounded_file(&file, path, MAX_STATE_BYTES)?)?;
-    Ok((
-        state,
-        StateStamp {
+pub(super) fn read_stamped_file(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Option<(Vec<u8>, FileStamp)>, String> {
+    let Some(file) = private_file(path, false)? else {
+        return Ok(None);
+    };
+    let fingerprint = FileStamp::fingerprint(&file)?;
+    let bytes = read_bounded_file(&file, path, max_bytes)?;
+    Ok(Some((
+        bytes,
+        FileStamp {
             _file: file,
             fingerprint,
         },
-    ))
+    )))
+}
+
+pub(super) fn read_stamped_state(
+    path: &Path,
+    parse: impl FnOnce(&[u8]) -> Result<State, String>,
+) -> Result<(State, Option<FileStamp>), String> {
+    let Some((bytes, stamp)) = read_stamped_file(path, MAX_STATE_BYTES)? else {
+        return Ok((State::default(), None));
+    };
+    let state = parse(&bytes)?;
+    oxide_storage::lease::admission_cost::front::count(|sample| {
+        sample.control_records += state.records.len();
+    });
+    Ok((state, Some(stamp)))
+}
+
+pub(super) fn file_still_current(stamp: Option<&FileStamp>, path: &Path) -> Result<bool, String> {
+    match stamp {
+        Some(stamp) => stamp.still_current(path),
+        None => private_file(path, false).map(|file| file.is_none()),
+    }
 }
 
 /// The state document of one control directory. `Ok(None)` means no state
@@ -619,18 +645,39 @@ pub(super) fn read_stamped_state(path: &Path) -> Result<(State, StateStamp), Str
 /// metadata error to `false`, so it is not used for this. A symlink or other
 /// non-directory at the control path is refused.
 pub(super) fn read_control_state_if_present(control: &Path) -> Result<Option<State>, String> {
-    match fs::symlink_metadata(control) {
-        Ok(metadata) if metadata.is_dir() => {}
-        Ok(_) => return Err(format!("{} is not a real directory", control.display())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(format!(
-                "{} cannot be inspected: {error}",
-                control.display()
-            ))
-        }
+    if !control_directory_present(control)? {
+        return Ok(None);
     }
     read_state(&control.join("state.json"))
+}
+
+pub(super) fn read_stamped_control(control: &Path) -> Result<(State, Option<FileStamp>), String> {
+    if !control_directory_present(control)? {
+        return Ok((State::default(), None));
+    }
+    read_stamped_state(&control.join("state.json"), parse_state)
+}
+
+pub(super) fn control_still_current(
+    control: &Path,
+    stamp: Option<&FileStamp>,
+) -> Result<bool, String> {
+    if !control_directory_present(control)? {
+        return Ok(stamp.is_none());
+    }
+    file_still_current(stamp, &control.join("state.json"))
+}
+
+fn control_directory_present(control: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(control) {
+        Ok(metadata) if metadata.is_dir() => Ok(true),
+        Ok(_) => Err(format!("{} is not a real directory", control.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!(
+            "{} cannot be inspected: {error}",
+            control.display()
+        )),
+    }
 }
 
 /// Replace `dir/name` with `bytes`, atomically and durably. The bytes go to a
@@ -639,39 +686,62 @@ pub(super) fn read_control_state_if_present(control: &Path) -> Result<Option<Sta
 /// Any failure removes the temp file. The temp name carries this process's ID
 /// and a counter, so a temp left by a crashed writer never blocks a later one.
 pub(crate) fn atomic_write_private(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    stage_private_write(dir, name, bytes)?.publish()
+}
+
+/// The data is durable in a private temporary file. Publishing it requires
+/// only the rename and directory sync. A stale preparation unlinks its temp.
+pub(super) struct StagedWrite {
+    temp: PathBuf,
+    dest: PathBuf,
+    dir: File,
+}
+
+impl StagedWrite {
+    pub(super) fn publish(self) -> std::io::Result<()> {
+        fs::rename(&self.temp, &self.dest)?;
+        let _flush = oxide_storage::lease::admission_cost::front::span(
+            oxide_storage::lease::admission_cost::front::Phase::Flush,
+        );
+        self.dir.sync_all()
+    }
+}
+
+impl Drop for StagedWrite {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.temp);
+    }
+}
+
+pub(super) fn stage_private_write(
+    dir: &Path,
+    name: &str,
+    bytes: &[u8],
+) -> std::io::Result<StagedWrite> {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let temp = dir.join(format!(
         "{name}.{}.{}.tmp",
         std::process::id(),
         SEQUENCE.fetch_add(1, Ordering::Relaxed)
     ));
-    let result = write_then_rename(&temp, &dir.join(name), dir, bytes);
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
-}
-
-fn write_then_rename(temp: &Path, dest: &Path, dir: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let directory = File::open(dir)?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(temp)?;
+        .open(&temp)?;
+    let staged = StagedWrite {
+        temp,
+        dest: dir.join(name),
+        dir: directory,
+    };
     file.write_all(bytes)?;
-    {
-        let _flush = oxide_storage::lease::admission_cost::front::span(
-            oxide_storage::lease::admission_cost::front::Phase::Flush,
-        );
-        file.sync_all()?;
-    }
-    drop(file);
-    fs::rename(temp, dest)?;
     let _flush = oxide_storage::lease::admission_cost::front::span(
         oxide_storage::lease::admission_cost::front::Phase::Flush,
     );
-    File::open(dir)?.sync_all()
+    file.sync_all()?;
+    Ok(staged)
 }
 
 pub(super) enum Probe {
@@ -682,19 +752,26 @@ pub(super) enum Probe {
 
 /// Try an exclusive lock without blocking.
 pub(super) fn probe_lock(path: &Path, create: bool) -> Result<Probe, String> {
+    probe_lock_with(path, create, libc::LOCK_EX)
+}
+
+/// Observe a lock held exclusively by its owner. Concurrent observations
+/// share the lock so they cannot be mistaken for a live owner.
+pub(super) fn observe_lock(path: &Path) -> Result<Probe, String> {
+    probe_lock_with(path, false, libc::LOCK_SH)
+}
+
+fn probe_lock_with(path: &Path, create: bool, operation: libc::c_int) -> Result<Probe, String> {
+    oxide_storage::lease::admission_cost::front::count(|sample| sample.control_probes += 1);
     let Some(file) = private_file(path, create)? else {
         return Ok(Probe::Missing);
     };
-    // SAFETY: the descriptor is open for the duration of the call.
-    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if result == 0 {
-        return Ok(Probe::Free(file));
-    }
-    let error = std::io::Error::last_os_error();
-    if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
-        Ok(Probe::Held)
+    if flock_try(&file, operation)
+        .map_err(|error| format!("cannot lock {}: {error}", path.display()))?
+    {
+        Ok(Probe::Free(file))
     } else {
-        Err(format!("cannot lock {}: {error}", path.display()))
+        Ok(Probe::Held)
     }
 }
 
@@ -706,8 +783,12 @@ pub(crate) fn flock_blocking(file: &File) -> Result<(), String> {
 
 /// One nonblocking exclusive `flock` attempt; `true` when the lock was taken.
 pub(crate) fn flock_nonblocking(file: &File) -> Result<bool, String> {
+    flock_try(file, libc::LOCK_EX)
+}
+
+fn flock_try(file: &File, operation: libc::c_int) -> Result<bool, String> {
     // SAFETY: the descriptor is open for the duration of the call.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+    if unsafe { libc::flock(file.as_raw_fd(), operation | libc::LOCK_NB) } == 0 {
         return Ok(true);
     }
     let error = std::io::Error::last_os_error();

@@ -998,7 +998,7 @@ fn a_lost_slot_from_an_earlier_boot_is_released_and_deleted_whole() {
     let root = fs::canonicalize(&root).unwrap();
     let pool = root.join("pool");
     init_budget_pool(&pool, 1 << 30).unwrap();
-    let store = Store {
+    let mut store = Store {
         control: pool.join(MANAGED_NAME),
         payload: pool.join("payload"),
         pool: pool.clone(),
@@ -1021,6 +1021,9 @@ fn a_lost_slot_from_an_earlier_boot_is_released_and_deleted_whole() {
     let slot_id = leased.slot_id.clone();
     let slot_dir = leased.build_dir.parent().expect("slot dir").to_path_buf();
     drop(leased);
+    // Use directory storage for the fixture, with the removable store's
+    // lost-volume recovery policy.
+    store.backend = Backend::ApfsVolume;
     // SAFETY: getpgrp has no preconditions and this test process is in
     // its group, so the recorded group is genuinely not empty.
     let live_group = unsafe { libc::getpgrp() };
@@ -1044,8 +1047,8 @@ fn a_lost_slot_from_an_earlier_boot_is_released_and_deleted_whole() {
     // Counterfactual: this session's holder is never closed by the boot
     // fact, whatever its recorded group is.
     quarantine(process::now_ms());
-    let mut state = store.load().unwrap();
-    store.discard_lost(&mut state).unwrap();
+    let (state, stamp) = store.stamped_writer_state().unwrap();
+    store.recover_for_slot(&state, stamp.as_ref()).unwrap();
     assert!(slot_dir.is_dir(), "a current-session lost slot was deleted");
     assert_eq!(
         store.load().unwrap().records.len(),
@@ -1055,8 +1058,8 @@ fn a_lost_slot_from_an_earlier_boot_is_released_and_deleted_whole() {
     // A holder from an earlier boot session: deleted whole, with its
     // record, despite the live group number.
     quarantine(1);
-    let mut state = store.load().unwrap();
-    store.discard_lost(&mut state).unwrap();
+    let (state, stamp) = store.stamped_writer_state().unwrap();
+    store.recover_for_slot(&state, stamp.as_ref()).unwrap();
     // The decision is committed under the pool lock; Barge's eviction and
     // deletion are the settle's work, with that lock released.
     oxide_storage::lease::managed::settle_pending_evictions(&store.pool).unwrap();
@@ -3962,6 +3965,85 @@ fn a_slot_plan_rechecks_fifo_when_an_earlier_waiter_unblocks() {
 }
 
 #[test]
+fn a_slot_plan_retries_when_the_paired_pool_admits() {
+    let (root, store, key) = lease_fixture("slot-recheck-paired");
+    let (other_root, other, other_key) = lease_fixture("slot-recheck-paired-other");
+    let store = store.with_sibling(other.control(), false);
+    let (ticket, _owner) = store.register_ticket().unwrap();
+    let paired = other.clone();
+    let active = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let observed = active.clone();
+    BEFORE_SLOT_RECHECK.set(Some(Box::new(move || {
+        observed.replace(Some(lease(&paired, &other_key, None).unwrap()));
+    })));
+
+    let result = store.attempt(ticket, &key, Profile::Quick, Some(1), false, None);
+    assert!(matches!(result, Ok(Err(Wait::HostLimit(1)))));
+    assert!(snapshot(&store.pool).unwrap().slots.is_empty());
+    store.remove_ticket(ticket).unwrap();
+    other.release(active.take().unwrap(), None).unwrap();
+    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(other_root).unwrap();
+}
+
+#[test]
+fn a_read_only_marker_probe_does_not_exempt_a_record_from_the_host_limit() {
+    let (root, store, key) = lease_fixture("shared-marker-probes");
+    let active = lease(&store, &key, None).unwrap();
+    let path = admission::permit_path(&store.control, active.record_id());
+    let probe = private_file(&path, true).unwrap().unwrap();
+    // SAFETY: the fixture keeps this descriptor open for the census.
+    assert_eq!(unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_SH) }, 0);
+    assert_eq!(permit_snapshot(&store).0, 1);
+    drop(probe);
+    store.release(active, None).unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_slot_plan_refreshes_permits_after_preparation() {
+    let (root, store, key) = lease_fixture("slot-recheck-permits");
+    let active = lease(&store, &key, None).unwrap();
+    let Probe::Free(marker) = probe_lock(
+        &admission::permit_path(&store.control, active.record_id()),
+        true,
+    )
+    .unwrap() else {
+        panic!("fixture inherited permit marker was held");
+    };
+    let (ticket, _owner) = store.register_ticket().unwrap();
+    BEFORE_SLOT_RECHECK.set(Some(Box::new(move || drop(marker))));
+
+    let result = store.attempt(ticket, &key, Profile::Quick, Some(1), false, None);
+    assert!(matches!(result, Ok(Err(Wait::HostLimit(1)))));
+    assert_eq!(snapshot(&store.pool).unwrap().slots.len(), 1);
+    store.remove_ticket(ticket).unwrap();
+    store.release(active, None).unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_slot_plan_retries_when_the_prepared_origin_changes() {
+    let (root, store, key) = lease_fixture("slot-recheck-origin");
+    let first = lease(&store, &key, None).unwrap();
+    let id = first.record_id();
+    store
+        .release(first, Some(Built::Affine(key.checkout.clone())))
+        .unwrap();
+    let mark = store.load().unwrap().records[0].last_used;
+    let other = store.clone();
+    BEFORE_SLOT_RECHECK.set(Some(Box::new(move || {
+        // An origin can be replaced before a control update is published.
+        other.write_origin(id, mark, None).unwrap();
+    })));
+    let reused = lease(&store, &key, None).unwrap();
+    assert!(reused.reused);
+    assert!(matches!(reused.prior, crate::freshness::Prior::Unknown));
+    store.release(reused, None).unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn a_slot_plan_retries_when_its_ledger_slot_disappears() {
     use std::cell::Cell;
     use std::rc::Rc;
@@ -3994,7 +4076,7 @@ fn a_slot_plan_retries_when_its_ledger_slot_disappears() {
     fs::remove_dir_all(root).unwrap();
 }
 
-fn assert_admission_without_inventory(store: &Store, prior_samples: usize) {
+fn assert_admission_without_inventory(store: &Store, prior_samples: usize) -> usize {
     use oxide_storage::lease::admission_cost::front;
 
     let samples = front::samples(&store.pool).unwrap();
@@ -4008,16 +4090,27 @@ fn assert_admission_without_inventory(store: &Store, prior_samples: usize) {
                 sample.inventories,
                 sample.pool_sections,
                 sample.sizing_passes,
-                sample.creation_attempts
+                sample.creation_attempts,
+                sample.control_records,
             ),
-            (0, 0, 0, 0, 0, 0),
+            (0, 0, 0, 0, 0, 0, 0),
             "an admission hold contained storage preparation"
         );
     }
+    let probes = attempt
+        .iter()
+        .map(|sample| sample.control_probes)
+        .max()
+        .unwrap();
+    assert!(
+        probes <= 3,
+        "fixed record, victim and inherited permit probes: {probes}"
+    );
     eprintln!(
-        "ceiling admission hold max: {:.1} ms",
+        "admission hold max: {:.1} ms, {probes} control lock probes",
         attempt.iter().map(|sample| sample.micros).max().unwrap() as f64 / 1000.0
     );
+    probes
 }
 
 #[test]
@@ -4083,6 +4176,31 @@ fn a_ceiling_wait_keeps_the_held_and_pinned_diagnosis() {
         "the first diagnosis bypasses generic wait suppression"
     );
 
+    // Populate control with the matching affinity for every ledger row.
+    // Each fake idle slot belongs to its own project, so this still tests
+    // the global ceiling and the same held-and-pinned refusal.
+    let mut state = store.load().unwrap();
+    for slot in ledger["slots"].as_array_mut().unwrap().iter_mut().skip(1) {
+        let id = state.take_id().unwrap();
+        let mut entry = record(Phase::Idle, None, None);
+        entry.id = id;
+        entry.holder = None;
+        entry.identity = format!("pinned-{id}");
+        entry.checkout = Some(root.join(&entry.identity));
+        state.records.push(entry);
+        let affinity = store.affinity_dir(id);
+        fs::create_dir(&affinity).unwrap();
+        slot["project"] = serde_json::json!(affinity);
+    }
+    store.save(&state).unwrap();
+    fs::write(&ledger_path, serde_json::to_vec(&ledger).unwrap()).unwrap();
+    let prior_samples = front::samples(&store.pool).unwrap().len();
+    assert!(matches!(
+        lease_as(&store, &key, false),
+        Err(Wait::Capacity(Some(_)))
+    ));
+    assert_admission_without_inventory(&store, prior_samples);
+
     storage.unpin_in(None, &victim_root.unwrap()).unwrap();
     let other = SlotKey {
         checkout: root.join("other-checkout"),
@@ -4117,7 +4235,59 @@ fn a_ceiling_wait_keeps_the_held_and_pinned_diagnosis() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn crash_recovery_keeps_record_probes_outside_admission_at_both_inventory_sizes() {
+    use oxide_storage::lease::admission_cost::front;
+
+    let mut probe_counts = Vec::new();
+    for extras in [0, 254] {
+        let (root, store, crashed, _live, _root_hold) =
+            crashed_record_beside_a_live_one(&format!("recovery-inventory-{extras}"));
+        let mut state = store.load().unwrap();
+        let mut locks = Vec::new();
+        for _ in 0..extras {
+            let id = state.take_id().unwrap();
+            let mut entry = record(Phase::Acquiring, None, None);
+            entry.id = id;
+            entry.identity = format!("live-{id}");
+            let Probe::Free(owner) = probe_lock(&store.lock_path(id), true).unwrap() else {
+                panic!("fixture's record lock was held");
+            };
+            let Probe::Free(inherited) =
+                probe_lock(&admission::permit_path(&store.control, id), true).unwrap()
+            else {
+                panic!("fixture's inherited permit marker was held");
+            };
+            locks.push((owner, inherited));
+            state.records.push(entry);
+        }
+        store.save(&state).unwrap();
+
+        let checkout = root.join("another-checkout");
+        fs::create_dir(&checkout).unwrap();
+        let key = SlotKey {
+            checkout,
+            identity: "another-project".to_owned(),
+            compatibility: "another-key".to_owned(),
+        };
+        let prior_samples = front::samples(&store.pool).unwrap().len();
+        let fresh = lease_as(&store, &key, false).unwrap();
+        probe_counts.push(assert_admission_without_inventory(&store, prior_samples));
+        let state = store.load().unwrap();
+        assert!(state
+            .records
+            .iter()
+            .any(|record| record.id == crashed && record.phase == Phase::Idle));
+        assert_eq!(state.recoveries.len(), 1, "one held lease was recovered");
+        store.release(fresh, None).unwrap();
+        drop(locks);
+        fs::remove_dir_all(root).unwrap();
+    }
+    assert_eq!(probe_counts[0], probe_counts[1]);
+}
+
 fn lease_as(store: &Store, key: &SlotKey, share: bool) -> Result<Lease, Wait> {
+    let _cost = oxide_storage::lease::admission_cost::front::track();
     let (ticket, _file) = store.register_ticket().unwrap();
     let outcome = store
         .attempt(ticket, key, Profile::Quick, Some(16), share, None)
