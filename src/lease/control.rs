@@ -158,7 +158,7 @@ pub enum Phase {
     Retired,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Record {
     pub id: u64,
@@ -206,7 +206,7 @@ impl Record {
 /// never reused. Once the volume returns it is deleted whole only if every
 /// writer is positively closed; otherwise it is quarantined: held, bytes
 /// counted, never reused or deleted.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Lost {
     pub slot_id: String,
@@ -236,7 +236,7 @@ impl Lost {
 
 /// The `oxide` process holding a record, and the lease holder string it
 /// passed to the library.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Holder {
     pub pid: u32,
@@ -250,7 +250,7 @@ pub struct Holder {
 }
 
 /// One automatic recovery, kept for `oxide status`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Recovery {
     pub slot_id: String,

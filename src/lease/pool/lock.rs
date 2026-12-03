@@ -51,6 +51,7 @@ pub(super) fn lock_pool_until(
     deadline: Instant,
     bound: &'static str,
 ) -> Result<File, LeaseError> {
+    let _phase = admission_cost::front::span(admission_cost::front::Phase::PoolWait);
     let path = pool.join(LOCK_NAME);
     let existing = match fs::symlink_metadata(&path) {
         Ok(metadata) => {

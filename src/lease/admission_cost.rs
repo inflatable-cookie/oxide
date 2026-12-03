@@ -12,6 +12,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+pub mod front;
+
 const HISTORY: &str = "admission-cost.json";
 const HISTORY_LEN: usize = 32;
 const SLOW_HOLD_MICROS: u64 = 2_000_000;
@@ -252,6 +254,8 @@ pub fn take_summary() -> Option<String> {
 pub(super) struct PoolLock {
     file: Option<File>,
     control: Option<PathBuf>,
+    front: Option<front::Span>,
+    _defer_front_writes: front::DeferWrites,
 }
 
 impl PoolLock {
@@ -266,9 +270,12 @@ impl PoolLock {
             }));
             pool.join(MANAGED_NAME)
         });
+        front::count(|sample| sample.pool_sections += 1);
         Self {
             file: Some(file),
             control,
+            front: Some(front::span(front::Phase::PoolSection)),
+            _defer_front_writes: front::defer_writes(),
         }
     }
 }
@@ -276,6 +283,7 @@ impl PoolLock {
 impl Drop for PoolLock {
     fn drop(&mut self) {
         drop(self.file.take());
+        drop(self.front.take());
         let Some(control) = self.control.as_deref() else {
             return;
         };
@@ -373,6 +381,7 @@ pub(crate) fn counted_ledger_read() {
 }
 
 pub(crate) fn counted_barge_listing() {
+    front::count(|sample| sample.inventories += 1);
     observe_accounting(|detail| detail.barge_listings = detail.barge_listings.saturating_add(1));
 }
 
@@ -381,10 +390,12 @@ pub(crate) fn counted_barge_hold() {
 }
 
 pub(crate) fn counted_entry_stat(count: usize) {
+    front::count(|sample| sample.entry_probes += count);
     observe_accounting(|detail| detail.entry_stats = detail.entry_stats.saturating_add(count));
 }
 
 pub(crate) fn counted_inventory_listing() {
+    front::count(|sample| sample.inventories += 1);
     observe_accounting(|detail| {
         detail.inventory_listings = detail.inventory_listings.saturating_add(1);
     });
@@ -405,6 +416,7 @@ fn observe(action: impl FnOnce(&mut Cost)) {
 }
 
 pub(crate) fn walked(roots: usize) {
+    front::count(|sample| sample.walks += roots);
     observe(|cost| cost.walked = cost.walked.saturating_add(roots));
 }
 
@@ -420,17 +432,25 @@ pub(crate) fn listed(roots: usize) {
 }
 
 pub(crate) fn opaque_listing() {
+    front::count(|sample| sample.inventories += 1);
     observe(|cost| cost.opaque_listing = true);
 }
 
 fn read(control: &Path) -> Result<Vec<Sample>, String> {
-    parse(&read_bytes(control)?)
+    read_history(control, HISTORY)
+}
+
+fn read_history<T: serde::de::DeserializeOwned>(
+    control: &Path,
+    history: &str,
+) -> Result<Vec<T>, String> {
+    parse(&read_bytes(control, history)?)
 }
 
 /// The history file's bytes, empty when there is none. A file that is not this
 /// user's private regular file refuses.
-fn read_bytes(control: &Path) -> Result<Vec<u8>, String> {
-    let path = control.join(HISTORY);
+fn read_bytes(control: &Path, history: &str) -> Result<Vec<u8>, String> {
+    let path = control.join(history);
     match std::fs::symlink_metadata(&path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(b"[]".to_vec()),
         Err(error) => return Err(error.to_string()),
@@ -439,8 +459,8 @@ fn read_bytes(control: &Path) -> Result<Vec<u8>, String> {
     read_private_file_bounded(&path, HISTORY_BYTES).map_err(|error| error.to_string())
 }
 
-fn parse(bytes: &[u8]) -> Result<Vec<Sample>, String> {
-    let history: Vec<Sample> = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<Vec<T>, String> {
+    let history: Vec<T> = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
     if history.len() > HISTORY_LEN {
         return Err("admission history exceeds its sample limit".into());
     }
@@ -454,9 +474,9 @@ fn parse(bytes: &[u8]) -> Result<Vec<Sample>, String> {
 /// each on a USB volume, far more under build load), which every other command
 /// then waited out for a figure only `oxide status` reads (oxide#390). A crash
 /// may leave the file empty or partial; the next sample starts it again.
-fn replace(control: &Path, bytes: &[u8]) -> Result<(), String> {
+fn replace(control: &Path, history: &str, bytes: &[u8]) -> Result<(), String> {
     let temp = control.join(format!(
-        "{HISTORY}.tmp-{}",
+        "{history}.tmp-{}",
         random_hex(8).map_err(|error| error.to_string())?
     ));
     let result = OpenOptions::new()
@@ -465,7 +485,7 @@ fn replace(control: &Path, bytes: &[u8]) -> Result<(), String> {
         .mode(0o600)
         .open(&temp)
         .and_then(|mut file| file.write_all(bytes))
-        .and_then(|()| std::fs::rename(&temp, control.join(HISTORY)));
+        .and_then(|()| std::fs::rename(&temp, control.join(history)));
     result.map_err(|error| {
         let _ = std::fs::remove_file(&temp);
         error.to_string()
@@ -473,6 +493,14 @@ fn replace(control: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn record(control: &Path, sample: Sample) -> Result<(), String> {
+    record_history(control, HISTORY, sample)
+}
+
+fn record_history<T: Serialize + serde::de::DeserializeOwned>(
+    control: &Path,
+    name: &str,
+    sample: T,
+) -> Result<(), String> {
     // An open that refused before creating control state has no safe place
     // for a receipt. Do not create a control directory on that path.
     canonical_existing_dir(control, true).map_err(|error| error.to_string())?;
@@ -492,7 +520,7 @@ fn record(control: &Path, sample: Sample) -> Result<(), String> {
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
         return Err(std::io::Error::last_os_error().to_string());
     }
-    let mut history = parse(&read_bytes(control)?).unwrap_or_default();
+    let mut history = parse::<T>(&read_bytes(control, name)?).unwrap_or_default();
     if history.len() == HISTORY_LEN {
         history.remove(0);
     }
@@ -501,7 +529,7 @@ fn record(control: &Path, sample: Sample) -> Result<(), String> {
     if bytes.len() as u64 > HISTORY_BYTES {
         return Err("admission history exceeds its byte limit".into());
     }
-    replace(control, &bytes)
+    replace(control, name, &bytes)
 }
 
 /// Describe recent maxima using recorded data only.

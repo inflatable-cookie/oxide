@@ -917,6 +917,8 @@ impl PoolStorage {
 
     /// Create one root for a slot (a fresh id and path) in the flat area.
     pub fn create(&self, label: &str) -> Result<barge::Root, String> {
+        admission_cost::front::count(|sample| sample.creation_attempts += 1);
+        let _phase = admission_cost::front::span(admission_cost::front::Phase::RootCreation);
         self.area
             .create_root(label)
             .map_err(|error| format!("cannot create a slot root: {error}"))
@@ -968,6 +970,7 @@ impl PoolStorage {
         #[cfg(test)]
         HOLD_ATTEMPTS.with(|count| count.set(count.get() + 1));
         admission_cost::opaque_listing();
+        let _phase = admission_cost::front::span(admission_cost::front::Phase::BargeHold);
         admission_cost::counted_barge_hold();
         admission_cost::in_accounting_sub_phase(
             admission_cost::AccountingSubPhase::BargeHold,
@@ -988,6 +991,7 @@ impl PoolStorage {
         #[cfg(test)]
         HOLD_ONCE_ATTEMPTS.with(|count| count.set(count.get() + 1));
         admission_cost::opaque_listing();
+        let _phase = admission_cost::front::span(admission_cost::front::Phase::BargeHold);
         admission_cost::counted_barge_hold();
         admission_cost::in_accounting_sub_phase(
             admission_cost::AccountingSubPhase::BargeHold,
@@ -1146,6 +1150,7 @@ impl PoolStorage {
     /// Take a waiting exclusive hold on a root.
     pub fn hold(&self, id: &str) -> Result<Hold, String> {
         admission_cost::opaque_listing();
+        let _phase = admission_cost::front::span(admission_cost::front::Phase::BargeHold);
         admission_cost::counted_barge_hold();
         admission_cost::in_accounting_sub_phase(
             admission_cost::AccountingSubPhase::BargeHold,

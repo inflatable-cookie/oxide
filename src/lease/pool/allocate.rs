@@ -7,6 +7,7 @@ pub(super) fn observed_size(
     path: &Path,
     deadline: Instant,
 ) -> Option<serde_json::Value> {
+    let _sizing = admission_cost::front::span(admission_cost::front::Phase::Sizing);
     let (logical_bytes, entries) = slot_tree_bytes(path, deadline)?;
     let at_ms = std::time::UNIX_EPOCH.elapsed().ok()?.as_millis();
     Some(serde_json::json!({
@@ -217,13 +218,8 @@ impl Pool {
 
         let prepared = std::mem::replace(pre_lease, prelock::PreLease::None);
         match prepared {
-            prelock::PreLease::RecordSizes(mut sizes) => {
-                // Keep exclusive custody until the ledger write. Retry only
-                // after releasing these holds so they cannot hide an LRU
-                // or reserve victim from the next admission attempt.
-                self.deferred_hold_drops
-                    .extend(sizes.values_mut().filter_map(|size| size.hold.take()));
-                self.commit_prepared_sizes(sizes)?;
+            prelock::PreLease::RecordSizes(sizes) => {
+                self.record_prepared_sizes(sizes)?;
                 Ok(prelock::LockedOutcome::Retry)
             }
             prelock::PreLease::Warm {
@@ -495,6 +491,17 @@ impl Pool {
                 Ok(prelock::LockedOutcome::Done(leased))
             }
         }
+    }
+
+    pub(super) fn record_prepared_sizes(
+        &mut self,
+        mut sizes: BTreeMap<u64, prelock::PreparedSize>,
+    ) -> Result<(), LeaseError> {
+        // Keep exclusive custody until the ledger write. The next pass
+        // starts after releasing these holds so they cannot mask a victim.
+        self.deferred_hold_drops
+            .extend(sizes.values_mut().filter_map(|size| size.hold.take()));
+        self.commit_prepared_sizes(sizes)
     }
 
     fn attach_eviction_notes(&mut self, leased: &mut Leased) {

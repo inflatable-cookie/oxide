@@ -100,7 +100,15 @@ pub(super) struct BorrowWait<'a> {
     deadline: Option<Instant>,
 }
 
-impl BorrowWait<'_> {
+impl<'a> BorrowWait<'a> {
+    #[cfg(test)]
+    pub(super) fn for_tests(peer: &'a UnixStream) -> Self {
+        Self {
+            peer,
+            deadline: None,
+        }
+    }
+
     pub(super) fn deadline(&self) -> Option<Instant> {
         self.deadline
     }

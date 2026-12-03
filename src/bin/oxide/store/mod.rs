@@ -32,6 +32,7 @@ mod admission;
 mod barrier;
 mod control_io;
 mod outputs;
+mod permit_watch;
 mod recovery;
 mod release;
 mod relocation;
@@ -84,9 +85,9 @@ use oxide_storage::lease::{
 };
 
 use self::control_io::{
-    bounded_read, check_writer_generation, create_pool, ensure_private_dir,
-    free_bytes_for_creation, lease_error, lock_release_admission, prepare_front_door_pool,
-    read_control_state_if_present, read_state, verify_private_dir,
+    check_writer_generation, create_pool, ensure_private_dir, free_bytes_for_creation, lease_error,
+    lock_release_admission, prepare_front_door_pool, read_control_state_if_present, read_state,
+    verify_private_dir,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -680,6 +681,7 @@ impl Store {
 
     /// The number of independent active permits in the other pool. An unreadable
     /// state is an error, so the caller refuses rather than admitting over it.
+    #[cfg(test)]
     fn sibling_active(&self) -> Result<usize, String> {
         match (self.sibling.as_ref(), self.checked_sibling_state()?) {
             (Some(sibling), Some(state)) => {
@@ -703,6 +705,10 @@ impl Store {
 
     fn forget_record(&self, state: &mut State, id: u64) {
         state.records.retain(|record| record.id != id);
+        self.remove_record_files(id);
+    }
+
+    fn remove_record_files(&self, id: u64) {
         let _ = fs::remove_dir(self.affinity_dir(id));
         let _ = fs::remove_file(self.lock_path(id));
         let _ = fs::remove_file(admission::permit_path(&self.control, id));
@@ -808,6 +814,9 @@ impl Store {
         let state = read_writer_state(&self.control)
             .map_err(|error| lease_error("cannot write control state", &error))?
             .unwrap_or_default();
+        oxide_storage::lease::admission_cost::front::count(|sample| {
+            sample.control_records += state.records.len()
+        });
         if state.minimum_writer_generation == Some(WRITER_GENERATION) {
             return Ok(());
         }
@@ -818,7 +827,51 @@ impl Store {
         // Every reader goes through `read_state`, which uses the shared parser
         // (`oxide_storage::lease::control::parse_state`) the fence also uses, so
         // no reader or writer can disagree about a valid control document.
-        Ok(read_state(&self.control.join("state.json"))?.unwrap_or_default())
+        let state = read_state(&self.control.join("state.json"))?.unwrap_or_default();
+        oxide_storage::lease::admission_cost::front::count(|sample| {
+            sample.control_records += state.records.len()
+        });
+        Ok(state)
+    }
+
+    fn stamped_writer_state(&self) -> Result<(State, Option<control_io::FileStamp>), String> {
+        control_io::read_stamped_state(&self.control.join("state.json"), |bytes| {
+            oxide_storage::lease::parse_writer_state(bytes)
+                .map_err(|error| lease_error("cannot write control state", &error))
+        })
+    }
+
+    /// Prepare a control replacement from a verified snapshot. The record
+    /// owner, when there is one, keeps its separate lock across these retries.
+    /// Only the file identity check and publication run under admission.
+    fn update_slot_state<T>(
+        &self,
+        prepare: impl Fn(&mut State) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.update_slot_state_with(prepare, || Ok(()))
+    }
+
+    fn update_slot_state_with<T>(
+        &self,
+        prepare: impl Fn(&mut State) -> Result<T, String>,
+        before_publish: impl Fn() -> Result<(), String>,
+    ) -> Result<T, String> {
+        let path = self.control.join("state.json");
+        let started = std::time::Instant::now();
+        loop {
+            let (mut state, stamp) = self.stamped_writer_state()?;
+            let result = prepare(&mut state)?;
+            let staged = self.stage_state(&fenced_state(state, WRITER_GENERATION)?)?;
+            let remaining = crate::budget::UNBUDGETED_LOCK_BOUND
+                .checked_sub(started.elapsed())
+                .ok_or("Oxide control state kept changing while publishing a slot update")?;
+            let _lock = lock_release_admission(&self.control, &self.pool, Some(remaining))?;
+            if control_io::file_still_current(stamp.as_ref(), &path)? {
+                before_publish()?;
+                Self::publish_staged_state(staged)?;
+                return Ok(result);
+            }
+        }
     }
 
     fn save(&self, state: &State) -> Result<(), String> {
@@ -826,19 +879,15 @@ impl Store {
         self.publish_state(&bytes)
     }
 
-    /// [`Store::save`] for a pass that may have changed nothing: the document
-    /// is replaced only when its bytes differ from the recorded ones.
-    ///
-    /// Replacing an identical document used to hold admission through two
-    /// disk flushes on every blocked poll (oxide#390). Call with admission held:
-    /// it excludes the other writers of this file.
-    fn save_changes(&self, state: &State) -> Result<(), String> {
-        let bytes = encoded_state(state)?;
-        let recorded = bounded_read(&self.control.join("state.json"), MAX_STATE_BYTES)?;
-        if recorded.as_deref() == Some(bytes.as_slice()) {
-            return Ok(());
-        }
-        self.publish_state(&bytes)
+    fn stage_state(&self, state: &State) -> Result<control_io::StagedWrite, String> {
+        control_io::stage_private_write(&self.control, "state.json", &encoded_state(state)?)
+            .map_err(|error| format!("cannot stage Oxide state: {error}"))
+    }
+
+    fn publish_staged_state(staged: control_io::StagedWrite) -> Result<(), String> {
+        staged
+            .publish()
+            .map_err(|error| format!("cannot write Oxide state: {error}"))
     }
 
     fn publish_state(&self, bytes: &[u8]) -> Result<(), String> {
@@ -850,6 +899,9 @@ impl Store {
 /// The bytes [`Store::save`] records for `state`: validated, bounded and
 /// carrying the lowest numeric version its fences allow.
 fn encoded_state(state: &State) -> Result<Vec<u8>, String> {
+    oxide_storage::lease::admission_cost::front::count(|sample| {
+        sample.control_records += state.records.len()
+    });
     // The numeric version advances only with the owned-outputs forward
     // fence or its initialization record. An ordinary mutation of a pool
     // that has not opted into owned outputs stays on the previous

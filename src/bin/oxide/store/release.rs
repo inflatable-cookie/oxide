@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::freshness::Built;
+use oxide_storage::lease::admission_cost::front;
 use oxide_storage::lease::managed::{evict_idle_slot, release};
 use oxide_storage::timing;
 
@@ -33,6 +34,7 @@ impl Store {
         held: Lease,
         origin: Option<Built>,
     ) -> Result<ReleaseDisposition, String> {
+        let _cost = front::track();
         let _timing = timing::span(timing::Phase::Release);
         let _admission =
             oxide_storage::release_trace::phase("admission lock", || self.release_admission(None))?;
@@ -64,6 +66,7 @@ impl Store {
     /// The gate refused a slot taken from another checkout before Cargo ran:
     /// release it and give it back, origin unchanged.
     pub fn unshare(&self, held: Lease) -> Result<(), String> {
+        let _cost = front::track();
         let _timing = timing::span(timing::Phase::Release);
         let _admission = self.release_admission(Some(crate::budget::UNBUDGETED_LOCK_BOUND))?;
         if !self.discard_scratch(&held) || !self.flush_before_idle(&held.slot_id, held.record)? {
@@ -114,6 +117,7 @@ impl Store {
     /// or its history cannot be read): release it before Cargo and evict it
     /// whole, so the command builds cold instead of reusing it unchecked.
     pub fn discard(&self, mut held: Lease) -> Result<(), String> {
+        let _cost = front::track();
         let _timing = timing::span(timing::Phase::Release);
         let _admission = self.release_admission(Some(crate::budget::UNBUDGETED_LOCK_BOUND))?;
         // Barge refuses to evict a root that is still held. This command is

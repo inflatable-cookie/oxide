@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use super::control_io::{
-    atomic_write_private, bounded_read, lease_error, probe_lock, read_control_state_if_present,
-    Probe,
+    atomic_write_private, bounded_read, flock_nonblocking, lease_error, private_file, probe_lock,
+    read_control_state_if_present, Probe,
 };
 use super::recovery::{boot_session, closed_by_boot, return_path};
 
@@ -626,6 +626,9 @@ impl Store {
         if !self.control.is_dir() {
             return Err("the control directory is absent".to_owned());
         }
+        let lock = private_file(&self.control.join("observations.lock"), true)?
+            .ok_or("could not open the recorded observations lock")?;
+        crate::budget::lock_with("recorded slot observations", || flock_nonblocking(&lock))?;
         let mut document = match read_observations(&self.control)? {
             Some(document) => document,
             None => Observations::default(),

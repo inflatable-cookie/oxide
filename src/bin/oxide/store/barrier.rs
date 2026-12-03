@@ -17,8 +17,8 @@ use std::time::Instant;
 
 use super::admission::{Wait, WaitAccounting, WAIT_POLL};
 use super::control_io::{
-    ensure_private_dir, lock_admission, lock_named_admission, private_file, probe_lock,
-    publish_writer_generation, read_control_state_if_present, Probe,
+    ensure_private_dir, lock_admission, lock_named_admission, observe_lock, private_file,
+    probe_lock, publish_writer_generation, read_control_state_if_present, Probe,
 };
 use super::recovery::{boot_session, closed_by_boot};
 
@@ -245,39 +245,49 @@ impl Store {
     /// The internal pool's admission lock, for the removable store's slot
     /// attempts, plus whether a live internal clean covers `checkout`. A
     /// clean mark counts while its lock is held or its Cargo group lives.
+    #[cfg(test)]
     pub(super) fn sibling_barrier(
         &self,
         checkout: &Path,
     ) -> Result<(Option<timing::AdmissionLock>, bool), String> {
         let admission = self.sibling_admission()?;
+        Ok((admission, self.sibling_cleaning(checkout)?))
+    }
+
+    /// The caller holds the sibling admission lock when this store uses it.
+    #[cfg(test)]
+    pub(super) fn sibling_cleaning(&self, checkout: &Path) -> Result<bool, String> {
         let Some(sibling) = self.sibling.as_ref().filter(|sibling| sibling.barrier) else {
-            return Ok((None, false));
+            return Ok(false);
         };
-        let cleaning = match self.checked_sibling_state()? {
-            None => false,
-            Some(state) => {
-                let mut live = false;
-                for clean in state
-                    .cleans
-                    .iter()
-                    .filter(|clean| clean.checkout == checkout)
-                {
-                    let path = sibling
-                        .control
-                        .join("waiters")
-                        .join(format!("{}.lock", clean.id));
-                    live |= match probe_lock(&path, false)? {
-                        Probe::Held => true,
-                        Probe::Free(_) => clean
-                            .process_group
-                            .is_some_and(|group| !process::group_empty(group)),
-                        Probe::Missing => false,
-                    };
-                }
-                live
+        self.checked_sibling_state()?
+            .as_ref()
+            .map_or(Ok(false), |state| {
+                self.view(&sibling.control).clean_live(state, checkout)
+            })
+    }
+
+    pub(super) fn clean_live(&self, state: &State, checkout: &Path) -> Result<bool, String> {
+        for clean in state
+            .cleans
+            .iter()
+            .filter(|clean| clean.checkout == checkout)
+        {
+            if Self::clean_mark_live(&self.ticket_path(clean.id), clean)? {
+                return Ok(true);
             }
-        };
-        Ok((admission, cleaning))
+        }
+        Ok(false)
+    }
+
+    pub(super) fn clean_mark_live(path: &Path, clean: &Clean) -> Result<bool, String> {
+        Ok(match observe_lock(path)? {
+            Probe::Held => true,
+            Probe::Free(_) => clean
+                .process_group
+                .is_some_and(|group| !process::group_empty(group)),
+            Probe::Missing => false,
+        })
     }
 
     /// Wait until no live or unsettled command for this checkout holds a
