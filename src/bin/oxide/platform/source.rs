@@ -57,8 +57,8 @@ pub(super) struct Snapshot {
     pub(super) tree: String,
     /// The binary diff from `base` to `tree`; `None` for a clean checkout.
     pub(super) patch: Option<Patch>,
-    /// Whether the tree records submodules. A platform snapshot has already
-    /// checked that each one is ready to travel; a record snapshot never checks.
+    /// Whether the final tree records submodules. A platform snapshot has
+    /// checked each one is ready to travel; a record snapshot never checks.
     pub(super) submodules: bool,
 }
 
@@ -177,15 +177,20 @@ pub(super) fn snapshot(root: &Path, purpose: Purpose) -> Result<Snapshot, Snapsh
     watch_every_file(root, &index)?;
     // Before `add -A`, which would record each submodule's current HEAD as its
     // gitlink and so hide a mismatch with the commit the caller's index names.
-    let submodules = match purpose {
-        Purpose::Platform => submodule::check(root, &index)?,
-        Purpose::Record => false,
+    let recorded = match purpose {
+        Purpose::Platform => submodule::check_recorded(root, &index)?,
+        Purpose::Record => Vec::new(),
     };
     git(
         root,
         Some(&index),
         &["-c", "advice.addEmbeddedRepo=false", "add", "-A"],
     )?;
+    // After it: an embedded repository `add` picked up is a gitlink too.
+    let submodules = match purpose {
+        Purpose::Platform => submodule::check_final(root, &index, &recorded)?,
+        Purpose::Record => false,
+    };
     if purpose == Purpose::Platform {
         refuse_unsupported(root, &index)?;
     }
@@ -404,9 +409,20 @@ pub(super) fn git(
     index: Option<&Path>,
     args: &[impl AsRef<OsStr>],
 ) -> Result<Vec<u8>, String> {
+    git_accepting(directory, index, args, &[0])
+}
+
+/// [`git`] for a command whose exit codes besides zero are answers, such as
+/// `git config` reporting that no key matched.
+pub(super) fn git_accepting(
+    directory: &Path,
+    index: Option<&Path>,
+    args: &[impl AsRef<OsStr>],
+    accepted: &[i32],
+) -> Result<Vec<u8>, String> {
     let mut command = command(directory, index);
     command.args(args);
-    finish(crate::budget::output(&mut command), &[0])
+    finish(crate::budget::output(&mut command), accepted)
 }
 
 fn finish(

@@ -499,12 +499,16 @@ change archive contents can also make tree verification fail.
 Submodules are not uploaded. Oxide sends `submodules = checkout` when the tree
 records any, and Barge checks each gitlink out on the machine at the commit the
 tree records, from the tree's `.gitmodules`, through the credential relay, to
-depth 4 with a size cap. Oxide asks only when every submodule is initialised,
-clean and at its recorded commit, recursively. Otherwise the refusal stands
-before placement and names the submodule: `submodule vendor has uncommitted
-changes`, `submodule vendor is not initialised` or `submodule vendor is not at
-its recorded commit`. The check runs before `git add`, which would otherwise
-record a submodule's current HEAD and hide the mismatch. Awake machines without
+depth 4 with a size cap, and the gitlink's path must be named in the tree's
+`.gitmodules`. Oxide asks only when every submodule is initialised, clean and at
+its recorded commit, recursively. Otherwise the refusal stands before placement
+and names the submodule: `submodule vendor has uncommitted changes`,
+`submodule vendor is not initialised`, `submodule vendor is not at its recorded
+commit` or `submodule vendor is not in .gitmodules`. The caller's gitlinks are
+checked before `git add`, which would otherwise record a submodule's current HEAD
+and hide the mismatch. An embedded repository that `add` newly records is checked
+after it, under the same rules, so an untracked one is refused unless it is
+clean and named in `.gitmodules`. Awake machines without
 the `submodules` capability are skipped. A checkout that fails at Preparing falls
 back to a matching host like any prestart failure.
 

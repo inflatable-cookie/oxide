@@ -1,25 +1,59 @@
-//! Submodules in a platform run (oxide#415). Barge checks out each recorded
-//! gitlink from the tree's `.gitmodules`, so Oxide asks for that only when every
-//! submodule is ready to travel: initialised, clean and at the commit its
-//! superproject records, with the same holding for its own submodules. Anything
-//! else refuses before placement, naming the submodule.
+//! Submodules in a platform run (oxide#415). Barge checks out each gitlink
+//! from the tree's `.gitmodules`, so Oxide asks for that only when every
+//! submodule is ready to travel: named in `.gitmodules`, initialised, clean and
+//! at the commit its superproject records, with the same holding for its own
+//! submodules. Anything else refuses before placement, naming the submodule.
+//!
+//! The check runs twice around `git add -A`. Before it, the caller's gitlinks
+//! must match their checkouts, since `add` would record a submodule's current
+//! HEAD and hide a mismatch. After it, any gitlink `add` newly recorded (an
+//! embedded repository the caller never registered) must be clean and named in
+//! `.gitmodules` too.
 
-use super::source::{git, line, SnapshotError};
+use super::source::{git, git_accepting, line, SnapshotError};
 use std::path::Path;
 
 /// One gitlink in a repository's index: the submodule's path and commit.
-struct Gitlink {
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct Gitlink {
     path: String,
     commit: String,
 }
 
-/// Check the caller's index and its submodules. Runs before `add -A`, which
-/// would record each submodule's current HEAD and hide a mismatch. Returns
-/// whether the tree records any submodule.
-pub(super) fn check(root: &Path, index: &Path) -> Result<bool, SnapshotError> {
+/// Before `add -A`: verify the gitlinks the caller's index records, and return
+/// them for the check after `add`.
+pub(super) fn check_recorded(root: &Path, index: &Path) -> Result<Vec<Gitlink>, SnapshotError> {
     let links = gitlinks(root, Some(index))?;
     verify(root, "", &links)?;
-    Ok(!links.is_empty())
+    Ok(links)
+}
+
+/// After `add -A`: verify each gitlink the private index now records that
+/// `recorded` did not, and require every gitlink to name a `.gitmodules` path
+/// Barge can check out. Returns whether the final tree records any submodule.
+pub(super) fn check_final(
+    root: &Path,
+    index: &Path,
+    recorded: &[Gitlink],
+) -> Result<bool, SnapshotError> {
+    let links = gitlinks(root, Some(index))?;
+    let added: Vec<Gitlink> = links
+        .iter()
+        .filter(|link| !recorded.contains(link))
+        .cloned()
+        .collect();
+    verify(root, "", &added)?;
+    if links.is_empty() {
+        return Ok(false);
+    }
+    let modules = module_paths(root, index)?;
+    if let Some(link) = links.iter().find(|link| !modules.contains(&link.path)) {
+        return Err(SnapshotError::Refused(format!(
+            "submodule {} is not in .gitmodules",
+            crate::config::bounded(&link.path)
+        )));
+    }
+    Ok(true)
 }
 
 /// Verify each gitlink of one repository, then the submodules inside it.
@@ -98,4 +132,34 @@ fn gitlinks(directory: &Path, index: Option<&Path>) -> Result<Vec<Gitlink>, Snap
         });
     }
     Ok(found)
+}
+
+/// The submodule paths the index's `.gitmodules` names: the copy the upload
+/// holds, which is what Barge reads.
+fn module_paths(root: &Path, index: &Path) -> Result<Vec<String>, SnapshotError> {
+    if git(root, Some(index), &["ls-files", "--", ".gitmodules"])?.is_empty() {
+        return Ok(Vec::new());
+    }
+    // `git config` exits 1 when no key matches, which is an empty list.
+    let listed = git_accepting(
+        root,
+        Some(index),
+        &[
+            "config",
+            "-z",
+            "--blob",
+            ":.gitmodules",
+            "--get-regexp",
+            r"^submodule\..*\.path$",
+        ],
+        &[0, 1],
+    )?;
+    Ok(listed
+        .split(|byte| *byte == 0)
+        .filter_map(|entry| {
+            let text = std::str::from_utf8(entry).ok()?;
+            let (_key, path) = text.split_once('\n')?;
+            Some(path.to_owned())
+        })
+        .collect())
 }

@@ -2058,6 +2058,63 @@ fn a_clean_nested_submodule_at_its_recorded_commit_travels() {
     );
 }
 
+/// An embedded repository at `name`, committed, which `git add` records as a
+/// gitlink the caller's index never named.
+fn embedded_repository(fixture: &Fixture, name: &str) -> PathBuf {
+    let path = fixture.repo.join(name);
+    std::fs::create_dir_all(&path).unwrap();
+    fixture.git_in(&path, &["init", "--quiet", "--initial-branch=main"]);
+    std::fs::write(path.join("lib.rs"), "pub fn vendored() {}\n").unwrap();
+    fixture.git_in(&path, &["add", "-A"]);
+    fixture.git_in(&path, &["commit", "--quiet", "-m", "vendored"]);
+    path
+}
+
+#[test]
+fn an_embedded_repository_that_add_records_is_checked_as_a_submodule() {
+    // Clean and named in `.gitmodules`: it travels as a checkout.
+    let fixture = Fixture::new();
+    let vendor = embedded_repository(&fixture, "vendor");
+    fixture.write(
+        ".gitmodules",
+        "[submodule \"vendor\"]\n\tpath = vendor\n\turl = https://example.test/vendor.git\n",
+    );
+    let fake = Fake::exits(0);
+    fixture.machine(FOREIGN);
+    let ran = Setup::new(&fake).run(&fixture, &invocation("check", &["--platform", FOREIGN]));
+    assert_eq!(ran.code(), 0, "{}", ran.stderr);
+    assert_eq!(
+        fake.requests.borrow()[0].0.submodules,
+        Some(SubmoduleMode::Checkout)
+    );
+
+    // Dirty: the untracked change inside it would not travel, so refuse.
+    std::fs::write(vendor.join("draft.rs"), "pub fn draft() {}\n").unwrap();
+    let error = source::snapshot(&fixture.repo, Purpose::Platform)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("submodule vendor has uncommitted changes"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_clean_embedded_repository_outside_gitmodules_refuses() {
+    // Barge checks out only what `.gitmodules` names, so this cannot travel.
+    let fixture = Fixture::new();
+    embedded_repository(&fixture, "vendor");
+    let error = source::snapshot(&fixture.repo, Purpose::Platform)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("submodule vendor is not in .gitmodules"),
+        "{error}"
+    );
+    // The evidence snapshot for a local run accepts it.
+    source::snapshot(&fixture.repo, Purpose::Record).unwrap();
+}
+
 #[test]
 fn a_free_remote_display_target_wins_and_the_host_is_the_fallback() {
     // A free remote display target beats an unlocked host display.
