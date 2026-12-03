@@ -1,1 +1,0 @@
-A command that starts an exec tool no longer fails when a concurrent `oxide status` probe briefly holds the new exec's yield marker. The yield waits a short bounded time for the marker, and still refuses one that stays held.

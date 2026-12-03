@@ -1,1 +1,0 @@
-A leased command no longer fails to start when its temporary directory is too deep for the session broker's socket. The broker binds in a short, private per-user directory instead, and nested commands join it as before.
