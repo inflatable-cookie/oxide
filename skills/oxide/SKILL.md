@@ -145,9 +145,9 @@ Remote exit codes are the command's own, plus 124 and 125 for the budgets and
 130 for a cancel. Exit 75 with a `failed at …` line means the machine failed
 and this host cannot stand in. Exit 76 means the result is unknown: check
 `barge run status` and do not blindly repeat the command. Do not drop
-`--platform` to get past a refusal; report it. Refusals include submodules,
-Git LFS, and any absolute or outside-the-checkout path in arguments or flags
-such as `RUSTFLAGS`.
+`--platform` to get past a refusal; report it. Refusals include a submodule
+that is uninitialised, dirty or not at its recorded commit, Git LFS, and any
+absolute or outside-the-checkout path in arguments or flags such as `RUSTFLAGS`.
 
 ## Waits and refusals
 

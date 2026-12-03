@@ -11,6 +11,7 @@ mod paths;
 mod record;
 mod remote;
 mod source;
+mod submodule;
 #[cfg(test)]
 mod tests;
 mod workspace;
@@ -25,7 +26,7 @@ use crate::{budget, process, wrapper};
 use barge::run::{
     CandidateStatus, Capabilities, DenyReason, DisplayLease, DisplayUnavailable, Fallback,
     HostCapacity, PlatformConstraint, PlatformRequirement, Resolution, RunOwner, RunRequest,
-    RunSource, RunVersion, Waiting,
+    RunSource, RunVersion, SubmoduleMode, Waiting,
 };
 use barge::Barge;
 use std::ffi::OsString;
@@ -345,6 +346,12 @@ fn dispatch(
         }
         command::BuildError::Failed(error) => error,
     })?;
+    // `+remote` excludes this host and its local fallback, as `remote_only` does.
+    let fallback = if requirement.remote {
+        Fallback::RemoteOnly
+    } else {
+        Fallback::LocalAllowed
+    };
     let mut request = RunRequest {
         platform: requirement.platform,
         needs: requirement.needs,
@@ -365,7 +372,7 @@ fn dispatch(
         cwd,
         env: Default::default(),
         budget: Duration::from_millis(budget::MAX_DURATION_MS),
-        fallback: Fallback::LocalAllowed,
+        fallback,
         container_project: None,
         owner: RunOwner::Checkout(root.clone()),
         outputs: Vec::new(),
@@ -376,6 +383,8 @@ fn dispatch(
         version: RunVersion::V2,
         prepare: None,
         command_offline: false,
+        // Set from the snapshot below, once the tree is known.
+        submodules: None,
     };
     let snapshot = match source::snapshot(&root, source::Purpose::Platform) {
         Ok(snapshot) => snapshot,
@@ -407,6 +416,7 @@ fn dispatch(
         archive: None,
         patch: snapshot.patch.as_ref().map(|patch| patch.path.clone()),
     };
+    request.submodules = snapshot.submodules.then_some(SubmoduleMode::Checkout);
     let barge = account()?;
     let mut waited = None;
     let (resolution, reserved) = match resolve(host, &barge, &request, &mut waited)? {
@@ -535,7 +545,8 @@ fn resolve_local_fallback(
     barge: &Barge,
     request: &RunRequest,
 ) -> Result<LocalFallback, String> {
-    if !request.platform.matches(&constraint::host()) {
+    // A `+remote` run never falls back to this host, even when it matches.
+    if request.fallback == Fallback::RemoteOnly || !request.platform.matches(&constraint::host()) {
         return Ok(LocalFallback::Unavailable(None));
     }
     let fallback_request = RunRequest {
@@ -793,7 +804,6 @@ fn resolve_slice(
             Some(slice),
             progress,
             lock,
-            &barge::run::DefaultDisplay,
             probe.unwrap_or(&barge::run::NoRemoteStateProbe),
         );
     }
