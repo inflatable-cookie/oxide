@@ -73,6 +73,11 @@ pub struct Kache {
 }
 
 const BARGE_KACHE_MAX_SIZE: &str = "12GiB";
+/// Keep Unix-domain socket paths below the supported 100-byte limit.
+const KACHE_SOCKET_PATH_LIMIT: usize = 100;
+/// Test-only opt-in to keep the long-path fallback inside test scratch.
+#[cfg(debug_assertions)]
+const TEST_KACHE_SCRATCH_RUNTIME: &str = "OXIDE_TEST_KACHE_SCRATCH_RUNTIME";
 
 const MUTATORS: &[&str] = &[
     "KACHE_AUTO_CLEAN_ORPHANED_TARGETS",
@@ -179,7 +184,25 @@ fn candidate_for(
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
-    let runtime = std::env::temp_dir().join(format!("ok-{tag}"));
+    let temp_dir = std::env::temp_dir();
+    let primary_runtime = temp_dir.join(format!("ok-{tag}"));
+    let primary_socket = primary_runtime.join("k.sock");
+    let (runtime, test_relative_runtime) =
+        if primary_socket.as_os_str().as_bytes().len() >= KACHE_SOCKET_PATH_LIMIT {
+            // SAFETY: geteuid has no arguments or memory preconditions.
+            let uid = unsafe { libc::geteuid() };
+            let (short_root, test_relative_runtime) = match kache_short_runtime_root() {
+                Ok(Some(root)) => (root, true),
+                Ok(None) => (PathBuf::from("/tmp"), false),
+                Err(reason) => return Err(format!("disabled ({reason})")),
+            };
+            (
+                short_root.join(format!("ok-{uid}-{tag}")),
+                test_relative_runtime,
+            )
+        } else {
+            (primary_runtime, false)
+        };
     let config = runtime.join("kache.toml");
     let socket = runtime.join("k.sock");
     let program_hash = Sha256::digest(program.as_os_str().as_bytes());
@@ -188,7 +211,9 @@ fn candidate_for(
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
     let shim = runtime.join(format!("shim-{program_tag}"));
-    if !runtime.is_absolute() || socket.as_os_str().as_bytes().len() >= 100 {
+    if (!runtime.is_absolute() && !test_relative_runtime)
+        || socket.as_os_str().as_bytes().len() >= KACHE_SOCKET_PATH_LIMIT
+    {
         return Err("disabled (private runtime socket path is too long)".into());
     }
     Ok(Kache {
@@ -200,6 +225,46 @@ fn candidate_for(
         shim,
         max_size,
     })
+}
+
+fn kache_short_runtime_root() -> Result<Option<PathBuf>, &'static str> {
+    // Integration tests opt into a cwd-relative directory inside assigned
+    // scratch. Ordinary debug and release binaries keep the /tmp fallback.
+    #[cfg(debug_assertions)]
+    {
+        if std::env::var_os(TEST_KACHE_SCRATCH_RUNTIME).as_deref() != Some(OsStr::new("1")) {
+            return Ok(None);
+        }
+        let internal_root = std::env::var_os("OXIDE_TEST_INTERNAL_ROOT");
+        let task_root = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT");
+        let (internal_root, task_root) = match (internal_root, task_root) {
+            (None, None) => return Ok(None),
+            (Some(internal_root), Some(task_root)) => {
+                (PathBuf::from(internal_root), PathBuf::from(task_root))
+            }
+            _ => return Err("test scratch roots are incomplete"),
+        };
+        if !internal_root.is_absolute() || !task_root.is_absolute() {
+            return Err("test scratch roots must be absolute");
+        }
+        let internal_root =
+            std::fs::canonicalize(internal_root).map_err(|_| "cannot verify test scratch root")?;
+        let task_root =
+            std::fs::canonicalize(task_root).map_err(|_| "cannot verify test scratch root")?;
+        let current_dir =
+            std::env::current_dir().map_err(|_| "cannot verify test working directory")?;
+        let current_dir = std::fs::canonicalize(current_dir)
+            .map_err(|_| "cannot verify test working directory")?;
+        if !task_root.starts_with(internal_root) {
+            return Err("assigned test scratch is outside the internal test root");
+        }
+        if !current_dir.starts_with(task_root) {
+            return Err("test working directory is outside assigned scratch");
+        }
+        return Ok(Some(PathBuf::new()));
+    }
+    #[cfg(not(debug_assertions))]
+    Ok(None)
 }
 
 fn check_host_config(path: &Path) -> Result<(), String> {

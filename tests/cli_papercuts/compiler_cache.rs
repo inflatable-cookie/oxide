@@ -41,6 +41,15 @@ fn command(root: &Path) -> Command {
     cmd
 }
 
+fn logged_path(root: &Path, value: &str) -> std::path::PathBuf {
+    let path = std::path::PathBuf::from(value);
+    if path.is_absolute() {
+        path
+    } else {
+        root.join("app").join(path)
+    }
+}
+
 fn run(cmd: &mut Command) -> Output {
     let output = cmd.output().unwrap();
     assert!(
@@ -56,12 +65,17 @@ fn isolated_kache_is_applied_and_skips_seeding() {
     let scratch = Scratch::new();
     let root = scratch.path();
     fixture(root);
-    let out = run(command(root).arg("check").env("RUSTC_WRAPPER", "sccache"));
+    let long_tmp = root.join(format!("tmp-{}", "x".repeat(120)));
+    fs::create_dir_all(&long_tmp).unwrap();
+    let out = run(command(root)
+        .arg("check")
+        .env("TMPDIR", &long_tmp)
+        .env("RUSTC_WRAPPER", "sccache"));
     let log = super::environment_file(&root.join("record"));
-    let shim = Path::new(&log["RUSTC_WRAPPER"]);
+    let shim = logged_path(root, &log["RUSTC_WRAPPER"]);
     assert_ne!(shim, root.join("bin/kache"));
     assert_eq!(
-        fs::metadata(shim).unwrap().permissions().mode() & 0o777,
+        fs::metadata(&shim).unwrap().permissions().mode() & 0o777,
         0o700
     );
     assert_eq!(
@@ -73,7 +87,7 @@ fn isolated_kache_is_applied_and_skips_seeding() {
     for name in MUTATORS {
         assert_eq!(log[name], "0", "{name}");
     }
-    let config = fs::read_to_string(&log["KACHE_CONFIG"]).unwrap();
+    let config = fs::read_to_string(logged_path(root, &log["KACHE_CONFIG"])).unwrap();
     for setting in [
         "auto_clean_orphaned_targets = false",
         "auto_share_target_files = false",
@@ -88,7 +102,7 @@ fn isolated_kache_is_applied_and_skips_seeding() {
         assert!(config.contains(setting), "{setting}: {config}");
     }
     assert_eq!(
-        fs::metadata(&log["KACHE_CONFIG"])
+        fs::metadata(logged_path(root, &log["KACHE_CONFIG"]))
             .unwrap()
             .permissions()
             .mode()
@@ -104,13 +118,15 @@ fn isolated_kache_is_applied_and_skips_seeding() {
         0o700
     );
     assert_eq!(
-        fs::metadata(&log["KACHE_RUNTIME_DIR"])
+        fs::metadata(logged_path(root, &log["KACHE_RUNTIME_DIR"]))
             .unwrap()
             .permissions()
             .mode()
             & 0o777,
         0o700
     );
+    assert!(logged_path(root, &log["KACHE_RUNTIME_DIR"]).starts_with(root));
+    assert!(log["KACHE_SOCKET_PATH"].len() < 100);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("seeding skipped: kache active"), "{stderr}");
     assert!(
@@ -123,6 +139,32 @@ fn isolated_kache_is_applied_and_skips_seeding() {
         status.contains("compiler cache: kache") && !status.contains("unqualified"),
         "{status}"
     );
+}
+
+#[test]
+fn debug_binary_keeps_tmp_fallback_with_only_task_scratch_configured() {
+    let scratch = Scratch::new();
+    let root = scratch.path();
+    fixture(root);
+    let long_tmp = root.join(format!("tmp-{}", "y".repeat(120)));
+    fs::create_dir_all(&long_tmp).unwrap();
+    let output = run(command(root)
+        .arg("status")
+        .env("TMPDIR", &long_tmp)
+        .env("OXIDE_TASK_SCRATCH_ROOT", root)
+        .env_remove("OXIDE_TEST_INTERNAL_ROOT")
+        .env_remove("OXIDE_TEST_KACHE_SCRATCH_RUNTIME"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("compiler cache: kache"), "{stdout}");
+
+    let output = run(command(root)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .arg("status")
+        .env("TMPDIR", &long_tmp)
+        .env("OXIDE_TASK_SCRATCH_ROOT", root)
+        .env_remove("OXIDE_TEST_KACHE_SCRATCH_RUNTIME"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("compiler cache: kache"), "{stdout}");
 }
 
 #[test]
@@ -367,7 +409,7 @@ fn barge_kache_overrides_cargo_forced_settings_and_caps_the_store() {
         for name in ["KACHE_CONFIG", "KACHE_RUNTIME_DIR", "KACHE_SOCKET_PATH"] {
             assert_ne!(env[name], "forced", "{name}");
         }
-        let config = fs::read_to_string(&env["KACHE_CONFIG"]).unwrap();
+        let config = fs::read_to_string(logged_path(root, &env["KACHE_CONFIG"])).unwrap();
         assert!(config.contains("local_max_size = \"12GiB\""), "{config}");
         assert!(
             config.contains(&format!(

@@ -1,6 +1,17 @@
-use super::{private_env, Scratch};
+use super::{private_env as base_private_env, Scratch};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn private_env(root: &Path, bin: &Path, pool: &Path) -> Command {
+    let mut command = base_private_env(root, bin, pool);
+    command
+        .current_dir(root)
+        .env("OXIDE_TASK_SCRATCH_ROOT", root);
+    command
+}
 
 const KACHE_MUTATORS: [&str; 7] = [
     "KACHE_AUTO_CLEAN_ORPHANED_TARGETS",
@@ -171,6 +182,89 @@ fn in_slot_kache_is_shared_capped_and_used_by_cargo_and_exec() {
 }
 
 #[test]
+fn in_slot_kache_uses_short_socket_path_without_host_pool_notice() {
+    let scratch = Scratch::new();
+    let root = scratch.path();
+    let task_root = root.join(format!("task-scratch-{}", "x".repeat(120)));
+    let work_dir = task_root.join("work");
+    let bin = task_root.join("bin");
+    let pool = task_root.join("absent-pool");
+    let cache = task_root.join("cache");
+    let shared = task_root.join("shared");
+    let long_tmp = task_root.join("runs/barged/builds/slot-0123456789abcdef-2/tmp");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    fs::create_dir_all(&shared).unwrap();
+    fs::create_dir_all(&long_tmp).unwrap();
+    assert!(long_tmp.as_os_str().as_bytes().len() > 75);
+    assert!(task_root.as_os_str().as_bytes().len() > 100);
+
+    let cargo = bin.join("cargo");
+    let record = task_root.join("cargo.env");
+    fs::write(&cargo, "#!/bin/sh\n/usr/bin/env > \"$RECORD\"\n").unwrap();
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    let kache = bin.join("kache");
+    fs::write(&kache, "#!/bin/sh\nexec \"$@\"\n").unwrap();
+    fs::set_permissions(&kache, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let output = private_env(&task_root, &bin, &pool)
+        .current_dir(&work_dir)
+        .arg("check")
+        .env("BARGE_WORK_DIR", &work_dir)
+        .env("BARGE_CACHE_DIR", &cache)
+        .env("BARGE_SHARED_CACHE_DIR", &shared)
+        .env("OXIDE_TASK_SCRATCH_ROOT", &task_root)
+        .env("TMPDIR", &long_tmp)
+        .env("TMP", &long_tmp)
+        .env("TEMP", &long_tmp)
+        .env("RECORD", &record)
+        .env_remove("OXIDE_TEST_HOME_FROM_ENV")
+        .env_remove("OXIDE_POOL")
+        .output()
+        .unwrap();
+    let env = super::environment_file(&record);
+    let runtime = PathBuf::from(&env["KACHE_RUNTIME_DIR"]);
+    assert!(
+        !runtime.is_absolute(),
+        "test fallback should use a relative path"
+    );
+    let runtime_on_disk = work_dir.join(&runtime);
+    let _runtime_cleanup = RemoveDirOnDrop(runtime_on_disk.clone());
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("private runtime socket path is too long"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("using the account pool at"), "{stderr}");
+    assert!(
+        !env["RUSTC_WRAPPER"].is_empty(),
+        "Kache was not selected: {env:#?}"
+    );
+    assert!(runtime_on_disk.starts_with(&task_root));
+    let metadata = fs::symlink_metadata(&runtime_on_disk).unwrap();
+    assert!(metadata.is_dir(), "runtime must not be a symlink");
+    // SAFETY: geteuid has no arguments or memory preconditions.
+    assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+    assert!(env["KACHE_SOCKET_PATH"].len() < 100, "{env:#?}");
+}
+
+struct RemoveDirOnDrop(std::path::PathBuf);
+
+impl Drop for RemoveDirOnDrop {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
 fn in_slot_kache_fails_closed_for_disabled_or_unsafe_inputs() {
     let scratch = Scratch::new();
     let root = scratch.path();
@@ -190,6 +284,7 @@ fn in_slot_kache_fails_closed_for_disabled_or_unsafe_inputs() {
 
     for (case, command) in [
         ("off", "check"),
+        ("invalid-cache", "check"),
         ("missing-shared", "check"),
         ("invalid-shared", "check"),
         ("inherited-kache", "check"),
@@ -216,6 +311,9 @@ fn in_slot_kache_fails_closed_for_disabled_or_unsafe_inputs() {
         match case.strip_suffix("-exec").unwrap_or(case) {
             "off" => {
                 cmd.env("OXIDE_COMPILER_CACHE", "off");
+            }
+            "invalid-cache" => {
+                cmd.env("OXIDE_COMPILER_CACHE", "invalid");
             }
             "missing-shared" => {
                 cmd.env_remove("BARGE_SHARED_CACHE_DIR");
@@ -248,6 +346,14 @@ fn in_slot_kache_fails_closed_for_disabled_or_unsafe_inputs() {
         );
         let env = super::environment_file(&record);
         assert_eq!(env["RUSTC_WRAPPER"], "", "{case}");
+        if case == "invalid-cache" {
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("OXIDE_COMPILER_CACHE must be auto or off"),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
         if case.starts_with("missing-kache") {
             fs::write(&kache, "#!/bin/sh\nexit 0\n").unwrap();
             fs::set_permissions(&kache, fs::Permissions::from_mode(0o755)).unwrap();
