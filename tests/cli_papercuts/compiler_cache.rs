@@ -292,3 +292,90 @@ fn cargo_forced_kache_settings_cannot_escape_the_shim() {
         assert!(String::from_utf8_lossy(&out.stderr).contains("compiler cache: kache"));
     }
 }
+
+#[test]
+fn barge_kache_overrides_cargo_forced_settings_and_caps_the_store() {
+    let scratch = Scratch::new();
+    let root = scratch.path();
+    fixture(root);
+    fs::remove_file(root.join("bin/cargo")).unwrap();
+    fs::create_dir_all(root.join("app/src")).unwrap();
+    fs::write(root.join("app/src/lib.rs"), "pub fn probe() {}\n").unwrap();
+    fs::create_dir_all(root.join("app/.cargo")).unwrap();
+    let shared = root.join("shared");
+    let cache = root.join("barge-cache");
+    fs::create_dir_all(&shared).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    let mut config = String::from("[env]\n");
+    for name in MUTATORS.into_iter().chain([
+        "KACHE_CONFIG",
+        "KACHE_CACHE_DIR",
+        "KACHE_RUNTIME_DIR",
+        "KACHE_SOCKET_PATH",
+        "KACHE_LOCAL_ONLY",
+        "KACHE_HOST_CONFIG",
+        "KACHE_TRUST_DOMAIN",
+        "KACHE_MAX_SIZE",
+    ]) {
+        config.push_str(&format!("{name} = {{ value = 'forced', force = true }}\n"));
+    }
+    fs::write(root.join("app/.cargo/config.toml"), config).unwrap();
+    let kache = root.join("bin/kache");
+    fs::write(&kache, "#!/bin/sh\nenv > \"$RECORD\"\nexec \"$@\"\n").unwrap();
+    fs::set_permissions(kache, fs::Permissions::from_mode(0o755)).unwrap();
+    for args in [
+        &["check", "--offline"][..],
+        &["exec", "--", "cargo", "check", "--offline"][..],
+    ] {
+        let _ = fs::remove_file(root.join("record"));
+        fs::write(
+            root.join("app/src/lib.rs"),
+            format!("pub fn probe() {{ /* {} */ }}\n", args[0]),
+        )
+        .unwrap();
+        let rustup_home = std::env::var_os("RUSTUP_HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".rustup")
+            });
+        let out = run(command(root)
+            .args(args)
+            .env("TMPDIR", root.parent().unwrap())
+            .env("BARGE_WORK_DIR", root.join("work"))
+            .env("BARGE_CACHE_DIR", &cache)
+            .env("BARGE_SHARED_CACHE_DIR", &shared)
+            .env("RUSTUP_HOME", rustup_home)
+            .env("RUSTUP_TOOLCHAIN", "1.100.0")
+            .env("RUSTUP_AUTO_INSTALL", "0"));
+        assert!(
+            root.join("record").is_file(),
+            "Kache was not invoked for {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let env = super::environment_file(&root.join("record"));
+        for name in MUTATORS {
+            assert_eq!(env[name], "0", "{name}");
+        }
+        assert!(!env.contains_key("KACHE_HOST_CONFIG"));
+        assert!(!env.contains_key("KACHE_TRUST_DOMAIN"));
+        assert_eq!(env["KACHE_LOCAL_ONLY"], "1");
+        assert_eq!(env["KACHE_MAX_SIZE"], "12GiB");
+        assert_eq!(
+            env["KACHE_CACHE_DIR"],
+            shared.join("kache").to_str().unwrap()
+        );
+        for name in ["KACHE_CONFIG", "KACHE_RUNTIME_DIR", "KACHE_SOCKET_PATH"] {
+            assert_ne!(env[name], "forced", "{name}");
+        }
+        let config = fs::read_to_string(&env["KACHE_CONFIG"]).unwrap();
+        assert!(config.contains("local_max_size = \"12GiB\""), "{config}");
+        assert!(
+            config.contains(&format!(
+                "local_store = {:?}",
+                shared.join("kache").to_str().unwrap()
+            )),
+            "{config}"
+        );
+        assert!(String::from_utf8_lossy(&out.stderr).contains("compiler cache: kache"));
+    }
+}

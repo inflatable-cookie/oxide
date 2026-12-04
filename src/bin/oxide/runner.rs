@@ -152,6 +152,24 @@ fn run_barge_slot(mut invocation: Invocation, cache: &Path) -> Result<u8, String
         command.env("CARGO_HOME", PathBuf::from(shared).join("cargo"));
     }
     apply_recipe(&mut command, invocation.profile);
+    let kache_candidate = store::settings()
+        .map(|settings| settings.compiler_cache)
+        .map_err(|reason| format!("disabled (cannot read compiler-cache settings: {reason})"))
+        .and_then(wrapper::kache_barge_candidate);
+    match kache_candidate {
+        Ok(kache) => match kache.prepare() {
+            Ok(()) => {
+                eprintln!(
+                    "oxide: compiler cache: kache ({}, store {})",
+                    kache.program.display(),
+                    kache.cache.display()
+                );
+                kache.apply(&mut command);
+            }
+            Err(reason) => eprintln!("oxide: compiler cache: disabled ({reason})"),
+        },
+        Err(reason) => eprintln!("oxide: compiler cache: {reason}"),
+    }
     let mut group = match process::start_group(&mut command) {
         Ok(group) => group,
         Err(error) if exec => {

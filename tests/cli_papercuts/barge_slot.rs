@@ -2,6 +2,16 @@ use super::{private_env, Scratch};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
+const KACHE_MUTATORS: [&str; 7] = [
+    "KACHE_AUTO_CLEAN_ORPHANED_TARGETS",
+    "KACHE_AUTO_SHARE_TARGET_FILES",
+    "KACHE_AUTO_CLEAN_UNUSED_UNITS_DAYS",
+    "KACHE_AUTO_CLEAN_OUTDATED_UNITS",
+    "KACHE_AUTO_CLEAN_IDLE_TARGETS_DAYS",
+    "KACHE_AUTO_RECOVER_TARGETS",
+    "KACHE_SEED_NEW_TARGETS",
+];
+
 #[test]
 fn in_slot_wires_cargo_and_exec_without_local_custody() {
     let scratch = Scratch::new();
@@ -61,6 +71,188 @@ fn in_slot_wires_cargo_and_exec_without_local_custody() {
     assert_eq!(lines[1], cache.join("target").to_str().unwrap());
     assert_eq!(lines[2], root.join("inherited").to_str().unwrap());
     assert_eq!(&lines[5..7], &["full", "full"]);
+    assert!(!pool.exists());
+}
+
+#[test]
+fn in_slot_kache_is_shared_capped_and_used_by_cargo_and_exec() {
+    let scratch = Scratch::new();
+    let root = scratch.path();
+    let bin = root.join("bin");
+    let pool = root.join("absent-pool");
+    let cache = root.join("cache");
+    let shared = root.join("shared");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    fs::create_dir_all(&shared).unwrap();
+    let cargo = bin.join("cargo");
+    fs::write(&cargo, "#!/bin/sh\n/usr/bin/env > \"$RECORD\"\n").unwrap();
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    let kache = bin.join("kache");
+    fs::write(&kache, "#!/bin/sh\nexec \"$@\"\n").unwrap();
+    fs::set_permissions(&kache, fs::Permissions::from_mode(0o755)).unwrap();
+
+    for (args, record) in [
+        (vec!["check".to_owned()], root.join("cargo.env")),
+        (
+            vec![
+                "exec".to_owned(),
+                "--".to_owned(),
+                cargo.display().to_string(),
+            ],
+            root.join("exec.env"),
+        ),
+    ] {
+        let output = private_env(root, &bin, &pool)
+            .args(args)
+            .env("BARGE_WORK_DIR", root)
+            .env("BARGE_CACHE_DIR", &cache)
+            .env("BARGE_SHARED_CACHE_DIR", &shared)
+            .env("TMPDIR", root.parent().unwrap())
+            .env("RECORD", &record)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let env = super::environment_file(&record);
+        assert!(
+            !env["RUSTC_WRAPPER"].is_empty(),
+            "Kache was not selected: {env:#?}"
+        );
+        let shim = std::path::PathBuf::from(&env["RUSTC_WRAPPER"]);
+        assert_ne!(shim, kache);
+        assert_eq!(
+            fs::metadata(&shim).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            env["KACHE_CACHE_DIR"],
+            shared.join("kache").to_str().unwrap()
+        );
+        assert_eq!(env["KACHE_MAX_SIZE"], "12GiB");
+        assert_eq!(env["KACHE_LOCAL_ONLY"], "1");
+        assert_eq!(env["KACHE_HOST_CONFIG"], "");
+        let runtime = std::path::PathBuf::from(&env["KACHE_RUNTIME_DIR"]);
+        assert_eq!(
+            fs::metadata(runtime).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(env["KACHE_SOCKET_PATH"].len() < 100);
+        for name in KACHE_MUTATORS {
+            assert_eq!(env[name], "0", "{name}");
+        }
+        let config = fs::read_to_string(&env["KACHE_CONFIG"]).unwrap();
+        assert!(
+            config.contains(&format!(
+                "local_store = {:?}",
+                shared.join("kache").to_str().unwrap()
+            )),
+            "{config}"
+        );
+        assert!(config.contains("local_max_size = \"12GiB\""), "{config}");
+        for setting in [
+            "auto_clean_orphaned_targets = false",
+            "auto_share_target_files = false",
+            "auto_clean_unused_units_days = 0",
+            "auto_clean_outdated_units = false",
+            "auto_clean_idle_targets_days = 0",
+            "auto_recover_targets = false",
+            "seed_new_targets = false",
+        ] {
+            assert!(config.contains(setting), "{setting}: {config}");
+        }
+        assert!(config.contains("local_only = true"), "{config}");
+        assert!(config.contains("ignore_env = false"), "{config}");
+    }
+    assert!(!pool.exists());
+}
+
+#[test]
+fn in_slot_kache_fails_closed_for_disabled_or_unsafe_inputs() {
+    let scratch = Scratch::new();
+    let root = scratch.path();
+    let bin = root.join("bin");
+    let pool = root.join("absent-pool");
+    let cache = root.join("cache");
+    let shared = root.join("shared");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    fs::create_dir_all(&shared).unwrap();
+    let cargo = bin.join("cargo");
+    fs::write(&cargo, "#!/bin/sh\n/usr/bin/env > \"$RECORD\"\n").unwrap();
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    let kache = bin.join("kache");
+    fs::write(&kache, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&kache, fs::Permissions::from_mode(0o755)).unwrap();
+
+    for (case, command) in [
+        ("off", "check"),
+        ("missing-shared", "check"),
+        ("invalid-shared", "check"),
+        ("inherited-kache", "check"),
+        ("missing-kache", "check"),
+        ("unsafe-store", "check"),
+        ("off-exec", "exec"),
+        ("missing-shared-exec", "exec"),
+        ("inherited-kache-exec", "exec"),
+        ("missing-kache-exec", "exec"),
+        ("unsafe-store-exec", "exec"),
+    ] {
+        let record = root.join(format!("{case}.env"));
+        let mut cmd = private_env(root, &bin, &pool);
+        if command == "exec" {
+            cmd.args(["exec", "--"]).arg(&cargo);
+        } else {
+            cmd.arg("check");
+        }
+        cmd.env("BARGE_WORK_DIR", root)
+            .env("BARGE_CACHE_DIR", &cache)
+            .env("BARGE_SHARED_CACHE_DIR", &shared)
+            .env("RECORD", &record)
+            .env("PATH", &bin);
+        match case.strip_suffix("-exec").unwrap_or(case) {
+            "off" => {
+                cmd.env("OXIDE_COMPILER_CACHE", "off");
+            }
+            "missing-shared" => {
+                cmd.env_remove("BARGE_SHARED_CACHE_DIR");
+            }
+            "invalid-shared" => {
+                let invalid = root.join("shared-file");
+                fs::write(&invalid, "not a directory").unwrap();
+                cmd.env("BARGE_SHARED_CACHE_DIR", invalid);
+            }
+            "inherited-kache" => {
+                cmd.env("KACHE_CONFIG", "external");
+            }
+            "missing-kache" => {
+                fs::remove_file(&kache).unwrap();
+            }
+            "unsafe-store" => {
+                let store = shared.join("kache");
+                if !store.exists() {
+                    fs::create_dir(&store).unwrap();
+                }
+                fs::set_permissions(store, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            _ => unreachable!("listed fail-closed case"),
+        }
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{case}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let env = super::environment_file(&record);
+        assert_eq!(env["RUSTC_WRAPPER"], "", "{case}");
+        if case.starts_with("missing-kache") {
+            fs::write(&kache, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&kache, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
     assert!(!pool.exists());
 }
 

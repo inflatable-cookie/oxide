@@ -70,7 +70,17 @@ an explicit non-local `--platform`.
 directory overrides are cleared. A non-empty `BARGE_SHARED_CACHE_DIR` sets
 `CARGO_HOME` to its `cargo` child; otherwise the inherited home is kept.
 Oxide still applies its profile recipes and wrapper policy, and runs Cargo or
-the `exec` tool directly with the execution budget and signal handling.
+the `exec` tool directly with the execution budget and signal handling. When
+compiler-cache mode is `auto` (the default) and
+`OXIDE_ALLOW_RUSTC_WRAPPER=1` is not set, Oxide uses its isolated Kache wrapper
+with `$BARGE_SHARED_CACHE_DIR/kache` as the shared local store, capped at
+`12GiB`. `off` disables it. Activation also requires an existing shared
+directory, an executable `kache` on `PATH`, no inherited `KACHE_CONFIG`,
+`KACHE_HOST_CONFIG`, `KACHE_SOCKET_PATH`, `KACHE_RUNTIME_DIR` or
+`KACHE_CACHE_DIR`, and no `/etc/kache/config.toml`. If any requirement or
+directory check fails, Oxide sets `RUSTC_WRAPPER` to the empty string and
+continues the build. Kache's target-directory maintenance and seeding
+mutators remain disabled.
 
 ### `oxide exec`: Cargo-wrapping tools
 

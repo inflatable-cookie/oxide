@@ -69,7 +69,10 @@ pub struct Kache {
     config: PathBuf,
     socket: PathBuf,
     shim: PathBuf,
+    max_size: Option<&'static str>,
 }
+
+const BARGE_KACHE_MAX_SIZE: &str = "12GiB";
 
 const MUTATORS: &[&str] = &[
     "KACHE_AUTO_CLEAN_ORPHANED_TARGETS",
@@ -86,8 +89,6 @@ pub fn kache_candidate(
     mode: crate::config::CompilerCacheMode,
     pool: &Path,
 ) -> Result<Kache, String> {
-    use sha2::{Digest, Sha256};
-    use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
     if mode == crate::config::CompilerCacheMode::Off {
         return Err("disabled (config/env)".into());
     }
@@ -97,6 +98,48 @@ pub fn kache_candidate(
     if crate::runner::in_barge_slot_env() {
         return Err("disabled inside Barge slot".into());
     }
+    let program = kache_program()?;
+    let parent = pool.parent().ok_or("disabled (pool has no parent)")?;
+    let cache = parent.join("oxide-kache-cache-v1");
+    candidate_for(program, cache, pool, None)
+}
+
+/// Select an isolated Kache candidate for a Barge in-slot command.
+pub fn kache_barge_candidate(mode: crate::config::CompilerCacheMode) -> Result<Kache, String> {
+    if !crate::runner::in_barge_slot_env() {
+        return Err("disabled outside Barge slot".into());
+    }
+    if mode == crate::config::CompilerCacheMode::Off {
+        return Err("disabled (config/env)".into());
+    }
+    if !Policy::from_env().bypasses() {
+        return Err("inherited wrapper explicitly enabled".into());
+    }
+    let shared = std::env::var_os("BARGE_SHARED_CACHE_DIR")
+        .filter(|value| !value.is_empty())
+        .ok_or("disabled (BARGE_SHARED_CACHE_DIR is not set)")?;
+    let shared = PathBuf::from(shared);
+    let metadata = std::fs::symlink_metadata(&shared)
+        .map_err(|error| format!("disabled (cannot inspect BARGE_SHARED_CACHE_DIR: {error})"))?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err("disabled (BARGE_SHARED_CACHE_DIR must name an existing directory)".into());
+    }
+    let shared = std::fs::canonicalize(&shared)
+        .map_err(|error| format!("disabled (cannot resolve BARGE_SHARED_CACHE_DIR: {error})"))?;
+    let work = std::env::var_os("BARGE_WORK_DIR")
+        .filter(|value| !value.is_empty())
+        .ok_or("disabled (BARGE_WORK_DIR is not set)")?;
+    let program = kache_program()?;
+    candidate_for(
+        program,
+        shared.join("kache"),
+        Path::new(&work),
+        Some(BARGE_KACHE_MAX_SIZE),
+    )
+}
+
+fn kache_program() -> Result<PathBuf, String> {
+    use std::os::unix::fs::PermissionsExt;
     for name in [
         "KACHE_CONFIG",
         "KACHE_HOST_CONFIG",
@@ -119,9 +162,19 @@ pub fn kache_candidate(
         .ok_or("not installed")?;
     let program = std::fs::canonicalize(program)
         .map_err(|e| format!("disabled (cannot resolve kache: {e})"))?;
-    let parent = pool.parent().ok_or("disabled (pool has no parent)")?;
-    let cache = parent.join("oxide-kache-cache-v1");
-    let hash = Sha256::digest(pool.as_os_str().as_bytes());
+
+    Ok(program)
+}
+
+fn candidate_for(
+    program: PathBuf,
+    cache: PathBuf,
+    identity: &Path,
+    max_size: Option<&'static str>,
+) -> Result<Kache, String> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::ffi::OsStrExt;
+    let hash = Sha256::digest(identity.as_os_str().as_bytes());
     let tag = hash[..8]
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -145,6 +198,7 @@ pub fn kache_candidate(
         config,
         socket,
         shim,
+        max_size,
     })
 }
 
@@ -164,7 +218,11 @@ impl Kache {
             let s = p.to_str().ok_or("Kache paths must be UTF-8")?;
             serde_json::to_string(s).map_err(|e| e.to_string())
         };
-        Ok(format!("[cache]\nlocal_store = {}\nruntime_dir = {}\nlocal_only = true\nignore_env = false\nauto_clean_orphaned_targets = false\nauto_share_target_files = false\nauto_clean_unused_units_days = 0\nauto_clean_outdated_units = false\nauto_clean_idle_targets_days = 0\nauto_recover_targets = false\nseed_new_targets = false\n", path(&self.cache)?, path(&self.runtime)?))
+        let max_size = self
+            .max_size
+            .map(|size| format!("local_max_size = {size:?}\n"))
+            .unwrap_or_default();
+        Ok(format!("[cache]\nlocal_store = {}\n{max_size}runtime_dir = {}\nlocal_only = true\nignore_env = false\nauto_clean_orphaned_targets = false\nauto_share_target_files = false\nauto_clean_unused_units_days = 0\nauto_clean_outdated_units = false\nauto_clean_idle_targets_days = 0\nauto_recover_targets = false\nseed_new_targets = false\n", path(&self.cache)?, path(&self.runtime)?))
     }
 
     fn shim_text(&self) -> Result<String, String> {
@@ -175,6 +233,11 @@ impl Kache {
         let mut script = format!("#!/bin/sh\nunset KACHE_HOST_CONFIG KACHE_TRUST_DOMAIN\nKACHE_CONFIG={}\nKACHE_CACHE_DIR={}\nKACHE_RUNTIME_DIR={}\nKACHE_SOCKET_PATH={}\nKACHE_LOCAL_ONLY=1\nexport KACHE_CONFIG KACHE_CACHE_DIR KACHE_RUNTIME_DIR KACHE_SOCKET_PATH KACHE_LOCAL_ONLY\n", quote(&self.config)?, quote(&self.cache)?, quote(&self.runtime)?, quote(&self.socket)?);
         for name in MUTATORS {
             script.push_str(&format!("{name}=0; export {name}\n"));
+        }
+        if let Some(max_size) = self.max_size {
+            script.push_str(&format!(
+                "KACHE_MAX_SIZE={max_size}; export KACHE_MAX_SIZE\n"
+            ));
         }
         script.push_str(&format!("exec {} \"$@\"\n", quote(&self.program)?));
         Ok(script)
@@ -260,6 +323,9 @@ impl Kache {
             .env("KACHE_LOCAL_ONLY", "1");
         for name in MUTATORS {
             command.env(name, "0");
+        }
+        if let Some(max_size) = self.max_size {
+            command.env("KACHE_MAX_SIZE", max_size);
         }
     }
 }
