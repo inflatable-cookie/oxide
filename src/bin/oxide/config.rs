@@ -95,10 +95,12 @@ fn passwd_home() -> Result<OsString, String> {
 
 fn lookup_passwd_home() -> Result<OsString, String> {
     use std::ffi::CStr;
+    // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
     let mut size = 1024usize;
     loop {
         let mut buffer = vec![0 as libc::c_char; size];
+        // SAFETY: zero is a valid initial state for a passwd output buffer.
         let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
         let mut result: *mut libc::passwd = std::ptr::null_mut();
         // SAFETY: every pointer refers to live, correctly sized storage owned here.

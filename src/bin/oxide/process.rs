@@ -91,11 +91,25 @@ extern "C" fn record_signal(signal: libc::c_int) {
 /// Catch SIGINT/SIGTERM/SIGHUP/SIGQUIT so Oxide can forward them and release.
 pub fn install_signal_handlers() -> Result<(), String> {
     for signal in FORWARDED {
-        // SAFETY: `record_signal` is an `extern "C"` process-lifetime function
-        // that only stores into atomics, which is async-signal-safe.
-        let previous =
-            unsafe { libc::signal(signal, record_signal as *const () as libc::sighandler_t) };
-        if previous == libc::SIG_ERR {
+        // SAFETY: zero initializes the output struct for sigaction.
+        let mut previous: libc::sigaction = unsafe { std::mem::zeroed() };
+        // SAFETY: previous points to writable storage and the signal is valid.
+        if unsafe { libc::sigaction(signal, std::ptr::null(), &mut previous) } != 0 {
+            return Err(format!(
+                "could not inspect a signal handler: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        if previous.sa_sigaction == libc::SIG_IGN {
+            continue;
+        }
+        // SAFETY: zero initializes a sigaction, then sigemptyset initializes its mask.
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = record_signal as *const () as libc::sighandler_t;
+        // SAFETY: action has a writable mask, and the handler is an async-signal-safe function.
+        unsafe { libc::sigemptyset(&mut action.sa_mask) };
+        // SAFETY: action is initialized and signal is valid.
+        if unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) } != 0 {
             return Err(format!(
                 "could not install a signal handler: {}",
                 std::io::Error::last_os_error()

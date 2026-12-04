@@ -2600,3 +2600,19 @@ fn budget_eviction_prefers_orphans_and_preserves_lru_within_each_tier() {
         }
     }
 }
+
+#[test]
+fn no_retry_warm_mismatch_releases_its_hold_before_fallback() {
+    let fixture = Fixture::new("warm-mismatch-no-retry");
+    let pool = fixture.pool();
+    let project = fixture.dir("project");
+    let workspace = fixture.dir("workspace");
+    let first = managed::lease(request(&pool, &project, &workspace, "first")).unwrap();
+    managed::release(&pool, &first.grant.lease_id).unwrap();
+    drop(first);
+    let leased = super::pool::lease_with_mismatched_warm_and_no_retry(&request(
+        &pool, &project, &workspace, "second",
+    ));
+    assert!(leased.grant.reused_slot);
+    managed::release(&pool, &leased.grant.lease_id).unwrap();
+}

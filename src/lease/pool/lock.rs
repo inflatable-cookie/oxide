@@ -153,7 +153,7 @@ fn wait_for_pool_lock(
             return Ok(());
         }
         let error = std::io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::EWOULDBLOCK) {
+        if !matches!(error.raw_os_error(), Some(libc::EWOULDBLOCK | libc::EINTR)) {
             return Err(LeaseError::Io(format!(
                 "exclusive pool lock failed: {error}"
             )));

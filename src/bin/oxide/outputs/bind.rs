@@ -173,6 +173,9 @@ fn bind_for_command_inner(
                 "interrupted by signal {signal} while waiting for this checkout's other commands; nothing was changed"
             ));
         }
+        if crate::budget::admission_expired() {
+            return Err("admission deadline expired while waiting for this checkout's other commands; nothing was changed".to_owned());
+        }
         let lock = store.lock_binding(checkout)?;
         let Some(receipt) = context.receipt()? else {
             keyed_state_matches(None, expected)?;
@@ -196,7 +199,13 @@ fn bind_for_command_inner(
                     eprintln!("{WAITING_NOTICE}");
                     announced = true;
                 }
-                std::thread::sleep(BINDING_POLL);
+                std::thread::sleep(crate::budget::admission_deadline().map_or(
+                    BINDING_POLL,
+                    |deadline| {
+                        BINDING_POLL
+                            .min(deadline.saturating_duration_since(std::time::Instant::now()))
+                    },
+                ));
                 continue;
             }
         };
@@ -226,7 +235,13 @@ fn bind_for_command_inner(
                     eprintln!("{WAITING_NOTICE}");
                     announced = true;
                 }
-                std::thread::sleep(BINDING_POLL);
+                std::thread::sleep(crate::budget::admission_deadline().map_or(
+                    BINDING_POLL,
+                    |deadline| {
+                        BINDING_POLL
+                            .min(deadline.saturating_duration_since(std::time::Instant::now()))
+                    },
+                ));
             }
         }
     }

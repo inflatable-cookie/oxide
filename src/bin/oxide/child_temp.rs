@@ -303,6 +303,15 @@ pub(crate) fn discard(owned: &Owned) -> Result<(), String> {
 /// A directory held open for removal. Entries are named relative to it, so a
 /// path that is swapped for a link after the handle was opened cannot redirect
 /// a removal outside the tree the handle names.
+struct DirStream(*mut libc::DIR);
+
+impl Drop for DirStream {
+    fn drop(&mut self) {
+        // SAFETY: the stream is owned here and closed exactly once.
+        unsafe { libc::closedir(self.0) };
+    }
+}
+
 pub(crate) struct Dir(OwnedFd);
 
 /// One entry's identity and kind, read without following a link.
@@ -410,6 +419,7 @@ impl Dir {
             unsafe { libc::close(fd) };
             return Err(error);
         }
+        let dir = DirStream(dir);
         let mut names = Vec::new();
         let read = loop {
             // `readdir` reports both end of directory and failure through
@@ -419,7 +429,7 @@ impl Dir {
             // reads it.
             unsafe { errno_cell().write(0) };
             // SAFETY: `dir` is open until closedir below.
-            let entry = unsafe { libc::readdir(dir) };
+            let entry = unsafe { libc::readdir(dir.0) };
             if entry.is_null() {
                 // SAFETY: the cell belongs to this thread.
                 let error = unsafe { errno_cell().read() };
@@ -436,8 +446,6 @@ impl Dir {
                 names.push(OsStr::from_bytes(bytes).to_owned());
             }
         };
-        // SAFETY: `dir` is open and not used after this call.
-        unsafe { libc::closedir(dir) };
         read.map(|()| names)
     }
 }

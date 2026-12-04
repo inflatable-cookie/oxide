@@ -953,10 +953,15 @@ impl ExecPermits {
         drop(locks);
         self.store.remove_dead_waiter_files(queue.dead);
         if recover {
+            struct RestoreDeadline(Option<std::time::Instant>);
+            impl Drop for RestoreDeadline {
+                fn drop(&mut self) {
+                    oxide_storage::lease::set_admission_deadline(self.0);
+                }
+            }
+            let _restore = RestoreDeadline(oxide_storage::lease::admission_deadline());
             oxide_storage::lease::set_admission_deadline(wait.deadline());
-            let recovered = self.store.recover_permit_capacity();
-            oxide_storage::lease::set_admission_deadline(None);
-            recovered?;
+            self.store.recover_permit_capacity()?;
         }
         Ok(None)
     }

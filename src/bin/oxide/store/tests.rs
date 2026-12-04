@@ -4669,3 +4669,14 @@ fn orphan_checkout_observation_is_conservative() {
     )));
     fs::remove_dir_all(root).unwrap();
 }
+
+pub(crate) fn record_running_checkout(store: &Store, checkout: &Path) {
+    store
+        .save(&state_with(vec![custody_record(
+            1,
+            checkout,
+            Phase::Running,
+            None,
+        )]))
+        .unwrap();
+}

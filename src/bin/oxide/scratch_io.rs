@@ -82,6 +82,7 @@ fn safe_root(root: &Path, mount: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(root) else {
         return false;
     };
+    // SAFETY: getuid has no preconditions.
     root.is_absolute()
         && root != mount
         && meta.is_dir()
@@ -229,6 +230,7 @@ fn write_document(path: &Path, bytes: &[u8], limit: usize, exclusive: bool) -> R
         .create(parent)
         .map_err(|e| e.to_string())?;
     let meta = fs::symlink_metadata(parent).map_err(|e| e.to_string())?;
+    // SAFETY: getuid has no preconditions.
     if !meta.is_dir()
         || meta.file_type().is_symlink()
         || meta.uid() != unsafe { libc::getuid() }
@@ -257,7 +259,8 @@ fn write_document(path: &Path, bytes: &[u8], limit: usize, exclusive: bool) -> R
                 } else {
                     fs::rename(&tmp, path)
                 }
-            });
+            })
+            .and_then(|()| fs::File::open(parent)?.sync_all());
         if exclusive || result.is_err() {
             let _ = fs::remove_file(&tmp);
         }
@@ -273,13 +276,12 @@ fn identity_bytes(
     uuid: &str,
     schema: &str,
 ) -> Result<Vec<u8>, String> {
-    let created_ms = std::time::SystemTime::now()
+    let created_ms: u64 = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| e.to_string())?
         .as_millis()
         .try_into()
         .map_err(|_| "clock overflow")?;
-    let created_ms: u64 = created_ms;
     serde_json::to_vec(
         &serde_json::json!({"schema": schema, "pool": pool, "scratch_root": root,
         "mount_point": mount, "volume_uuid": uuid, "created_ms": created_ms}),
