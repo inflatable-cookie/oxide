@@ -75,6 +75,9 @@ pub struct Kache {
 const BARGE_KACHE_MAX_SIZE: &str = "12GiB";
 /// Keep Unix-domain socket paths below the supported 100-byte limit.
 const KACHE_SOCKET_PATH_LIMIT: usize = 100;
+/// Test-only opt-in to keep the long-path fallback inside test scratch.
+#[cfg(debug_assertions)]
+const TEST_KACHE_SCRATCH_RUNTIME: &str = "OXIDE_TEST_KACHE_SCRATCH_RUNTIME";
 
 const MUTATORS: &[&str] = &[
     "KACHE_AUTO_CLEAN_ORPHANED_TARGETS",
@@ -225,10 +228,13 @@ fn candidate_for(
 }
 
 fn kache_short_runtime_root() -> Result<Option<PathBuf>, &'static str> {
-    // Debug test runs use a cwd-relative directory inside assigned scratch,
-    // which keeps the socket short even when the scratch root is itself long.
+    // Integration tests opt into a cwd-relative directory inside assigned
+    // scratch. Ordinary debug and release binaries keep the /tmp fallback.
     #[cfg(debug_assertions)]
     {
+        if std::env::var_os(TEST_KACHE_SCRATCH_RUNTIME).as_deref() != Some(OsStr::new("1")) {
+            return Ok(None);
+        }
         let internal_root = std::env::var_os("OXIDE_TEST_INTERNAL_ROOT");
         let task_root = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT");
         let (internal_root, task_root) = match (internal_root, task_root) {

@@ -142,6 +142,32 @@ fn isolated_kache_is_applied_and_skips_seeding() {
 }
 
 #[test]
+fn debug_binary_keeps_tmp_fallback_with_only_task_scratch_configured() {
+    let scratch = Scratch::new();
+    let root = scratch.path();
+    fixture(root);
+    let long_tmp = root.join(format!("tmp-{}", "y".repeat(120)));
+    fs::create_dir_all(&long_tmp).unwrap();
+    let output = run(command(root)
+        .arg("status")
+        .env("TMPDIR", &long_tmp)
+        .env("OXIDE_TASK_SCRATCH_ROOT", root)
+        .env_remove("OXIDE_TEST_INTERNAL_ROOT")
+        .env_remove("OXIDE_TEST_KACHE_SCRATCH_RUNTIME"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("compiler cache: kache"), "{stdout}");
+
+    let output = run(command(root)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .arg("status")
+        .env("TMPDIR", &long_tmp)
+        .env("OXIDE_TASK_SCRATCH_ROOT", root)
+        .env_remove("OXIDE_TEST_KACHE_SCRATCH_RUNTIME"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("compiler cache: kache"), "{stdout}");
+}
+
+#[test]
 fn cold_seed_opt_out_is_silent_with_active_kache() {
     let scratch = Scratch::new();
     let root = scratch.path();
