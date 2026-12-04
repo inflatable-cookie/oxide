@@ -236,34 +236,9 @@ impl Kache {
 
     /// Create or verify private state before deciding whether seeding can be skipped.
     pub fn prepare(&self) -> Result<(), String> {
-        use std::io::Write;
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         private_cache_dir(&self.cache)?;
         private_cache_dir(&self.runtime)?;
-        let text = self.config_text()?;
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true).mode(0o600);
-        match options.open(&self.config) {
-            Ok(mut file) => file
-                .write_all(text.as_bytes())
-                .map_err(|e| format!("cannot write Kache config: {e}"))?,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(format!("cannot create Kache config: {e}")),
-        }
-        let metadata = std::fs::symlink_metadata(&self.config)
-            .map_err(|e| format!("cannot inspect Kache config: {e}"))?;
-        if !metadata.is_file()
-            || metadata.uid() != unsafe { libc::geteuid() }
-            || metadata.mode() & 0o777 != 0o600
-            || metadata.len() != text.len() as u64
-        {
-            return Err("Kache config is not a private regular file with the expected size".into());
-        }
-        if std::fs::read(&self.config).map_err(|e| format!("cannot read Kache config: {e}"))?
-            != text.as_bytes()
-        {
-            return Err("Kache config differs from Oxide's expected configuration".into());
-        }
+        write_private_file(&self.config, self.config_text()?.as_bytes(), 0o600)?;
         write_private_file(&self.shim, self.shim_text()?.as_bytes(), 0o700)?;
         Ok(())
     }

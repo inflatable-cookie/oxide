@@ -870,9 +870,10 @@ fn seed_recipient(
     let (mut held, mut gate, mut binding) = leased;
     let mut production = None;
     let _timing = timing::span(Phase::Seeding);
-    if request.kache_active {
+    let seed_enabled = cold_seed_active(std::env::var_os("OXIDE_COLD_SEED").as_deref());
+    if seed_enabled && request.kache_active {
         eprintln!("oxide: seeding skipped: kache active");
-    } else if cold_seed_active(std::env::var_os("OXIDE_COLD_SEED").as_deref()) {
+    } else if seed_enabled {
         let seedable = match seed_sources::Production::prepare(
             invocation,
             &request.key.checkout,

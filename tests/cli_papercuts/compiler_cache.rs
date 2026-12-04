@@ -126,6 +126,19 @@ fn isolated_kache_is_applied_and_skips_seeding() {
 }
 
 #[test]
+fn cold_seed_opt_out_is_silent_with_active_kache() {
+    let scratch = Scratch::new();
+    let root = scratch.path();
+    fixture(root);
+    let output = run(command(root).arg("check").env("OXIDE_COLD_SEED", "0"));
+    let environment = super::environment_file(&root.join("record"));
+    assert!(!environment["RUSTC_WRAPPER"].is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("compiler cache: kache"), "{stderr}");
+    assert!(!stderr.contains("seeding"), "{stderr}");
+}
+
+#[test]
 fn config_precedence_and_inherited_kache_settings_fail_closed() {
     let scratch = Scratch::new();
     let root = scratch.path();
