@@ -65,21 +65,21 @@ pub(crate) fn run(args: &[OsString]) -> Result<u8, String> {
         .as_ref()
         .map_err(|e| e.clone())
         .and_then(|_| Store::open_recorded(&settings));
-    let pool = recorded
+    let removable = recorded
         .as_ref()
         .ok()
         .and_then(|store| store.as_ref())
-        .and_then(|internal| removable::status(internal, false).ok().flatten())
+        .map(|internal| removable::status(internal, mode == StatusMode::Measure));
+    let pool = removable
+        .as_ref()
+        .and_then(|result| result.as_ref().ok())
+        .and_then(Option::as_ref)
         .filter(|status| status.present)
-        .and_then(|status| status.recorded.ok())
-        .map(|store| store.payload)
+        .and_then(|status| status.recorded.as_ref().ok())
+        .map(|store| store.payload.clone())
         .unwrap_or_else(|| settings.pool.clone());
-    if wrapper::Policy::from_env() == wrapper::Policy::Keep {
-        println!(
-            "{}",
-            wrapper::status_line(wrapper::Policy::from_env(), &wrapper::inherited(&[]))
-        );
-    } else {
+    let policy = wrapper::Policy::from_env();
+    if policy != wrapper::Policy::Keep {
         match wrapper::kache_candidate(settings.compiler_cache, &pool) {
             Ok(kache) => match kache.inspect() {
                 Ok(()) => println!(
@@ -91,11 +91,8 @@ pub(crate) fn run(args: &[OsString]) -> Result<u8, String> {
             },
             Err(reason) => println!("compiler cache: {reason}"),
         }
-        println!(
-            "{}",
-            wrapper::status_line(wrapper::Policy::from_env(), &wrapper::inherited(&[]))
-        );
     }
+    println!("{}", wrapper::status_line(policy, &wrapper::inherited(&[])));
     let mut budget = MeasureBudget::new();
     let mut control = None;
     match recorded {
@@ -106,7 +103,12 @@ pub(crate) fn run(args: &[OsString]) -> Result<u8, String> {
         ),
         Ok(Some(store)) => {
             control = Some(store.control().to_path_buf());
-            print_pools(&store, mode, &mut budget)?;
+            print_pools(
+                &store,
+                mode,
+                &mut budget,
+                removable.expect("opened store has removable status")?,
+            )?;
         }
         Err(error) => println!("  cannot open: {error}"),
     }
@@ -151,9 +153,9 @@ fn print_pools(
     internal: &Store,
     mode: StatusMode,
     budget: &mut MeasureBudget,
+    removable: Option<removable::RemovableStatus>,
 ) -> Result<(), String> {
     let measured = mode == StatusMode::Measure;
-    let removable = removable::status(internal, measured)?;
     let removable_report = match removable.as_ref().map(|status| &status.recorded) {
         Some(Ok(store)) => Some(store.report(mode.accounting(), budget.remaining_ms())?),
         _ => None,

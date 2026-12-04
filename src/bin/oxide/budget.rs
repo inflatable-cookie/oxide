@@ -19,6 +19,7 @@
 use oxide_storage::timing;
 use std::ffi::OsString;
 use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::io::RawFd;
 use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
@@ -733,7 +734,7 @@ pub fn report_stop(origin: Origin) {
 
 /// The caller's pipe, duplicated once.
 struct Events {
-    fd: RawFd,
+    fd: OwnedFd,
     seq: u64,
 }
 
@@ -795,7 +796,8 @@ impl Events {
         // SAFETY: F_SETFD on a descriptor we were given.
         unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
         Ok(Self {
-            fd: duplicate,
+            // SAFETY: F_DUPFD_CLOEXEC returned a new owned descriptor.
+            fd: unsafe { OwnedFd::from_raw_fd(duplicate) },
             seq: 0,
         })
     }
@@ -808,16 +810,14 @@ impl Events {
             return false;
         }
         // SAFETY: `line` is live for the call and `fd` is our private duplicate.
-        let written =
-            unsafe { libc::write(self.fd, line.as_ptr().cast::<libc::c_void>(), line.len()) };
+        let written = unsafe {
+            libc::write(
+                self.fd.as_raw_fd(),
+                line.as_ptr().cast::<libc::c_void>(),
+                line.len(),
+            )
+        };
         written == isize::try_from(line.len()).unwrap_or(-1)
-    }
-}
-
-impl Drop for Events {
-    fn drop(&mut self) {
-        // SAFETY: closing our own duplicate.
-        unsafe { libc::close(self.fd) };
     }
 }
 
@@ -1135,7 +1135,7 @@ pub(crate) fn clear() {
 /// Test helper: the raw duplicate descriptor, for loss tests.
 #[cfg(test)]
 pub(crate) fn events_fd() -> Option<i32> {
-    with(|state| state.and_then(|state| state.events.as_ref().map(|events| events.fd)))
+    with(|state| state.and_then(|state| state.events.as_ref().map(|events| events.fd.as_raw_fd())))
 }
 
 /// Test helper: whether the stream is disabled.

@@ -47,6 +47,7 @@ pub(crate) fn run_invocation(invocation: Invocation) -> Result<u8, String> {
     LEASED.set(true);
     let front_door = timing::span(Phase::FrontDoor);
     if let Some(cache) = barge_slot()? {
+        drop(front_door);
         return run_barge_slot(invocation, &cache);
     }
     // A malformed platform request is refused before any effect.
@@ -121,13 +122,19 @@ fn run_barge_slot(mut invocation: Invocation, cache: &Path) -> Result<u8, String
             .split_first()
             .ok_or("exec requires a command")?;
         let mut command = Command::new(program);
-        command.args(args);
+        command.args(args).stdin(exec_stdin());
         command
     } else {
         if invocation.command == "run" {
             invocation.cargo_args[0] = OsString::from("run");
             if !invocation.json_messages {
-                invocation.cargo_args.pop();
+                if let Some(index) = invocation
+                    .cargo_args
+                    .iter()
+                    .rposition(|arg| arg == "--message-format=json-render-diagnostics")
+                {
+                    invocation.cargo_args.remove(index);
+                }
             }
             if !invocation.program_args.is_empty() {
                 invocation.cargo_args.push(OsString::from("--"));
@@ -167,12 +174,12 @@ fn run_barge_slot(mut invocation: Invocation, cache: &Path) -> Result<u8, String
         },
         Err(reason) => eprintln!("oxide: compiler cache: {reason}"),
     }
-    let mut group = match process::start_group(&mut command) {
+    let mut group = match timing::timed(Phase::Spawn, || process::start_group(&mut command)) {
         Ok(group) => group,
         Err(error) if exec => {
             eprintln!(
                 "oxide: could not start {}: {error}",
-                invocation.tool[0].to_string_lossy()
+                wrapper::shown(&invocation.tool[0].to_string_lossy())
             );
             let code = if error.kind() == std::io::ErrorKind::NotFound {
                 127
@@ -211,8 +218,13 @@ fn run_barge_slot(mut invocation: Invocation, cache: &Path) -> Result<u8, String
         },
     );
     let mut stop = process::Stop::new();
-    let status = process::wait_leader_budgeted(&mut group, &mut stop)?;
-    let closed = process::wait_group_empty_budgeted(group.id, &mut stop).is_some();
+    let status = timing::timed(Phase::Child, || {
+        process::wait_leader_budgeted(&mut group, &mut stop)
+    })?;
+    let closed = timing::timed(Phase::GroupClosure, || {
+        process::wait_group_empty_budgeted(group.id, &mut stop)
+    })
+    .is_some();
     if let Some(origin) = budget::origin() {
         budget::report_stop(origin);
     }

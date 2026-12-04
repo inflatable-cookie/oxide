@@ -557,3 +557,84 @@ fn in_slot_budget_reports_stop_and_spawn_failure() {
         }
     }
 }
+
+#[test]
+fn in_slot_exec_detaches_terminal_input_and_times_child() {
+    use std::os::fd::FromRawFd;
+    use std::process::Stdio;
+    let scratch = Scratch::new();
+    let root = scratch.path();
+    let bin = root.join("bin");
+    let cache = root.join("cache");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    let mut master = -1;
+    let mut slave = -1;
+    // SAFETY: openpty writes both valid descriptor outputs; optional arguments are null.
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        },
+        0
+    );
+    // SAFETY: openpty returned new owned descriptors.
+    let _master = unsafe { std::fs::File::from_raw_fd(master) };
+    // SAFETY: openpty returned new owned descriptors.
+    let slave = unsafe { std::fs::File::from_raw_fd(slave) };
+    let out = private_env(root, &bin, &root.join("pool"))
+        .args([
+            "exec",
+            "--",
+            "/bin/sh",
+            "-c",
+            "test ! -t 0 && test -c /dev/stdin && sleep 0.1",
+        ])
+        .env("BARGE_WORK_DIR", root)
+        .env("BARGE_CACHE_DIR", &cache)
+        .env("OXIDE_TIMING", "1")
+        .stdin(Stdio::from(slave))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let line = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("oxide: timing "))
+        .unwrap();
+    let data: serde_json::Value = serde_json::from_str(line).unwrap();
+    let phases = &data["phases_ms"];
+    assert!(phases["spawn"].as_f64().unwrap() > 0.0, "{stderr}");
+    assert!(phases["child"].as_f64().unwrap() >= 50.0, "{stderr}");
+    assert!(phases["group_closure"].as_f64().unwrap() > 0.0, "{stderr}");
+}
+
+#[test]
+fn in_slot_preserves_inherited_ignored_hangup() {
+    let scratch = Scratch::new();
+    let root = scratch.path();
+    let cache = root.join("cache");
+    fs::create_dir_all(&cache).unwrap();
+    let out = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "trap '' HUP; exec \"$1\" exec -- /bin/sh -c 'kill -HUP $PPID; sleep 0.1'",
+            "sh",
+            super::OXIDE,
+        ])
+        .env("BARGE_WORK_DIR", root)
+        .env("BARGE_CACHE_DIR", &cache)
+        .env("OXIDE_COMPILER_CACHE", "off")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

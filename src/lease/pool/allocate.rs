@@ -48,9 +48,9 @@ fn walk_slot_tree(
     entries: &mut u64,
     files: &mut u64,
 ) -> Option<u64> {
-    let mut directories = vec![path.to_path_buf()];
+    let mut directories = vec![(path.to_path_buf(), 0_usize)];
     let mut total = 0_u64;
-    while let Some(directory) = directories.pop() {
+    while let Some((directory, depth)) = directories.pop() {
         if Instant::now() >= deadline {
             return None;
         }
@@ -62,14 +62,20 @@ fn walk_slot_tree(
             if Instant::now() >= deadline {
                 return None;
             }
+            if *entries >= crate::inventory::DEFAULT_MAX_ENTRIES {
+                return None;
+            }
+            *entries += 1;
             let child = entry.ok()?.path();
             let metadata = fs::symlink_metadata(&child).ok()?;
             if metadata.is_symlink() || metadata.dev() != device {
                 continue;
             }
-            *entries = entries.saturating_add(1);
             if metadata.is_dir() {
-                directories.push(child);
+                if depth >= crate::inventory::DEFAULT_MAX_DEPTH {
+                    return None;
+                }
+                directories.push((child, depth + 1));
             } else {
                 *files = files.saturating_add(1);
                 total = total.saturating_add(metadata.len());
@@ -237,15 +243,16 @@ impl Pool {
                         && slot.profile == request.profile
                 });
                 if !still_matches {
-                    *pre_lease = prelock::PreLease::Warm {
-                        slot_id,
-                        incarnation,
-                        root_id,
-                        hold,
-                    };
                     if allow_retry {
+                        *pre_lease = prelock::PreLease::Warm {
+                            slot_id,
+                            incarnation,
+                            root_id,
+                            hold,
+                        };
                         return Ok(prelock::LockedOutcome::Retry);
                     }
+                    drop(hold);
                     let mut leased = self.lease_inner(request)?;
                     leased.hold = self.pending_hold.take();
                     self.attach_eviction_notes(&mut leased);
@@ -772,7 +779,6 @@ impl Pool {
                 return Err(error);
             }
         };
-        let mut protection: Option<BTreeMap<PathBuf, barge::RootInfo>> = None;
         while self
             .ledger
             .slots
@@ -781,7 +787,7 @@ impl Pool {
             .fold(0, u64::saturating_add)
             >= self.budget
         {
-            match self.evict_one_idle_listed(Phase::Eviction, &mut protection, |id| {
+            match self.evict_one_idle_listed(Phase::Eviction, |id| {
                 !unmeasured.iter().any(|slot| slot.slot_id == id.to_string())
             }) {
                 Ok(Evicted::None) => {
@@ -883,11 +889,6 @@ impl Pool {
             admission_cost::in_phase(Phase::Eviction, || self.make_slot_room())?;
         }
         let (charges, unmeasured) = self.admission_charges()?;
-        // One protection listing decides every victim this loop retires:
-        // retiring a root changes nothing about the roots that stay
-        // candidates, so a fresh listing per victim re-read the same inventory
-        // (oxide#337). It is taken only when the loop first needs it.
-        let mut protection: Option<BTreeMap<PathBuf, barge::RootInfo>> = None;
         while self
             .ledger
             .slots
@@ -896,7 +897,7 @@ impl Pool {
             .fold(0, u64::saturating_add)
             >= self.budget
         {
-            match self.evict_one_idle_listed(Phase::Eviction, &mut protection, |id| {
+            match self.evict_one_idle_listed(Phase::Eviction, |id| {
                 !unmeasured.iter().any(|slot| slot.slot_id == id.to_string())
             })? {
                 Evicted::None => return Err(LeaseError::Full),
@@ -1142,5 +1143,32 @@ impl Pool {
             full,
             slots,
         })
+    }
+}
+
+#[cfg(test)]
+mod walk_tests {
+    use super::*;
+
+    #[test]
+    fn slot_tree_refuses_entry_and_depth_limits() {
+        let root = std::env::temp_dir().join(format!("oxide-walk-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("entry"), b"x").unwrap();
+        let device = fs::metadata(&root).unwrap().dev();
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        let mut entries = crate::inventory::DEFAULT_MAX_ENTRIES;
+        let mut files = 0;
+        assert_eq!(
+            walk_slot_tree(&root, device, deadline, &mut entries, &mut files),
+            None
+        );
+        let mut path = root.clone();
+        for _ in 0..=crate::inventory::DEFAULT_MAX_DEPTH {
+            path.push("d");
+            fs::create_dir(&path).unwrap();
+        }
+        assert_eq!(slot_tree_bytes(&root, deadline), None);
+        fs::remove_dir_all(root).unwrap();
     }
 }

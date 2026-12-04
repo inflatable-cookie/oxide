@@ -866,17 +866,12 @@ impl Pool {
         phase: Phase,
         eligible: impl Fn(u64) -> bool,
     ) -> Result<Evicted, LeaseError> {
-        let mut protection = None;
-        self.evict_one_idle_listed(phase, &mut protection, eligible)
+        self.evict_one_idle_listed(phase, eligible)
     }
 
-    /// [`Self::evict_one_idle_with`] over a protection-listing cache the caller
-    /// owns, so a loop that retires several victims lists protection once
-    /// (oxide#337). The listing is still taken only when a candidate exists.
     pub(super) fn evict_one_idle_listed(
         &mut self,
         phase: Phase,
-        protection: &mut Option<BTreeMap<PathBuf, barge::RootInfo>>,
         eligible: impl Fn(u64) -> bool,
     ) -> Result<Evicted, LeaseError> {
         let candidates = self.ranked_idle(eligible);
@@ -885,9 +880,7 @@ impl Pool {
         }
         let defer = phase != Phase::Reserve;
         for (_, id) in candidates {
-            match admission_cost::in_phase(phase, || {
-                self.retire_idle_slot_known(id, protection.as_ref(), defer)
-            }) {
+            match admission_cost::in_phase(phase, || self.retire_idle_slot_known(id, None, defer)) {
                 Ok(None) => return Ok(Evicted::Retired),
                 Ok(Some(kept)) => return Ok(Evicted::KeptTrash(kept)),
                 Err(LeaseError::Busy) => continue,
@@ -898,23 +891,24 @@ impl Pool {
     }
 
     fn ranked_idle(&self, eligible: impl Fn(u64) -> bool) -> Vec<(u64, u64)> {
-        let mut candidates: Vec<(u64, u64)> = self
+        let mut candidates: Vec<_> = self
             .ledger
             .slots
             .iter()
             .filter(|slot| slot.is_idle() && slot.owned && slot.root.is_some() && eligible(slot.id))
-            .map(|slot| (slot.rank, slot.id))
-            .collect();
-        candidates.sort_unstable_by_key(|(rank, id)| {
-            let orphan = self.slot(*id).is_some_and(|slot| {
-                self.orphaned_checkouts.contains(&(
+            .map(|slot| {
+                let orphan = self.orphaned_checkouts.contains(&(
                     slot.id,
                     slot.incarnation,
                     slot.workspace.clone(),
-                ))
-            });
-            (!orphan, *rank, *id)
-        });
+                ));
+                (!orphan, slot.rank, slot.id)
+            })
+            .collect();
+        candidates.sort_unstable();
         candidates
+            .into_iter()
+            .map(|(_, rank, id)| (rank, id))
+            .collect()
     }
 }

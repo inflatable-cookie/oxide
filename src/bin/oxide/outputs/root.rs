@@ -102,6 +102,7 @@ fn create_directory_component(
     }
     // SAFETY: `opened` is a newly owned descriptor.
     let opened = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(opened) };
+    // SAFETY: opened owns a live directory descriptor.
     if created
         && unsafe { libc::fchmod(std::os::unix::io::AsRawFd::as_raw_fd(&opened), 0o755) } != 0
     {

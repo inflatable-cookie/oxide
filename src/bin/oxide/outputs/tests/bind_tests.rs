@@ -1777,3 +1777,47 @@ fn paths_in_receipts_are_absolute() {
     assert!(!safe_absolute(Path::new("target")));
     assert!(!safe_absolute(Path::new("/work/../target")));
 }
+
+#[test]
+fn custody_wait_stops_at_admission_deadline() {
+    let fixture = Fixture::new();
+    let store = pool_store(&fixture.root.join("pool"));
+    register_at(&fixture, store.owner_control(), DriveMode::Permanent);
+    let context = Context::new(
+        Some(store.owner_control().to_path_buf()),
+        fixture.checkout.clone(),
+    );
+    let committed = transition(
+        &context,
+        &fixture.receipt(),
+        &fixture.local(),
+        Start::Any,
+        NonceAuthority::Unkeyed,
+    )
+    .unwrap();
+    let mut receipt = committed.clone();
+    receipt.state = ReceiptState::Prepared;
+    receipt.link_mut().prepared = Some(Prepared {
+        generation: committed.generation + 1,
+        to: committed.selected().unwrap().clone(),
+        link: context.link(),
+    });
+    write_receipt(store.owner_control(), &receipt).unwrap();
+    crate::store::tests::record_running_checkout(&store, &fixture.checkout);
+    crate::budget::install(crate::budget::Options {
+        admission: Some(Duration::from_millis(100)),
+        ..Default::default()
+    })
+    .unwrap();
+    let plan = whole_target_plan(committed.selected().cloned());
+    let started = std::time::Instant::now();
+    let result = bind_for_command(&store, &fixture.checkout, 0, Some(&plan), None, false);
+    crate::budget::clear();
+    let error = match result {
+        Ok(_) => panic!("waiting custody bound"),
+        Err(error) => error,
+    };
+    assert!(error.contains("admission deadline"), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_eq!(context.receipt().unwrap().unwrap(), receipt);
+}

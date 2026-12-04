@@ -454,3 +454,27 @@ impl Drop for Pool {
         drop(self.pending_hold.take());
     }
 }
+
+#[cfg(test)]
+pub(super) fn lease_with_mismatched_warm_and_no_retry(request: &LeaseRequest) -> Leased {
+    use prelock::{prepare_lease, prepare_open, LockedOutcome, PreLease};
+    let pre_open = prepare_open(&request.pool, None).unwrap();
+    let mut prepared = prepare_lease(request, &pre_open, false).unwrap();
+    match &mut prepared {
+        PreLease::Warm { incarnation, .. } => *incarnation += 1,
+        _ => panic!("expected a warm hold"),
+    }
+    let LockedOutcome::Done(mut pool) =
+        Pool::open_observed_with_prelock(&request.pool, Phase::Accounting, Some(pre_open), true)
+            .unwrap()
+    else {
+        panic!("pool changed")
+    };
+    let LockedOutcome::Done(leased) = pool
+        .lease_with_prelock(request, &mut prepared, false)
+        .unwrap()
+    else {
+        panic!("unexpected retry")
+    };
+    leased
+}

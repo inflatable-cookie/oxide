@@ -193,7 +193,14 @@ fn candidate_for(
             let uid = unsafe { libc::geteuid() };
             let (short_root, test_relative_runtime) = match kache_short_runtime_root() {
                 Ok(Some(root)) => (root, true),
-                Ok(None) => (PathBuf::from("/tmp"), false),
+                Ok(None) => (
+                    PathBuf::from(if cfg!(target_os = "macos") {
+                        "/private/tmp"
+                    } else {
+                        "/tmp"
+                    }),
+                    false,
+                ),
                 Err(reason) => return Err(format!("disabled ({reason})")),
             };
             (
@@ -316,7 +323,8 @@ impl Kache {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Ok(m)
                     if m.is_dir()
-                        && m.uid() == unsafe { libc::geteuid() }
+                        // SAFETY: geteuid has no preconditions.
+                    && m.uid() == unsafe { libc::geteuid() }
                         && m.mode() & 0o777 == 0o700 => {}
                 Ok(_) => {
                     return Err(format!(
@@ -343,6 +351,7 @@ impl Kache {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Ok(m)
                 if m.is_file()
+                    // SAFETY: geteuid has no preconditions.
                     && m.uid() == unsafe { libc::geteuid() }
                     && m.mode() & 0o777 == 0o600
                     && m.len() == self.config_text()?.len() as u64 =>
@@ -418,6 +427,7 @@ fn verify_private_file(path: &Path, text: &[u8], mode: u32) -> Result<(), String
     let metadata = std::fs::symlink_metadata(path)
         .map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
     if !metadata.is_file()
+        // SAFETY: geteuid has no preconditions.
         || metadata.uid() != unsafe { libc::geteuid() }
         || metadata.mode() & 0o777 != mode
         || metadata.len() != text.len() as u64
@@ -467,6 +477,7 @@ fn verify_cache_marker(path: &Path) -> Result<(), String> {
     let metadata = std::fs::symlink_metadata(&marker)
         .map_err(|e| format!("cannot verify Kache store marker: {e}"))?;
     if !metadata.is_file()
+        // SAFETY: geteuid has no preconditions.
         || metadata.uid() != unsafe { libc::geteuid() }
         || metadata.mode() & 0o777 != 0o600
         || metadata.len() != 21
@@ -489,6 +500,7 @@ fn private_dir(path: &Path) -> Result<(), String> {
     let metadata = std::fs::symlink_metadata(path)
         .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
     if !metadata.is_dir()
+        // SAFETY: geteuid has no preconditions.
         || metadata.uid() != unsafe { libc::geteuid() }
         || metadata.mode() & 0o777 != 0o700
     {
