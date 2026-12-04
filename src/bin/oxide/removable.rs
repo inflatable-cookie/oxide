@@ -1151,21 +1151,6 @@ fn require_location(area: &barge::Area) -> Result<PathBuf, String> {
     }
 }
 
-/// Recheck Barge's location before a removable child/seed starts. Reserve is
-/// a pruning signal, not a reason to switch to another volume.
-pub(crate) fn verified_registration(
-    control: &Path,
-    registration: &Registration,
-) -> Result<(), String> {
-    let area = registered_area(control, registration)?.ok_or_else(|| {
-        format!(
-            "registered volume {} is absent",
-            registration.mount_point.display()
-        )
-    })?;
-    verify_location(&area, registration)
-}
-
 fn verify_location(area: &barge::Area, registration: &Registration) -> Result<(), String> {
     require_location(area)?;
     if !volume::writable(&registration.mount_point)? {

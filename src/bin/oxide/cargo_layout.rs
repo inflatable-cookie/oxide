@@ -9,9 +9,8 @@
 //! version is only the default.
 //!
 //! This module reads names and directory shapes. It opens no fingerprint,
-//! dep-info or artifact file, and it writes nothing. Owning contracts:
-//! [workflow](../../../docs/knowledge/contracts/workflow.md#cargo-version-matrix)
-//! and [cold-slot seeding](../../../docs/knowledge/contracts/cold-slot-seeding.md).
+//! dep-info or artifact file, and it writes nothing. See the
+//! [workflow contract](../../../docs/knowledge/contracts/workflow.md#cargo-version-matrix).
 
 use oxide_storage::inventory::{inventory_directory, Category, InventoryLimits};
 use std::fs;
@@ -30,10 +29,6 @@ pub(crate) const CARGO_1_100_0_RELEASE: &str = "cargo 1.100.0 ";
 pub(crate) const CARGO_1_97_1: &str = "cargo 1.97.1 (c980f4866 ";
 pub(crate) const CARGO_1_100_0: &str = "cargo 1.100.0 (3acc79c0c ";
 
-/// `cargo -V` prefixes of verified releases whose default layout is v2.
-/// Each entry must also be in `VERIFIED_CARGO`.
-const V2_CARGO: [&str; 1] = [CARGO_1_100_0];
-
 /// Profile directory names Cargo writes beneath a target directory.
 const PROFILES: [&str; 2] = ["debug", "release"];
 /// Top-level names that are never a triple directory.
@@ -45,26 +40,6 @@ const MAX_INVENTORY_ENTRIES: u64 = 50_000;
 const MAX_INVENTORY_DEPTH: usize = 24;
 const MAX_INVENTORY_OUTPUT: usize = 4096;
 const MAX_INVENTORY_MS: u64 = 2_000;
-
-/// The layout a verified Cargo release writes by default.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Layout {
-    V1,
-    V2,
-}
-
-/// The default layout of a verified Cargo, from its `cargo -V` line.
-/// Opt-outs are not seen here; [`holds_v2_build`] reads what was written.
-pub(crate) fn default_for(cargo_version: &str) -> Layout {
-    if V2_CARGO
-        .iter()
-        .any(|prefix| cargo_version.starts_with(prefix))
-    {
-        Layout::V2
-    } else {
-        Layout::V1
-    }
-}
 
 /// Profile directories under `target`: `debug` and `release`, and the same
 /// under each triple directory. Only directories that exist are returned.
@@ -255,21 +230,6 @@ pub(crate) mod support {
 mod tests {
     use super::support::{cargo_1_100, toolchain_installed, Fixture, TOOLCHAIN};
     use super::*;
-
-    #[test]
-    fn default_layout_is_v2_only_for_the_verified_1_100_line() {
-        assert_eq!(
-            default_for("cargo 1.100.0 (3acc79c0c 2026-11-05)"),
-            Layout::V2
-        );
-        for version in [
-            "cargo 1.97.1 (c980f4866 2026-06-30)",
-            "cargo 1.99.1 (5f94df478 2026-08-27)",
-            "cargo 1.100.0 (5f94df478 2026-08-27)",
-        ] {
-            assert_eq!(default_for(version), Layout::V1, "{version}");
-        }
-    }
 
     #[test]
     fn shapes_separate_v1_from_v2_and_ignore_unrelated_directories() {

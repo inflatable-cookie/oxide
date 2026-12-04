@@ -71,7 +71,6 @@ esac
             .env("OXIDE_TASK_SCRATCH_ROOT", self.scratch.path())
             .env("OXIDE_POOL_CREATE", "1")
             .env("OXIDE_MAX_ACTIVE", "1")
-            .env("OXIDE_COLD_SEED", "0")
             .stdin(Stdio::null());
         command
     }

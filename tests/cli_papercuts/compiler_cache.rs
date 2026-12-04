@@ -61,7 +61,7 @@ fn run(cmd: &mut Command) -> Output {
 }
 
 #[test]
-fn isolated_kache_is_applied_and_skips_seeding() {
+fn isolated_kache_is_applied() {
     let scratch = Scratch::new();
     let root = scratch.path();
     fixture(root);
@@ -128,7 +128,6 @@ fn isolated_kache_is_applied_and_skips_seeding() {
     assert!(logged_path(root, &log["KACHE_RUNTIME_DIR"]).starts_with(root));
     assert!(log["KACHE_SOCKET_PATH"].len() < 100);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("seeding skipped: kache active"), "{stderr}");
     assert!(
         stderr.contains("compiler cache: kache") && !stderr.contains("unqualified"),
         "{stderr}"
@@ -165,19 +164,6 @@ fn debug_binary_keeps_tmp_fallback_with_only_task_scratch_configured() {
         .env_remove("OXIDE_TEST_KACHE_SCRATCH_RUNTIME"));
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("compiler cache: kache"), "{stdout}");
-}
-
-#[test]
-fn cold_seed_opt_out_is_silent_with_active_kache() {
-    let scratch = Scratch::new();
-    let root = scratch.path();
-    fixture(root);
-    let output = run(command(root).arg("check").env("OXIDE_COLD_SEED", "0"));
-    let environment = super::environment_file(&root.join("record"));
-    assert!(!environment["RUSTC_WRAPPER"].is_empty());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("compiler cache: kache"), "{stderr}");
-    assert!(!stderr.contains("seeding"), "{stderr}");
 }
 
 #[test]

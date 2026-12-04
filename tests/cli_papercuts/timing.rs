@@ -42,7 +42,6 @@ fn command(scratch: &Path, bin: &Path, checkout: &Path) -> Command {
         .env("OXIDE_POOL_CREATE", "1")
         .env("OXIDE_POOL_CAP", "64MiB")
         .env("OXIDE_MAX_ACTIVE", "1")
-        .env("OXIDE_COLD_SEED", "0")
         .stdin(Stdio::null());
     command
 }

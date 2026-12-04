@@ -13,7 +13,7 @@ identity, declared areas and locations, marked roots, cooperative
 shared/exclusive holds, durable selected-output pins, reserve/floor pruning,
 idle LRU eviction and marker-checked trash ([adoption
 contract](contracts/barge-adoption.md)). Oxide retains Cargo, lease workflow
-state, compatibility, freshness, recipes/profiles, seeding, output member
+state, compatibility, freshness, recipes/profiles, output member
 links and exec. There is one storage authority; Oxide's owned-delete,
 descriptor census and output-prune eligibility/journal engines are removed.
 
@@ -24,8 +24,7 @@ Machines and targets are Barge's. A remote placement leases only a Barge
 machine slot.
 
 A compatible idle slot retains its root path and bytes. The command carries
-its exclusive Barge hold through Oxide's actual child-launch route. Optional
-same-volume seeding also retains a shared donor hold. Selected output roots
+its exclusive Barge hold through Oxide's actual child-launch route. Selected output roots
 carry durable pins independently of running holds. Children closing inherited
 descriptors and unrelated unheld writers are outside this cooperative guarantee.
 Normal command exit, timeout and process-group handling remain product behavior,

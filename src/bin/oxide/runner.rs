@@ -7,9 +7,8 @@ use crate::session_broker::{BorrowStop, JoinedSession, PermitMode, SessionBroker
 use crate::store::{Acquired, Admission, Backend, Store};
 use crate::watchdog::Watchdog;
 use crate::{
-    budget, capacity, cargo_prune, child_temp, cli, cold_seed_active,
-    cold_seed_qualification_notice, freshness, identity, incremental, outputs, platform, process,
-    removable, seed_lock, seed_sources, seed_summary, store, wrapper, CARGO, MIB,
+    budget, capacity, cargo_prune, child_temp, cli, freshness, identity, incremental, outputs,
+    platform, process, removable, store, wrapper, CARGO, MIB,
 };
 use barge::run::{RunOutcome, RunStage};
 use oxide_storage::lease::ReuseMeasurement;
@@ -335,7 +334,6 @@ struct PreparedInvocation {
 
 struct LeaseRequest<'a> {
     store: &'a Store,
-    kache_active: bool,
     key: &'a SlotKey,
     profile: Profile,
     resolution: &'a cli::Resolution,
@@ -353,7 +351,6 @@ struct BoundSession {
     held: store::Lease,
     gate: Gate,
     binding: outputs::OutputBinding,
-    production: Option<seed_sources::Production>,
 }
 
 struct PreparedPrimary {
@@ -383,34 +380,15 @@ struct ProgramCustody<'a> {
     origin: Option<freshness::Built>,
     execution_started: Option<Instant>,
     child_temp: &'a child_temp::Chosen,
-    production: Option<seed_sources::Production>,
-    seed_profile: &'a str,
     prune_session: Option<cargo_prune::Session>,
 }
 
 impl ProgramCustody<'_> {
-    /// Publish seed catalog (for fresh producing builds), prune stale layout
-    /// v2 units while still holding the slot's exclusive Barge hold, and
-    /// release the lease.
+    /// Prune stale layout v2 units under the slot's exclusive hold, then release it.
     fn finish_and_release(
         self,
-        seed_successful: bool,
         prune_successful: bool,
     ) -> Result<store::ReleaseDisposition, String> {
-        if let Some(producing) = self.production {
-            // A catalog failure never changes the command's result or origin.
-            oxide_storage::release_trace::phase("seed publication", || {
-                timing::timed(Phase::SeedPublish, || {
-                    producing.publish(
-                        self.store,
-                        &self.held,
-                        seed_successful,
-                        self.origin.as_ref(),
-                        self.seed_profile,
-                    )
-                })
-            });
-        }
         oxide_storage::release_trace::phase("stale unit pruning", || {
             let _timing = timing::span(Phase::Prune);
             let _ = cargo_prune::finish(
@@ -463,7 +441,6 @@ fn run_invocation_inner(
     let mut trash = TrashSettler::start(prepared.store.pool.clone(), joined);
     let request = LeaseRequest {
         store: &prepared.store,
-        kache_active: prepared.kache.is_some(),
         key: &prepared.key,
         profile: invocation.profile,
         resolution: &resolution,
@@ -475,16 +452,13 @@ fn run_invocation_inner(
         pool_fallback: prepared.pool_fallback.as_deref(),
         derives_from_receipt: prepared.derives_from_receipt,
     };
-    let session =
-        match acquire_and_bind(&request, &bind_plan, &invocation, &mut waits, &mut grants)? {
-            Step::Continue(session) => session,
-            Step::Exit(code) => return Ok(code),
-        };
-    // The lease this command finally holds may itself have evicted idle slots
-    // (including through the seeding re-acquire above). The admission recorded
-    // each decision under its pool lock; this kicks the worker so Barge's
-    // eviction and trash deletion run beside this command's own writer, with
-    // the pool and admission locks released (oxide#324).
+    let session = match acquire_and_bind(&request, &bind_plan, &mut waits, &mut grants)? {
+        Step::Continue(session) => session,
+        Step::Exit(code) => return Ok(code),
+    };
+    // Admission may have evicted idle slots. Now that the pool and admission
+    // locks are released, Barge can delete their trash alongside this command's
+    // writer (oxide#324).
     trash.kick();
     for warning in &session.binding.outcome.warnings {
         eprintln!("oxide: WARNING: {warning}");
@@ -535,13 +509,6 @@ fn run_invocation_inner(
             session.gate.finish(&prepared.key.checkout)
         })
     });
-    let seed_profile = if invocation.profile == Profile::Release
-        || (invocation.command == "bench" && !invocation.explicit_profile)
-    {
-        "release"
-    } else {
-        "debug"
-    };
     let summary = SummaryContext {
         store: &prepared.store,
         invocation: &invocation,
@@ -558,8 +525,6 @@ fn run_invocation_inner(
         origin,
         execution_started: execution.execution_started,
         child_temp: &primary.chosen_temp,
-        production: session.production,
-        seed_profile,
         prune_session: primary.prune_session,
     };
     if let Some((program, report_pre_launch_stop)) =
@@ -589,11 +554,6 @@ fn prepare_invocation(
     invocation: &mut Invocation,
     selected: Option<removable::Selected>,
 ) -> Result<Step<PreparedInvocation>, String> {
-    if let Some(reason) =
-        cold_seed_qualification_notice(std::env::var_os("OXIDE_COLD_SEED").as_deref())
-    {
-        eprintln!("oxide: seeding skipped: {reason}");
-    }
     let exec = invocation.command == "exec";
     let run = invocation.command == "run";
     // A preparation step stopped by the admission window is the admission
@@ -772,7 +732,6 @@ fn prepare_invocation(
 fn acquire_and_bind(
     request: &LeaseRequest<'_>,
     bind_plan: &OutputBindPlan<'_>,
-    invocation: &Invocation,
     waits: &mut store::WaitAccounting,
     grants: &mut LeaseGrants,
 ) -> Result<Step<BoundSession>, String> {
@@ -802,7 +761,7 @@ fn acquire_and_bind(
     // for every other cooperative command in the checkout to close and blocks
     // new ones until the link is published. It binds exactly the destination
     // the slot was keyed for, or refuses.
-    let outputs_span = timing::span(Phase::Outputs);
+    let _outputs_span = timing::span(Phase::Outputs);
     let binding = match outputs::bind_for_command(
         request.store,
         &request.key.checkout,
@@ -839,128 +798,10 @@ fn acquire_and_bind(
             Err(reason) => Err(reason),
         };
     }
-    drop(outputs_span);
-    seed_recipient(
-        request,
-        bind_plan,
-        invocation,
-        waits,
-        grants,
-        (held, gate, binding),
-    )
-}
-
-/// What the command does with a finished seed attempt. Only a refusal fails the
-/// command: the cooperative work budget and an incomplete walk abandon seeding
-/// and the command continues, in a fresh slot when the recipient is untrusted.
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum SeedFollowUp {
-    /// Run the command in the slot the seed warmed, or in the same empty slot
-    /// after a cold skip.
-    Continue,
-    /// Release the untrusted recipient, reacquire a fresh slot, then run the
-    /// command. The token is the bounded reason printed for the skip.
-    Reacquire(&'static str),
-    /// Release the untrusted recipient and refuse with this reason.
-    Refuse(String),
-}
-
-impl SeedFollowUp {
-    fn of(outcome: &Result<store::SeedRun, String>) -> Self {
-        match outcome {
-            Ok(store::SeedRun::Abandoned(reason)) => Self::Reacquire(reason.as_str()),
-            Ok(_) => Self::Continue,
-            Err(reason) => Self::Refuse(reason.clone()),
-        }
-    }
-}
-
-fn seed_recipient(
-    request: &LeaseRequest<'_>,
-    bind_plan: &OutputBindPlan<'_>,
-    invocation: &Invocation,
-    waits: &mut store::WaitAccounting,
-    grants: &mut LeaseGrants,
-    leased: (store::Lease, Gate, outputs::OutputBinding),
-) -> Result<Step<BoundSession>, String> {
-    // The seed point is after the output binding and before any recipient
-    // scratch or writer. The gate is the default-on qualification constant
-    // with `OXIDE_COLD_SEED=0` as the opt-out.
-    let (mut held, mut gate, mut binding) = leased;
-    let mut production = None;
-    let _timing = timing::span(Phase::Seeding);
-    let seed_enabled = cold_seed_active(std::env::var_os("OXIDE_COLD_SEED").as_deref());
-    if seed_enabled && request.kache_active {
-        eprintln!("oxide: seeding skipped: kache active");
-    } else if seed_enabled {
-        let seedable = match seed_sources::Production::prepare(
-            invocation,
-            &request.key.checkout,
-            &held,
-            request.store,
-        ) {
-            Ok(prepared) => Some(prepared),
-            Err(seed_sources::PreparationError::Skip(reason)) => {
-                eprintln!("oxide: seeding skipped: {reason}");
-                None
-            }
-            Err(seed_sources::PreparationError::SkipNamed(reason)) => {
-                eprintln!("oxide: seeding skipped: {reason}");
-                None
-            }
-        };
-        if let Some(mut prepared) = seedable {
-            let outcome = prepared.seed(request.store, &held);
-            match &outcome {
-                Ok(store::SeedRun::Skipped(reason)) => {
-                    let reason = seed_lock::skip_reason(reason, &prepared.lock);
-                    eprintln!("oxide: seeding skipped: {reason}");
-                    production = Some(prepared);
-                }
-                Ok(store::SeedRun::Seeded(receipt, last)) => {
-                    eprintln!("{}", seed_summary::summary(last));
-                    // The cooperative work budget may stop the clone loop at a
-                    // complete unit boundary: the published prefix is the whole
-                    // seed, so say so instead of letting the summary look
-                    // short for no reason.
-                    if let Some(note) = receipt.truncation_note() {
-                        eprintln!("{note}");
-                    }
-                    // The recipient was populated by a seed, so it is not a
-                    // producing generation: publishing its catalog would spend
-                    // the post-build verification pass only to discard the
-                    // result.
-                }
-                Ok(store::SeedRun::Abandoned(_)) | Err(_) => {}
-            }
-            match SeedFollowUp::of(&outcome) {
-                SeedFollowUp::Continue => {}
-                SeedFollowUp::Reacquire(reason) => {
-                    (held, gate, binding) = match abandon_seed_and_reacquire(
-                        request, bind_plan, waits, grants, held, binding,
-                    )? {
-                        Ok(leased) => leased,
-                        Err(Stop::Signal(signal)) => {
-                            return Ok(Step::Exit(process::signal_exit_code(signal)))
-                        }
-                        Err(Stop::Cargo(code)) => return Ok(Step::Exit(code)),
-                        Err(Stop::Admission) => {
-                            return Ok(Step::Exit(stop_for_admission(budget::Lease::Released)))
-                        }
-                    };
-                    eprintln!("oxide: seeding skipped: {reason}");
-                }
-                SeedFollowUp::Refuse(reason) => {
-                    return refuse_seed(request.store, held, binding, reason).map(Step::Exit);
-                }
-            }
-        }
-    }
     Ok(Step::Continue(BoundSession {
         held,
         gate,
         binding,
-        production,
     }))
 }
 
@@ -1468,7 +1309,7 @@ fn finish_released_invocation(
     // The release happens here, but its failure never ends the invocation
     // before the terminal event: the event is emitted below with the code this
     // command returns, and the release error travels after it.
-    let release = custody.finish_and_release(successful, successful);
+    let release = custody.finish_and_release(successful);
     // The slot and its permit are back before the wait for an evicted slot's
     // trash, which concerns another root and must not hold other builds
     // (oxide#390). The command's own deletion still finishes before its summary,
@@ -1964,14 +1805,11 @@ fn run_owned_program(
     if budget::origin().is_none() {
         if let Err(error) = budget_stop.check_session() {
             return Err(release_error_after(
-                custody.finish_and_release(false, false),
+                custody.finish_and_release(false),
                 error,
             ));
         }
     }
-    let seed_successful = status.is_some_and(|status| status.success())
-        && stopped.is_none()
-        && budget::origin().is_none();
     // Cargo already succeeded before `run_owned_program` launched the built binary.
     let prune_successful =
         stopped.is_none() && budget::origin().is_none() && process::received_signal().is_none();
@@ -1980,7 +1818,7 @@ fn run_owned_program(
     // The release runs before the code is settled, but its failure never
     // suppresses the terminal event: the code this command returns and the
     // event always agree, and the release's own error is preserved.
-    let release = custody.finish_and_release(seed_successful, prune_successful);
+    let release = custody.finish_and_release(prune_successful);
     // As for any other command, the wait for an evicted slot's trash follows
     // the release.
     trash.finish();
@@ -2082,63 +1920,6 @@ impl LeaseGrants {
 
     fn taken(&mut self) {
         self.remaining -= 1;
-    }
-}
-
-fn refuse_seed(
-    store: &Store,
-    held: store::Lease,
-    binding: outputs::OutputBinding,
-    reason: String,
-) -> Result<u8, String> {
-    drop(binding);
-    let release = store.release(held, None);
-    if budget::admission_expired() {
-        return stop_after_release(release);
-    }
-    match release {
-        Ok(_) => Err(reason),
-        Err(released) => Err(release_failed(released)),
-    }
-}
-
-/// Release a failed-walk recipient before using the ordinary admission loop.
-fn abandon_seed_and_reacquire(
-    request: &LeaseRequest<'_>,
-    bind_plan: &OutputBindPlan<'_>,
-    waits: &mut store::WaitAccounting,
-    grants: &mut LeaseGrants,
-    held: store::Lease,
-    binding: outputs::OutputBinding,
-) -> Result<Result<(store::Lease, Gate, outputs::OutputBinding), Stop>, String> {
-    drop(binding);
-    release_ok(request.store.release(held, None))?;
-    if let Some(joined) = request.joined {
-        joined.return_permit();
-    }
-    grants.share = false;
-    let (held, gate) = match lease_with_gate(request, waits, grants)? {
-        Ok(leased) => leased,
-        Err(stop) => return Ok(Err(stop)),
-    };
-    match outputs::bind_for_command(
-        request.store,
-        &request.key.checkout,
-        held.record_id(),
-        bind_plan.planned,
-        bind_plan.pool_fallback,
-        bind_plan.derives_from_receipt,
-    ) {
-        Ok(binding) => Ok(Ok((held, gate, binding))),
-        Err(reason) => {
-            let origin = held.prior.unchanged();
-            release_ok(request.store.release(held, origin))?;
-            if budget::admission_expired() {
-                Ok(Err(Stop::Admission))
-            } else {
-                Err(reason)
-            }
-        }
     }
 }
 
@@ -2777,112 +2558,6 @@ mod tests {
         assert!(!grants.share);
     }
 
-    #[test]
-    fn failed_walk_releases_then_reacquires_under_the_original_grant_limit() {
-        let (root, store, key) = store::tests::seed_fixture();
-        let held = store::tests::seed_fixture_lease(&store, &key);
-        // A mid-unit stop leaves one partly written layout-v2 unit directory.
-        // The command must not run Cargo there, so it reacquires a fresh slot
-        // and continues in that one instead of refusing.
-        let partial = held
-            .build_dir
-            .join("debug/build/cfg-if/aaaaaaaaaaaaaaaa/out");
-        std::fs::create_dir_all(&partial).unwrap();
-        std::fs::write(
-            partial.join("libcfg_if-aaaaaaaaaaaaaaaa.rmeta"),
-            b"untrusted",
-        )
-        .unwrap();
-        let binding =
-            outputs::bind_for_command(&store, &key.checkout, held.record_id(), None, None, false)
-                .unwrap();
-        let mut grants = LeaseGrants::new();
-        grants.taken();
-        let mut waits = store::WaitAccounting::default();
-        let resolution = cli::Resolution::default();
-        let request = LeaseRequest {
-            store: &store,
-            kache_active: false,
-            key: &key,
-            profile: cli::Profile::Quick,
-            resolution: &resolution,
-            label: None,
-            joined: None,
-        };
-        let bind_plan = OutputBindPlan {
-            planned: None,
-            pool_fallback: None,
-            derives_from_receipt: false,
-        };
-        let result = abandon_seed_and_reacquire(
-            &request,
-            &bind_plan,
-            &mut waits,
-            &mut grants,
-            held,
-            binding,
-        )
-        .unwrap();
-        let Ok((cold, _, binding)) = result else {
-            panic!("cold admission stopped")
-        };
-        assert!(matches!(cold.prior, freshness::Prior::Fresh));
-        assert!(!cold.build_dir.join("debug").exists());
-        assert!(grants.remaining < (store::PROJECT_SLOT_CAP + 1) as u8);
-        assert!(!grants.share);
-        drop(binding);
-        store.release(cold, None).unwrap();
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn only_a_refused_seed_fails_the_command() {
-        use oxide_storage::lease::managed::SeedAbandonReason;
-        // An abandoned attempt — including one the cooperative work budget
-        // stopped with a unit only partly written — releases the untrusted
-        // recipient, reacquires a fresh slot, and runs the command.
-        assert_eq!(
-            SeedFollowUp::of(&Ok(store::SeedRun::Abandoned(
-                SeedAbandonReason::WorkDeadline
-            ))),
-            SeedFollowUp::Reacquire("deadline")
-        );
-        assert_eq!(
-            SeedFollowUp::of(&Ok(store::SeedRun::Abandoned(
-                SeedAbandonReason::WalkIncomplete
-            ))),
-            SeedFollowUp::Reacquire("recipient walk incomplete")
-        );
-        // A cold skip and a published prefix both run the command in place.
-        assert_eq!(
-            SeedFollowUp::of(&Ok(store::SeedRun::Skipped("no eligible donor"))),
-            SeedFollowUp::Continue
-        );
-        // A refusal still releases the untrusted generation and refuses.
-        assert_eq!(
-            SeedFollowUp::of(&Err("seed reserve stop".to_owned())),
-            SeedFollowUp::Refuse("seed reserve stop".to_owned())
-        );
-    }
-
-    #[test]
-    fn failed_seed_refuses_and_releases_an_untrusted_generation() {
-        let (root, store, key) = store::tests::seed_fixture();
-        let held = store::tests::seed_fixture_lease(&store, &key);
-        std::fs::write(held.build_dir.join("partial"), b"untrusted").unwrap();
-        let binding =
-            outputs::bind_for_command(&store, &key.checkout, held.record_id(), None, None, false)
-                .unwrap();
-        assert!(
-            matches!(refuse_seed(&store, held, binding, "seed fault".into()), Err(ref reason) if reason == "seed fault")
-        );
-        let held = store::tests::seed_fixture_lease(&store, &key);
-        assert!(matches!(held.prior, freshness::Prior::Unknown));
-        assert!(held.build_dir.join("partial").exists());
-        store.discard(held).unwrap();
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
     fn event_pipe() -> (std::fs::File, std::fs::File) {
         use std::os::fd::FromRawFd;
         let mut fds = [0_i32; 2];
@@ -2941,8 +2616,8 @@ mod tests {
             events: Some(writer.as_raw_fd()),
         })
         .expect("a clock");
-        let (root, store, key) = store::tests::seed_fixture();
-        let held = store::tests::seed_fixture_lease(&store, &key);
+        let (root, store, key) = store::tests::private_lease_fixture();
+        let held = store::tests::acquire_fixture_lease(&store, &key);
         let chosen = child_temp::Chosen::Inherited(std::env::temp_dir());
         let custody = ProgramCustody {
             store: &store,
@@ -2950,8 +2625,6 @@ mod tests {
             origin: None,
             execution_started: None,
             child_temp: &chosen,
-            production: None,
-            seed_profile: "debug",
             prune_session: None,
         };
         // A control directory the caller cannot write makes the release's
@@ -3007,8 +2680,8 @@ mod tests {
     #[test]
     fn a_deferred_release_is_reported_held() {
         let (reader, _writer) = install_event_sink();
-        let (root, store, key) = store::tests::seed_fixture();
-        let mut held = store::tests::seed_fixture_lease(&store, &key);
+        let (root, store, key) = store::tests::private_lease_fixture();
+        let mut held = store::tests::acquire_fixture_lease(&store, &key);
         let slot_dir = held.build_dir.parent().expect("slot dir").to_path_buf();
         let scratch = child_temp::choose_with(
             None,
@@ -3035,8 +2708,6 @@ mod tests {
             origin: None,
             execution_started: None,
             child_temp: &chosen,
-            production: None,
-            seed_profile: "debug",
             prune_session: None,
         };
         let error = fail_unstarted(custody, "could not start the program".to_owned())
@@ -3054,8 +2725,8 @@ mod tests {
     #[test]
     fn a_completed_release_is_reported_released() {
         let (reader, _writer) = install_event_sink();
-        let (root, store, key) = store::tests::seed_fixture();
-        let held = store::tests::seed_fixture_lease(&store, &key);
+        let (root, store, key) = store::tests::private_lease_fixture();
+        let held = store::tests::acquire_fixture_lease(&store, &key);
         let chosen = child_temp::Chosen::Inherited(std::env::temp_dir());
         let custody = ProgramCustody {
             store: &store,
@@ -3063,8 +2734,6 @@ mod tests {
             origin: None,
             execution_started: None,
             child_temp: &chosen,
-            production: None,
-            seed_profile: "debug",
             prune_session: None,
         };
         let error = fail_unstarted(custody, "could not start the program".to_owned())
@@ -3081,8 +2750,8 @@ mod tests {
     #[test]
     fn the_spawn_failure_record_carries_the_code_the_command_returns() {
         let (mut reader, _writer) = install_event_sink();
-        let (root, store, key) = store::tests::seed_fixture();
-        let held = store::tests::seed_fixture_lease(&store, &key);
+        let (root, store, key) = store::tests::private_lease_fixture();
+        let held = store::tests::acquire_fixture_lease(&store, &key);
         let origin = held.prior.unchanged();
         assert_eq!(
             release_and_emit(
@@ -3113,8 +2782,8 @@ mod tests {
     #[test]
     fn an_admission_stop_reports_a_deferred_release_as_held() {
         let (reader, _writer) = install_event_sink();
-        let (root, store, key) = store::tests::seed_fixture();
-        let mut held = store::tests::seed_fixture_lease(&store, &key);
+        let (root, store, key) = store::tests::private_lease_fixture();
+        let mut held = store::tests::acquire_fixture_lease(&store, &key);
         let slot_dir = held.build_dir.parent().expect("slot dir").to_path_buf();
         let scratch = child_temp::choose_with(
             None,
@@ -3149,8 +2818,8 @@ mod tests {
     #[test]
     fn an_admission_stop_reports_a_completed_release_as_released() {
         let (reader, _writer) = install_event_sink();
-        let (root, store, key) = store::tests::seed_fixture();
-        let held = store::tests::seed_fixture_lease(&store, &key);
+        let (root, store, key) = store::tests::private_lease_fixture();
+        let held = store::tests::acquire_fixture_lease(&store, &key);
         let origin = held.prior.unchanged();
         assert_eq!(
             stop_after_release(store.release(held, origin)).expect("the admission stop"),
@@ -3173,8 +2842,8 @@ mod tests {
             return; // The superuser can write in a read-only directory.
         }
         let (mut reader, _writer) = install_event_sink();
-        let (root, store, key) = store::tests::seed_fixture();
-        let held = store::tests::seed_fixture_lease(&store, &key);
+        let (root, store, key) = store::tests::private_lease_fixture();
+        let held = store::tests::acquire_fixture_lease(&store, &key);
         let origin = held.prior.unchanged();
         let control = store.pool.join(oxide_storage::lease::MANAGED_NAME);
         std::fs::set_permissions(&control, std::fs::Permissions::from_mode(0o500))
@@ -3391,7 +3060,7 @@ mod tests {
     }
 
     fn lease_with_deferred_scratch(store: &Store, key: &SlotKey) -> (store::Lease, PathBuf) {
-        let mut held = store::tests::seed_fixture_lease(store, key);
+        let mut held = store::tests::acquire_fixture_lease(store, key);
         let slot_dir = held.build_dir.parent().expect("slot dir").to_path_buf();
         let scratch = child_temp::choose_with(
             None,
@@ -3417,12 +3086,12 @@ mod tests {
     fn finish_released_invocation_reports_deferred_release_as_held() {
         for deferred in [true, false] {
             let (reader, _writer) = install_event_sink();
-            let (root, store, key) = store::tests::seed_fixture();
+            let (root, store, key) = store::tests::private_lease_fixture();
             let (held, owned_path) = if deferred {
                 let (held, path) = lease_with_deferred_scratch(&store, &key);
                 (held, Some(path))
             } else {
-                (store::tests::seed_fixture_lease(&store, &key), None)
+                (store::tests::acquire_fixture_lease(&store, &key), None)
             };
             let slot = held.slot_id.clone();
             let chosen = child_temp::Chosen::Inherited(std::env::temp_dir());
@@ -3445,8 +3114,6 @@ mod tests {
                 origin: None,
                 execution_started: None,
                 child_temp: &chosen,
-                production: None,
-                seed_profile: "debug",
                 prune_session: None,
             };
             let status = Command::new("/bin/sh")
@@ -3479,12 +3146,12 @@ mod tests {
     fn run_owned_program_reports_deferred_release_as_held() {
         for deferred in [true, false] {
             let (reader, _writer) = install_event_sink();
-            let (root, store, key) = store::tests::seed_fixture();
+            let (root, store, key) = store::tests::private_lease_fixture();
             let (held, owned_path) = if deferred {
                 let (held, path) = lease_with_deferred_scratch(&store, &key);
                 (held, Some(path))
             } else {
-                (store::tests::seed_fixture_lease(&store, &key), None)
+                (store::tests::acquire_fixture_lease(&store, &key), None)
             };
             let chosen = child_temp::Chosen::Inherited(std::env::temp_dir());
             let custody = ProgramCustody {
@@ -3493,8 +3160,6 @@ mod tests {
                 origin: None,
                 execution_started: None,
                 child_temp: &chosen,
-                production: None,
-                seed_profile: "debug",
                 prune_session: None,
             };
             let manifest = root.join("Cargo.toml");

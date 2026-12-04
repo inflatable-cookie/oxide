@@ -157,7 +157,7 @@ Barge daemon or separate Barge installation.
 
 The selected replacement uses generic areas, owned roots, cooperative file-lock
 holds, durable pins and rename-to-trash deletion. Oxide retains Cargo,
-compatibility and freshness, slots, recipes, seeding, output member links and
+compatibility and freshness, slots, recipes, output member links and
 `exec`. Preserve warm root reuse, warned absent-volume fallback, soft budgets,
 idle eviction, selected-output protection, `init`/`new` and older-binary handling.
 An evicted root's successor gets a fresh path; importing a legacy directory
@@ -272,23 +272,15 @@ operator instruction; the general lean reset is not deletion authority.
   comparison and the [lean adoption contract](contracts/barge-adoption.md).
 - **Sharing builds:** slots share warm builds across worktrees, up to 12 per
   project, with least-recently-used idle slots evicted under the byte budget.
-- **Cold slots:** the chosen direction instead of sccache is seeding a cold
-  slot by cloning matching dependency units from other slots on the same
-  volume, with Cargo still judging freshness. It starts conservative:
-  build scripts whose outputs record absolute paths rerun.
-  Oxide bypasses inherited compiler wrappers and doesn't manage sccache.
-  Cargo's own cross-workspace cache is the preferred long-term complement.
-  The concrete protocol, its partial-association limit and its implementation
-  record are in the [cold-slot seeding design](contracts/cold-slot-seeding.md).
+- **Cold builds:** Tom approved retiring donor-slot seeding on 2026-12-04.
+  Kache now provides compiler-result reuse across worktrees for the full crate
+  graph, including in Barge slots. See the [workflow contract](contracts/workflow.md#inherited-rustc-wrapper).
 - **Approved, not built:**
   - broader submodule-aware cross-worktree reuse beyond the narrow
     two-state coverage in the workflow contract.
 
   Details live in their Nucleus leads and, once built, in the
   [workflow contract](contracts/workflow.md).
-- **Cold-slot seeding** is implemented and default-on; its scope and limits are in
-  the [cold-slot seeding contract](contracts/cold-slot-seeding.md). Per-slot
-  accounting and its trust limits are owned by [local lease](contracts/local-lease.md).
 
 ### Adoption pattern
 

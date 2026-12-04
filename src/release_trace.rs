@@ -48,7 +48,6 @@ mod tests {
             "tool directory notice",
             "program target resolution",
             "freshness finish",
-            "seed publication",
             "stale unit pruning",
             "admission lock",
             "temporary directory removal",

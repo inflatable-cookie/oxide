@@ -18,11 +18,7 @@ releases the freshness gate, stray detection and dep-info decoder support are
 listed in the [Cargo version matrix](contracts/workflow.md#cargo-version-matrix).
 
 Moving the pin changed only Oxide's own build. Oxide still reads other projects'
-Cargo releases independently. Cold-slot seeding has one adapter per layout: Cargo
-1.97.1 (layout v1) and Cargo 1.100.0 (layout v2), each chosen from the consumer's
-own Cargo. The layout v2 adapter clones complete eligible library units,
-including rustc's split-debuginfo objects. A consumer that sets Cargo's layout
-opt-out builds cold ([cold-slot contract](contracts/cold-slot-seeding.md#10-cargo-layout-adapters)).
+Cargo releases independently.
 `clean --cargo-cache` is qualified on both Cargo 1.97.1 (`c980f4866`) and Cargo
 1.100.0 (`3acc79c0c`), so it also runs inside Oxide's own pinned 1.100.0
 checkout ([Cargo home hygiene](contracts/workflow.md#cargo-home-hygiene)).

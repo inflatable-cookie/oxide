@@ -130,7 +130,6 @@ fn scratch_declaration_is_inert_on_boot_volume() {
         .unwrap()
         .to_owned();
     for id in [&left_id, &right_id] {
-        assert!(oxide_storage::seed_source::SourceCache::new(id).is_ok());
         assert!(
             id.len() == 32
                 && id

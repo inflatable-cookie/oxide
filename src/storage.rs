@@ -4,7 +4,7 @@
 //! roots, cooperative holds, durable pins, byte-pressure pruning, idle
 //! least-recently-used eviction, marker-checked trash and scratch. Oxide keeps
 //! its Cargo front door, slot compatibility and freshness, lease workflow
-//! state, recipes, seeding policy, output member links and `exec`.
+//! state, recipes, output member links and `exec`.
 //!
 //! This module is the one place Oxide turns its own facts (a pool's path, a
 //! registered removable drive, the outputs location, a budget) into Barge

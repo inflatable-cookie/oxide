@@ -17,7 +17,6 @@ mod tests;
 
 pub mod control;
 mod pool;
-pub mod seed;
 
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};

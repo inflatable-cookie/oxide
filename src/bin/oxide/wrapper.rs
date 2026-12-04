@@ -362,7 +362,7 @@ impl Kache {
         }
     }
 
-    /// Create or verify private state before deciding whether seeding can be skipped.
+    /// Create or verify private state before activating the wrapper.
     pub fn prepare(&self) -> Result<(), String> {
         private_cache_dir(&self.cache)?;
         private_cache_dir(&self.runtime)?;

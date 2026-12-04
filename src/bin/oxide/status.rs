@@ -2,9 +2,8 @@
 
 use crate::store::{self, Backend, Store};
 use crate::{
-    cargo_home, cargo_layout, child_temp, cold_seed_active, cold_seed_qualification_notice, config,
-    freshness, identity, launch, outputs, process, prune, removable, scratch_io, seed_summary,
-    watchdog, wrapper, CARGO, MIB,
+    cargo_home, cargo_layout, child_temp, config, freshness, identity, launch, outputs, process,
+    prune, removable, scratch_io, watchdog, wrapper, CARGO, MIB,
 };
 use oxide_storage::lease::{AccountingCoverage, PoolStatus, SlotOccupancy};
 use std::ffi::OsString;
@@ -60,11 +59,6 @@ pub(crate) fn run(args: &[OsString]) -> Result<u8, String> {
         [flag] if flag == "--launch-check" => return launch::run_check(),
         _ => return Err("status takes no arguments except --measure or --launch-check".to_owned()),
     };
-    if let Some(reason) =
-        cold_seed_qualification_notice(std::env::var_os("OXIDE_COLD_SEED").as_deref())
-    {
-        println!("seeding skipped: {reason}");
-    }
     let settings = store::settings()?;
     let scratch_status = scratch_io::evaluate(&settings, true);
     print_settings(&settings, &scratch_status);
@@ -191,11 +185,6 @@ fn print_pools(
             Section::Internal(note) => {
                 let header = format!("internal pool: {}{note}", internal.pool.display());
                 print_pool(internal, &header, &[], &internal_report, mode)?;
-                let seed_enabled = cold_seed_active(std::env::var_os("OXIDE_COLD_SEED").as_deref());
-                if let Some(line) = seed_summary::recorded_if_enabled(&internal.pool, seed_enabled)
-                {
-                    println!("{line}");
-                }
                 for line in prune::status_lines(internal.control()) {
                     println!("  {line}");
                 }
@@ -210,10 +199,6 @@ fn print_pools(
                 };
                 let header = format!("removable pool: {}", status.lines[0]);
                 print_pool(store, &header, &status.lines[1..], report, mode)?;
-                let seed_enabled = cold_seed_active(std::env::var_os("OXIDE_COLD_SEED").as_deref());
-                if let Some(line) = seed_summary::recorded_if_enabled(&store.pool, seed_enabled) {
-                    println!("{line}");
-                }
             }
             Section::RemovableUnread(reason) => {
                 let Some(status) = &removable else {

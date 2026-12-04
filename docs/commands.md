@@ -181,12 +181,12 @@ Adoption is described in [getting started](getting-started.md#2-adopt-a-project)
 
 ## Cargo versions
 
-Oxide's build-directory layout, freshness check and seeding depend on Cargo internals, so it verifies each Cargo release before it trusts that release.
+Oxide verifies each Cargo release before using its layout and freshness rules for shared slot reuse.
 
-| Cargo | Shared reuse | Cold-slot seeding | Stale-unit pruning |
-| --- | --- | --- | --- |
-| 1.95.0, 1.96.1, 1.97.1, 1.98.1, 1.99.1 | Yes | Only on 1.97.1 | No (layout v1) |
-| 1.100.0 | Yes | Yes (layout v2) | Yes (layout v2) |
-| Any other release | No | No | No |
+| Cargo | Shared slot reuse | Stale-unit pruning |
+| --- | --- | --- |
+| 1.95.0, 1.96.1, 1.97.1, 1.98.1, 1.99.1 | Yes | No (layout v1) |
+| 1.100.0 | Yes | Yes (layout v2) |
+| Any other release | No | No |
 
 On any other Cargo release, Oxide still builds, but each slot is used only by its own checkout. Oxide reads the layout from the directories Cargo wrote, not from the version number alone.

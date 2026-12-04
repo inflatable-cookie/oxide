@@ -10,32 +10,6 @@ pub(super) fn read_consistent_pair(root: &Path) -> Result<(PoolConfig, Ledger), 
     read_consistent_pair_before(root, None)
 }
 
-/// Passive generation check for a seed status sidecar. No pool lock, recovery
-/// or filesystem walk is performed.
-pub(in crate::lease) fn seed_record_matches(
-    root: &Path,
-    store_id: &str,
-    slot_id: &str,
-    incarnation: &str,
-    lease_id: &str,
-) -> bool {
-    let Ok(root) = canonical_existing_dir(root, true) else {
-        return false;
-    };
-    let Ok((config, ledger)) = read_consistent_pair(&root) else {
-        return false;
-    };
-    config.store_id == store_id
-        && ledger.slots.iter().any(|slot| {
-            slot.id.to_string() == slot_id
-                && slot.incarnation.to_string() == incarnation
-                && slot.last_lease_id == lease_id
-                && matches!(slot.state, SlotPersistState::Idle | SlotPersistState::Held)
-                && (slot.state != SlotPersistState::Held
-                    || slot.lease_id.as_deref() == Some(lease_id))
-        })
-}
-
 fn read_consistent_pair_before(
     root: &Path,
     deadline: Option<std::time::Instant>,

@@ -89,7 +89,8 @@ invocation. Cold means the slot was rebuilt; that is normal after `oxide clean`.
 A new worktree of the same repository usually starts warm on another
 checkout's idle slot: the line then adds what the freshness gate refreshed and
 that inputs outside Git or ignored by it are not checked. If
-Oxide says the gate refused a slot, it builds cold instead; that is safe.
+Oxide says the gate refused a slot, it builds cold. Kache shares compiler
+results across worktrees when available.
 
 If admission waited, Oxide prints `oxide: waited …; slot ready` after the
 final freshness gate and cancellation check, before spawning Cargo or a tool.

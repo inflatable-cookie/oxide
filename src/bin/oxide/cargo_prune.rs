@@ -207,7 +207,7 @@ pub(crate) fn prepare_with(build_dir: &Path, limits: Limits) -> Option<Session> 
 /// Prune stale layout-v2 units after Cargo's writer group has closed cleanly,
 /// while the caller still holds the slot's exclusive Barge root hold.
 ///
-/// On a cold or seeded slot (`!lease.reused`), nothing is deleted; observed units
+/// On a cold slot (`!lease.reused`), nothing is deleted; observed units
 /// are recorded with `last_active_ms = now` and armed for later warm builds.
 pub(crate) fn finish(
     lease: &Lease,
@@ -1673,7 +1673,7 @@ mod tests {
     use crate::cargo_layout::support::Fixture;
     use crate::cli::Profile;
     use crate::identity::SlotKey;
-    use crate::store::tests::seed_fixture;
+    use crate::store::tests::private_lease_fixture;
     use crate::store::{Acquired, Admission, Store, WaitAccounting};
     use std::os::unix::fs::symlink;
     use std::path::PathBuf;
@@ -1778,7 +1778,7 @@ mod tests {
     fn retains_two_executable_generations_per_target_and_skips_unsafe_units() {
         use std::os::unix::fs::PermissionsExt;
         let _seam = seam::scope();
-        let (root, store, key) = seed_fixture();
+        let (root, store, key) = private_lease_fixture();
         let held = warm_lease(&store, &key);
         let now = SystemTime::now();
         let mut paths = Vec::new();
@@ -1818,7 +1818,7 @@ mod tests {
     fn superseded_pass_protects_touched_and_run_units_and_obeys_deletion_limit() {
         use std::os::unix::fs::PermissionsExt;
         let _seam = seam::scope();
-        let (root, store, key) = seed_fixture();
+        let (root, store, key) = private_lease_fixture();
         let held = warm_lease(&store, &key);
         let old = SystemTime::now() - Duration::from_secs(3600);
         let mut units = Vec::new();
@@ -1856,7 +1856,7 @@ mod tests {
     #[test]
     fn prunes_stale_unused_units_while_keeping_touched_and_recent_units() {
         let _seam = seam::scope();
-        let (root, store, key) = seed_fixture();
+        let (root, store, key) = private_lease_fixture();
         let held = warm_lease(&store, &key);
         let old = SystemTime::now() - Duration::from_secs(30 * 86_400);
 
@@ -1921,7 +1921,7 @@ mod tests {
     #[test]
     fn a_stale_unit_read_during_the_build_is_kept_while_its_sibling_is_pruned() {
         let _seam = seam::scope();
-        let (root, store, key) = seed_fixture();
+        let (root, store, key) = private_lease_fixture();
         let held = warm_lease(&store, &key);
         let old = SystemTime::now() - Duration::from_secs(30 * 86_400);
 
@@ -1960,7 +1960,7 @@ mod tests {
     #[test]
     fn a_host_read_of_an_unregistered_stale_unit_does_not_change_the_outcome() {
         let _seam = seam::scope();
-        let (root, store, key) = seed_fixture();
+        let (root, store, key) = private_lease_fixture();
         let held = warm_lease(&store, &key);
         let old = SystemTime::now() - Duration::from_secs(30 * 86_400);
 
@@ -1993,7 +1993,7 @@ mod tests {
     #[test]
     fn refuses_to_prune_without_exclusive_hold_or_when_build_failed() {
         let _seam = seam::scope();
-        let (root, store, key) = seed_fixture();
+        let (root, store, key) = private_lease_fixture();
         let mut held = warm_lease(&store, &key);
         let old = SystemTime::now() - Duration::from_secs(30 * 86_400);
         let stale = write_unit(
@@ -2027,7 +2027,7 @@ mod tests {
     #[test]
     fn leaves_layout_v1_slots_and_unknown_entries_completely_untouched() {
         let _seam = seam::scope();
-        let (root, store, key) = seed_fixture();
+        let (root, store, key) = private_lease_fixture();
         let held = warm_lease(&store, &key);
         let outside = Fixture::new("prune-outside");
         outside.file("secret.txt");
@@ -2107,7 +2107,7 @@ mod tests {
     #[test]
     fn bounds_deletion_count_and_entry_walk() {
         let _seam = seam::scope();
-        let (root, store, key) = seed_fixture();
+        let (root, store, key) = private_lease_fixture();
         let held = warm_lease(&store, &key);
         let old = SystemTime::now() - Duration::from_secs(30 * 86_400);
 

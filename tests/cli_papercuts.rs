@@ -915,6 +915,40 @@ fn write_private(path: &Path, bytes: &[u8]) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
 }
 
+#[test]
+fn existing_pool_ignores_legacy_seed_sidecars() {
+    let scratch = Scratch::new();
+    let app = scratch.path().join("app");
+    let manifest = app.join("Cargo.toml");
+    fs::create_dir(&app).unwrap();
+    fs::write(&manifest, "[package]\nname = 'app'\nversion = '0.1.0'\n").unwrap();
+    let (bin, _) = fake_cargo(scratch.path(), &manifest);
+    let pool = scratch.path().join("fixture-pool");
+    created_pool(&scratch, &bin, &manifest, &pool);
+    let control = pool.join("oxide-managed");
+    let last = control.join("seeds/last.json");
+    let sidecar = b"legacy seed metadata";
+    write_private(&last, sidecar);
+    for subcommand in ["status", "check"] {
+        let output = private_env(scratch.path(), &bin, &pool)
+            .current_dir(&app)
+            .env("OXIDE_TASK_SCRATCH_ROOT", scratch.path())
+            .env("OXIDE_COMPILER_CACHE", "off")
+            .arg(subcommand)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{subcommand}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(fs::read(&last).unwrap(), sidecar);
+    }
+    let state: Value =
+        serde_json::from_slice(&fs::read(control.join("state.json")).unwrap()).unwrap();
+    assert_eq!(state["version"], 10);
+}
+
 /// The product's checkout identity: `sha256(canonical checkout path text)`.
 fn checkout_id(checkout: &Path) -> String {
     let digest = sha2::Sha256::digest(checkout.to_string_lossy().as_bytes());

@@ -31,7 +31,6 @@ Contracts:
 - [Session broker](knowledge/contracts/session-broker.md): the macOS transport for nested session membership and host-permit borrowing.
 - [Warm-reuse admission](knowledge/contracts/warm-reuse-admission.md): admission without a recursive size scan.
 - [Stable Cargo profiles](knowledge/contracts/stable-cargo-profiles.md): Oxide's own profile recipes.
-- [Cold-slot seeding](knowledge/contracts/cold-slot-seeding.md): seeding a new slot from an idle donor.
 - [Exec output inference](knowledge/contracts/exec-output-inference.md): `oxide exec` derives a tool's output members from the receipt; derived link creation is not implemented.
 - [Release contract](knowledge/contracts/release.md): licence, distribution and publication restrictions.
 

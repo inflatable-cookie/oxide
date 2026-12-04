@@ -1,5 +1,4 @@
-//! Budget-only build-slot leases, read-only target inventory and cold-slot
-//! source verification for the `oxide` front door.
+//! Budget-only build-slot leases and read-only target inventory for the `oxide` front door.
 
 #[cfg(all(test, unix))]
 mod test_fs;
@@ -25,12 +24,6 @@ pub mod lease;
 /// Internal directory reads and safe diagnostic names; deletion is Barge's.
 #[cfg(unix)]
 mod fs_util;
-
-/// Bounded source verification for cold-slot seeding: the registry archive
-/// reader, the canonical tree digest and the verification cache (oxide#166,
-/// slice 1).
-#[cfg(unix)]
-pub mod seed_source;
 
 /// Barge-backed storage authority: volumes, areas, marked roots, holds, pins,
 /// pruning, trash and scratch. The one place Oxide declares its areas and

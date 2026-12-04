@@ -23,4 +23,3 @@ Each fact has one owning file.
 - [Warm-reuse admission](contracts/warm-reuse-admission.md) owns admission of a normal warm reuse without a recursive size scan.
 - [Stable Cargo profiles](contracts/stable-cargo-profiles.md) owns Oxide's own profile recipes and their trade-offs.
 - [Exec output inference](contracts/exec-output-inference.md) owns how `oxide exec` derives a tool's output members without a declared output. The receipt-derived set is implemented; derived link creation stays open in [Q-019](questions.md#q-019--how-should-oxide-exec-know-a-tools-profile-output-members).
-- [Cold-slot seeding](contracts/cold-slot-seeding.md) owns the seeding of a new leased slot from an idle same-volume donor.

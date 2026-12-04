@@ -39,7 +39,7 @@ marker and no Barge document except through the library.
 | Recorded admission bytes and idle candidate rank | Oxide |
 | Cargo front door and command and exit routing | Oxide |
 | Slots, lease workflow state, compatibility and freshness | Oxide |
-| Recipes, profiles, seeding policy, output member links, `exec` | Oxide |
+| Recipes, profiles, output member links, `exec` | Oxide |
 | Platform attachment facts (mounted APFS root, writable), through Barge's `Os` seam | Oxide |
 
 ## Platform facts Oxide supplies
@@ -85,9 +85,8 @@ class placements and shared volume layout play no part in the move.
 
 ## Holds, pins and prune
 
-- A slot is held with an exclusive `flock` while a command uses it. A seeding
-  donor is held shared beside the recipient's exclusive hold. Output roots use
-  shared holds. The hold descriptor is made inheritable before the real child
+- A slot is held with an exclusive `flock` while a command uses it. Output
+  roots use shared holds. The hold descriptor is made inheritable before the real child
   launch, so the root stays held until the child that kept the descriptor exits.
 - Holds are cooperative. A child that closes the descriptor, or a process that
   writes into a root without holding it, is outside the guarantee.

@@ -6,7 +6,7 @@
 //! active/current units remain warm (`Fresh`) and usable on the next build, and
 //! that layout v1 slots (via Cargo 1.100.0's opt-out) are untouched.
 
-use super::tests::{lease, seed_fixture};
+use super::tests::{lease, private_lease_fixture};
 
 use crate::cargo_layout::support::{cargo_1_100, toolchain_installed, TOOLCHAIN};
 use crate::cargo_prune::{finish_with, prepare_with, seam, Limits};
@@ -134,7 +134,7 @@ fn old_unused_v2_units_are_pruned_while_active_units_remain_warm_and_usable() {
         return;
     }
     let _seam = seam::scope();
-    let (root, store, key) = seed_fixture();
+    let (root, store, key) = private_lease_fixture();
     write_project(&key.checkout);
 
     // Build 1: build the `unused_variant` feature into the fresh layout-v2 slot.
@@ -239,7 +239,7 @@ fn real_cargo_test_generations_with_codegen_objects_are_pruned() {
         return;
     }
     let _seam = seam::scope();
-    let (root, store, key) = seed_fixture();
+    let (root, store, key) = private_lease_fixture();
     write_project(&key.checkout);
     fs::write(
         key.checkout.join("Cargo.toml"),
@@ -318,7 +318,7 @@ fn real_cargo_1_100_v1_opt_out_slot_is_never_pruned() {
         return;
     }
     let _seam = seam::scope();
-    let (root, store, _) = seed_fixture();
+    let (root, store, _) = private_lease_fixture();
     let v1_key = SlotKey {
         checkout: root.join("v1-checkout"),
         identity: "v1-identity".into(),

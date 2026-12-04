@@ -313,7 +313,7 @@ pub(crate) const NO_DEP_DEBUG_CONFIG: &str = r#"profile.dev.package."*".debug=0"
 const NO_DEP_DEBUG_QUICK_ONLY: &str = "--no-dep-debug applies only to quick Cargo commands";
 
 impl Invocation {
-    /// Use the same effective recipe for slot compatibility and cold seeding.
+    /// Use the effective recipe in the slot compatibility key.
     pub fn recipe_key(&self) -> &'static str {
         if self.no_dep_debug {
             "quick:dev-recipe-2:no-dep-debug"

@@ -22,7 +22,7 @@
 //!
 //! The module is split by concern: [`admission`] leases a slot and accounts
 //! for the wait, [`release`] hands one back, [`recovery`] settles crashed and
-//! removable-volume leftovers, [`seeding`] drives cold-slot seeding,
+//! removable-volume leftovers,
 //! [`barrier`] holds the clean and checkout barriers, [`status`] reads the
 //! pool for `oxide status`, [`outputs`] runs the owned-outputs
 //! initialization, and [`control_io`] owns the control directory's private
@@ -36,7 +36,6 @@ mod permit_watch;
 mod recovery;
 mod release;
 mod relocation;
-mod seeding;
 mod status;
 
 #[cfg(test)]
@@ -45,8 +44,6 @@ mod launch_hold_tests;
 mod prune_layout_v2_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod scratch_internal_tests;
-#[cfg(all(test, target_os = "macos"))]
-mod seed_layout_v2_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -66,7 +63,6 @@ pub(crate) use control_io::{
 };
 pub(crate) use recovery::Return;
 pub(crate) use release::ReleaseDisposition;
-pub(crate) use seeding::SeedRun;
 pub(crate) use status::{
     active_holders, recorded_last_use, recorded_lost, Accounting, LastUse, Report, SlotView,
 };

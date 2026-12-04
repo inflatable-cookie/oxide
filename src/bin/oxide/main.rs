@@ -49,12 +49,6 @@ mod removable;
 mod runner;
 mod scratch_admission;
 mod scratch_io;
-mod seed_catalog;
-mod seed_context;
-mod seed_lock;
-mod seed_plan;
-mod seed_sources;
-mod seed_summary;
 mod session_broker;
 mod status;
 mod stdout;
@@ -330,60 +324,9 @@ fn exec_cargo(args: &[OsString]) -> String {
     format!("could not start Cargo: {error}")
 }
 
-/// The pinned Cargo layout is qualified (oxide#169). The one-line flip of this
-/// constant is the enablement: seeding is on by default once it is true, and
-/// `OXIDE_COLD_SEED=0` is the opt-out.
-const COLD_SEED_QUALIFIED: bool = true;
-
-pub(crate) fn cold_seed_active(value: Option<&OsStr>) -> bool {
-    cold_seed_active_when(COLD_SEED_QUALIFIED, value)
-}
-
-/// Once qualified, seeding is enabled by default and only the exact value `0`
-/// opts out. Before qualification it is never active.
-fn cold_seed_active_when(qualified: bool, value: Option<&OsStr>) -> bool {
-    qualified && value != Some(OsStr::new("0"))
-}
-
-pub(crate) fn cold_seed_qualification_notice(value: Option<&OsStr>) -> Option<&'static str> {
-    cold_seed_notice_when(COLD_SEED_QUALIFIED, value)
-}
-
-/// The skip notice is only for an opt-in that a pre-qualification hold refuses.
-/// A qualified build prints no notice for `1` or an unset value; `0` is silent.
-fn cold_seed_notice_when(qualified: bool, value: Option<&OsStr>) -> Option<&'static str> {
-    (!qualified && value == Some(OsStr::new("1")))
-        .then_some("seeding not yet qualified on this Cargo; enabled after the qualification proof")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn cold_seed_gate_is_off_before_qualification_and_default_on_after() {
-        // Before the one-line qualification flip: never active, and an
-        // explicit opt-in gets the hold's notice instead.
-        assert!(!cold_seed_active_when(false, None));
-        assert!(!cold_seed_active_when(false, Some(OsStr::new("1"))));
-        assert!(!cold_seed_active_when(false, Some(OsStr::new("0"))));
-        assert_eq!(
-            cold_seed_notice_when(false, Some(OsStr::new("1"))),
-            Some("seeding not yet qualified on this Cargo; enabled after the qualification proof")
-        );
-        assert_eq!(cold_seed_notice_when(false, None), None);
-        assert_eq!(cold_seed_notice_when(false, Some(OsStr::new("0"))), None);
-        // After the flip: enabled by default (and for `1`), and only the exact
-        // `0` opts out. No notice is printed in any qualified case.
-        assert!(cold_seed_active_when(true, None));
-        assert!(cold_seed_active_when(true, Some(OsStr::new("1"))));
-        assert!(!cold_seed_active_when(true, Some(OsStr::new("0"))));
-        assert_eq!(cold_seed_notice_when(true, None), None);
-        assert_eq!(cold_seed_notice_when(true, Some(OsStr::new("1"))), None);
-        assert_eq!(cold_seed_notice_when(true, Some(OsStr::new("0"))), None);
-        // The outer gate is exactly the constant this slice flips last.
-        assert_eq!(cold_seed_active(None), COLD_SEED_QUALIFIED);
-    }
 
     #[test]
     fn usage_lists_current_outputs_pool_and_exec_options() {
