@@ -974,8 +974,12 @@ fn prepare_primary_command(
     } else {
         &[]
     };
-    let wrapper_note = if prepared.kache.is_some() {
-        Some("compiler cache: kache".to_owned())
+    let wrapper_note = if let Some(kache) = &prepared.kache {
+        Some(format!(
+            "compiler cache: kache ({}, store {})",
+            kache.program.display(),
+            kache.cache.display()
+        ))
     } else {
         let inherited = wrapper::summary(
             wrapper::Policy::from_env(),

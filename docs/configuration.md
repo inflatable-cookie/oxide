@@ -65,7 +65,7 @@ Commands beyond the limit wait in first-in, first-out order. `oxide status` list
 
 In `auto` mode, Oxide uses Kache on `PATH` for local leased Cargo commands when it can establish an isolated store and daemon. Set `[compiler_cache] mode = "off"` or `OXIDE_COMPILER_CACHE=off` to disable it; `OXIDE_COMPILER_CACHE=auto` overrides the file. Barge in-slot commands keep the wrapper bypass.
 
-Oxide keeps its private Kache store beside the selected pool's payload, on the same volume, and uses a private runtime and local-only config. It disables Kache's target-directory maintenance and skips Oxide cold-slot seeding while Kache is active. Existing Kache settings are not imported. If a Kache config, host config, socket, runtime or store environment variable is set, a host config exists, or private setup cannot be verified, Oxide bypasses Kache and reports why. `oxide status` shows the cache decision. `OXIDE_ALLOW_RUSTC_WRAPPER=1` instead keeps the inherited wrapper as an unqualified opt-in.
+Oxide keeps its private Kache store beside the selected pool's payload, on the same volume, and uses a private runtime and local-only config. An owner-only wrapper restores the isolated settings after Cargo applies its configuration, disables Kache target-directory maintenance, and skips Oxide cold-slot seeding while Kache is active. Existing Kache settings are not imported. If a Kache config, host config, socket, runtime or store environment variable is set, a host config exists, or private setup cannot be verified, Oxide bypasses Kache and reports why. `oxide status` shows the cache decision. `OXIDE_ALLOW_RUSTC_WRAPPER=1` instead keeps the inherited wrapper as an unqualified opt-in.
 
 ## Environment variables
 

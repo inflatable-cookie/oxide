@@ -912,7 +912,7 @@ Seeding is on by default. Only the exact value `OXIDE_COLD_SEED=0` opts out.
 
 ## Inherited rustc wrapper
 
-**Rustc wrapper.** For local leased commands, Oxide uses Kache found on `PATH` when `[compiler_cache] mode` (or `OXIDE_COMPILER_CACHE`) is `auto` and private setup succeeds. It creates a private same-volume store and a private local-only config, runtime and socket; it disables target-directory maintenance and skips cold-slot seeding. Ambient Kache connection settings or a host config cause a fail-closed bypass, as does unverified private state. Status reports the decision. Barge in-slot commands do not auto-enable Kache.
+**Rustc wrapper.** For local leased commands, Oxide uses Kache found on `PATH` when `[compiler_cache] mode` (or `OXIDE_COMPILER_CACHE`) is `auto` and private setup succeeds. It creates a private same-volume store and a private local-only config, runtime and socket. A private wrapper restores those settings after Cargo applies its environment configuration, disables target-directory maintenance and skips cold-slot seeding. Ambient Kache connection settings or a host config cause a fail-closed bypass, as does unverified private state. Status reports the decision. Barge in-slot commands do not auto-enable Kache.
 
 Otherwise Oxide sets `RUSTC_WRAPPER=""`, bypassing inherited wrappers such as sccache. The override beats Cargo config and child Cargo calls inherit it. Plain Cargo is untouched. `RUSTC_WORKSPACE_WRAPPER` and the clippy driver are untouched. `OXIDE_ALLOW_RUSTC_WRAPPER=1` keeps the inherited wrapper instead; interruption and toolchain identity for that path remain unqualified.
 

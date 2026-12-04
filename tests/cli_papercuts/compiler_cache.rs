@@ -58,13 +58,11 @@ fn isolated_kache_is_applied_and_skips_seeding() {
     fixture(root);
     let out = run(command(root).arg("check").env("RUSTC_WRAPPER", "sccache"));
     let log = super::environment_file(&root.join("record"));
+    let shim = Path::new(&log["RUSTC_WRAPPER"]);
+    assert_ne!(shim, root.join("bin/kache"));
     assert_eq!(
-        log["RUSTC_WRAPPER"],
-        root.join("bin/kache")
-            .canonicalize()
-            .unwrap()
-            .to_str()
-            .unwrap()
+        fs::metadata(shim).unwrap().permissions().mode() & 0o777,
+        0o700
     );
     assert_eq!(
         log["KACHE_CACHE_DIR"],
@@ -216,4 +214,68 @@ fn absent_kache_bypasses_inherited_wrapper() {
         super::environment_file(&root.join("record"))["RUSTC_WRAPPER"],
         ""
     );
+}
+
+#[test]
+fn cargo_forced_kache_settings_cannot_escape_the_shim() {
+    let scratch = Scratch::new();
+    let root = scratch.path();
+    fixture(root);
+    fs::remove_file(root.join("bin/cargo")).unwrap();
+    fs::create_dir(root.join("app/src")).unwrap();
+    fs::write(root.join("app/src/lib.rs"), "pub fn probe() {}\n").unwrap();
+    fs::create_dir(root.join("app/.cargo")).unwrap();
+    let mut config = String::from("[env]\n");
+    for name in MUTATORS.into_iter().chain([
+        "KACHE_CONFIG",
+        "KACHE_CACHE_DIR",
+        "KACHE_RUNTIME_DIR",
+        "KACHE_SOCKET_PATH",
+        "KACHE_LOCAL_ONLY",
+        "KACHE_HOST_CONFIG",
+        "KACHE_TRUST_DOMAIN",
+    ]) {
+        config.push_str(&format!("{name} = {{ value = 'forced', force = true }}\n"));
+    }
+    fs::write(root.join("app/.cargo/config.toml"), config).unwrap();
+    let kache = root.join("bin/kache");
+    fs::write(&kache, "#!/bin/sh\nenv > \"$RECORD\"\nexec \"$@\"\n").unwrap();
+    fs::set_permissions(kache, fs::Permissions::from_mode(0o755)).unwrap();
+    for args in [
+        &["check", "--offline"][..],
+        &["exec", "--", "cargo", "check", "--offline"],
+    ] {
+        let _ = fs::remove_file(root.join("record"));
+        // Force a compiler invocation for the second command too.
+        fs::write(
+            root.join("app/src/lib.rs"),
+            format!("pub fn probe() {{ /* {} */ }}\n", args[0]),
+        )
+        .unwrap();
+        let rustup_home = std::env::var_os("RUSTUP_HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".rustup")
+            });
+        let out = run(command(root)
+            .args(args)
+            .env("RUSTUP_HOME", rustup_home)
+            .env("RUSTUP_TOOLCHAIN", "1.100.0")
+            .env("RUSTUP_AUTO_INSTALL", "0"));
+        let env = super::environment_file(&root.join("record"));
+        for name in MUTATORS {
+            assert_eq!(env[name], "0", "{name}");
+        }
+        assert!(!env.contains_key("KACHE_HOST_CONFIG"));
+        assert!(!env.contains_key("KACHE_TRUST_DOMAIN"));
+        assert_eq!(env["KACHE_LOCAL_ONLY"], "1");
+        assert_eq!(
+            env["KACHE_CACHE_DIR"],
+            root.join("oxide-kache-cache-v1").to_str().unwrap()
+        );
+        for name in ["KACHE_CONFIG", "KACHE_RUNTIME_DIR", "KACHE_SOCKET_PATH"] {
+            assert_ne!(env[name], "forced", "{name}");
+        }
+        assert!(String::from_utf8_lossy(&out.stderr).contains("compiler cache: kache"));
+    }
 }

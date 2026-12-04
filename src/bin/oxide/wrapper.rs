@@ -68,6 +68,7 @@ pub struct Kache {
     runtime: PathBuf,
     config: PathBuf,
     socket: PathBuf,
+    shim: PathBuf,
 }
 
 const MUTATORS: &[&str] = &[
@@ -128,6 +129,12 @@ pub fn kache_candidate(
     let runtime = std::env::temp_dir().join(format!("ok-{tag}"));
     let config = runtime.join("kache.toml");
     let socket = runtime.join("k.sock");
+    let program_hash = Sha256::digest(program.as_os_str().as_bytes());
+    let program_tag = program_hash[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let shim = runtime.join(format!("shim-{program_tag}"));
     if !runtime.is_absolute() || socket.as_os_str().as_bytes().len() >= 100 {
         return Err("disabled (private runtime socket path is too long)".into());
     }
@@ -137,6 +144,7 @@ pub fn kache_candidate(
         runtime,
         config,
         socket,
+        shim,
     })
 }
 
@@ -157,6 +165,19 @@ impl Kache {
             serde_json::to_string(s).map_err(|e| e.to_string())
         };
         Ok(format!("[cache]\nlocal_store = {}\nruntime_dir = {}\nlocal_only = true\nignore_env = false\nauto_clean_orphaned_targets = false\nauto_share_target_files = false\nauto_clean_unused_units_days = 0\nauto_clean_outdated_units = false\nauto_clean_idle_targets_days = 0\nauto_recover_targets = false\nseed_new_targets = false\n", path(&self.cache)?, path(&self.runtime)?))
+    }
+
+    fn shim_text(&self) -> Result<String, String> {
+        let quote = |path: &Path| -> Result<String, String> {
+            let text = path.to_str().ok_or("Kache paths must be UTF-8")?;
+            Ok(format!("'{}'", text.replace('\'', "'\\''")))
+        };
+        let mut script = format!("#!/bin/sh\nunset KACHE_HOST_CONFIG KACHE_TRUST_DOMAIN\nKACHE_CONFIG={}\nKACHE_CACHE_DIR={}\nKACHE_RUNTIME_DIR={}\nKACHE_SOCKET_PATH={}\nKACHE_LOCAL_ONLY=1\nexport KACHE_CONFIG KACHE_CACHE_DIR KACHE_RUNTIME_DIR KACHE_SOCKET_PATH KACHE_LOCAL_ONLY\n", quote(&self.config)?, quote(&self.cache)?, quote(&self.runtime)?, quote(&self.socket)?);
+        for name in MUTATORS {
+            script.push_str(&format!("{name}=0; export {name}\n"));
+        }
+        script.push_str(&format!("exec {} \"$@\"\n", quote(&self.program)?));
+        Ok(script)
     }
 
     /// Check existing state without creating it; missing state is prepared on a build.
@@ -184,6 +205,11 @@ impl Kache {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(format!("cannot inspect Kache state: {error}")),
             }
+        }
+        match std::fs::symlink_metadata(&self.shim) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => verify_private_file(&self.shim, self.shim_text()?.as_bytes(), 0o700)?,
+            Err(error) => return Err(format!("cannot inspect Kache shim: {error}")),
         }
         match std::fs::symlink_metadata(&self.config) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -238,6 +264,7 @@ impl Kache {
         {
             return Err("Kache config differs from Oxide's expected configuration".into());
         }
+        write_private_file(&self.shim, self.shim_text()?.as_bytes(), 0o700)?;
         Ok(())
     }
 
@@ -249,7 +276,7 @@ impl Kache {
             }
         }
         command
-            .env("RUSTC_WRAPPER", &self.program)
+            .env("RUSTC_WRAPPER", &self.shim)
             .env("KACHE_CONFIG", &self.config)
             .env("KACHE_HOST_CONFIG", "")
             .env("KACHE_CACHE_DIR", &self.cache)
@@ -260,6 +287,47 @@ impl Kache {
             command.env(name, "0");
         }
     }
+}
+
+fn write_private_file(path: &Path, text: &[u8], mode: u32) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(path)
+    {
+        Ok(mut file) => file
+            .write_all(text)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("cannot create {}: {e}", path.display())),
+    }
+    verify_private_file(path, text, mode)
+}
+
+fn verify_private_file(path: &Path, text: &[u8], mode: u32) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
+    if !metadata.is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o777 != mode
+        || metadata.len() != text.len() as u64
+    {
+        return Err(format!(
+            "{} is not a private file with the expected size",
+            path.display()
+        ));
+    }
+    if std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))? != text {
+        return Err(format!(
+            "{} differs from Oxide's expected content",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 fn private_cache_dir(path: &Path) -> Result<(), String> {
