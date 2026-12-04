@@ -35,7 +35,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const PLATFORM_ENV: &str = "OXIDE_PLATFORM";
 pub(crate) const RUN_RESULT_ENV: &str = "OXIDE_RUN_RESULT";
 /// How long one wait for a machine lasts before signals and the admission
 /// window are checked again.
@@ -122,8 +121,8 @@ impl std::fmt::Debug for ReservedLocal {
     }
 }
 
-/// The flags win over the environment. Commands whose output is needed here
-/// ignore the placement variables. Exec also accepts a flag for a local tool.
+/// Commands whose output is needed here ignore placement flags. Exec also
+/// accepts a flag for a local tool.
 pub(crate) fn select(
     invocation: &Invocation,
     variable: impl Fn(&str) -> Option<OsString>,
@@ -132,8 +131,7 @@ pub(crate) fn select(
     let requested = invocation
         .platform
         .as_ref()
-        .map(|value| (cli::PLATFORM, OsString::from(value)))
-        .or_else(|| set(PLATFORM_ENV).map(|value| (PLATFORM_ENV, value)));
+        .map(|value| (cli::PLATFORM, OsString::from(value)));
     let modelled = cli::verifies(&invocation.command, &invocation.cargo_args);
     let exec = if invocation.command == "exec"
         && requested

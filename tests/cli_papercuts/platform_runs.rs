@@ -63,6 +63,36 @@ fn artifact_commands_refuse_a_platform_before_any_effect() {
 }
 
 #[test]
+fn oxide_platform_environment_does_not_request_placement() {
+    let scratch = Scratch::new();
+    let root = scratch.path();
+    let (bin, log) = fake_cargo(root, &root.join("Cargo.toml"));
+    let pool = root.join("pool");
+    let barge = root.join("barge");
+    fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+
+    let output = private_env(root, &bin, &pool)
+        .current_dir(root)
+        .env("OXIDE_PLATFORM", "invalid platform")
+        .env("OXIDE_POOL_CREATE", "1")
+        .env("BARGE_STATE_DIR", &barge)
+        .args(["check", "--offline"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(!stderr.contains("oxide: remote "), "{stderr}");
+    assert!(!barge.exists(), "ignored environment opened Barge");
+    assert!(
+        fs::read_to_string(log)
+            .unwrap()
+            .lines()
+            .any(|line| line.contains("check")),
+        "Cargo was not run"
+    );
+}
+
+#[test]
 fn exec_keeps_its_local_tool_and_only_places_direct_cargo_verification() {
     let scratch = Scratch::new();
     let root = scratch.path();
@@ -83,7 +113,7 @@ fn exec_keeps_its_local_tool_and_only_places_direct_cargo_verification() {
     } else {
         "linux-x86_64"
     };
-    let invoke = |args: &[&str], platform: Option<&str>| {
+    let invoke = |args: &[&str]| {
         let mut command = private_env(root, &bin, &pool);
         command
             .current_dir(&app)
@@ -92,9 +122,6 @@ fn exec_keeps_its_local_tool_and_only_places_direct_cargo_verification() {
             .env("BARGE_STATE_DIR", &barge)
             .args(["exec", "--admission-budget", "20s"])
             .args(args);
-        if let Some(platform) = platform {
-            command.env("OXIDE_PLATFORM", platform);
-        }
         let output = command.output().unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         assert!(output.status.success(), "{args:?}: {stderr}");
@@ -103,17 +130,25 @@ fn exec_keeps_its_local_tool_and_only_places_direct_cargo_verification() {
     };
 
     for (args, forwarded, note) in [
-        (&["--", "cargo", "build"][..], "build", "OXIDE_PLATFORM"),
-        (&["--", "python3", "x.py"], "x.py", "OXIDE_PLATFORM"),
         (
-            &["--", "sh", "-c", "exec cargo run"],
-            "run",
-            "OXIDE_PLATFORM",
+            &["--platform", foreign, "--", "cargo", "build"][..],
+            "build",
+            "--platform",
         ),
         (
-            &["--", "cargo", "--locked", "test"],
+            &["--platform", foreign, "--", "python3", "x.py"],
+            "x.py",
+            "--platform",
+        ),
+        (
+            &["--platform", foreign, "--", "sh", "-c", "exec cargo run"],
+            "run",
+            "--platform",
+        ),
+        (
+            &["--platform", foreign, "--", "cargo", "--locked", "test"],
             "--locked test",
-            "OXIDE_PLATFORM",
+            "--platform",
         ),
         (
             &["--platform", foreign, "--", "cargo", "nextest", "list"],
@@ -121,12 +156,18 @@ fn exec_keeps_its_local_tool_and_only_places_direct_cargo_verification() {
             "--platform",
         ),
         (
-            &["--", bin.join("cargo").to_str().unwrap(), "check"],
+            &[
+                "--platform",
+                foreign,
+                "--",
+                bin.join("cargo").to_str().unwrap(),
+                "check",
+            ],
             "check",
-            "OXIDE_PLATFORM",
+            "--platform",
         ),
     ] {
-        let stderr = invoke(args, Some(foreign));
+        let stderr = invoke(args);
         assert!(
             stderr.contains(&format!("{note} applies")),
             "{args:?}: {stderr}"
@@ -137,14 +178,11 @@ fn exec_keeps_its_local_tool_and_only_places_direct_cargo_verification() {
             Some(forwarded)
         );
     }
-    for (args, platform) in [
-        (&["--", "cargo", "test", "--workspace"][..], None),
-        (
-            &["--platform=local", "--", "cargo", "test", "--workspace"],
-            Some(foreign),
-        ),
+    for args in [
+        &["--", "cargo", "test", "--workspace"][..],
+        &["--platform=local", "--", "cargo", "test", "--workspace"],
     ] {
-        let stderr = invoke(args, platform);
+        let stderr = invoke(args);
         assert!(!stderr.contains("applies to"), "{stderr}");
         assert!(!barge.exists(), "{args:?} opened Barge");
         assert_eq!(
@@ -152,10 +190,7 @@ fn exec_keeps_its_local_tool_and_only_places_direct_cargo_verification() {
             Some("test --workspace")
         );
     }
-    let stderr = invoke(
-        &["--platform=host", "--", "cargo", "+1.97.1", "check"],
-        Some(foreign),
-    );
+    let stderr = invoke(&["--platform=host", "--", "cargo", "+1.97.1", "check"]);
     assert!(stderr.contains("oxide: placement: host"), "{stderr}");
     assert_eq!(
         fs::read_to_string(log).unwrap().lines().last(),
@@ -272,12 +307,16 @@ fn a_local_placement_runs_here_and_records_the_result() {
         "{result}"
     );
 
-    // `local` follows the ordinary path, including for commands needing output here.
-    for args in [&["check", "--offline"][..], &["build", "--offline"]] {
-        let output = invoke(args, &[("OXIDE_PLATFORM", "local")]);
+    // `--platform local` follows the ordinary path; builds stay local because
+    // their output is needed here.
+    for args in [
+        &["check", "--offline", "--platform", "local"][..],
+        &["build", "--offline"],
+    ] {
+        let output = invoke(args, &[]);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{args:?}: {stderr}");
-        assert!(!stderr.contains("OXIDE_PLATFORM applies"), "{stderr}");
+        assert!(!stderr.contains("--platform applies"), "{stderr}");
     }
     let output = invoke(
         &[
@@ -303,11 +342,13 @@ fn a_local_placement_runs_here_and_records_the_result() {
             "check",
             "--admission-budget",
             "20s",
+            "--platform",
+            "any",
             "--offline",
             "--run-result",
             record.to_str().unwrap(),
         ],
-        &[("OXIDE_PLATFORM", "any")],
+        &[],
     );
     assert_eq!(
         output.status.code(),

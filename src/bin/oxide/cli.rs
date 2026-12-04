@@ -391,7 +391,7 @@ not passed: the tool reads end-of-file. Cooperative only: a tool that sets its
 own target or build directory, changes workspace or toolchain, or leaves its
 process group with setsid escapes Oxide's storage and closure.
 
---platform (or OXIDE_PLATFORM) also allows direct cargo check, clippy, test
+--platform also allows direct cargo check, clippy, test
 and nextest run commands to run on a Barge machine. A remote run gets only
 the platform environment allowlist. The machine places build and target
 directories.

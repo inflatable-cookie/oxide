@@ -66,7 +66,7 @@ passthrough and inspection commands do not join.
 
 ```sh
 oxide check --workspace --platform linux-x86_64
-OXIDE_PLATFORM=linux-any oxide test
+oxide test --platform linux-any
 oxide exec --platform linux-any -- cargo nextest run --workspace
 oxide test --platform any --run-result result.json
 ```
@@ -74,7 +74,7 @@ oxide test --platform any --run-result result.json
 - Platform constraints include `os-arch` (`linux-x86_64`, `darwin-arm64`),
   `os-any` (`linux-any`), `any-arch`, `any`, host forms, `local`, and bare
   architectures: `arm64`/`aarch64` means `any-arm64`, while `amd64`/`x86_64`
-  means `any-x86_64`. `--platform` wins over `OXIDE_PLATFORM`.
+  means `any-x86_64`.
 - If Barge places the run on this host, it runs as usual. On a machine, it takes no local slot, streams the output here, and exits with the command's code.
 - Your uncommitted and untracked files go too; ignored files and Git LFS do not. A submodule is checked out on the machine at the commit its superproject records, when it is initialised and clean, recursively. Otherwise, and for Git LFS, the run refuses, or runs locally when this host satisfies the requested platform and capability needs.
 - Path options such as `--manifest-path` and nextest's `--config-file` are rewritten for the machine. Any other absolute or outside-the-checkout path refuses, and most environment variables are never sent.

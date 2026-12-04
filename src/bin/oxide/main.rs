@@ -132,7 +132,7 @@ listing the Cargo workspaces it covers, and prints readiness; adoption does not
 create an Oxide config file.
 A whole-target clean refuses entries Cargo does not create in target/ unless
 --include-foreign is given; --dry-run prints every path it would remove.
---platform (or OXIDE_PLATFORM) asks Barge for a machine: an exact os-arch
+--platform asks Barge for a machine: an exact os-arch
 (linux-x86_64, darwin-arm64), an OS, a bare architecture (any OS), any-arch,
 any, host or local, with optional +need suffixes (+display, +gpu, +cores=N,
 +memory=SIZE, +vram=SIZE, +label=NAME). Machines and targets are Barge's
