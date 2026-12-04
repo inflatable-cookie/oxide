@@ -184,13 +184,22 @@ fn candidate_for(
     let temp_dir = std::env::temp_dir();
     let primary_runtime = temp_dir.join(format!("ok-{tag}"));
     let primary_socket = primary_runtime.join("k.sock");
-    let runtime = if primary_socket.as_os_str().as_bytes().len() >= KACHE_SOCKET_PATH_LIMIT {
-        // SAFETY: geteuid has no arguments or memory preconditions.
-        let uid = unsafe { libc::geteuid() };
-        kache_short_runtime_root(&temp_dir).join(format!("ok-{uid}-{tag}"))
-    } else {
-        primary_runtime
-    };
+    let (runtime, test_relative_runtime) =
+        if primary_socket.as_os_str().as_bytes().len() >= KACHE_SOCKET_PATH_LIMIT {
+            // SAFETY: geteuid has no arguments or memory preconditions.
+            let uid = unsafe { libc::geteuid() };
+            let (short_root, test_relative_runtime) = match kache_short_runtime_root() {
+                Ok(Some(root)) => (root, true),
+                Ok(None) => (PathBuf::from("/tmp"), false),
+                Err(reason) => return Err(format!("disabled ({reason})")),
+            };
+            (
+                short_root.join(format!("ok-{uid}-{tag}")),
+                test_relative_runtime,
+            )
+        } else {
+            (primary_runtime, false)
+        };
     let config = runtime.join("kache.toml");
     let socket = runtime.join("k.sock");
     let program_hash = Sha256::digest(program.as_os_str().as_bytes());
@@ -199,7 +208,9 @@ fn candidate_for(
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
     let shim = runtime.join(format!("shim-{program_tag}"));
-    if !runtime.is_absolute() || socket.as_os_str().as_bytes().len() >= KACHE_SOCKET_PATH_LIMIT {
+    if (!runtime.is_absolute() && !test_relative_runtime)
+        || socket.as_os_str().as_bytes().len() >= KACHE_SOCKET_PATH_LIMIT
+    {
         return Err("disabled (private runtime socket path is too long)".into());
     }
     Ok(Kache {
@@ -213,21 +224,41 @@ fn candidate_for(
     })
 }
 
-fn kache_short_runtime_root(_temp_dir: &Path) -> PathBuf {
-    // Debug test runs keep the fallback inside the assigned scratch root.
+fn kache_short_runtime_root() -> Result<Option<PathBuf>, &'static str> {
+    // Debug test runs use a cwd-relative directory inside assigned scratch,
+    // which keeps the socket short even when the scratch root is itself long.
     #[cfg(debug_assertions)]
-    if let (Some(root), Some(task_root)) = (
-        std::env::var_os("OXIDE_TEST_INTERNAL_ROOT").map(PathBuf::from),
-        std::env::var_os("OXIDE_TASK_SCRATCH_ROOT").map(PathBuf::from),
-    ) {
-        if root == task_root
-            && root.is_absolute()
-            && (root.starts_with(_temp_dir) || _temp_dir.starts_with(&root))
-        {
-            return root;
+    {
+        let internal_root = std::env::var_os("OXIDE_TEST_INTERNAL_ROOT");
+        let task_root = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT");
+        let (internal_root, task_root) = match (internal_root, task_root) {
+            (None, None) => return Ok(None),
+            (Some(internal_root), Some(task_root)) => {
+                (PathBuf::from(internal_root), PathBuf::from(task_root))
+            }
+            _ => return Err("test scratch roots are incomplete"),
+        };
+        if !internal_root.is_absolute() || !task_root.is_absolute() {
+            return Err("test scratch roots must be absolute");
         }
+        let internal_root =
+            std::fs::canonicalize(internal_root).map_err(|_| "cannot verify test scratch root")?;
+        let task_root =
+            std::fs::canonicalize(task_root).map_err(|_| "cannot verify test scratch root")?;
+        let current_dir =
+            std::env::current_dir().map_err(|_| "cannot verify test working directory")?;
+        let current_dir = std::fs::canonicalize(current_dir)
+            .map_err(|_| "cannot verify test working directory")?;
+        if !task_root.starts_with(internal_root) {
+            return Err("assigned test scratch is outside the internal test root");
+        }
+        if !current_dir.starts_with(task_root) {
+            return Err("test working directory is outside assigned scratch");
+        }
+        return Ok(Some(PathBuf::new()));
     }
-    PathBuf::from("/tmp")
+    #[cfg(not(debug_assertions))]
+    Ok(None)
 }
 
 fn check_host_config(path: &Path) -> Result<(), String> {

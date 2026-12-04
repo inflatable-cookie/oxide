@@ -1,7 +1,17 @@
-use super::{private_env, Scratch};
+use super::{private_env as base_private_env, Scratch};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn private_env(root: &Path, bin: &Path, pool: &Path) -> Command {
+    let mut command = base_private_env(root, bin, pool);
+    command
+        .current_dir(root)
+        .env("OXIDE_TASK_SCRATCH_ROOT", root);
+    command
+}
 
 const KACHE_MUTATORS: [&str; 7] = [
     "KACHE_AUTO_CLEAN_ORPHANED_TARGETS",
@@ -175,42 +185,36 @@ fn in_slot_kache_is_shared_capped_and_used_by_cargo_and_exec() {
 fn in_slot_kache_uses_short_socket_path_without_host_pool_notice() {
     let scratch = Scratch::new();
     let root = scratch.path();
-    let bin = root.join("bin");
-    let pool = root.join("absent-pool");
-    let cache = root.join("cache");
-    let shared = root.join("shared");
-    let long_tmp = root.join("runs/barged/builds/slot-0123456789abcdef-2/tmp");
-    let test_internal_root = std::env::var_os("OXIDE_TEST_INTERNAL_ROOT")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+    let task_root = root.join(format!("task-scratch-{}", "x".repeat(120)));
+    let work_dir = task_root.join("work");
+    let bin = task_root.join("bin");
+    let pool = task_root.join("absent-pool");
+    let cache = task_root.join("cache");
+    let shared = task_root.join("shared");
+    let long_tmp = task_root.join("runs/barged/builds/slot-0123456789abcdef-2/tmp");
     fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&work_dir).unwrap();
     fs::create_dir_all(&cache).unwrap();
     fs::create_dir_all(&shared).unwrap();
     fs::create_dir_all(&long_tmp).unwrap();
     assert!(long_tmp.as_os_str().as_bytes().len() > 75);
-    assert!(
-        test_internal_root
-            .join("ok-4294967295-0123456789abcdef/k.sock")
-            .as_os_str()
-            .as_bytes()
-            .len()
-            < 100,
-        "task scratch root must leave room for a private short socket path"
-    );
+    assert!(task_root.as_os_str().as_bytes().len() > 100);
 
     let cargo = bin.join("cargo");
-    let record = root.join("cargo.env");
+    let record = task_root.join("cargo.env");
     fs::write(&cargo, "#!/bin/sh\n/usr/bin/env > \"$RECORD\"\n").unwrap();
     fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
     let kache = bin.join("kache");
     fs::write(&kache, "#!/bin/sh\nexec \"$@\"\n").unwrap();
     fs::set_permissions(&kache, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let output = private_env(root, &bin, &pool)
+    let output = private_env(&task_root, &bin, &pool)
+        .current_dir(&work_dir)
         .arg("check")
-        .env("BARGE_WORK_DIR", root)
+        .env("BARGE_WORK_DIR", &work_dir)
         .env("BARGE_CACHE_DIR", &cache)
         .env("BARGE_SHARED_CACHE_DIR", &shared)
+        .env("OXIDE_TASK_SCRATCH_ROOT", &task_root)
         .env("TMPDIR", &long_tmp)
         .env("TMP", &long_tmp)
         .env("TEMP", &long_tmp)
@@ -220,8 +224,13 @@ fn in_slot_kache_uses_short_socket_path_without_host_pool_notice() {
         .output()
         .unwrap();
     let env = super::environment_file(&record);
-    let runtime = std::path::PathBuf::from(&env["KACHE_RUNTIME_DIR"]);
-    let _runtime_cleanup = RemoveDirOnDrop(runtime.clone());
+    let runtime = PathBuf::from(&env["KACHE_RUNTIME_DIR"]);
+    assert!(
+        !runtime.is_absolute(),
+        "test fallback should use a relative path"
+    );
+    let runtime_on_disk = work_dir.join(&runtime);
+    let _runtime_cleanup = RemoveDirOnDrop(runtime_on_disk.clone());
 
     assert!(
         output.status.success(),
@@ -238,9 +247,8 @@ fn in_slot_kache_uses_short_socket_path_without_host_pool_notice() {
         !env["RUSTC_WRAPPER"].is_empty(),
         "Kache was not selected: {env:#?}"
     );
-    assert_eq!(runtime.parent(), Some(test_internal_root.as_path()));
-    assert!(runtime.starts_with(&test_internal_root));
-    let metadata = fs::symlink_metadata(&runtime).unwrap();
+    assert!(runtime_on_disk.starts_with(&task_root));
+    let metadata = fs::symlink_metadata(&runtime_on_disk).unwrap();
     assert!(metadata.is_dir(), "runtime must not be a symlink");
     // SAFETY: geteuid has no arguments or memory preconditions.
     assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
