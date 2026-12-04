@@ -22,7 +22,7 @@ use crate::cli::{self, Invocation};
 use crate::removable::{self, Selected};
 use crate::session_broker::{JoinedSession, SessionWatch};
 use crate::store::{HostPermit, PlacementCapacity, Store};
-use crate::{budget, process, wrapper};
+use crate::{budget, process};
 use barge::run::{
     CandidateStatus, Capabilities, DenyReason, DisplayLease, DisplayUnavailable, Fallback,
     HostCapacity, PlatformConstraint, PlatformRequirement, Resolution, RunOwner, RunRequest,
@@ -216,7 +216,6 @@ struct Host<'a> {
     /// The canonical working directory.
     cwd: PathBuf,
     environment: Vec<(OsString, OsString)>,
-    bypass_wrapper: bool,
     windows: Windows,
     interrupted: &'a (dyn Fn() -> Option<i32> + Sync),
     /// Whether the outer session this command joined has ended.
@@ -270,7 +269,6 @@ pub(crate) fn run(
     let mut host = Host {
         cwd,
         environment: std::env::vars_os().collect(),
-        bypass_wrapper: wrapper::Policy::from_env().bypasses(),
         windows: Windows::current(),
         interrupted: &process::received_signal,
         outer_ended: &outer_ended,

@@ -139,20 +139,6 @@ impl Profile {
         }
     }
 
-    /// [`Profile::dev_recipe`]'s settings as Cargo `--config` values, for a
-    /// command that runs where Oxide cannot set the environment (a platform
-    /// run).
-    pub fn config_recipe(self) -> &'static [&'static str] {
-        match self {
-            Self::Quick => &[r#"profile.dev.debug="line-tables-only""#],
-            Self::Debug => &[
-                r#"profile.dev.debug="full""#,
-                r#"profile.dev.build-override.debug="full""#,
-            ],
-            Self::Release => &[],
-        }
-    }
-
     /// Cargo's `dev` settings this profile sets (`Some`) or clears (`None`)
     /// in every leased child's environment. Child Cargo calls, including an
     /// external subcommand's `$CARGO`, inherit them; `test` inherits `dev`.
@@ -183,15 +169,6 @@ pub const LEGACY_PROFILE_ENVIRONMENT: [(&str, &str); 5] = [
     ("CARGO_PROFILE_OXIDE_DEBUG_INHERITS", "dev"),
     ("CARGO_PROFILE_OXIDE_DEBUG_DEBUG", "full"),
     ("CARGO_PROFILE_OXIDE_DEBUG_BUILD_OVERRIDE_DEBUG", "full"),
-];
-
-/// [`LEGACY_PROFILE_ENVIRONMENT`] as Cargo `--config` values.
-pub const LEGACY_PROFILE_CONFIG: [&str; 5] = [
-    r#"profile.oxide-quick.inherits="dev""#,
-    r#"profile.oxide-quick.debug="line-tables-only""#,
-    r#"profile.oxide-debug.inherits="dev""#,
-    r#"profile.oxide-debug.debug="full""#,
-    r#"profile.oxide-debug.build-override.debug="full""#,
 ];
 
 pub(crate) const PLATFORM: &str = "--platform";

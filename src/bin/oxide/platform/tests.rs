@@ -32,13 +32,10 @@ fn args(values: &[&str]) -> Vec<OsString> {
     values.iter().map(OsString::from).collect()
 }
 
-/// The words a launcher adds before a phase's Cargo argv.
-const LAUNCHER: usize = 4;
-
-/// What the remote launcher sends for the Cargo argv `argv`.
+/// What the remote prepare launcher sends for the Cargo argv `argv`.
 fn sent(argv: &[&str]) -> Vec<String> {
     let argv: Vec<String> = argv.iter().map(|word| (*word).to_owned()).collect();
-    command::launch(&argv)
+    command::launch_prepare(&argv)
 }
 
 fn invocation(command: &str, rest: &[&str]) -> Invocation {
@@ -427,7 +424,6 @@ impl<'a> Setup<'a> {
             let mut host = Host {
                 cwd: self.cwd.clone().unwrap_or_else(|| fixture.repo.clone()),
                 environment: self.environment,
-                bypass_wrapper: true,
                 windows: self.windows,
                 interrupted: self.interrupted,
                 outer_ended: self.outer_ended,
@@ -1023,7 +1019,6 @@ fn build_with(
             root: &fixture.repo,
             cwd: &fixture.repo.join(cwd).canonicalize().unwrap(),
             environment: &variables,
-            bypass_wrapper: true,
             release,
             uploaded: &uploaded,
         },
@@ -1032,99 +1027,115 @@ fn build_with(
 }
 
 #[test]
-fn the_remote_command_carries_the_recipe_as_config() {
+fn the_remote_command_invokes_oxide_and_strips_host_flags() {
     let fixture = Fixture::new();
     let argv = |command: &str, rest: &[&str]| {
         build_in(&fixture, "", &invocation(command, rest), &[])
             .unwrap()
             .argv
     };
-    let quick = r#"profile.dev.debug="line-tables-only""#;
     assert_eq!(
-        argv("check", &["--workspace", "--locked"]),
-        [
-            "cargo",
+        argv(
             "check",
+            &[
+                "--admission-budget",
+                "30s",
+                "--execution-budget",
+                "90s",
+                "--budget-events",
+                "3",
+                "--platform",
+                FOREIGN,
+                "--run-result",
+                "result.json",
+                "--workspace",
+                "--locked",
+            ]
+        ),
+        [
+            "oxide",
+            "check",
+            "--profile",
+            "quick",
             "--workspace",
-            "--locked",
-            "--config",
-            quick
+            "--locked"
         ]
     );
     assert_eq!(
         argv("test", &["--no-dep-debug", "--", "--test-threads=1"]),
         [
-            "cargo",
+            "oxide",
             "test",
-            "--config",
-            quick,
-            "--config",
-            crate::cli::NO_DEP_DEBUG_CONFIG,
+            "--profile",
+            "quick",
+            "--no-dep-debug",
             "--",
             "--test-threads=1"
         ]
     );
     assert_eq!(
         argv("check", &["--release"]),
-        ["cargo", "check", "--release"]
+        ["oxide", "check", "--profile", "release"]
     );
     assert_eq!(
-        argv("clippy", &["--profile", "debug"]),
+        argv("check", &["--profile", "release", "--workspace"]),
+        ["oxide", "check", "--profile", "release", "--workspace"]
+    );
+    assert_eq!(
+        argv("clippy", &["--profile", "debug", "--", "-D", "warnings"]),
         [
-            "cargo",
+            "oxide",
             "clippy",
-            "--config",
-            r#"profile.dev.debug="full""#,
-            "--config",
-            r#"profile.dev.build-override.debug="full""#
+            "--profile",
+            "debug",
+            "--",
+            "-D",
+            "warnings"
         ]
     );
     assert_eq!(
-        argv("nextest", &["run", "-E", "all()"]),
-        ["cargo", "nextest", "run", "-E", "all()", "--config", quick]
+        argv(
+            "nextest",
+            &[
+                "run",
+                "--platform",
+                FOREIGN,
+                "--run-result",
+                "result.json",
+                "-E",
+                "all()",
+            ]
+        ),
+        ["oxide", "nextest", "run", "-E", "all()"]
+    );
+    assert_eq!(
+        argv(
+            "nextest",
+            &["run", "--no-dep-debug", "-E", "all()", "--", "--nocapture"]
+        ),
+        [
+            "oxide",
+            "nextest",
+            "run",
+            "-E",
+            "all()",
+            "--no-dep-debug",
+            "--",
+            "--nocapture"
+        ]
     );
     let legacy = argv("check", &["--cargo-profile", "oxide-quick"]);
-    for value in crate::cli::LEGACY_PROFILE_CONFIG {
-        assert!(
-            legacy.iter().any(|argument| argument == value),
-            "{legacy:?}"
-        );
-    }
-}
-
-/// Each `--config` recipe states what the local environment recipe states.
-#[test]
-fn config_recipes_match_the_environment_recipes() {
-    let as_config = |name: &str, value: &str| {
-        let rest = name.strip_prefix("CARGO_PROFILE_").unwrap();
-        let (profile, key) = ["OXIDE_QUICK", "OXIDE_DEBUG", "DEV"]
-            .iter()
-            .find_map(|profile| {
-                rest.strip_prefix(profile)
-                    .and_then(|key| key.strip_prefix('_'))
-                    .map(|key| (*profile, key))
-            })
-            .unwrap();
-        let key = key.replace("BUILD_OVERRIDE_", "BUILD_OVERRIDE.");
-        format!(
-            "profile.{}.{}=\"{value}\"",
-            profile.to_lowercase().replace('_', "-"),
-            key.to_lowercase().replace('_', "-")
-        )
-    };
-    for profile in [Profile::Quick, Profile::Debug, Profile::Release] {
-        let expected: Vec<String> = profile
-            .dev_recipe()
-            .iter()
-            .filter_map(|(name, value)| value.map(|value| as_config(name, value)))
-            .collect();
-        assert_eq!(profile.config_recipe(), expected);
-    }
-    let legacy: Vec<String> = crate::cli::LEGACY_PROFILE_ENVIRONMENT
-        .iter()
-        .map(|(name, value)| as_config(name, value))
-        .collect();
-    assert_eq!(crate::cli::LEGACY_PROFILE_CONFIG.to_vec(), legacy);
+    assert_eq!(
+        legacy,
+        [
+            "oxide",
+            "check",
+            "--profile",
+            "quick",
+            "--cargo-profile",
+            "oxide-quick"
+        ]
+    );
 }
 
 #[test]
@@ -1136,6 +1147,7 @@ fn only_allowlisted_variables_travel() {
         ("CARGO_PROFILE_RELEASE_LTO", "true"),
         ("CARGO_PROFILE_DEV_DEBUG", "full"),
         ("CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG", "full"),
+        ("CARGO_PROFILE_OXIDE_QUICK_INHERITS", "dev"),
         ("HOME", "/home/someone"),
         ("PATH", "/usr/bin"),
         ("TMPDIR", "/var/folders/xy"),
@@ -1157,11 +1169,21 @@ fn only_allowlisted_variables_travel() {
         sent(&[
             ("CARGO_INCREMENTAL", "0"),
             ("CARGO_PROFILE_RELEASE_LTO", "true"),
-            ("RUSTC_WRAPPER", ""),
             ("RUSTFLAGS", "-D warnings"),
             ("RUSTUP_TOOLCHAIN", "1.100.0"),
         ])
     );
+    for omitted in [
+        "CARGO_TARGET_DIR",
+        "CARGO_BUILD_BUILD_DIR",
+        "CARGO_HOME",
+        "CARGO_PROFILE_DEV_DEBUG",
+        "CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG",
+        "CARGO_PROFILE_OXIDE_QUICK_INHERITS",
+        "RUSTC_WRAPPER",
+    ] {
+        assert!(!quick.env.contains_key(omitted), "{omitted}");
+    }
     // Release leaves the caller's dev settings alone, as it does locally.
     let release = build_in(
         &fixture,
@@ -1171,6 +1193,7 @@ fn only_allowlisted_variables_travel() {
     )
     .unwrap();
     assert_eq!(release.env["CARGO_PROFILE_DEV_DEBUG"], "full");
+    assert!(!release.env.contains_key("RUSTC_WRAPPER"));
 }
 
 #[test]
@@ -1512,7 +1535,6 @@ fn the_remote_command_holds_no_local_path() {
             root: &fixture.repo,
             cwd: &fixture.root,
             environment: &[],
-            bypass_wrapper: false,
             release: &unreadable("the local rustc version cannot be read"),
             uploaded: &uploaded,
         },
@@ -2548,11 +2570,13 @@ fn a_remote_run_streams_records_summarises_and_returns_the_lease() {
         let (request, patch) = &requests[0];
         assert_eq!(request.version, RunVersion::V2);
         assert_eq!(request.cwd, None);
-        assert_eq!(request.command[..LAUNCHER], sent(&[])[..LAUNCHER]);
-        assert_eq!(request.command[LAUNCHER..][..2], ["cargo", "test"]);
+        assert_eq!(request.command, ["oxide", "test", "--profile", "quick"]);
         assert_eq!(request.prepare, Some(sent(&["cargo", "fetch"])));
         assert_eq!(request.env["RUSTFLAGS"], "-D warnings");
         assert!(!request.env.contains_key("SECRET"));
+        assert!(!request.env.contains_key("RUSTC_WRAPPER"));
+        assert!(!request.env.contains_key("CARGO_TARGET_DIR"));
+        assert!(!request.env.contains_key("CARGO_PROFILE_DEV_DEBUG"));
         assert_eq!(request.budget, Duration::from_secs(90));
         assert_eq!(request.fallback, Fallback::LocalAllowed);
         assert_eq!(request.owner, RunOwner::Checkout(fixture.repo.clone()));
@@ -2627,11 +2651,11 @@ fn nested_remote_run_uses_barges_cwd_and_records_the_echo() {
     let requests = fake.requests.borrow();
     let request = &requests[0].0;
     assert_eq!(request.cwd.as_deref(), Some("sub"));
-    for phase in [request.prepare.as_ref().unwrap(), &request.command] {
-        assert_eq!(phase[0..2], ["sh", "-c"]);
-        assert!(phase[2].contains("exec \"$@\""));
-        assert!(!phase[2].contains("cd --"));
-    }
+    let prepare = request.prepare.as_ref().unwrap();
+    assert_eq!(prepare[0..2], ["sh", "-c"]);
+    assert!(prepare[2].contains("exec \"$@\""));
+    assert!(!prepare[2].contains("cd --"));
+    assert_eq!(request.command, ["oxide", "check", "--profile", "quick"]);
     assert_eq!(recorded(&record).cwd.as_deref(), Some("sub"));
     assert!(
         ran.stderr
@@ -2674,10 +2698,16 @@ fn exec_cargo_verification_uses_the_remote_command_builder() {
     std::fs::create_dir_all(cargo.parent().unwrap()).unwrap();
     std::fs::write(&cargo, "fixture Cargo").unwrap();
     fixture.write("specs/machine.json", "{}");
+    fixture.write(
+        "member/Cargo.toml",
+        "[package]\nname = \"member\"\nversion = \"0.0.0\"\n",
+    );
+    fixture.write("member/src/lib.rs", "");
     let target_spec = fixture.repo.join("specs/machine.json");
-    let quick = r#"profile.dev.debug="line-tables-only""#;
-    for (tool, expected, fetch) in [
+    let member_manifest = fixture.repo.join("member/Cargo.toml");
+    for (prefix, tool, expected, fetch) in [
         (
+            &[][..],
             &[
                 "cargo",
                 "nextest",
@@ -2689,6 +2719,11 @@ fn exec_cargo_verification_uses_the_remote_command_builder() {
                 "test(/foo::bar/)",
             ][..],
             vec![
+                "oxide",
+                "exec",
+                "--profile",
+                "quick",
+                "--",
                 "cargo",
                 "nextest",
                 "run",
@@ -2697,30 +2732,49 @@ fn exec_cargo_verification_uses_the_remote_command_builder() {
                 "--lib",
                 "-E",
                 "test(/foo::bar/)",
-                "--config",
-                quick,
             ],
             vec!["cargo", "fetch"],
         ),
         (
+            &["--admission-budget", "15s", "--execution-budget", "60s"],
             &["cargo", "test", "--workspace", "--", "--test-threads=1"],
             vec![
+                "oxide",
+                "exec",
+                "--profile",
+                "quick",
+                "--",
                 "cargo",
                 "test",
                 "--workspace",
-                "--config",
-                quick,
                 "--",
                 "--test-threads=1",
             ],
             vec!["cargo", "fetch"],
         ),
         (
+            &[],
             &["cargo", "+1.97.1", "check", "--offline"],
-            vec!["cargo", "+1.97.1", "check", "--offline", "--config", quick],
+            vec![
+                "oxide",
+                "exec",
+                "--profile",
+                "quick",
+                "--",
+                "cargo",
+                "+1.97.1",
+                "check",
+                "--offline",
+            ],
             vec!["cargo", "+1.97.1", "fetch"],
         ),
         (
+            &[
+                "--profile",
+                "debug",
+                "--manifest-path",
+                member_manifest.to_str().unwrap(),
+            ],
             &[
                 cargo.to_str().unwrap(),
                 "clippy",
@@ -2729,19 +2783,26 @@ fn exec_cargo_verification_uses_the_remote_command_builder() {
                 "--config=net.offline=true",
             ],
             vec![
+                "oxide",
+                "exec",
+                "--profile",
+                "debug",
+                "--manifest-path",
+                "member/Cargo.toml",
+                "--",
                 "cargo",
                 "+1.97.1",
                 "clippy",
                 "--target",
                 "specs/machine.json",
                 "--config=net.offline=true",
-                "--config",
-                quick,
             ],
             vec!["cargo", "+1.97.1", "fetch"],
         ),
     ] {
-        let mut options = args(&["--platform", FOREIGN, "--"]);
+        let mut options = args(&["--platform", FOREIGN]);
+        options.extend(args(prefix));
+        options.push(OsString::from("--"));
         options.extend(args(tool));
         let invocation = parse_exec(&options).unwrap().unwrap();
         let fake = Fake::exits(0);
@@ -2750,19 +2811,40 @@ fn exec_cargo_verification_uses_the_remote_command_builder() {
             ("RUSTUP_HOME", rustup_home.to_str().unwrap()),
             ("RUSTFLAGS", "-D warnings"),
             ("CARGO_TARGET_DIR", "/wrapper/target"),
+            ("CARGO_PROFILE_DEV_DEBUG", "full"),
         ]);
         let ran = setup.run(&fixture, &invocation);
         assert_eq!(ran.code(), 0, "{tool:?}: {}", ran.stderr);
         let requests = fake.requests.borrow();
         assert_eq!(requests.len(), 1, "{tool:?}");
         let request = &requests[0].0;
-        assert_eq!(request.command, sent(&expected), "{tool:?}");
+        assert_eq!(request.command, expected, "{tool:?}");
         assert_eq!(request.prepare, Some(sent(&fetch)), "{tool:?}");
         assert_eq!(request.env["RUSTFLAGS"], "-D warnings");
         assert!(!request.env.contains_key("CARGO_TARGET_DIR"));
         assert!(!request.env.contains_key("RUSTUP_HOME"));
+        assert!(!request.env.contains_key("RUSTC_WRAPPER"));
+        assert!(!request.env.contains_key("CARGO_PROFILE_DEV_DEBUG"));
         assert_eq!(fixture.leases(), 0);
     }
+    // `exec`'s own `--manifest-path` outside the checkout is also refused.
+    let outside = fixture.root.join("outside/Cargo.toml");
+    let invocation = parse_exec(&args(&[
+        "--platform",
+        FOREIGN,
+        "--manifest-path",
+        outside.to_str().unwrap(),
+        "--",
+        "cargo",
+        "check",
+    ]))
+    .unwrap()
+    .unwrap();
+    let error = Setup::new(&Fake::exits(0))
+        .run(&fixture, &invocation)
+        .result
+        .unwrap_err();
+    assert!(error.contains("outside the checkout"), "{error}");
 }
 
 #[test]
@@ -3028,7 +3110,7 @@ fn a_prepare_failure_falls_back_to_a_matching_host_and_never_reports_its_status_
 }
 
 #[test]
-fn both_launchers_export_barges_places_without_forcing_offline_mode() {
+fn prepare_launcher_exports_barges_places_and_command_runs_oxide_directly() {
     const EXPORTS: &str = "export CARGO_TARGET_DIR=\"$BARGE_CACHE_DIR/target\" CARGO_HOME=\"$BARGE_SHARED_CACHE_DIR/cargo\" CARGO_NET_GIT_FETCH_WITH_CLI=true";
     assert_eq!(
         sent(&["cargo", "fetch"]),
@@ -3041,17 +3123,9 @@ fn both_launchers_export_barges_places_without_forcing_offline_mode() {
             "fetch"
         ]
     );
-    assert_eq!(
-        sent(&["cargo", "check"]),
-        [
-            "sh",
-            "-c",
-            &format!("{EXPORTS}; exec \"$@\""),
-            "sh",
-            "cargo",
-            "check",
-        ]
-    );
+    let fixture = Fixture::new();
+    let built = build_in(&fixture, "", &invocation("check", &[]), &[]).unwrap();
+    assert_eq!(built.argv, ["oxide", "check", "--profile", "quick"]);
 }
 
 #[test]
@@ -3087,7 +3161,7 @@ fn prepare_fetches_the_manifest_the_command_names() {
 
     let below = build_in(&fixture, "member", &invocation("check", &[]), &[]).unwrap();
     assert_eq!(below.prepare, ["cargo", "fetch"]);
-    assert_eq!(below.argv[..2], ["cargo", "check"]);
+    assert_eq!(below.argv, ["oxide", "check", "--profile", "quick"]);
 
     let given = build_in(
         &fixture,
@@ -4484,12 +4558,11 @@ fn nested_launchers_keep_caller_directory_and_toolchain_selection() {
         .prepare
         .windows(2)
         .any(|w| w == ["--config", "source.vendor.directory='vendor'"]));
-    for phase in [&command.argv, &command.prepare] {
-        let launch = command::launch(phase);
-        assert_eq!(launch.len(), phase.len() + LAUNCHER);
-        assert!(launch[2].contains("exec \"$@\""));
-        assert!(!launch[2].contains("cd "));
-    }
+    let launch = command::launch_prepare(&command.prepare);
+    assert_eq!(launch.len(), command.prepare.len() + 4);
+    assert!(launch[2].contains("exec \"$@\""));
+    assert!(!launch[2].contains("cd "));
+    assert_eq!(command.argv[..4], ["oxide", "check", "--profile", "quick"]);
     assert!(!fixture.repo.join("injected").exists());
     let root = build_in(&fixture, "", &invocation("check", &[]), &[]).unwrap();
     assert_eq!(root.env["RUSTUP_TOOLCHAIN"], LOCAL_RELEASE);

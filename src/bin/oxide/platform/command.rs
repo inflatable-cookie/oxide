@@ -1,8 +1,9 @@
-//! The command a machine runs: Oxide's local Cargo command with its recipe as
-//! `--config` values, an explicit environment allowlist and no local paths.
+//! The command a machine runs: Oxide invoked inside the Barge slot, an
+//! explicit environment allowlist and no local paths.
 //!
-//! The machine starts it in the caller’s directory within its checkout and
-//! places build output itself.
+//! The machine starts both phases in the caller's directory within its
+//! checkout; remote in-slot `oxide` owns target/build placement, profile
+//! recipes and wrapper/Kache policy.
 
 use super::paths::{self, Kind};
 use super::source;
@@ -163,8 +164,6 @@ pub(super) struct Caller<'a> {
     /// The canonical working directory.
     pub(super) cwd: &'a Path,
     pub(super) environment: &'a [(OsString, OsString)],
-    /// Oxide's rustc-wrapper policy bypasses inherited wrappers.
-    pub(super) bypass_wrapper: bool,
     /// The local release, read only when the checkout pins none and the caller
     /// names none. An error says why no release can be named.
     pub(super) release: &'a dyn Fn() -> Result<String, String>,
@@ -174,7 +173,7 @@ pub(super) struct Caller<'a> {
 
 #[derive(Debug, Eq, PartialEq)]
 pub(super) struct RemoteCommand {
-    /// The command phase's Cargo argv, before its launcher.
+    /// The command phase's `oxide` argv.
     pub(super) argv: Vec<String>,
     /// The prepare phase's Cargo argv, before its launcher.
     pub(super) prepare: Vec<String>,
@@ -233,10 +232,11 @@ pub(super) fn working_directory(root: &Path, cwd: &Path) -> Result<Option<String
     })
 }
 
-/// Wrap Cargo argv in a launcher that exports Barge's places as Cargo's
-/// variables. Barge starts each phase in `RunRequest.cwd`; the request's `env`
-/// map holds literal values, so `sh` expands the paths on the machine.
-pub(super) fn launch(argv: &[String]) -> Vec<String> {
+/// Wrap the prepare Cargo argv in a launcher that exports Barge's places as
+/// Cargo's variables. Barge starts each phase in `RunRequest.cwd`; the
+/// request's `env` map holds literal values, so `sh` expands the paths on the
+/// machine.
+pub(super) fn launch_prepare(argv: &[String]) -> Vec<String> {
     let script = "export CARGO_TARGET_DIR=\"$BARGE_CACHE_DIR/target\" CARGO_HOME=\"$BARGE_SHARED_CACHE_DIR/cargo\" CARGO_NET_GIT_FETCH_WITH_CLI=true; exec \"$@\"";
     ["sh", "-c", script, "sh"]
         .into_iter()
@@ -301,14 +301,52 @@ pub(super) fn build(
     }
 
     let selector = exec.and_then(|exec| exec.toolchain.clone());
-    let mut argv = vec!["cargo".to_owned()];
-    argv.extend(selector.clone());
-    let given = options_for_machine(name, options, caller, &mut argv).map_err(|reason| {
-        BuildError::Refused {
-            reason,
-            advice: PATH_REFUSAL_ADVICE.to_owned(),
+    let mut cargo_options = Vec::new();
+    let given =
+        options_for_machine(name, options, caller, &mut cargo_options).map_err(|reason| {
+            BuildError::Refused {
+                reason,
+                advice: PATH_REFUSAL_ADVICE.to_owned(),
+            }
+        })?;
+    let mut argv = vec!["oxide".to_owned()];
+    if exec.is_some() {
+        argv.push("exec".to_owned());
+        argv.push("--profile".to_owned());
+        argv.push(invocation.profile.label().to_owned());
+        if let Some(manifest) = &invocation.manifest_path {
+            let manifest = manifest.to_str().ok_or_else(|| BuildError::Refused {
+                reason: "--manifest-path must be UTF-8".to_owned(),
+                advice: PATH_REFUSAL_ADVICE.to_owned(),
+            })?;
+            let remote = remote_checkout_path(caller.root, caller.cwd, "--manifest-path", manifest)
+                .map_err(|reason| BuildError::Refused {
+                    reason,
+                    advice: PATH_REFUSAL_ADVICE.to_owned(),
+                })?;
+            argv.push("--manifest-path".to_owned());
+            argv.push(remote);
         }
-    })?;
+        argv.push("--".to_owned());
+        argv.push("cargo".to_owned());
+        argv.extend(selector.clone());
+        argv.extend(cargo_options);
+    } else if cli::classify(name) == cli::Class::Modelled {
+        argv.push(name.to_owned());
+        argv.push("--profile".to_owned());
+        argv.push(invocation.profile.label().to_owned());
+        if invocation.no_dep_debug {
+            argv.push(cli::NO_DEP_DEBUG.to_owned());
+        }
+        argv.extend(cargo_options.into_iter().skip(1).filter(|argument| {
+            !(invocation.profile == Profile::Release && argument == "--release")
+        }));
+    } else {
+        argv.extend(cargo_options);
+        if invocation.no_dep_debug {
+            argv.push(cli::NO_DEP_DEBUG.to_owned());
+        }
+    }
     let manifest = match given.manifest {
         Some(manifest) => Some(manifest),
         None => nearest_manifest(caller.uploaded, nested)
@@ -318,20 +356,6 @@ pub(super) fn build(
             })?
             .map(|path| path.to_string_lossy().into_owned()),
     };
-    let mut config = invocation.profile.config_recipe().to_vec();
-    if args
-        .iter()
-        .any(|argument| argument.contains("oxide-quick") || argument.contains("oxide-debug"))
-    {
-        config.extend(cli::LEGACY_PROFILE_CONFIG);
-    }
-    if invocation.no_dep_debug {
-        config.push(cli::NO_DEP_DEBUG_CONFIG);
-    }
-    for value in config {
-        argv.push("--config".to_owned());
-        argv.push(value.to_owned());
-    }
     for argument in trailing {
         refuse_local_path("argument", argument, argument).map_err(|reason| {
             BuildError::Refused {
@@ -494,9 +518,19 @@ fn lock_for(uploaded: &source::Tree<'_>, manifest: &str) -> Result<bool, String>
     uploaded.holds(&lock)
 }
 
+fn remote_checkout_path(
+    root: &Path,
+    cwd: &Path,
+    flag: &str,
+    value: &str,
+) -> Result<String, String> {
+    let rebased = paths::rebase(root, cwd, flag, value)?;
+    paths::from_cwd(root, cwd, &rebased)
+}
+
 fn environment(profile: Profile, caller: &Caller<'_>) -> Result<BTreeMap<String, String>, String> {
-    // Oxide's recipe travels as `--config`, so the caller's copy of a variable
-    // it sets or clears locally stays here.
+    // Remote in-slot `oxide` sets its own profile recipe, so the caller's
+    // copy of a variable it sets or clears locally stays here.
     let owned = |name: &str| {
         profile
             .dev_recipe()
@@ -521,16 +555,12 @@ fn environment(profile: Profile, caller: &Caller<'_>) -> Result<BTreeMap<String,
             .to_str()
             .ok_or_else(|| format!("--platform needs a UTF-8 value in {name}"))?;
         let value = if name == TARGET_VARIABLE && paths::is_target_path(value) {
-            let rebased = paths::rebase(caller.root, caller.cwd, name, value)?;
-            paths::from_cwd(caller.root, caller.cwd, &rebased)?
+            remote_checkout_path(caller.root, caller.cwd, name, value)?
         } else {
             refuse_local_path("variable", name, value)?;
             value.to_owned()
         };
         env.insert(name.to_owned(), value);
-    }
-    if caller.bypass_wrapper {
-        env.insert("RUSTC_WRAPPER".to_owned(), String::new());
     }
     Ok(env)
 }
