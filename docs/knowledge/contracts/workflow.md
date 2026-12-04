@@ -833,6 +833,10 @@ taking the pool or admission lock for release:
   `<pool>/oxide-managed/units/<slot_id>.json` advances to now. Units used within
   the 7-day staleness window (`STALE_UNIT_MAX_AGE`) are also kept, and cold
   slots never delete anything on their initial build.
+- **Superseded executables:** for unambiguous executable or test-harness
+  outputs, Oxide keeps the two newest generations per profile, package and
+  target stem. Older generations may be pruned before seven days, but units
+  touched during the build and build-script run units remain protected.
 - **Conservative shape & boundary checks:** layout v1 members (holding `deps/`
   or `.fingerprint/`, or lacking v2 units), `<16-hex>` directories missing
   `fingerprint/` or holding entries outside `{fingerprint, out, run}`, symlinks,
