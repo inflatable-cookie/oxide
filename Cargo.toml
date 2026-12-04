@@ -22,7 +22,7 @@ barge = { git = "https://github.com/inflatable-cookie/barge", rev = "d6020d06b65
 # Platform runs (oxide#384): the machine registry and the remote run client,
 # at the same revision as `barge`.
 barge-machine = { git = "https://github.com/inflatable-cookie/barge", rev = "d6020d06b65f82477a94135259ace271de397e72" }
-basic-toml = "=0.1.10"
+toml = { version = "=1.2.1", default-features = false, features = ["parse", "serde", "std"] }
 libc = "=0.2.191"
 longhorn-storage-layout = { git = "https://github.com/inflatable-cookie/longhorn.git", tag = "v0.7.0" }
 serde = { version = "=1.0.229", features = ["derive"] }

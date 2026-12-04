@@ -103,8 +103,7 @@ fn resolve_lower(checkout: &Path, invocation: &cli::Invocation) -> Result<bool, 
     let args = &invocation.cargo_args[..];
     let mut cli_docs = Vec::new();
     for config in wrapper::config_values(args)?.iter().rev() {
-        cli_docs
-            .push(basic_toml::from_str(config).map_err(|_| "cannot parse --config".to_owned())?);
+        cli_docs.push(toml::from_str(config).map_err(|_| "cannot parse --config".to_owned())?);
     }
     if let Some(value) = global_override(&cli_docs, env_bool("CARGO_BUILD_INCREMENTAL", false))? {
         return Ok(value);
@@ -240,8 +239,8 @@ mod tests {
     #[test]
     fn configuration_layers_and_malformed_values() {
         let docs = [
-            basic_toml::from_str::<Value>("[build]\nincremental = false").unwrap(),
-            basic_toml::from_str::<Value>("[build]\nincremental = true").unwrap(),
+            toml::from_str::<Value>("[build]\nincremental = false").unwrap(),
+            toml::from_str::<Value>("[build]\nincremental = true").unwrap(),
         ];
         assert_eq!(
             layer(&docs, &["build", "incremental"]).unwrap(),
@@ -256,7 +255,7 @@ mod tests {
         assert_eq!(parse_env(OsStr::new("1"), true), Ok(true));
         assert_eq!(parse_env(OsStr::new("0"), true), Ok(false));
         assert!(parse_env(OsStr::new("maybe"), true).is_err());
-        let malformed = basic_toml::from_str::<Value>("[build]\nincremental = 'yes'").unwrap();
+        let malformed = toml::from_str::<Value>("[build]\nincremental = 'yes'").unwrap();
         assert!(layer(&[malformed], &["build", "incremental"]).is_err());
     }
 }

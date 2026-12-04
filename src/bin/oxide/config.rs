@@ -963,7 +963,7 @@ fn read_bounded_config(
 }
 
 fn parse_config(text: &str) -> Result<FileConfig, String> {
-    basic_toml::from_str(text).map_err(|error| format!("invalid config: {error}"))
+    toml::from_str(text).map_err(|error| format!("invalid config: {error}"))
 }
 
 /// `~` or `~/...` expands to HOME; the result must be absolute and plain
@@ -2058,6 +2058,7 @@ mod tests {
         );
         assert!(parse_config("[pool]\nbudget = 2000000\n").is_ok());
         assert!(parse_config("[pool]\nsize = \"1GB\"\n").is_err());
+        assert!(parse_config("[pool]\nmax_active = 1\nmax_active = 2\n").is_err());
         assert!(parse_config("[other]\n").is_err());
         assert!(parse_config("[pool\n").is_err());
         assert!(parse_config("[pool]\npath = 3\n").is_err());

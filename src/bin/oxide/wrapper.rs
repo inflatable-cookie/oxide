@@ -605,7 +605,7 @@ fn inherited_from(
         Err(reason) => return Inherited::Unknown(reason),
     };
     for config in configs.iter().rev() {
-        match basic_toml::from_str::<serde_json::Value>(config) {
+        match toml::from_str::<serde_json::Value>(config) {
             Ok(parsed) => match from_document(&parsed) {
                 Found::Value(value) => return program(value, "--config"),
                 Found::Unreadable => {
@@ -797,7 +797,7 @@ mod tests {
                 .iter()
                 .find(|(name, _)| Path::new(name) == path)
                 .ok_or("missing")?;
-            basic_toml::from_str(text).map_err(|_| "unparseable".to_owned())
+            toml::from_str(text).map_err(|_| "unparseable".to_owned())
         }
     }
 

@@ -783,7 +783,7 @@ struct Warning {
 /// `run` string or list. Comments, `depends`-style references and any shape
 /// this reader does not understand contribute nothing.
 fn classify_effigy(text: &str) -> Result<EffigyScan, String> {
-    let value: serde_json::Value = basic_toml::from_str(text).map_err(|error| error.to_string())?;
+    let value: serde_json::Value = toml::from_str(text).map_err(|error| error.to_string())?;
     let Some(root) = value.as_object() else {
         return Err("not a TOML table".to_owned());
     };

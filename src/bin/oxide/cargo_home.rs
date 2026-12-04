@@ -503,10 +503,15 @@ pub(crate) fn read_config(path: &Path) -> Result<serde_json::Value, String> {
         Err(FileRead::Io(error)) => return Err(unreadable(format!("cannot be read ({error})"))),
     };
     let text = String::from_utf8(bytes).map_err(|_| unreadable("is not UTF-8".to_owned()))?;
-    basic_toml::from_str(&text).map_err(|error| {
+    toml::from_str(&text).map_err(|error| {
         let line = error
-            .line_col()
-            .map(|(line, _)| format!(" (line {})", line + 1))
+            .span()
+            .map(|span| {
+                format!(
+                    " (line {})",
+                    text[..span.start].bytes().filter(|&b| b == b'\n').count() + 1
+                )
+            })
             .unwrap_or_default();
         unreadable(format!(
             "cannot be parsed as TOML 1.0{line}; Oxide refuses a config it cannot read"
@@ -1219,7 +1224,7 @@ mod tests {
     }
 
     fn parsed(text: &str) -> Result<serde_json::Value, ()> {
-        basic_toml::from_str(text).map_err(|_| ())
+        toml::from_str(text).map_err(|_| ())
     }
 
     #[test]
