@@ -488,7 +488,7 @@ pub(crate) fn read_regular(
 }
 
 /// Read one config file as Cargo would (following a symlink) and parse it
-/// as TOML 1.0. Unreadable, oversized, non-UTF-8 or unparseable files
+/// as TOML. Unreadable, oversized, non-UTF-8 or unparseable files
 /// refuse; parser text is never shown, since it can quote a value.
 pub(crate) fn read_config(path: &Path) -> Result<serde_json::Value, String> {
     let unreadable = |reason: String| format!("Cargo config file {} {reason}", path.display());
@@ -503,13 +503,18 @@ pub(crate) fn read_config(path: &Path) -> Result<serde_json::Value, String> {
         Err(FileRead::Io(error)) => return Err(unreadable(format!("cannot be read ({error})"))),
     };
     let text = String::from_utf8(bytes).map_err(|_| unreadable("is not UTF-8".to_owned()))?;
-    basic_toml::from_str(&text).map_err(|error| {
+    toml::from_str(&text).map_err(|error| {
         let line = error
-            .line_col()
-            .map(|(line, _)| format!(" (line {})", line + 1))
+            .span()
+            .map(|span| {
+                format!(
+                    " (line {})",
+                    text[..span.start].bytes().filter(|&b| b == b'\n').count() + 1
+                )
+            })
             .unwrap_or_default();
         unreadable(format!(
-            "cannot be parsed as TOML 1.0{line}; Oxide refuses a config it cannot read"
+            "cannot be parsed as TOML{line}; Oxide refuses a config it cannot read"
         ))
     })
 }
@@ -1219,7 +1224,7 @@ mod tests {
     }
 
     fn parsed(text: &str) -> Result<serde_json::Value, ()> {
-        basic_toml::from_str(text).map_err(|_| ())
+        toml::from_str(text).map_err(|_| ())
     }
 
     #[test]
@@ -1291,20 +1296,19 @@ mod tests {
             .join(format!("oxide-config-read-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let file = root.join("config.toml");
-        // Malformed, and TOML 1.1-only syntax (a newline in an inline table).
+        // Invalid syntax, including a duplicate key, must not expose values.
         for text in [
             "[net\ngit-fetch-with-cli = true\n",
             "token = \"secret-value\n",
-            "net = {\n  retry = 2\n}\n",
+            "[net]\nretry = 1\nretry = 2\n",
         ] {
             std::fs::write(&file, text).unwrap();
             let refused = read_config(&file).unwrap_err();
-            assert!(
-                refused.contains("cannot be parsed as TOML 1.0"),
-                "{refused}"
-            );
+            assert!(refused.contains("cannot be parsed as TOML"), "{refused}");
             assert!(!refused.contains("secret"), "{refused}");
         }
+        std::fs::write(&file, "net = {\n  retry = 2\n}\n").unwrap();
+        assert_eq!(read_config(&file).unwrap()["net"]["retry"], 2);
         std::fs::write(
             &file,
             "[registry]\ntoken = \"secret-value\"\n[registries.x]\ntoken = \"secret-value\"\n",

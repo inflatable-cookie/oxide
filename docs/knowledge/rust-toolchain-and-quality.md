@@ -31,14 +31,8 @@ It contains a Unix-only local storage library, the unpublished `oxide` binary
 (the standalone lease binary was retired in oxide#102; the storage-inventory
 binary in oxide#340), and pins `sha2` `=0.11.3` for
 persisted lease-token hashes. It pins `longhorn-storage-layout` to Longhorn tag
-`v0.7.0` (oxide#385), which also locks `longhorn-core` 0.7.0. It pins `basic-toml` `=0.1.10` (oxide#095), the
-strict-profile exception in Tom's
-[2026-10-19 ruling](vision.md#product-workflow-direction), only to parse Cargo
-config for [`clean --cargo-cache`](contracts/workflow.md#cargo-home-hygiene)
-and, since oxide#102, the [user config file](contracts/workflow.md):
-a TOML 1.0 parser whose only dependency is the already-pinned `serde`, so
-`Cargo.lock` gains this one package; it was resolved offline from the local
-cache (checksum `ba62675e8242a4c4e806d12f11d136e626e6c8361d6b829310732241652a178a`, matching the cached archive). This does not establish production host support.
+`v0.7.0` (oxide#385), which also locks `longhorn-core` 0.7.0. It pins `toml` `=1.2.1` for deserializing Oxide and Cargo configuration,
+including the configuration used by [`clean --cargo-cache`](contracts/workflow.md#cargo-home-hygiene).
 
 Since oxide#314 the package depends on Barge's lean storage core at one full
 40-hex commit, the `rev` pinned in [`Cargo.toml`](../../Cargo.toml). It includes the

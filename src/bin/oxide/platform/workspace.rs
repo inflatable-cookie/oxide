@@ -243,7 +243,7 @@ fn read(tree: &source::Tree<'_>, path: &str) -> Result<Option<Manifest>, String>
     let Some(text) = tree.text(path)? else {
         return Ok(None);
     };
-    basic_toml::from_str(&text)
+    toml::from_str(&text)
         .map(Some)
         .map_err(|error| format!("cannot read {path}: {error}"))
 }
@@ -411,7 +411,7 @@ mod tests {
     use super::*;
 
     fn parsed(text: &str) -> Manifest {
-        basic_toml::from_str(text).unwrap()
+        toml::from_str(text).unwrap()
     }
 
     #[test]
