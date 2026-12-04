@@ -366,7 +366,7 @@ impl Ran {
 }
 
 struct Setup<'a> {
-    transport: Option<&'a Fake>,
+    transport: &'a Fake,
     cwd: Option<PathBuf>,
     windows: Windows,
     interrupted: &'a (dyn Fn() -> Option<i32> + Sync),
@@ -382,7 +382,7 @@ struct Setup<'a> {
 impl<'a> Setup<'a> {
     fn new(transport: &'a Fake) -> Self {
         Self {
-            transport: Some(transport),
+            transport,
             cwd: None,
             windows: Windows::default(),
             interrupted: &|| None,
@@ -431,7 +431,7 @@ impl<'a> Setup<'a> {
                 probe: Some(self.probe),
                 display_lock: self.display_lock,
                 admission_now: self.admission_now,
-                transport: self.transport.map(|fake| fake as &dyn Transport),
+                transport: self.transport,
                 local_release: self.local_release,
                 stdout: &mut stdout,
                 stderr: &mut stderr,
@@ -1124,18 +1124,6 @@ fn the_remote_command_invokes_oxide_and_strips_host_flags() {
             "--nocapture"
         ]
     );
-    let legacy = argv("check", &["--cargo-profile", "oxide-quick"]);
-    assert_eq!(
-        legacy,
-        [
-            "oxide",
-            "check",
-            "--profile",
-            "quick",
-            "--cargo-profile",
-            "oxide-quick"
-        ]
-    );
 }
 
 #[test]
@@ -1147,7 +1135,6 @@ fn only_allowlisted_variables_travel() {
         ("CARGO_PROFILE_RELEASE_LTO", "true"),
         ("CARGO_PROFILE_DEV_DEBUG", "full"),
         ("CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG", "full"),
-        ("CARGO_PROFILE_OXIDE_QUICK_INHERITS", "dev"),
         ("HOME", "/home/someone"),
         ("PATH", "/usr/bin"),
         ("TMPDIR", "/var/folders/xy"),
@@ -1179,7 +1166,6 @@ fn only_allowlisted_variables_travel() {
         "CARGO_HOME",
         "CARGO_PROFILE_DEV_DEBUG",
         "CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG",
-        "CARGO_PROFILE_OXIDE_QUICK_INHERITS",
         "RUSTC_WRAPPER",
     ] {
         assert!(!quick.env.contains_key(omitted), "{omitted}");
@@ -3856,20 +3842,6 @@ fn a_full_machine_is_waited_for_within_admission() {
 }
 
 #[test]
-fn a_build_without_remote_runs_refuses_a_machine() {
-    let fixture = Fixture::new();
-    fixture.machine(FOREIGN);
-    let fake = Fake::exits(0);
-    let mut setup = Setup::new(&fake);
-    setup.transport = None;
-    let ran = setup.run(&fixture, &invocation("check", &["--platform", FOREIGN]));
-    let error = ran.result.unwrap_err();
-    assert!(error.contains("`remote-runs` feature"), "{error}");
-    assert_eq!(fixture.leases(), 0);
-    assert_eq!(remote::transport().is_some(), cfg!(feature = "remote-runs"));
-}
-
-#[test]
 fn a_command_that_cannot_travel_returns_the_lease() {
     let fixture = Fixture::new();
     fixture.machine(FOREIGN);
@@ -4272,7 +4244,6 @@ fn display_only_target_with_unknown_field_is_skipped_and_named_in_placement_why(
     );
 }
 
-#[cfg(feature = "remote-runs")]
 #[test]
 fn machines_json_with_unknown_fields_loads_and_preserves_them_on_rewrite() {
     let fixture = Fixture::new();

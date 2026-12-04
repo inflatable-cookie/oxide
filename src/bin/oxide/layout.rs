@@ -283,7 +283,6 @@ mod tests {
             "a b",
             "triple\\debug",
             "debug//release",
-            "oxide-quick",
         ] {
             assert!(Member::parse(name).is_err(), "{name:?}");
         }

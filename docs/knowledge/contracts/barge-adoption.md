@@ -12,10 +12,8 @@ storage invariants still apply.
 ## The pinned library
 
 `barge` and `barge-machine` are Git dependencies pinned to one full 40-hex
-revision in `Cargo.toml` and `Cargo.lock`, never a branch or tag. The current
-pin is Barge main `ebe536150320cc57480aaeda67a0c4e98dd01fbd`. Only test builds
-request Barge's `testing` feature. `barge-machine` sits behind Oxide's
-default-on `remote-runs` feature; `--no-default-features` builds without it.
+revision in `Cargo.toml` and `Cargo.lock`. Only test builds request Barge's
+`testing` feature.
 
 [Platform runs](workflow.md#platform-runs) use Barge's own account
 (`BARGE_STATE_DIR`, else Barge's default) for targets, machines and leases,
@@ -77,12 +75,6 @@ Registration imports Oxide's policy into Barge when the volume is positively
 present. A nonzero reserve below the default floor lowers the floor to that
 reserve, so the floor never exceeds the prune target.
 
-Quiet-window relocation uses `Barge::relocate_area` in each private account.
-Barge moves the area folder and records its new location while holding its
-area and root locks. Root IDs, markers and pins travel with the folder. Oxide
-moves the outputs account to the hash of its new parent. The host account's
-class placements and shared volume layout play no part in the move.
-
 ## Holds, pins and prune
 
 - A slot is held with an exclusive `flock` while a command uses it. Output
@@ -120,13 +112,6 @@ matching marker as a straggler and never reuses, evicts or deletes it.
   rows, stay unavailable. Adoption creates no pin. A refused row stays unowned,
   and unrecorded strays are retained.
 - Existing pins are not removed by the pinned API. They need explicit maintenance.
-
-The explicit [legacy upgrade](workflow.md#removable-build-volume) is the
-quiet-window exception for markerless legacy entries. It uses Oxide's registry
-and ledger for pre-Barge ownership, and removes only recognized trash from the
-private slot area. Barge still adopts current roots and removes its own marked
-slots. The pinned Barge API has no area removal method, so Oxide unlinks the
-verified declaration of an empty legacy project under the private account lock.
 
 ## Capacity and eviction
 

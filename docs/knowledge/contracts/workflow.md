@@ -181,9 +181,7 @@ digest and the receipt digest are reported under separate labels.
   1.100.0 Cargo's `debug` profile inherits `dev`, so under Oxide's default
   `quick` recipe it receives `CARGO_PROFILE_DEV_DEBUG=line-tables-only` unless
   `CARGO_PROFILE_DEBUG_*` or `[profile.debug]` sets otherwise.
-- The deprecated `oxide-quick` and `oxide-debug` profiles remain defined in the
-  environment. `--cargo-profile oxide-quick` still builds, into
-  `target/oxide-quick/`. Drop the flag.
+
 - No alternative run strategy is selected. `run` builds with the recipe and then
   executes the program. `test` keeps normal test semantics. Oxide never retries
   a failed program under another strategy.
@@ -508,9 +506,6 @@ and executes a remote run; Oxide builds the request and maps the result
 | A local container | Returns the lease and refuses; not supported yet. |
 | Denied | Refuses with Barge's reason. |
 
-A build without the default `remote-runs` feature resolves without live
-remote state and refuses a machine placement.
-
 ### Source
 
 The base is HEAD. The expected tree adds tracked changes and untracked,
@@ -574,10 +569,9 @@ capability.
     `--execution-budget`, `--budget-events`) are stripped from the remote argv;
     `RunRequest.budget` bounds the remote run.
   - Remote in-slot `oxide` owns `CARGO_TARGET_DIR`, `CARGO_HOME`,
-    `CARGO_BUILD_BUILD_DIR` clearing, profile `CARGO_PROFILE_DEV_*` and legacy
-    `oxide-quick`/`oxide-debug` recipe variables, and `RUSTC_WRAPPER`/Kache
-    policy, so the host does not inject `--config` profile recipes or
-    `RUSTC_WRAPPER=""` on the remote command.
+    `CARGO_BUILD_BUILD_DIR` clearing, the `CARGO_PROFILE_DEV_*` recipe and
+    `RUSTC_WRAPPER`/Kache policy, so the host does not inject `--config` profile
+    recipes or `RUSTC_WRAPPER=""` on the remote command.
 - `RunRequest.command` runs `oxide` directly without a `sh -c` launcher; Barge
   applies `RunRequest.cwd` directly to both phases. The `prepare` phase runs
   through `sh -c` with an explicit launcher that exports Barge's places as
@@ -971,8 +965,6 @@ says `temp: inherited <path>` or `temp: oxide <path>`.
   There are no per-entry journals. Unknown legacy roots are retained.
 - **Retired:** `apfs-sparse-image-v1` pools refuse with a retirement message and are
   never locked, attached, written or removed. `status` reports them as legacy.
-  `OXIDE_POOL_BACKEND` accepts only unset or `directory-budget`. `linux-image-v1`
-  is not implemented.
 - **Config file:** `config.toml` in the platform config root
   (`~/Library/Application Support/oxide/config/config.toml` on macOS,
   `$XDG_CONFIG_HOME/oxide/config.toml` elsewhere). `OXIDE_CONFIG` selects another
@@ -1008,9 +1000,8 @@ says `temp: inherited <path>` or `temp: oxide <path>`.
 - **Recorded pools:** the state directory records the newest 16 pools. `status`
   lists pools at other known paths as orphaned. Nothing reclaims them.
 - **Explicit release:** `oxide pool recover-interrupted <slot>` releases an
-  interrupted slot. `oxide pool release-quarantined <slot> --confirm-writers-stopped`
-  refuses legacy quarantined generations because they lack cooperative Barge
-  hold history; confirmation and `--dry-run` do not change that refusal.
+  interrupted slot. Legacy quarantined generations without cooperative Barge
+  hold history remain retained.
 
 ## Removable build volume
 
@@ -1026,34 +1017,8 @@ says `temp: inherited <path>` or `temp: oxide <path>`.
   contain the other. Each component is walked through the verified volume
   descriptor with no-follow and same-device checks. Registration version 3 records
   both fields. Versions 1 and 2 read with the defaults and keep working unchanged;
-  the next write publishes version 3. Existing layouts can move with
-  `oxide pool relocate --payload-dir <rel> --outputs-dir <rel>`.
-- **Relocation:** Oxide takes internal then removable admission and holds the
-  removable ledger lock through publication. Held builds, waiter tickets,
-  cleans, Barge holds, unknown writer custody and unfinished holding entries
-  refuse. Both destinations must be absent and disjoint from the source paths.
-  Oxide moves the two areas through Barge, updates the path-keyed outputs
-  account, registry, receipts and still-owned member links, clears removable
-  compile origins and publishes the new config and registration. A failed move
-  rolls back completed steps. If interrupted or rollback fails,
-  `pool-relocation.json` records both layouts and fences registration readers
-  until the paths and records have been reconciled.
-- **Legacy upgrade:** `oxide pool upgrade-legacy [--dry-run] [--json]` prepares
-  a previously used registered volume for relocation. It verifies the bound
-  volume and takes both existing admission locks and the removable ledger lock.
-  It plans all changes before writing and refuses unknown paths, live nested
-  slots, held roots or other active writers. The output registry must account
-  for each unmarked output. A live checkout keeps its output at the same path
-  with a Barge identity and pin protection for any selection. Only roots whose
-  recorded checkouts are all missing are removed, with an atomic registry
-  update. A missing checkout on an absent drive blocks cleanup even if the
-  registry lacks its volume UUID. The upgrade also clears dead legacy rows
-  beneath the outputs area whose roots are already missing and have no
-  recorded Barge identity or retirement. This lets a retry finish if removal
-  completed before registry publication. A dead nested slot is removed before
-  its store and ledger records are retired. Empty legacy project declarations
-  and recognized markerless slot trash are removed under the same quiet
-  window. The preview reports the same counts and paths without modifying files.
+  the next write publishes version 3. A journal left by an interrupted move
+  from an older Oxide blocks registration reads.
 - **Selection:** when a build starts, the drive is selected only if it is mounted,
   its registered UUID matches and it is writable. Selection does not repeat the
   boot-container or APFS-role checks; registration and `describe` run those, and
@@ -1235,16 +1200,6 @@ itself.
     the Oxide guidance block.
 - Outcome: `ran`, `skipped` (Cargo's own reason, such as the frequency gate or a
   held cache lock) or `failed`. No freed-space claim is made.
-
-## Launch check
-
-`oxide status --launch-check` (macOS) measures how much slower a newly written
-executable launches than a re-run of the same file. It copies the running `oxide`
-into fresh owner-only files, times their first launches and compares the medians.
-It runs under a 3-second monotonic limit and kills its own helper group on
-expiry. It changes no setting, runs no Cargo, creates no pool and never disables
-Gatekeeper. Above 30 ms it advises adding the launching app under System Settings,
-Privacy & Security, Developer Tools. It states that the cause is inferred.
 
 ## Status and inspection
 

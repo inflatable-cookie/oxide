@@ -221,19 +221,6 @@ fn describe_with(
     })
 }
 
-#[cfg(all(test, target_os = "macos"))]
-pub(crate) fn describe_fake_volume(
-    configured: &Path,
-    verify: impl FnOnce(&Registration) -> Result<(), String>,
-) -> Result<serde_json::Value, String> {
-    let description = describe_with(configured, |registration, control| {
-        let description = probe_control(control, registration)?;
-        verify(registration).map_err(|error| unavailable(Reason::PayloadMissing, error))?;
-        Ok(pending(&description))
-    })?;
-    serde_json::to_value(description).map_err(|error| error.to_string())
-}
-
 /// Passive eligibility: every check a build's selection makes, probed
 /// read-only, plus the pool's config and ledger. Opening for a build can
 /// still differ, so this is a snapshot, not a promise. On success it returns

@@ -157,9 +157,7 @@ A paired retry with round 2's reductions failed the author's own check gate, wit
 
 A newly written executable pays about 100 ms on its first launch, even with identical content and even as an APFS clone. Re-running the same file costs about 2 ms. This matches macOS first-execution assessment (XProtect or Gatekeeper). The documented host setting, adding the launching app under Privacy & Security → Developer Tools, is reported as incomplete by some users. Do not disable Gatekeeper globally. For a rebuilt binary the penalty is likely a lower bound.
 
-### oxide launch check runs (2026-10-19)
-
-`oxide status --launch-check` ships this measurement (oxide#093). It is opt-in and advisory. Author runs were noisy: some hit the 3 s limit and reported `inconclusive`, and the penalty persisted after the launching app was listed. A two-line `#!/bin/sh` script paid a similar first-launch cost, so the effect is not specific to Mach-O. The cause was not traced.
+The follow-up experiment (oxide#093) found noisy first-launch measurements. The penalty persisted after the launching app was listed in Developer Tools. A two-line `#!/bin/sh` script paid a similar cost, so the effect extended beyond Mach-O binaries.
 
 ## sccache (2026-10-20)
 

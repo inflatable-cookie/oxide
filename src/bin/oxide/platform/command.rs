@@ -536,11 +536,6 @@ fn environment(profile: Profile, caller: &Caller<'_>) -> Result<BTreeMap<String,
             .dev_recipe()
             .iter()
             .map(|(name, _)| *name)
-            .chain(
-                cli::LEGACY_PROFILE_ENVIRONMENT
-                    .iter()
-                    .map(|(name, _)| *name),
-            )
             .any(|owned| owned == name)
     };
     let mut env = BTreeMap::new();

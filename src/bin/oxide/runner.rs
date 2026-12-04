@@ -1,6 +1,6 @@
 //! Leased Cargo/`exec` invocation lifecycle, slot custody and summary reporting.
 
-use crate::cli::{Invocation, Profile, LEGACY_PROFILE_ENVIRONMENT};
+use crate::cli::{Invocation, Profile};
 use crate::freshness::{Gate, Refusal};
 use crate::identity::{RunPick, SlotKey};
 use crate::session_broker::{BorrowStop, JoinedSession, PermitMode, SessionBroker, SUPPORTED};
@@ -39,9 +39,6 @@ fn apply_recipe(command: &mut Command, profile: Profile) {
             Some(value) => command.env(name, value),
             None => command.env_remove(name),
         };
-    }
-    for (name, value) in LEGACY_PROFILE_ENVIRONMENT {
-        command.env(name, value);
     }
     wrapper::apply(command);
 }
@@ -2888,7 +2885,7 @@ mod tests {
     }
 
     #[test]
-    fn leased_children_get_the_dev_recipe_and_legacy_definitions() {
+    fn leased_children_get_the_dev_recipe() {
         let set = |value: &str| Some(Some(value.to_owned()));
         let quick = environment(Profile::Quick);
         assert_eq!(quick.get("CARGO_TARGET_DIR"), set("/work/target").as_ref());
@@ -2909,11 +2906,6 @@ mod tests {
         );
         let release = environment(Profile::Release);
         assert_eq!(release.get("CARGO_PROFILE_DEV_DEBUG"), None);
-        for profile in [quick, debug, release] {
-            for (name, value) in LEGACY_PROFILE_ENVIRONMENT {
-                assert_eq!(profile.get(name), set(value).as_ref(), "{name}");
-            }
-        }
     }
 
     /// A signal that already ends this command never waits out the settle

@@ -2050,10 +2050,6 @@ fn a_lost_slot_is_never_active_or_reused() {
     lost.lost.as_mut().unwrap().unclosed = Some("why".to_owned());
     let description = lost.lost.as_ref().unwrap().describe(false);
     assert!(description.starts_with("quarantined"), "{description}");
-    assert!(
-        !description.contains("release-quarantined"),
-        "post-Barge quarantined descriptions must not recommend release-quarantined: {description}"
-    );
     let encoded = serde_json::to_string(&lost).unwrap();
     let decoded: Record = serde_json::from_str(&encoded).unwrap();
     assert_eq!(decoded.lost.unwrap().unclosed.as_deref(), Some("why"));

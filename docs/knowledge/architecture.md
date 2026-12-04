@@ -82,8 +82,7 @@ space and actual disk writes must be measured separately.
   (oxide#102); Nucleus keeps its installed copy until its owner switches.
   UID trust permits a cooperative caller's explicit writer-closed release;
   TTL or holder loss alone does not establish closure.
-- The stable Cargo profile proofs remain opt-in and do not change default
-  development or consumer profiles.
+- Oxide applies its development profile recipes per Cargo invocation.
 
 ## Storage invariants
 

@@ -63,8 +63,5 @@ workspace package only. An item kept for a debug or test caller is gated with
 the same `cfg` that caller compiles under (`#[cfg(debug_assertions)]` for proof
 hooks and controls, `#[cfg(test)]` for test seams), never with a broad `allow`,
 so no gate can hide an item from the build that uses it.
-The opt-in `oxide-light`/`oxide-full-debug` development profiles, their
-selectors and the no-go disposition of their unqualified comparison
-observations are owned by the
-[stable Cargo profiles contract](contracts/stable-cargo-profiles.md); they do
-not change the default profiles or the pinned toolchain.
+The [stable Cargo profiles contract](contracts/stable-cargo-profiles.md)
+records the supported development recipes and their trade-offs.

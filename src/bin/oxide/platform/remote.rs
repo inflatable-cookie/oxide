@@ -24,7 +24,6 @@ const EXIT_CANCELLED: u8 = 130;
 const WATCH: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg_attr(not(feature = "remote-runs"), allow(dead_code))]
 pub(super) enum Pipe {
     Stdout,
     Stderr,
@@ -32,7 +31,6 @@ pub(super) enum Pipe {
 
 /// Live progress of a remote run.
 #[derive(Debug)]
-#[cfg_attr(not(feature = "remote-runs"), allow(dead_code))]
 pub(super) enum Event<'a> {
     Stage(RunStage),
     Output(Pipe, &'a [u8]),
@@ -54,10 +52,8 @@ pub(super) trait Transport {
     fn fetch_log(&self, log: &LogRef) -> Result<Vec<u8>, String>;
 }
 
-#[cfg(feature = "remote-runs")]
-struct Machines;
+pub(super) struct Machines;
 
-#[cfg(feature = "remote-runs")]
 impl Transport for Machines {
     fn run_remote_with_cancel(
         &self,
@@ -92,14 +88,6 @@ impl Transport for Machines {
     fn fetch_log(&self, log: &LogRef) -> Result<Vec<u8>, String> {
         barge_machine::fetch_log(log).map_err(|error| error.to_string())
     }
-}
-
-/// `None` when this build cannot run on another machine.
-pub(super) fn transport() -> Option<&'static dyn Transport> {
-    #[cfg(feature = "remote-runs")]
-    return Some(&Machines);
-    #[cfg(not(feature = "remote-runs"))]
-    None
 }
 
 /// What this command asked for.
@@ -195,11 +183,7 @@ pub(super) fn run(
         lease,
         returned: false,
     };
-    let Some(transport) = host.transport else {
-        return Err(format!(
-            "the platform resolves to the machine {machine}, but this oxide was built without the `remote-runs` feature; rebuild it with that feature, or run on a matching host"
-        ));
-    };
+    let transport = host.transport;
     let uploaded = source::Tree::new(run.root, &request.source.tree);
     let command = match command::build(
         run.invocation,

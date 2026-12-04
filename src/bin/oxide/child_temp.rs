@@ -311,8 +311,6 @@ pub(crate) struct Entry {
     pub(crate) ino: u64,
     pub(crate) uid: u32,
     pub(crate) dir: bool,
-    pub(crate) regular: bool,
-    pub(crate) mode: libc::mode_t,
 }
 
 /// Open flags for a directory handle: a link at the last component is refused.
@@ -320,10 +318,6 @@ const DIR_FLAGS: libc::c_int =
     libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 
 impl Dir {
-    pub(crate) fn from_file(file: std::fs::File) -> Self {
-        Self(file.into())
-    }
-
     /// Open `path` as a directory. Components above the last are resolved as
     /// any path is; the last one may not be a link.
     pub(crate) fn open(path: &std::path::Path) -> std::io::Result<Self> {
@@ -364,8 +358,6 @@ impl Dir {
             ino: stat.st_ino as u64,
             uid: stat.st_uid,
             dir: stat.st_mode & libc::S_IFMT == libc::S_IFDIR,
-            regular: stat.st_mode & libc::S_IFMT == libc::S_IFREG,
-            mode: stat.st_mode,
         })
     }
 

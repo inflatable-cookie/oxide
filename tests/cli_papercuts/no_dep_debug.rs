@@ -64,8 +64,8 @@ fn quick_without_dependency_debug_preserves_workspace_feedback() {
     )
     .unwrap();
     fs::write(
-        app.join("tests/profile_backtrace.rs"),
-        include_str!("../profile_backtrace.rs"),
+        app.join("tests/workspace_feedback.rs"),
+        include_str!("../fixtures/workspace_feedback.rs"),
     )
     .unwrap();
 
@@ -111,7 +111,7 @@ fn quick_without_dependency_debug_preserves_workspace_feedback() {
         "--no-dep-debug",
         "--offline",
         "--test",
-        "profile_backtrace",
+        "workspace_feedback",
         "--",
         "--exact",
         "profile_probe_keeps_workspace_frames_and_unwind",

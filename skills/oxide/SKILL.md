@@ -63,9 +63,7 @@ Plain `cargo` still works but builds privately and wastes space;
 `quick` and `debug` tune Cargo's `dev` profile, so binaries land in
 `target/debug/` as with plain Cargo; the latest build wins.
 External tools get the quick recipe with no flag: `oxide nextest run`.
-`--cargo-profile oxide-quick` is deprecated and builds into
-`target/oxide-quick/`. A tool's `--cargo-profile debug` is Cargo's own
-profile, not Oxide's `--profile debug`.
+A tool's `--cargo-profile debug` selects Cargo's own profile.
 
 ## Version
 
@@ -224,9 +222,8 @@ absolute or outside-the-checkout path in arguments or flags such as `RUSTFLAGS`.
   in `<workspace>/target`, while `permanent` places them on the drive. A slot
   lost with an unplugged drive stays held or quarantined:
   `oxide pool recover-interrupted <slot>` releases an interrupted one, while
-  legacy quarantined generations remain retained (`oxide pool
-  release-quarantined` refuses them because they lack cooperative Barge hold
-  history, even with `--confirm-writers-stopped` and `--dry-run`).
+  legacy quarantined generations without cooperative Barge hold history remain
+  retained.
 - If a permanent drive cannot be used, Oxide warns before admission with the
   actual fallback reason, then includes that reason in the command summary
   when one is produced. Ephemeral mode keeps the existing fallback line.
@@ -284,10 +281,6 @@ absolute or outside-the-checkout path in arguments or flags such as `RUSTFLAGS`.
   unchanged until an explicit mode update. An update writes version 2 with a
   required mode. Older Oxide binaries refuse version 2; reinstalling a binary
   does not restore registration metadata.
-- `oxide status --launch-check` (macOS) times a new executable's first launch
-  against a re-run, in about a second. Above 30 ms it names the app to add
-  under Privacy & Security → Developer Tools. It changes no setting; leave
-  that change to the user, and never disable Gatekeeper.
 - `oxide clean --cargo-cache` asks Cargo to clean its own download cache once,
   with network refused. Use it when the Cargo home is large and builds always
   run offline. It reads Cargo config and refuses (naming the key or file) for

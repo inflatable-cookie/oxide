@@ -1,18 +1,4 @@
-//! Opt-in stable-Cargo profile probe (oxide#068).
-//!
-//! This focused probe runs under `cargo test` in whichever profile compiled it. It asserts, in the profile that actually
-//! compiled this test target:
-//!
-//! 1. a panic inside a workspace helper still unwinds and is delivered to
-//!    `catch_unwind` with its original payload, and the thread keeps running;
-//! 2. the panic's own backtrace resolves worksheet frames to `file:line`, and
-//!    more than one workspace frame keeps a line number -- the panic's initial
-//!    location alone is not accepted as proof;
-//! 3. `debug_assertions` and `overflow_checks` are still enabled.
-//!
-//! It does not assert debugger-variable, type or source-retention behavior;
-//! `oxide-full-debug` is the explicit control that restores dependency debug
-//! information.
+//! Verify workspace backtraces and dev behavior with dependency debug info off.
 
 use std::backtrace::{Backtrace, BacktraceStatus};
 use std::cell::RefCell;
@@ -23,7 +9,7 @@ const PANIC_MARKER: &str = "oxide-profile-probe-panic";
 
 /// File name fragment matched against resolved backtrace frames. Keeping it
 /// relative avoids depending on the checkout path.
-const PROBE_FILE: &str = "tests/profile_backtrace.rs";
+const PROBE_FILE: &str = "tests/workspace_feedback.rs";
 
 thread_local! {
     static PANIC_BACKTRACE: RefCell<Option<Backtrace>> = const { RefCell::new(None) };
@@ -46,8 +32,6 @@ fn unchecked_add(value: u8) -> u8 {
 
 #[test]
 fn profile_probe_keeps_workspace_frames_and_unwind() {
-    // The opt-in profiles keep the dev assertions/overflow behavior; verify
-    // the compiled behavior rather than trusting the profile name.
     assert!(cfg!(debug_assertions), "debug_assertions is disabled");
     let overflow = panic::catch_unwind(|| unchecked_add(std::hint::black_box(u8::MAX)));
     assert!(
