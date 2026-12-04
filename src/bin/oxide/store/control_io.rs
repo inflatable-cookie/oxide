@@ -246,25 +246,7 @@ pub(crate) fn lock_admission(control: &Path) -> Result<AdmissionLock, String> {
 
 pub(super) fn lock_named_admission(control: &Path, what: &str) -> Result<AdmissionLock, String> {
     let file = required_admission_file(control)?;
-    take_admission(control, file, what, true)
-}
-
-/// Take admission without creating any control files.
-pub(crate) fn lock_existing_admission(control: &Path) -> Result<AdmissionLock, String> {
-    verify_private_dir(control)?;
-    let path = control.join("admission.lock");
-    let file = private_file(&path, false)?
-        .ok_or_else(|| format!("cannot take admission: {} is missing", path.display()))?;
-    take_admission(control, file, "admission", false)
-}
-
-fn take_admission(
-    control: &Path,
-    file: File,
-    what: &str,
-    create: bool,
-) -> Result<AdmissionLock, String> {
-    let priority = private_file(&control.join(RELEASE_PRIORITY), create)?;
+    let priority = private_file(&control.join(RELEASE_PRIORITY), true)?;
     let started = Instant::now();
     crate::budget::lock_with(what, || try_admission_turn(&file, priority.as_ref()))?;
     Ok(AdmissionLock::acquired_for(file, started, control))

@@ -1053,9 +1053,9 @@ mod tests {
     }
 
     fn cargo_target(target: &Path) {
-        std::fs::create_dir_all(target.join("oxide-quick/deps")).unwrap();
-        std::fs::write(target.join("oxide-quick/.cargo-lock"), "").unwrap();
-        std::fs::write(target.join("oxide-quick/deps/app"), "bin").unwrap();
+        std::fs::create_dir_all(target.join("custom/deps")).unwrap();
+        std::fs::write(target.join("custom/.cargo-lock"), "").unwrap();
+        std::fs::write(target.join("custom/deps/app"), "bin").unwrap();
         std::fs::write(target.join("CACHEDIR.TAG"), "Signature").unwrap();
         std::fs::create_dir_all(target.join("doc/app")).unwrap();
         std::fs::create_dir_all(target.join("x86_64-unknown-linux-gnu/release")).unwrap();
@@ -1250,7 +1250,7 @@ mod tests {
         assert!(owned.is_dir());
         assert!(owned.join(crate::outputs::MARKER).is_file());
         assert!(owned.join(ROOT_MARKER).is_file());
-        assert!(!owned.join("oxide-quick").exists());
+        assert!(!owned.join("custom").exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
 

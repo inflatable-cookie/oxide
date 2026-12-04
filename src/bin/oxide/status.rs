@@ -2,8 +2,8 @@
 
 use crate::store::{self, Backend, Store};
 use crate::{
-    cargo_home, cargo_layout, child_temp, config, freshness, identity, launch, outputs, process,
-    prune, removable, scratch_io, watchdog, wrapper, CARGO, MIB,
+    cargo_home, cargo_layout, child_temp, config, freshness, identity, outputs, process, prune,
+    removable, scratch_io, watchdog, wrapper, CARGO, MIB,
 };
 use oxide_storage::lease::{AccountingCoverage, PoolStatus, SlotOccupancy};
 use std::ffi::OsString;
@@ -56,8 +56,7 @@ pub(crate) fn run(args: &[OsString]) -> Result<u8, String> {
     let mode = match args {
         [] => StatusMode::Recorded,
         [flag] if flag == "--measure" => StatusMode::Measure,
-        [flag] if flag == "--launch-check" => return launch::run_check(),
-        _ => return Err("status takes no arguments except --measure or --launch-check".to_owned()),
+        _ => return Err("status takes no arguments except --measure".to_owned()),
     };
     let settings = store::settings()?;
     let scratch_status = scratch_io::evaluate(&settings, true);

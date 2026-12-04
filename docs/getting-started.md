@@ -67,8 +67,6 @@ oxide status
 
 `status` is read-only. It reports the selected pool, its slots, which command holds each one, waiting commands, and the size each slot had when last measured. It does not walk the disk. Add `--measure` for a bounded walk of the pool, the slots, the checkout's stray output and the Cargo home. The walk shares a 60-second budget.
 
-On macOS, `oxide status --launch-check` measures how much slower a newly written executable launches the first time. It changes nothing.
-
 ## 5. Clean up
 
 ```sh

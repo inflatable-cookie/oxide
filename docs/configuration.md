@@ -77,7 +77,6 @@ For local leases, Oxide keeps its private Kache store beside the selected pool's
 | `OXIDE_POOL_CAP` | Budget for a new pool. An existing pool keeps the budget recorded when it was created. |
 | `OXIDE_MAX_ACTIVE` | Host-wide limit on active builds, from 1 to 32. |
 | `OXIDE_COMPILER_CACHE` | `auto` (default) or `off`; overrides `[compiler_cache] mode`. |
-| `OXIDE_POOL_BACKEND=directory-budget` | The only supported backend. It is a directory pool with a size budget, on every platform. |
 | `OXIDE_ALLOW_RUSTC_WRAPPER=1` | Keep an inherited `rustc` wrapper such as sccache. Leased builds bypass it by default. When you keep it, Oxide's interruption and toolchain-identity guarantees no longer cover the build. |
 | `OXIDE_RUN_RESULT` | File to write result JSON for direct `oxide check`, `clippy`, `test` or `nextest run`. `--run-result` wins. |
 
@@ -111,24 +110,6 @@ oxide pool describe --json
 - **Free space.** Space below the reserve starts pruning. It does not block a build unless pruning cannot recover enough.
 - **Removal.** Unplugging the drive during a build stops that build and reports the lost volume. A slot whose writers cannot be confirmed as stopped stays held. `oxide pool recover-interrupted <slot>` releases it once you are sure nothing is writing to it.
 - `oxide pool describe --json` reports the registration without changing anything. Tools that need the drive should read it rather than guess at mount points.
-
-To move an existing layout, stop builds, waiters, cleans and other writers on
-both pools. Keep the registered drive mounted and choose two unused paths.
-The payload and outputs directories themselves must be private, owned by you
-and on that volume; existing shared parent directories (such as `builds/`)
-may instead be readable (`0755`), as long as they are owned by you, on that
-volume, and not group- or world-writable.
-
-```sh
-oxide pool relocate --payload-dir builds/oxide/pool --outputs-dir builds/oxide/outputs --dry-run
-oxide pool relocate --payload-dir builds/oxide/pool --outputs-dir builds/oxide/outputs
-```
-
-Oxide updates owned checkout links that still point to their old external
-roots and reports any missing or changed links it leaves alone. The next build
-checks slot freshness again. If relocation reports an incomplete rollback,
-keep the pool idle and inspect `pool-relocation.json` in the internal pool's
-`oxide-managed` directory before recovering it.
 
 ## Owned outputs
 

@@ -128,16 +128,10 @@ pub(crate) fn select(
     variable: impl Fn(&str) -> Option<OsString>,
 ) -> Result<Option<Selection>, String> {
     let set = |name: &str| variable(name).filter(|value| !value.is_empty());
-    let requested = invocation
-        .platform
-        .as_ref()
-        .map(|value| (cli::PLATFORM, OsString::from(value)));
+    let requested = invocation.platform.as_deref();
     let modelled = cli::verifies(&invocation.command, &invocation.cargo_args);
-    let exec = if invocation.command == "exec"
-        && requested
-            .as_ref()
-            .is_some_and(|(_, value)| value != "local")
-    {
+    let remote_requested = requested.is_some_and(|value| value != "local");
+    let exec = if invocation.command == "exec" && remote_requested {
         command::ExecCargo::parse(&invocation.tool, &variable)
     } else {
         None
@@ -150,28 +144,27 @@ pub(crate) fn select(
         );
     }
     if !modelled && exec.is_none() {
-        if let Some((source, _)) = requested.as_ref().filter(|(_, value)| value != "local") {
+        if remote_requested {
             eprintln!(
-                "oxide: {source} applies to {}; this command runs as usual",
+                "oxide: {} applies to {}; this command runs as usual",
+                cli::PLATFORM,
                 cli::PLATFORM_COMMANDS
             );
         }
         return Ok(None);
     }
     let platform = requested
-        .map(|(source, value)| {
-            let value = value
-                .into_string()
-                .map_err(|_| format!("{source} must be valid UTF-8"))?;
-            constraint::parse(&value)
+        .map(|value| {
+            constraint::parse(value)
                 .map(|requirement| (value, requirement))
-                .map_err(|error| format!("{source}: {error}"))
+                .map_err(|error| format!("{}: {error}", cli::PLATFORM))
         })
         .transpose()?
         .filter(|(_, requirement)| {
             requirement.platform != PlatformConstraint::Local
                 || requirement.needs != Capabilities::default()
-        });
+        })
+        .map(|(value, requirement)| (value.to_owned(), requirement));
     let run_result = invocation
         .run_result
         .clone()
@@ -223,8 +216,7 @@ struct Host<'a> {
     /// Open the local pool only if Barge first tries to reserve host capacity.
     /// Joined sessions use the outer session's permit route instead.
     open_pool: Option<&'a dyn Fn() -> Result<Selected, String>>,
-    /// `None` in a build without the `remote-runs` feature.
-    transport: Option<&'a dyn remote::Transport>,
+    transport: &'a dyn remote::Transport,
     /// The local release a remote run names on the machine, or why none can be named.
     local_release: &'a dyn Fn() -> Result<String, String>,
     #[cfg(test)]
@@ -273,7 +265,7 @@ pub(crate) fn run(
         interrupted: &process::received_signal,
         outer_ended: &outer_ended,
         open_pool: joined.is_none().then_some(&open_pool),
-        transport: remote::transport(),
+        transport: &remote::Machines,
         local_release: &local_release,
         #[cfg(test)]
         probe: None,
@@ -808,22 +800,7 @@ fn resolve_slice(
     if let Some(probe) = probe {
         return barge.run_resolve_with_capacity(request, Some(slice), progress, probe, capacity);
     }
-    #[cfg(feature = "remote-runs")]
-    return barge_machine::run_resolve_with_capacity(
-        barge,
-        request,
-        Some(slice),
-        progress,
-        capacity,
-    );
-    #[cfg(not(feature = "remote-runs"))]
-    barge.run_resolve_with_capacity(
-        request,
-        Some(slice),
-        progress,
-        &barge::run::NoRemoteStateProbe,
-        capacity,
-    )
+    barge_machine::run_resolve_with_capacity(barge, request, Some(slice), progress, capacity)
 }
 
 fn denial(reason: &DenyReason) -> String {

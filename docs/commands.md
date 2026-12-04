@@ -36,8 +36,6 @@ Oxide refuses these before doing anything, because it places build output itself
 
 Use `oxide build --no-dep-debug` to keep workspace file and line numbers while omitting dependency debug information. Dependency frames can still appear, but may lose source locations. The flag works on `quick` leased Cargo commands. External Cargo subcommands need to accept and apply Cargo's `--config` option. `--profile debug`, `--profile release`, `--release` and `oxide exec` refuse the flag. The opt-in has its own build slots and still writes final outputs to `target/debug/`.
 
-The older `--cargo-profile oxide-quick` and `--cargo-profile oxide-debug` still build but are deprecated. Drop the flag and use `--profile` instead.
-
 ## Time budgets
 
 Leased commands accept two optional limits:
@@ -114,7 +112,6 @@ oxide exec --manifest-path crates/app/Cargo.toml -- ./scripts/package.sh
 - `oxide status` is read-only and fast. It reports the selected pool, slots and holders (including ledger-idle slots whose Barge hold is still held by another process, when observable), waiting commands, the last recorded size of each slot and its age, the config file in use and the effective host limit.
 - A yielded macOS `exec` shows as holding a slot without a host build permit. A session with active borrowers shows the borrowed permit.
 - `oxide status --measure` adds bounded walks of the pool, the slots, the checkout's stray output and the Cargo home, under one 60-second budget. It still writes nothing.
-- `oxide status --launch-check` (macOS) times the first launch of a new executable against a re-run. It runs under a 3-second limit and changes no setting.
 
 ## `oxide pool`
 
@@ -122,25 +119,12 @@ oxide exec --manifest-path crates/app/Cargo.toml -- ./scripts/package.sh
 
 ```sh
 oxide pool register-removable <mount-point> --reserve <size> --cap <size> [--mode ephemeral|permanent] [--payload-dir <rel>] [--outputs-dir <rel>]
-oxide pool relocate --payload-dir <rel> --outputs-dir <rel> [--dry-run] [--json]
-oxide pool upgrade-legacy [--dry-run] [--json]
 oxide pool set-mode <ephemeral|permanent>
 oxide pool describe --json
 oxide pool recover-interrupted <slot>
 ```
 
 `describe --json` prints a stable, read-only description of the registered drive (schema `oxide.pool.describe/1`). It changes nothing.
-
-`relocate` moves the registered pool and any declared external outputs during
-a quiet window. Use `--dry-run` to check the destinations and preview the move.
-`--json` reports the old and new paths and any checkout links left untouched.
-
-If pre-Barge entries block relocation, run `oxide pool upgrade-legacy --dry-run`
-with the registered drive attached and builds and cleans stopped. Apply with
-`oxide pool upgrade-legacy`. It adopts recorded outputs for surviving
-checkouts in place and removes recorded dead outputs, abandoned legacy slot
-projects and recognized markerless slot trash. Unknown entries and held
-locks stop the upgrade. Use `--json` for counts and paths by action.
 
 ## `oxide outputs`
 

@@ -39,7 +39,6 @@ mod guidance;
 mod handoff;
 mod identity;
 mod incremental;
-mod launch;
 mod layout;
 mod outputs;
 mod platform;
@@ -89,10 +88,7 @@ USAGE:
                                          inspect or prune owned outputs
     oxide status                         recorded pool, slots and waits; no walk or reconcile
     oxide status --measure               bounded payload, slot, checkout and Cargo-home walks
-    oxide status --launch-check          macOS: time a new executable's first launch
     oxide pool register-removable <mount-point> --reserve <size> --cap <size> [--mode ...] [--payload-dir <rel>] [--outputs-dir <rel>]
-    oxide pool relocate --payload-dir <rel> --outputs-dir <rel> [--dry-run] [--json]
-    oxide pool upgrade-legacy [--dry-run] [--json]
                                          macOS: register an APFS volume; mode defaults to ephemeral;
                                          payload and outputs default to oxide-pool and oxide-outputs
     oxide pool set-mode <ephemeral|permanent>
@@ -118,8 +114,7 @@ without a complete terminal record is unknown, never a typed success.
 
 Profiles: quick (default, line tables) and debug (full debug info) tune Cargo's
 dev profile, so outputs land in target/debug as with plain Cargo; release is the
-project's own. --cargo-profile oxide-quick/oxide-debug still build but are
-deprecated: external tools get the quick recipe without them. Oxide places build output, so --target-dir and --config
+project's own. Oxide places build output, so --target-dir and --config
 build.build-dir/target-dir are refused. Adoption writes one marked block in the
 Git work-tree root's AGENTS.md (the workspace's own AGENTS.md outside Git),
 listing the Cargo workspaces it covers, and prints readiness; adoption does not
@@ -148,16 +143,9 @@ OXIDE_ALLOW_RUSTC_WRAPPER=1 keeps it, unqualified for Oxide's interruption
 and toolchain identity.
 OXIDE_POOL_CAP sets a new pool's soft budget (bytes, KB, MB, GB, TB, KiB, MiB,
 GiB or TiB; default 100 GB); an existing pool keeps its recorded budget.
-OXIDE_POOL_BACKEND=directory-budget is the only internal backend: a budget-only
-directory pool on every platform. The APFS image backend is retired.
 ";
 
 fn main() -> ExitCode {
-    // The launch-check probe exits, and its measuring helper runs, before
-    // any other work.
-    if let Some(code) = launch::hidden() {
-        return ExitCode::from(code);
-    }
     // The installer's effect-free capability probe, before any other work.
     if let Some(code) = handoff::hidden() {
         return ExitCode::from(code);
@@ -289,10 +277,7 @@ fn run(args: Vec<OsString>) -> Result<u8, String> {
     // One pre-effect hand-off check (oxide#122), after help, version, list and
     // toolchain handling. Leased commands do this in the runner once their
     // budgets and session membership are known.
-    let no_effect = leased
-        || class == Class::Plain
-        || (class == Class::Status && matches!(rest, [flag] if flag == "--launch-check"));
-    if !no_effect {
+    if !leased && class != Class::Plain {
         if let Some(code) = handoff::preflight(false) {
             return Ok(code);
         }

@@ -35,7 +35,6 @@ mod outputs;
 mod permit_watch;
 mod recovery;
 mod release;
-mod relocation;
 mod status;
 
 #[cfg(test)]
@@ -58,8 +57,8 @@ pub(crate) use barrier::{CheckoutCustody, CleanGuard, Cleaning};
 #[cfg(test)]
 pub(crate) use control_io::hold_record_for_tests;
 pub(crate) use control_io::{
-    atomic_write_private, flock_nonblocking, lock_admission, lock_existing_admission,
-    open_control_directory, private_file, publish_writer_generation, statfs, writer_updated,
+    atomic_write_private, flock_nonblocking, lock_admission, open_control_directory, private_file,
+    publish_writer_generation, statfs, writer_updated,
 };
 pub(crate) use recovery::Return;
 pub(crate) use release::ReleaseDisposition;
@@ -176,18 +175,6 @@ fn legacy_refusal() -> String {
     "the pool is a retired apfs-sparse-image-v1 image pool; Oxide no longer attaches, writes or removes it. Choose another pool path (unset OXIDE_POOL or change [pool] path); the old pool is retired separately".to_owned()
 }
 
-/// `OXIDE_POOL_BACKEND` is retired with the image backend: unset or
-/// `directory-budget` only.
-fn refuse_retired_backend_request() -> Result<(), String> {
-    match std::env::var_os("OXIDE_POOL_BACKEND") {
-        None => Ok(()),
-        Some(value) if value == "directory-budget" => Ok(()),
-        Some(_) => Err(
-            "OXIDE_POOL_BACKEND is retired: the apfs-sparse-image backend is gone and every internal pool is directory-budget".to_owned(),
-        ),
-    }
-}
-
 /// A size flag of `oxide pool register-removable`, with `OXIDE_POOL_CAP`'s
 /// units. The removable backend keeps its own range check.
 pub fn parse_cap(value: &str, _backend: Backend) -> Result<u64, String> {
@@ -196,7 +183,6 @@ pub fn parse_cap(value: &str, _backend: Backend) -> Result<u64, String> {
 
 /// The effective settings: environment, then config file, then defaults.
 pub fn settings() -> Result<Settings, String> {
-    refuse_retired_backend_request()?;
     let settings = config::settings(&Facts::from_env())?;
     static NOTICED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if let Some(notice) = &settings.home_notice {

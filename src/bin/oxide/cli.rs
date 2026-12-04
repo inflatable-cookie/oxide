@@ -129,8 +129,7 @@ impl Profile {
     /// The recipe this profile selects, in the slot compatibility key.
     /// `quick` and `debug` share Cargo's `dev` name, so the key names the
     /// recipe. Version 2 tunes Cargo's own `dev` profile through
-    /// [`Profile::dev_recipe`]; version 1 keys (the bare labels) built the
-    /// custom `oxide-quick` / `oxide-debug` profiles. Release is unchanged.
+    /// [`Profile::dev_recipe`]. Older development recipes used bare labels.
     pub fn recipe_key(self) -> &'static str {
         match self {
             Self::Quick => "quick:dev-recipe-2",
@@ -158,18 +157,6 @@ impl Profile {
         }
     }
 }
-
-/// Deprecated custom profiles, still defined for every leased command so an
-/// external tool's existing `--cargo-profile oxide-quick` or `oxide-debug`
-/// keeps building. Their outputs stay in `target/oxide-quick` and
-/// `target/oxide-debug`; only Oxide's own profiles moved to `target/debug`.
-pub const LEGACY_PROFILE_ENVIRONMENT: [(&str, &str); 5] = [
-    ("CARGO_PROFILE_OXIDE_QUICK_INHERITS", "dev"),
-    ("CARGO_PROFILE_OXIDE_QUICK_DEBUG", "line-tables-only"),
-    ("CARGO_PROFILE_OXIDE_DEBUG_INHERITS", "dev"),
-    ("CARGO_PROFILE_OXIDE_DEBUG_DEBUG", "full"),
-    ("CARGO_PROFILE_OXIDE_DEBUG_BUILD_OVERRIDE_DEBUG", "full"),
-];
 
 pub(crate) const PLATFORM: &str = "--platform";
 pub(crate) const RUN_RESULT: &str = "--run-result";
@@ -1079,7 +1066,6 @@ mod tests {
         );
         assert!(parse_leased("build", &args(&["--release", "--profile=quick"])).is_err());
         assert!(parse_leased("build", &args(&["--profile", "dev"])).is_err());
-        assert!(parse_leased("build", &args(&["--profile", "oxide-quick"])).is_err());
         assert!(parse_leased("build", &args(&["--profile=quick", "--profile=debug"])).is_err());
     }
 
@@ -1110,13 +1096,6 @@ mod tests {
         assert_ne!(Profile::Quick.recipe_key(), Profile::Quick.label());
         assert_ne!(Profile::Debug.recipe_key(), Profile::Debug.label());
         assert_eq!(Profile::Release.recipe_key(), Profile::Release.label());
-        // The deprecated custom profiles stay defined for existing adopters.
-        let legacy: Vec<&str> = LEGACY_PROFILE_ENVIRONMENT
-            .iter()
-            .map(|(name, _)| *name)
-            .collect();
-        assert!(legacy.contains(&"CARGO_PROFILE_OXIDE_QUICK_INHERITS"));
-        assert!(legacy.contains(&"CARGO_PROFILE_OXIDE_DEBUG_BUILD_OVERRIDE_DEBUG"));
     }
 
     #[test]
@@ -1240,12 +1219,6 @@ mod tests {
 
     #[test]
     fn external_subcommands_are_untouched_and_builtins_translate_only_when_asked() {
-        let external =
-            parse_leased("nextest", &args(&["run", "--cargo-profile", "oxide-quick"])).unwrap();
-        assert_eq!(
-            external.cargo_args,
-            args(&["nextest", "run", "--cargo-profile", "oxide-quick"])
-        );
         let tool = parse_leased("nextest", &args(&["run", "--cargo-profile", "debug"])).unwrap();
         assert_eq!(tool.profile, Profile::Quick);
         assert_eq!(

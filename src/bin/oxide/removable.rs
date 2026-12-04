@@ -15,7 +15,7 @@ use crate::store::{self, Backend, Store};
 use crate::MIB;
 use barge::Os;
 use oxide_storage::lease::managed::init_volume_pool;
-use oxide_storage::storage::{is_drive_mount_point, AreaConfig, OxideOs, Storage};
+use oxide_storage::storage::{AreaConfig, Storage};
 use oxide_storage::volume::{self, Binding};
 use serde::{Deserialize, Serialize};
 use std::ffi::{CString, OsString};
@@ -23,11 +23,8 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::MetadataExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Command;
-
-mod relocation;
-mod upgrade_legacy;
 
 /// Registration file in the internal control directory.
 pub(crate) const REGISTRATION: &str = "removable.json";
@@ -203,10 +200,7 @@ pub struct Selected {
 const USAGE: &str = "\
 usage: oxide pool register-removable <mount-point> --reserve <size> --cap <size> [--mode ephemeral|permanent] [--payload-dir <rel>] [--outputs-dir <rel>]
        oxide pool set-mode <ephemeral|permanent>
-       oxide pool relocate --payload-dir <rel> --outputs-dir <rel> [--dry-run] [--json]
-       oxide pool upgrade-legacy [--dry-run] [--json]
        oxide pool recover-interrupted <slot>
-       oxide pool release-quarantined <slot> [--dry-run] --confirm-writers-stopped
        oxide pool describe --json
 
 register-removable registers a dedicated APFS volume mounted directly under
@@ -220,7 +214,7 @@ Oxide's admission budget on the volume. Both are required.
 directories under the volume root, as clean relative paths of up to 8 names
 (for example builds/oxide/pool and builds/oxide/outputs). The defaults are
 oxide-pool and oxide-outputs. They must differ and neither may contain the
-other. Use relocate during a quiet window to move an existing layout.
+other.
 
 set-mode updates the existing removable registration only. Permanent mode
 warns when a build falls back to the internal pool; ephemeral mode keeps the
@@ -229,10 +223,6 @@ existing fallback diagnostic.
 recover-interrupted releases a slot `oxide status` shows held by an
 interrupted command whose Cargo group was not recorded or whose lease is not
 provably its own. Run it only when nothing still writes in that slot.
-
-release-quarantined retains legacy quarantined generations. Their writers
-never acquired Barge holds, so a new lock cannot establish closure or permit
-deletion. New generations use cooperative Barge holds and marker-checked trash.
 
 describe --json prints the registered drive as stable, read-only JSON on
 stdout (schema oxide.pool.describe/1). It changes nothing.";
@@ -297,8 +287,6 @@ pub fn run(args: &[OsString]) -> Result<u8, String> {
         }
         ["set-mode", mode] => set_mode(DriveMode::parse(mode)?),
         ["set-mode", ..] => Err(USAGE.to_owned()),
-        ["relocate", rest @ ..] => relocation::run(rest),
-        ["upgrade-legacy", rest @ ..] => upgrade_legacy::run(rest),
         ["recover-interrupted", slot] => {
             let Some(internal) = Store::open_existing()? else {
                 return Err("no pool exists".to_owned());
@@ -319,7 +307,6 @@ pub fn run(args: &[OsString]) -> Result<u8, String> {
             println!("released slot {slot} in {}", target.pool.display());
             Ok(0)
         }
-        ["release-quarantined", rest @ ..] => release_quarantined(parse_release_arguments(rest)?),
         _ => Err(USAGE.to_owned()),
     }
 }
@@ -628,45 +615,6 @@ fn path_str(path: &Path) -> Result<&str, String> {
         .ok_or_else(|| "the mount point must be valid UTF-8".to_owned())
 }
 
-pub(crate) fn positively_missing(path: &Path) -> Result<bool, String> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => Ok(false),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(true),
-        Err(error) => Err(format!("cannot inspect {}: {error}", path.display())),
-    }
-}
-
-/// A missing workspace on an absent drive is not evidence of deletion.
-pub(crate) fn legacy_workspace_missing(path: &Path) -> Result<bool, String> {
-    if !path.is_absolute()
-        || !path
-            .components()
-            .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
-    {
-        return Err(format!("{}: workspace path is unsafe", path.display()));
-    }
-    if !positively_missing(path)? {
-        return Ok(false);
-    }
-    if let Some(mount) = path
-        .ancestors()
-        .find(|ancestor| is_drive_mount_point(ancestor))
-    {
-        if OxideOs
-            .volume_identity(mount)
-            .map_err(|error| error.to_string())?
-            .is_none()
-        {
-            return Err(format!(
-                "{}: cannot establish that the workspace volume {} is present",
-                path.display(),
-                mount.display()
-            ));
-        }
-    }
-    Ok(true)
-}
-
 pub(crate) fn write_registration(
     control: &Path,
     registration: &Registration,
@@ -838,9 +786,32 @@ pub(crate) fn read_registration(control: &Path) -> Result<Option<Registration>, 
     read_registration_at(&directory)
 }
 
+/// An older Oxide may have moved an area before publishing its new registration.
+fn refuse_incomplete_relocation(directory: &File) -> Result<(), String> {
+    let journal = c"pool-relocation.json";
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: the name and directory descriptor are live and stat is writable.
+    let found = unsafe {
+        libc::fstatat(
+            directory.as_raw_fd(),
+            journal.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if found == 0 {
+        return Err("a retired pool relocation is incomplete; inspect pool-relocation.json in the internal pool control directory".to_owned());
+    }
+    let error = std::io::Error::last_os_error();
+    if error.kind() != ErrorKind::NotFound {
+        return Err(format!("cannot check pool relocation state: {error}"));
+    }
+    Ok(())
+}
+
 /// Read a bounded registration through the verified control descriptor.
-pub(crate) fn read_registration_at(directory: &File) -> Result<Option<Registration>, String> {
-    relocation::check_pending(directory)?;
+fn read_registration_at(directory: &File) -> Result<Option<Registration>, String> {
+    refuse_incomplete_relocation(directory)?;
     let name = CString::new(REGISTRATION).map_err(|error| error.to_string())?;
     // SAFETY: `name` is a live CString with initialized bytes through its
     // terminator, and `directory` owns a live descriptor that anchors this
@@ -938,54 +909,6 @@ pub fn previous_registration(internal: &Store) -> Option<PathBuf> {
                 && (fs::symlink_metadata(control.join(REGISTRATION)).is_ok()
                     || fs::symlink_metadata(control.join(POOL_DIR)).is_ok())
         })
-}
-
-/// The fixed facts `--confirm-writers-stopped` asserts and the command checks
-/// before any effect.
-struct ReleaseArguments<'a> {
-    slot: &'a str,
-    dry_run: bool,
-    confirmed: bool,
-}
-
-/// `oxide pool release-quarantined`'s fixed argument grammar: one slot, at
-/// most one `--dry-run` and at most one `--confirm-writers-stopped`, in any
-/// order. Anything else refuses before any pool is opened.
-fn parse_release_arguments<'a>(arguments: &'a [&'a str]) -> Result<ReleaseArguments<'a>, String> {
-    let mut slot = None;
-    let mut dry_run = false;
-    let mut confirmed = false;
-    for argument in arguments {
-        match *argument {
-            "--dry-run" if !dry_run => dry_run = true,
-            "--confirm-writers-stopped" if !confirmed => confirmed = true,
-            other if other.starts_with('-') => {
-                return Err(format!("unknown option {other}\n{USAGE}"))
-            }
-            other if slot.is_none() => slot = Some(other),
-            _ => return Err(USAGE.to_owned()),
-        }
-    }
-    let slot = slot.ok_or_else(|| USAGE.to_owned())?;
-    Ok(ReleaseArguments {
-        slot,
-        dry_run,
-        confirmed,
-    })
-}
-
-/// Legacy generations did not acquire a Barge hold. A newly acquired lock
-/// cannot establish closure for their earlier writers, so these roots stay
-/// retained instead of receiving new deletion authority.
-fn release_quarantined(arguments: ReleaseArguments<'_>) -> Result<u8, String> {
-    if !arguments.confirmed {
-        return Err(
-            "--confirm-writers-stopped is required; legacy quarantined roots are retained"
-                .to_owned(),
-        );
-    }
-    let _ = arguments.dry_run;
-    Err(format!("legacy quarantined slot {} is retained: it has no cooperative Barge hold history; this command cannot establish ownership for deletion", arguments.slot))
 }
 
 /// Whether the internal pool holds `slot`; otherwise a removable one may.
@@ -1635,55 +1558,17 @@ mod tests {
         assert!(parse_registration(&fs::read(control.0.join(REGISTRATION)).unwrap()).is_ok());
     }
 
-    /// Without the operator's flag the command refuses before it opens any
-    /// pool, and prints the checks it would make.
     #[test]
-    fn a_release_without_the_flag_refuses_and_names_the_checks() {
-        let error = release_quarantined(ReleaseArguments {
-            slot: "7",
-            dry_run: false,
-            confirmed: false,
-        })
-        .unwrap_err();
-        assert!(error.contains("--confirm-writers-stopped"), "{error}");
-        assert!(
-            error.contains("legacy quarantined roots are retained"),
-            "{error}"
-        );
-    }
+    fn an_incomplete_legacy_relocation_refuses_to_read_the_registration() {
+        let control = TestControl::new();
+        let registration = registration(DriveMode::Ephemeral);
+        write_registration(&control.0, &registration).unwrap();
+        let journal = control.0.join("pool-relocation.json");
+        fs::write(&journal, b"interrupted move").unwrap();
 
-    /// The release grammar is fixed: one slot, each flag at most once, and no
-    /// unknown option. The flag is parsed, never implied.
-    #[test]
-    fn release_arguments_are_bounded_and_explicit() {
-        let parsed = parse_release_arguments(&["--dry-run", "7", "--confirm-writers-stopped"])
-            .expect("a valid request");
-        assert_eq!(parsed.slot, "7");
-        assert!(parsed.dry_run && parsed.confirmed);
-        let parsed = parse_release_arguments(&["7", "--confirm-writers-stopped"])
-            .expect("a valid request without dry run");
-        assert_eq!(parsed.slot, "7");
-        assert!(!parsed.dry_run && parsed.confirmed);
-        for refused in [
-            vec![],
-            vec!["7", "8", "--confirm-writers-stopped"],
-            vec!["7", "--dry-run", "--dry-run", "--confirm-writers-stopped"],
-            vec![
-                "7",
-                "--confirm-writers-stopped",
-                "--confirm-writers-stopped",
-            ],
-            vec!["7", "--bogus"],
-            vec!["--dry-run", "--confirm-writers-stopped"],
-        ] {
-            let error = parse_release_arguments(&refused)
-                .err()
-                .unwrap_or_else(|| panic!("{refused:?} was accepted"));
-            assert!(
-                error.contains("usage: oxide pool") || error.contains("unknown option"),
-                "{refused:?}: {error}"
-            );
-        }
+        let error = read_registration(&control.0).unwrap_err();
+        assert!(error.contains("pool-relocation.json"), "{error}");
+        assert_eq!(fs::read(&journal).unwrap(), b"interrupted move");
     }
 
     /// A registration whose Barge state cannot be read refuses, even when the

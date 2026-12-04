@@ -120,7 +120,6 @@ fn private_env_for(executable: &Path, scratch: &Path, bin: &Path, pool: &Path) -
         .env("OXIDE_TEST_KACHE_SCRATCH_RUNTIME", "1")
         .env("OXIDE_CONFIG", scratch.join("config.toml"))
         .env("OXIDE_POOL", pool)
-        .env("OXIDE_POOL_BACKEND", "directory-budget")
         .env("OXIDE_POOL_CAP", "2MiB")
         .env("CARGO_HOME", scratch.join("cargo-home"))
         .env("OXIDE_SCRATCH_ROOT", scratch)
@@ -715,41 +714,6 @@ fn a_signal_during_run_metadata_never_launches_the_program() {
     assert!(
         !scratch.path().join("program.env").exists(),
         "program ran: {stderr}"
-    );
-}
-
-/// A release binary carries no test hooks: `OXIDE_TEST_LAUNCH_SOURCE` cannot
-/// make it copy and execute a file named in the environment. This release-only
-/// test runs when the suite itself is a release build; in a debug build the
-/// hooks are the integration tests' own controls.
-#[cfg(all(not(debug_assertions), target_os = "macos"))]
-#[test]
-fn a_release_binary_ignores_the_launch_test_hooks() {
-    let scratch = Scratch::new();
-    let app = scratch.path().join("app");
-    fs::create_dir_all(&app).unwrap();
-    let manifest = app.join("Cargo.toml");
-    fs::write(
-        &manifest,
-        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
-    )
-    .unwrap();
-    let (bin, _log) = fake_cargo(scratch.path(), &manifest);
-    let pool = scratch.path().join("fixture-pool");
-    created_pool(&scratch, &bin, &manifest, &pool);
-    let missing = scratch.path().join("absent-probe");
-    let output = private_env(scratch.path(), &bin, &pool)
-        .current_dir(&app)
-        .env("OXIDE_TEST_LAUNCH_SOURCE", &missing)
-        .env("OXIDE_TEST_LAUNCH_LIMIT_MS", "900")
-        .args(["status", "--launch-check"])
-        .output()
-        .unwrap();
-    // A debug build answers `oxide: could not read <source>` here.
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        !stderr.contains("absent-probe") && !stderr.contains("could not read"),
-        "a release binary honoured a test hook: {stderr}"
     );
 }
 
@@ -1619,16 +1583,54 @@ fn output_prune_dry_run_preserves_pool_trash_and_partial_output_accounts() {
 }
 
 #[test]
-fn upgrade_legacy_help_and_argument_refusal_are_passive() {
+fn retired_pool_commands_and_launch_check_refuse_passively() {
     let scratch = Scratch::new();
     let root = scratch.path();
     let pool = root.join("uncreated-pool");
     let run = |args: &[&str]| private_env(root, root, &pool).args(args).output().unwrap();
-    let help = run(&["pool", "upgrade-legacy", "--help"]);
+    let help = run(&["--help"]);
     assert!(help.status.success());
-    assert!(String::from_utf8_lossy(&help.stdout).contains("upgrade-legacy [--dry-run] [--json]"));
-    let bad = run(&["pool", "upgrade-legacy", "--dry-run", "--dry-run"]);
-    assert!(!bad.status.success());
-    assert!(String::from_utf8_lossy(&bad.stderr).contains("usage: oxide pool upgrade-legacy"));
+    let help = String::from_utf8_lossy(&help.stdout);
+    assert!(!help.contains("--launch-check"), "{help}");
+    let output = run(&["pool"]);
+    assert!(!output.status.success());
+    let usage = String::from_utf8_lossy(&output.stderr);
+    for command in [
+        "register-removable",
+        "set-mode",
+        "recover-interrupted",
+        "describe --json",
+    ] {
+        assert!(usage.contains(command), "{usage}");
+    }
+    for args in [
+        &[
+            "pool",
+            "relocate",
+            "--payload-dir",
+            "pool",
+            "--outputs-dir",
+            "outputs",
+            "--dry-run",
+        ][..],
+        &["pool", "upgrade-legacy", "--dry-run"],
+        &[
+            "pool",
+            "release-quarantined",
+            "7",
+            "--confirm-writers-stopped",
+            "--dry-run",
+        ],
+    ] {
+        let retired = args[1];
+        assert!(!help.contains(retired), "{help}");
+        assert!(!usage.contains(retired), "{usage}");
+        let output = run(args);
+        assert!(!output.status.success(), "{args:?} succeeded");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), usage, "{args:?}");
+    }
+    let output = run(&["status", "--launch-check"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("except --measure"));
     assert!(!pool.exists());
 }
