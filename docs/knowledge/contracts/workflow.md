@@ -1194,7 +1194,8 @@ itself.
     sources or unstable features;
   - config keys outside the contained set: sources, registries, credential
     providers, `include`, `patch`, `paths`, unstable settings, program wrappers and
-    unknown keys. Unreadable or unparseable config refuses too;
+    unknown keys. TOML 1.1 syntax is accepted; unreadable or unparseable config
+    refuses too;
   - a missing or oversized `Cargo.lock`, or a lock with any source other than
     crates.io;
   - an offline `cargo metadata --locked` that fails, or a workspace not covered by
