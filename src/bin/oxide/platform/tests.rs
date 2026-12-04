@@ -498,8 +498,7 @@ fn constraints_take_barges_forms_and_equivalences() {
 }
 
 #[test]
-fn both_inputs_use_barges_grammar() {
-    let plain = invocation("check", &[]);
+fn platform_flag_uses_barges_grammar() {
     for value in [
         "linux-x86_64",
         "darwin-arm64",
@@ -521,15 +520,11 @@ fn both_inputs_use_barges_grammar() {
     ] {
         let expected = constraint::parse(value).unwrap();
         let flag = invocation("check", &["--platform", value]);
-        for selected in [
-            select(&flag, |_| None).unwrap(),
-            select(&plain, |name| (name == PLATFORM_ENV).then(|| value.into())).unwrap(),
-        ] {
-            if expected == PlatformRequirement::default() {
-                assert!(selected.is_none(), "{value}");
-            } else {
-                assert_eq!(selected.unwrap().platform.unwrap().1, expected, "{value}");
-            }
+        let selected = select(&flag, |_| None).unwrap();
+        if expected == PlatformRequirement::default() {
+            assert!(selected.is_none(), "{value}");
+        } else {
+            assert_eq!(selected.unwrap().platform.unwrap().1, expected, "{value}");
         }
     }
     for (value, expected) in [
@@ -543,26 +538,10 @@ fn both_inputs_use_barges_grammar() {
         let selected = select(&flag, |_| None).unwrap().unwrap();
         assert_eq!(selected.platform.unwrap().1, expected, "--platform {value}");
     }
-    let from_environment = select(&plain, |name| {
-        (name == PLATFORM_ENV).then(|| OsString::from("x86_64"))
-    })
-    .unwrap()
-    .unwrap();
-    assert_eq!(
-        from_environment.platform.unwrap().1,
-        constraint::parse("any-x86_64").unwrap()
-    );
-
     for value in ["unknown", "invalid", "any+dispaly"] {
         let flag = invocation("check", &["--platform", value]);
         let error = select(&flag, |_| None).unwrap_err();
         assert!(error.contains("--platform"), "{error}");
-        assert!(
-            select(&plain, |name| (name == PLATFORM_ENV).then(|| value.into()))
-                .unwrap_err()
-                .contains("OXIDE_PLATFORM"),
-            "{value}"
-        );
     }
 }
 
@@ -961,9 +940,8 @@ fn only_verification_commands_take_the_platform_flags() {
 }
 
 #[test]
-fn flags_win_over_variables_and_neither_changes_nothing() {
+fn platform_flag_and_run_result_environment_are_independent() {
     let variables = |name: &str| match name {
-        PLATFORM_ENV => Some(OsString::from("linux-any")),
         RUN_RESULT_ENV => Some(OsString::from("/records/from-env.json")),
         _ => None,
     };
@@ -971,11 +949,16 @@ fn flags_win_over_variables_and_neither_changes_nothing() {
     assert!(select(&plain, |_| None).unwrap().is_none());
     assert!(select(&plain, |_| Some(OsString::new())).unwrap().is_none());
     let chosen = select(&plain, variables).unwrap().unwrap();
-    assert_eq!(chosen.platform.unwrap().0, "linux-any");
+    assert!(chosen.platform.is_none());
     assert_eq!(
         chosen.run_result.unwrap(),
         PathBuf::from("/records/from-env.json")
     );
+    assert!(select(&plain, |name| {
+        (name == "OXIDE_PLATFORM").then(|| OsString::from("invalid platform"))
+    })
+    .unwrap()
+    .is_none());
     let flagged = invocation(
         "check",
         &[
@@ -995,11 +978,6 @@ fn flags_win_over_variables_and_neither_changes_nothing() {
     for ineligible in [invocation("build", &[]), invocation("nextest", &["list"])] {
         assert!(select(&ineligible, variables).unwrap().is_none());
     }
-    let error = select(&plain, |name| {
-        (name == PLATFORM_ENV).then(|| OsString::from("unknown"))
-    })
-    .unwrap_err();
-    assert!(error.starts_with("OXIDE_PLATFORM: "), "{error}");
 }
 
 /// The local release most tests run with.
@@ -1166,7 +1144,6 @@ fn only_allowlisted_variables_travel() {
         ("CARGO_BUILD_BUILD_DIR", "/elsewhere"),
         ("RUSTC_WRAPPER", "/usr/local/bin/sccache"),
         ("GITHUB_TOKEN", "secret"),
-        ("OXIDE_PLATFORM", "linux-any"),
     ];
     let sent = |values: &[(&str, &str)]| {
         values
@@ -2764,13 +2741,12 @@ fn exec_cargo_verification_uses_the_remote_command_builder() {
             vec!["cargo", "+1.97.1", "fetch"],
         ),
     ] {
-        let mut options = args(&["--"]);
+        let mut options = args(&["--platform", FOREIGN, "--"]);
         options.extend(args(tool));
         let invocation = parse_exec(&options).unwrap().unwrap();
         let fake = Fake::exits(0);
         let mut setup = Setup::new(&fake);
         setup.environment = environment(&[
-            (PLATFORM_ENV, FOREIGN),
             ("RUSTUP_HOME", rustup_home.to_str().unwrap()),
             ("RUSTFLAGS", "-D warnings"),
             ("CARGO_TARGET_DIR", "/wrapper/target"),
@@ -3287,7 +3263,7 @@ fn a_toolchain_the_local_machine_lacks_still_selects_the_lock() {
     );
     fixture.write("nested/src/lib.rs", "");
     fixture.write("nested/Cargo.lock", "version = 4\n");
-    let mut options = args(&["--"]);
+    let mut options = args(&["--platform", FOREIGN, "--"]);
     options.extend(args(&[
         "cargo",
         "+1.999.0",
@@ -3297,8 +3273,7 @@ fn a_toolchain_the_local_machine_lacks_still_selects_the_lock() {
     ]));
     let invocation = parse_exec(&options).unwrap().unwrap();
     let fake = Fake::exits(0);
-    let mut setup = Setup::new(&fake);
-    setup.environment = environment(&[(PLATFORM_ENV, FOREIGN)]);
+    let setup = Setup::new(&fake);
     let ran = setup.run(&fixture, &invocation);
     assert_eq!(ran.code(), 0, "{}", ran.stderr);
     let requests = fake.requests.borrow();
@@ -4048,8 +4023,7 @@ fn need_suffixes_parse_reach_requests_and_record_requested_platform() {
     assert_eq!(json["requested_platform"], "any+display");
     assert_eq!(recorded(&record).machine, "display-vm");
 
-    // `OXIDE_PLATFORM=linux+label=oxide` parses through env and exec forms
-    // and forwards the label requirement into placement.
+    // An explicit exec flag forwards the label requirement into placement.
     let linux_fixture = Fixture::new();
     linux_fixture.targets(serde_json::json!({
         "remote": [
@@ -4058,11 +4032,16 @@ fn need_suffixes_parse_reach_requests_and_record_requested_platform() {
     }));
     let plain_probe = LabeledProbe { labels: Vec::new() };
     let mut setup = Setup::new(&fake);
-    setup.environment = environment(&[(PLATFORM_ENV, "linux+label=oxide")]);
     setup.probe = &plain_probe;
-    let exec_invocation = parse_exec(&args(&["--", "cargo", "test"]))
-        .unwrap()
-        .unwrap();
+    let exec_invocation = parse_exec(&args(&[
+        "--platform",
+        "linux+label=oxide",
+        "--",
+        "cargo",
+        "test",
+    ]))
+    .unwrap()
+    .unwrap();
     let denied = setup.run(&linux_fixture, &exec_invocation).result;
     assert!(denied.is_err(), "{denied:?}");
 
@@ -4071,7 +4050,6 @@ fn need_suffixes_parse_reach_requests_and_record_requested_platform() {
         labels: vec!["oxide".to_owned()],
     };
     let mut setup = Setup::new(&fake);
-    setup.environment = environment(&[(PLATFORM_ENV, "linux+label=oxide")]);
     setup.probe = &oxide_probe;
     let ran = setup.run(&linux_fixture, &exec_invocation);
     assert_eq!(ran.code(), 0, "{}", ran.stderr);

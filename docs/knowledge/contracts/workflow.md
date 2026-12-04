@@ -64,8 +64,8 @@ Rules:
 
 For leased commands, non-empty `BARGE_WORK_DIR` and `BARGE_CACHE_DIR`
 select direct execution inside a Barge slot. `BARGE_CACHE_DIR` must name an
-existing directory. Oxide skips placement and local pool custody, ignores
-`OXIDE_PLATFORM`, and refuses an explicit non-local `--platform`.
+existing directory. Oxide skips placement and local pool custody, and refuses
+an explicit non-local `--platform`.
 `CARGO_TARGET_DIR` is `<BARGE_CACHE_DIR>/target`; Cargo's build and target
 directory overrides are cleared. A non-empty `BARGE_SHARED_CACHE_DIR` sets
 `CARGO_HOME` to its `cargo` child; otherwise the inherited home is kept.
@@ -435,8 +435,8 @@ other threads counts only while the command waits for it.
 ## Platform runs
 
 `check`, `clippy`, `test` and `nextest run` can verify on another platform or
-machine. `--platform <constraint>` asks for it, as does `OXIDE_PLATFORM`; the
-flag wins. With neither, behaviour is unchanged. Barge resolves the placement
+machine. `--platform <constraint>` asks for it. With no flag, behaviour is
+unchanged. Barge resolves the placement
 and executes a remote run; Oxide builds the request and maps the result
 ([`platform/`](../../../src/bin/oxide/platform/mod.rs)).
 

@@ -130,7 +130,7 @@ macOS, and there is no deadline inheritance for nested `oxide` calls.
 ## Platform runs
 
 `oxide check`, `clippy`, `test` and `nextest run` take
-`--platform <os-arch|os-any|any>` (or `OXIDE_PLATFORM`) to verify on a machine
+`--platform <os-arch|os-any|any>` to verify on a machine
 Barge knows, for example `--platform linux-x86_64`. A matching host runs as
 usual. A remote run sends the working tree (not ignored files), streams output
 and ends with `oxide: remote …`. `oxide exec --platform <constraint> -- cargo`

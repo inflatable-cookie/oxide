@@ -20,7 +20,6 @@ fn in_slot_wires_cargo_and_exec_without_local_custody() {
             .env("BARGE_WORK_DIR", root)
             .env("BARGE_CACHE_DIR", &cache)
             .env("BARGE_SHARED_CACHE_DIR", root.join("shared"))
-            .env("OXIDE_PLATFORM", "invalid platform")
             .env("CARGO_BUILD_BUILD_DIR", "wrong")
             .env("CARGO_BUILD_TARGET_DIR", "wrong")
             .env("RUSTC_WRAPPER", "wrong");
@@ -163,8 +162,7 @@ fn partial_slot_environment_keeps_host_placement_and_tool_flags_survive_in_slot(
         (Some("work"), Some("")),
     ] {
         let mut cmd = private_env(root, &bin, &pool);
-        cmd.args(["check"])
-            .env("OXIDE_PLATFORM", "invalid platform");
+        cmd.args(["check", "--platform", "invalid"]);
         if let Some(value) = work {
             cmd.env("BARGE_WORK_DIR", value);
         }
@@ -174,7 +172,7 @@ fn partial_slot_environment_keeps_host_placement_and_tool_flags_survive_in_slot(
         let out = cmd.output().unwrap();
         assert!(!out.status.success());
         assert!(
-            String::from_utf8_lossy(&out.stderr).contains("OXIDE_PLATFORM"),
+            String::from_utf8_lossy(&out.stderr).contains("--platform"),
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
