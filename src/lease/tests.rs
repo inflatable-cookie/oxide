@@ -2554,3 +2554,49 @@ fn fresh_admission_remeasures_after_the_slot_lease_changes() {
     assert!(snapshot.recorded_total.unwrap() >= 16384);
     assert_eq!(super::admission_cost::latest(&pool).1, 0);
 }
+
+#[test]
+fn budget_eviction_prefers_orphans_and_preserves_lru_within_each_tier() {
+    for orphan_indices in [&[1_usize, 2][..], &[][..]] {
+        let fixture = Fixture::new("orphan-budget");
+        let pool = fixture.pool();
+        let mut ids = Vec::new();
+        let mut workspaces = Vec::new();
+        for index in 0..3 {
+            let project = fixture.dir(&format!("project-{index}"));
+            let workspace = fixture.dir(&format!("workspace-{index}"));
+            let leased = managed::lease_measured(request(
+                &pool,
+                &project,
+                &workspace,
+                &format!("holder-{index}"),
+            ))
+            .unwrap();
+            fill(&leased, 1 << 20);
+            ids.push(leased.grant.slot_id.clone());
+            let lease = leased.grant.lease_id.clone();
+            drop(leased);
+            managed::release(&pool, &lease).unwrap();
+            workspaces.push(workspace);
+        }
+        for &index in orphan_indices {
+            fs::remove_dir(&workspaces[index]).unwrap();
+        }
+        let mut next = request(
+            &pool,
+            &fixture.dir("next-project"),
+            &fixture.dir("next-workspace"),
+            "next",
+        );
+        next.budget_bytes = Some(3 << 20);
+        let _lease = managed::lease_measured(next).unwrap();
+        let status = managed::status(&pool).unwrap();
+        let victim = orphan_indices.first().copied().unwrap_or(0);
+        assert!(!status.slots.iter().any(|slot| slot.slot_id == ids[victim]));
+        for (index, id) in ids.iter().enumerate() {
+            if index != victim {
+                assert!(status.slots.iter().any(|slot| &slot.slot_id == id));
+            }
+        }
+    }
+}

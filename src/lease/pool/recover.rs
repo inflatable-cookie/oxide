@@ -905,7 +905,16 @@ impl Pool {
             .filter(|slot| slot.is_idle() && slot.owned && slot.root.is_some() && eligible(slot.id))
             .map(|slot| (slot.rank, slot.id))
             .collect();
-        candidates.sort_unstable();
+        candidates.sort_unstable_by_key(|(rank, id)| {
+            let orphan = self.slot(*id).is_some_and(|slot| {
+                self.orphaned_checkouts.contains(&(
+                    slot.id,
+                    slot.incarnation,
+                    slot.workspace.clone(),
+                ))
+            });
+            (!orphan, *rank, *id)
+        });
         candidates
     }
 }
