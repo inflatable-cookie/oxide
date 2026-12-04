@@ -68,17 +68,44 @@ pub(crate) fn run(args: &[OsString]) -> Result<u8, String> {
     let settings = store::settings()?;
     let scratch_status = scratch_io::evaluate(&settings, true);
     print_settings(&settings, &scratch_status);
-    println!(
-        "{}",
-        wrapper::status_line(wrapper::Policy::from_env(), &wrapper::inherited(&[]))
-    );
-    let mut budget = MeasureBudget::new();
-    let mut control = None;
-    match scratch_status
+    let recorded = scratch_status
         .as_ref()
         .map_err(|e| e.clone())
-        .and_then(|_| Store::open_recorded(&settings))
-    {
+        .and_then(|_| Store::open_recorded(&settings));
+    let pool = recorded
+        .as_ref()
+        .ok()
+        .and_then(|store| store.as_ref())
+        .and_then(|internal| removable::status(internal, false).ok().flatten())
+        .filter(|status| status.present)
+        .and_then(|status| status.recorded.ok())
+        .map(|store| store.payload)
+        .unwrap_or_else(|| settings.pool.clone());
+    if wrapper::Policy::from_env() == wrapper::Policy::Keep {
+        println!(
+            "{}",
+            wrapper::status_line(wrapper::Policy::from_env(), &wrapper::inherited(&[]))
+        );
+    } else {
+        match wrapper::kache_candidate(settings.compiler_cache, &pool) {
+            Ok(kache) => match kache.inspect() {
+                Ok(()) => println!(
+                    "compiler cache: kache ({}, store {})",
+                    kache.program.display(),
+                    kache.cache.display()
+                ),
+                Err(reason) => println!("compiler cache: disabled ({reason})"),
+            },
+            Err(reason) => println!("compiler cache: {reason}"),
+        }
+        println!(
+            "{}",
+            wrapper::status_line(wrapper::Policy::from_env(), &wrapper::inherited(&[]))
+        );
+    }
+    let mut budget = MeasureBudget::new();
+    let mut control = None;
+    match recorded {
         Ok(None) => println!(
             "  not created; the first building oxide command creates it ({}: {})",
             Backend::DirectoryBudget.tag(),

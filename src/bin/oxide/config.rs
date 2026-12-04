@@ -64,6 +64,7 @@ pub struct Facts {
     pub oxide_pool: Option<OsString>,
     pub oxide_pool_cap: Option<OsString>,
     pub oxide_max_active: Option<OsString>,
+    pub oxide_compiler_cache: Option<OsString>,
     pub physical_cores: PhysicalCoreCount,
 }
 
@@ -265,6 +266,7 @@ impl Facts {
             oxide_pool: var("OXIDE_POOL"),
             oxide_pool_cap: std::env::var_os("OXIDE_POOL_CAP"),
             oxide_max_active: std::env::var_os("OXIDE_MAX_ACTIVE"),
+            oxide_compiler_cache: std::env::var_os("OXIDE_COMPILER_CACHE"),
             physical_cores: PhysicalCoreCount::NotQueried,
         }
     }
@@ -527,6 +529,21 @@ pub struct ConfigFile {
 #[serde(deny_unknown_fields)]
 struct FileConfig {
     pool: Option<PoolSection>,
+    compiler_cache: Option<CompilerCacheSection>,
+}
+
+#[derive(Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct CompilerCacheSection {
+    mode: Option<CompilerCacheMode>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum CompilerCacheMode {
+    #[default]
+    Auto,
+    Off,
 }
 
 #[derive(Debug, Default, Deserialize, Eq, PartialEq)]
@@ -548,6 +565,7 @@ enum Budget {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Settings {
     pub pool: PathBuf,
+    pub compiler_cache: CompilerCacheMode,
     pub pool_source: Source,
     pub budget: u64,
     pub budget_source: Source,
@@ -607,6 +625,16 @@ pub fn settings(facts: &Facts) -> Result<Settings, String> {
     } else {
         FileConfig::default()
     };
+    let compiler_cache = match facts.oxide_compiler_cache.as_deref() {
+        Some(value) if value == "auto" => CompilerCacheMode::Auto,
+        Some(value) if value == "off" => CompilerCacheMode::Off,
+        Some(_) => return Err("OXIDE_COMPILER_CACHE must be auto or off".to_owned()),
+        None => parsed
+            .compiler_cache
+            .unwrap_or_default()
+            .mode
+            .unwrap_or_default(),
+    };
     let section = parsed.pool.unwrap_or_default();
     let named = |error: String| format!("{}: {error}", file.path.display());
     let (pool, pool_source) = match &facts.oxide_pool {
@@ -651,6 +679,7 @@ pub fn settings(facts: &Facts) -> Result<Settings, String> {
     let home_notice = facts.home_notice(&pool, pool_source);
     Ok(Settings {
         pool,
+        compiler_cache,
         pool_source,
         budget,
         budget_source,
@@ -1970,6 +1999,37 @@ mod tests {
             .active_build_limit
             .provenance(&settings.file.path)
             .contains("physical-core fallback"));
+    }
+
+    #[test]
+    fn compiler_cache_config_is_strict_and_environment_takes_precedence() {
+        let parsed = parse_config("[compiler_cache]\nmode = 'off'\n").unwrap();
+        assert_eq!(
+            parsed.compiler_cache.unwrap().mode,
+            Some(CompilerCacheMode::Off)
+        );
+        assert!(parse_config("[compiler_cache]\nmode = 'other'\n").is_err());
+        assert!(parse_config("[compiler_cache]\nunknown = true\n").is_err());
+        let mut facts = facts(false);
+        facts.oxide_config = Some(
+            std::env::temp_dir()
+                .join("absent-oxide-config")
+                .into_os_string(),
+        );
+        facts.oxide_compiler_cache = Some("off".into());
+        assert_eq!(
+            settings(&facts).unwrap().compiler_cache,
+            CompilerCacheMode::Off
+        );
+        facts.oxide_compiler_cache = Some("auto".into());
+        assert_eq!(
+            settings(&facts).unwrap().compiler_cache,
+            CompilerCacheMode::Auto
+        );
+        facts.oxide_compiler_cache = Some("bad".into());
+        assert!(settings(&facts)
+            .unwrap_err()
+            .contains("OXIDE_COMPILER_CACHE"));
     }
 
     #[test]

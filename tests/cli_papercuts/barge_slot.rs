@@ -10,6 +10,9 @@ fn in_slot_wires_cargo_and_exec_without_local_custody() {
     let cache = root.join("cache");
     let pool = root.join("absent-pool");
     fs::create_dir_all(&bin).unwrap();
+    let kache = bin.join("kache");
+    fs::write(&kache, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(kache, fs::Permissions::from_mode(0o755)).unwrap();
     fs::create_dir_all(&cache).unwrap();
     let script = bin.join("cargo");
     fs::write(&script, "#!/bin/sh\nprintf '%s\\n' \"$*\" \"$CARGO_TARGET_DIR\" \"$CARGO_HOME\" \"$CARGO_BUILD_BUILD_DIR\" \"$CARGO_BUILD_TARGET_DIR\" \"$CARGO_PROFILE_DEV_DEBUG\" \"$CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG\" \"$RUSTC_WRAPPER\"\n").unwrap();

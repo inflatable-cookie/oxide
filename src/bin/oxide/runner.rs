@@ -302,6 +302,8 @@ enum Step<T> {
 
 struct PreparedInvocation {
     store: Store,
+    kache: Option<wrapper::Kache>,
+    kache_reason: Option<String>,
     key: SlotKey,
     planned: Option<outputs::Plan>,
     pool_fallback: Option<String>,
@@ -314,6 +316,7 @@ struct PreparedInvocation {
 
 struct LeaseRequest<'a> {
     store: &'a Store,
+    kache_active: bool,
     key: &'a SlotKey,
     profile: Profile,
     resolution: &'a cli::Resolution,
@@ -441,6 +444,7 @@ fn run_invocation_inner(
     let mut trash = TrashSettler::start(prepared.store.pool.clone(), joined);
     let request = LeaseRequest {
         store: &prepared.store,
+        kache_active: prepared.kache.is_some(),
         key: &prepared.key,
         profile: invocation.profile,
         resolution: &resolution,
@@ -648,6 +652,19 @@ fn prepare_invocation(
         return Ok(Step::Exit(stop_for_admission(budget::Lease::Released)));
     }
     let store = selected.store;
+    let cache_pool = if store.backend == Backend::ApfsVolume {
+        &store.payload
+    } else {
+        &store.pool
+    };
+    let cache_mode = store::settings()?.compiler_cache;
+    let (kache, kache_reason) = match wrapper::kache_candidate(cache_mode, cache_pool) {
+        Ok(candidate) => match candidate.prepare() {
+            Ok(()) => (Some(candidate), None),
+            Err(reason) => (None, Some(format!("compiler cache disabled ({reason})"))),
+        },
+        Err(reason) => (None, Some(format!("compiler cache: {reason}"))),
+    };
     // The declaration is pure parsing and is computed BEFORE the reservation:
     // the pre-lease reservation needs the same requested member set binding
     // will use, and a command this checkout refuses on layout or an unmodelled
@@ -720,6 +737,8 @@ fn prepare_invocation(
     }
     Ok(Step::Continue(PreparedInvocation {
         store,
+        kache,
+        kache_reason,
         key,
         planned,
         pool_fallback,
@@ -851,7 +870,10 @@ fn seed_recipient(
     let (mut held, mut gate, mut binding) = leased;
     let mut production = None;
     let _timing = timing::span(Phase::Seeding);
-    if cold_seed_active(std::env::var_os("OXIDE_COLD_SEED").as_deref()) {
+    let seed_enabled = cold_seed_active(std::env::var_os("OXIDE_COLD_SEED").as_deref());
+    if seed_enabled && request.kache_active {
+        eprintln!("oxide: seeding skipped: kache active");
+    } else if seed_enabled {
         let seedable = match seed_sources::Production::prepare(
             invocation,
             &request.key.checkout,
@@ -953,10 +975,23 @@ fn prepare_primary_command(
     } else {
         &[]
     };
-    let wrapper_note = wrapper::summary(
-        wrapper::Policy::from_env(),
-        &wrapper::inherited(config_args),
-    );
+    let wrapper_note = if let Some(kache) = &prepared.kache {
+        Some(format!(
+            "compiler cache: kache ({}, store {})",
+            kache.program.display(),
+            kache.cache.display()
+        ))
+    } else {
+        let inherited = wrapper::summary(
+            wrapper::Policy::from_env(),
+            &wrapper::inherited(config_args),
+        );
+        match (&prepared.kache_reason, inherited) {
+            (Some(reason), Some(note)) => Some(format!("{reason}; {note}")),
+            (Some(reason), None) => Some(reason.clone()),
+            (None, note) => note,
+        }
+    };
     let mut cargo = match invocation.tool.split_first() {
         Some((program, args)) => {
             let mut tool = Command::new(program);
@@ -971,6 +1006,9 @@ fn prepare_primary_command(
         &prepared.key.checkout,
         invocation.profile,
     );
+    if let Some(kache) = &prepared.kache {
+        kache.apply(&mut cargo);
+    }
     // Where this command's children put temporary files (oxide#136): an
     // inherited `TMPDIR` that is a writable directory on the selected pool's
     // own device is kept for every child; otherwise the command gets one
@@ -2745,6 +2783,7 @@ mod tests {
         let resolution = cli::Resolution::default();
         let request = LeaseRequest {
             store: &store,
+            kache_active: false,
             key: &key,
             profile: cli::Profile::Quick,
             resolution: &resolution,

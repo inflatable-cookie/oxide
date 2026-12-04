@@ -412,7 +412,7 @@ other threads counts only while the command waits for it.
    checkout.
 4. Run Cargo as the leader of a new process group, with the build directory on
    the slot, the target directory at `<checkout>/target`, the recipe variables,
-   `RUSTC_WRAPPER=""` (see [inherited wrapper](#inherited-rustc-wrapper)),
+   a managed Kache wrapper or `RUSTC_WRAPPER=""` (see [inherited wrapper](#inherited-rustc-wrapper)),
    and the temporary-directory choice. On macOS the child also receives the
    session broker endpoint and token.
 5. `run` releases the lease after the build and executes the binary from the
@@ -918,15 +918,9 @@ Seeding is on by default. Only the exact value `OXIDE_COLD_SEED=0` opts out.
 
 ## Inherited rustc wrapper
 
-**Rustc wrapper.** Leased builds bypass an inherited `RUSTC_WRAPPER`, such as a
-machine-wide `sccache`. Every Cargo call Oxide makes for a leased command gets
-`RUSTC_WRAPPER=""`. That override beats config files and `--config`, and child
-Cargo calls inherit it. Plain `cargo` and other tools keep the wrapper. Oxide
-never changes Cargo config, the sccache server or its cache. `RUSTC_WORKSPACE_WRAPPER`
-and the clippy driver are untouched. `OXIDE_ALLOW_RUSTC_WRAPPER=1` keeps the
-inherited wrapper, but that path is unsupported for interruption semantics. The
-summary names the bypassed wrapper once. `oxide status` reports the wrapper it
-found and its effective state.
+**Rustc wrapper.** For local leased commands, Oxide uses Kache found on `PATH` when `[compiler_cache] mode` (or `OXIDE_COMPILER_CACHE`) is `auto` and private setup succeeds. It creates a private same-volume store and a private local-only config, runtime and socket. A private wrapper restores those settings after Cargo applies its environment configuration, disables target-directory maintenance and skips cold-slot seeding. Ambient Kache connection settings or a host config cause a fail-closed bypass, as does unverified private state. Status reports the decision. Barge in-slot commands do not auto-enable Kache.
+
+Otherwise Oxide sets `RUSTC_WRAPPER=""`, bypassing inherited wrappers such as sccache. The override beats Cargo config and child Cargo calls inherit it. Plain Cargo is untouched. `RUSTC_WORKSPACE_WRAPPER` and the clippy driver are untouched. `OXIDE_ALLOW_RUSTC_WRAPPER=1` keeps the inherited wrapper instead; interruption and toolchain identity for that path remain unqualified.
 
 ## Child temporary files
 

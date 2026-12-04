@@ -36,7 +36,9 @@ Open. The consumer boundary and core-test work are tracked in Nucleus. Open gate
 
 ## Q-017 — Can sccache sharing preserve Oxide's slot writer closure?
 
-Open, with a no-go for the current shared-daemon route. The normal detached sccache daemon runs outside Oxide's process group, so closure cannot be established (the sccache-096 receipts were removed from the tree on 2026-11-20 and survive in git history). A serial foreground server per build over one cache may be source-attributable, but its closure after cancellation or crash and its concurrency are unproven. Cache keys also depend on slot paths. Compatibility is unknown, the benefit is insufficient, and no production wrapper is enabled. A future attempt needs a cancellation and crash closure proof, a crash-safe cache lock, concurrency handling and a cache key independent of slot and checkout paths.
+Open, with a no-go for the current shared-daemon route. The normal detached sccache daemon runs outside Oxide's process group, so closure cannot be established (the sccache-096 receipts were removed from the tree on 2026-11-20 and survive in git history). A serial foreground server per build over one cache may be source-attributable, but its closure after cancellation or crash and its concurrency are unproven. Cache keys also depend on slot paths. Compatibility is unknown and the benefit is insufficient for sccache. A future attempt needs a cancellation and crash closure proof, a crash-safe cache lock, concurrency handling and a cache key independent of slot and checkout paths.
+
+Kache is a separate integration: a bounded v2.5.0 two-worktree probe on APFS reported 79/79 hits and cancellation without surviving compiler processes. Oxide uses a private local-only Kache daemon and store when available; target maintenance is disabled and uncertain isolation falls back to the wrapper bypass. This does not qualify the shared sccache daemon.
 
 ## Q-018 — How do per-command admission and execution budgets behave after freeze?
 
