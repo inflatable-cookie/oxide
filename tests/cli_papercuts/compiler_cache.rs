@@ -62,7 +62,7 @@ fn run(cmd: &mut Command) -> Output {
 
 #[test]
 fn isolated_kache_is_applied() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let root = scratch.path();
     fixture(root);
     let long_tmp = root.join(format!("tmp-{}", "x".repeat(120)));
@@ -142,7 +142,7 @@ fn isolated_kache_is_applied() {
 
 #[test]
 fn debug_binary_keeps_tmp_fallback_with_only_task_scratch_configured() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let root = scratch.path();
     fixture(root);
     let long_tmp = root.join(format!("tmp-{}", "y".repeat(120)));
@@ -168,7 +168,7 @@ fn debug_binary_keeps_tmp_fallback_with_only_task_scratch_configured() {
 
 #[test]
 fn config_precedence_and_inherited_kache_settings_fail_closed() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let root = scratch.path();
     fixture(root);
     let config = root.join("config.toml");
@@ -214,7 +214,7 @@ fn config_precedence_and_inherited_kache_settings_fail_closed() {
 
 #[test]
 fn unsafe_private_state_falls_back_without_failing_the_build() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let root = scratch.path();
     fixture(root);
     fs::create_dir(root.join("oxide-kache-cache-v1")).unwrap();
@@ -235,7 +235,7 @@ fn unsafe_private_state_falls_back_without_failing_the_build() {
 
 #[test]
 fn absent_kache_bypasses_inherited_wrapper() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let root = scratch.path();
     fixture(root);
     fs::remove_file(root.join("bin/kache")).unwrap();
@@ -259,7 +259,7 @@ fn absent_kache_bypasses_inherited_wrapper() {
 
 #[test]
 fn cargo_forced_kache_settings_cannot_escape_the_shim() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let root = scratch.path();
     fixture(root);
     fs::remove_file(root.join("bin/cargo")).unwrap();
@@ -323,7 +323,7 @@ fn cargo_forced_kache_settings_cannot_escape_the_shim() {
 
 #[test]
 fn barge_kache_overrides_cargo_forced_settings_and_caps_the_store() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let root = scratch.path();
     fixture(root);
     fs::remove_file(root.join("bin/cargo")).unwrap();

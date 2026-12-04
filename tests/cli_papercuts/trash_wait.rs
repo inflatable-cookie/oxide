@@ -27,7 +27,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let scratch = Scratch::new();
+        let scratch = Scratch::new("cli-papercuts");
         let bin = scratch.path().join("bin");
         fs::create_dir_all(&bin).unwrap();
         let cargo = bin.join("cargo");

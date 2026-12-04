@@ -34,7 +34,7 @@ fn git(directory: &Path, args: &[&str]) -> String {
 
 #[test]
 fn artifact_commands_refuse_a_platform_before_any_effect() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let (bin, log) = fake_cargo(scratch.path(), &scratch.path().join("Cargo.toml"));
     let pool = scratch.path().join("pool");
     for args in [
@@ -64,7 +64,7 @@ fn artifact_commands_refuse_a_platform_before_any_effect() {
 
 #[test]
 fn oxide_platform_environment_does_not_request_placement() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let root = scratch.path();
     let (bin, log) = fake_cargo(root, &root.join("Cargo.toml"));
     let pool = root.join("pool");
@@ -94,7 +94,7 @@ fn oxide_platform_environment_does_not_request_placement() {
 
 #[test]
 fn exec_keeps_its_local_tool_and_only_places_direct_cargo_verification() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let root = scratch.path();
     let app = root.join("app");
     let pool = root.join("pool");
@@ -200,7 +200,7 @@ fn exec_keeps_its_local_tool_and_only_places_direct_cargo_verification() {
 
 #[test]
 fn help_stays_cargos_help_around_the_platform_flags() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let (bin, log) = fake_cargo(scratch.path(), &scratch.path().join("Cargo.toml"));
     let pool = scratch.path().join("pool");
     for (args, forwarded) in [
@@ -233,7 +233,7 @@ fn help_stays_cargos_help_around_the_platform_flags() {
 
 #[test]
 fn a_local_placement_runs_here_and_records_the_result() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let root = scratch.path();
     let app = root.join("app");
     let pool = root.join("pool");

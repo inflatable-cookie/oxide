@@ -62,7 +62,7 @@ fn timing_lines(stderr: &str) -> Vec<Value> {
 
 #[test]
 fn timing_is_opt_in_and_partitions_the_wall_time_of_a_waiting_command() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let root = scratch.path();
     let bin = sleeping_cargo(root);
     let (first, second) = (checkout(root, "first"), checkout(root, "second"));
@@ -133,7 +133,7 @@ fn timing_is_opt_in_and_partitions_the_wall_time_of_a_waiting_command() {
 
 #[test]
 fn an_unleased_command_prints_no_timing() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let root = scratch.path();
     let bin = sleeping_cargo(root);
     let first = checkout(root, "first");

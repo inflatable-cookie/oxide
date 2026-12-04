@@ -41,7 +41,7 @@ use crate::wrapper;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
@@ -303,15 +303,6 @@ pub(crate) fn discard(owned: &Owned) -> Result<(), String> {
 /// A directory held open for removal. Entries are named relative to it, so a
 /// path that is swapped for a link after the handle was opened cannot redirect
 /// a removal outside the tree the handle names.
-struct DirStream(*mut libc::DIR);
-
-impl Drop for DirStream {
-    fn drop(&mut self) {
-        // SAFETY: the stream is owned here and closed exactly once.
-        unsafe { libc::closedir(self.0) };
-    }
-}
-
 pub(crate) struct Dir(OwnedFd);
 
 /// One entry's identity and kind, read without following a link.
@@ -408,58 +399,15 @@ impl Dir {
     /// or fails leaves entries behind, so the directory's own removal then
     /// refuses; an ended read is an error, never a short list.
     pub(crate) fn names(&self) -> std::io::Result<Vec<OsString>> {
-        // Reopen with an independent offset so a second inventory starts at
-        // the beginning. fdopendir takes ownership of this descriptor.
-        let fd = self.open_dir(OsStr::new("."))?.0.into_raw_fd();
-        // SAFETY: `fd` is an open directory; fdopendir owns it from here on.
-        let dir = unsafe { libc::fdopendir(fd) };
-        if dir.is_null() {
-            let error = std::io::Error::last_os_error();
-            // SAFETY: fdopendir failed, so `fd` is still ours to close.
-            unsafe { libc::close(fd) };
-            return Err(error);
-        }
-        let dir = DirStream(dir);
-        let mut names = Vec::new();
-        let read = loop {
-            // `readdir` reports both end of directory and failure through
-            // `errno`, so it is cleared before each call and checked after a
-            // null return: an ended read is an error here, never a short list.
-            // SAFETY: the cell belongs to this thread and nothing else here
-            // reads it.
-            unsafe { errno_cell().write(0) };
-            // SAFETY: `dir` is open until closedir below.
-            let entry = unsafe { libc::readdir(dir.0) };
-            if entry.is_null() {
-                // SAFETY: the cell belongs to this thread.
-                let error = unsafe { errno_cell().read() };
-                break if error == 0 {
-                    Ok(())
-                } else {
-                    Err(std::io::Error::from_raw_os_error(error))
-                };
-            }
-            // SAFETY: readdir returned a live entry whose name is NUL-terminated.
-            let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
-            let bytes = name.to_bytes();
-            if bytes != b"." && bytes != b".." {
-                names.push(OsStr::from_bytes(bytes).to_owned());
-            }
-        };
-        read.map(|()| names)
+        // Reopen with an independent offset so each inventory starts at the beginning.
+        let fd = self.open_dir(OsStr::new("."))?.0;
+        oxide_storage::directory_names(fd, usize::MAX).map(|names| {
+            names
+                .into_iter()
+                .map(|name| OsStr::from_bytes(name.to_bytes()).to_owned())
+                .collect()
+        })
     }
-}
-
-/// This thread's `errno` cell, which `readdir` uses to tell an ended read from
-/// a failed one.
-fn errno_cell() -> *mut libc::c_int {
-    #[cfg(target_os = "macos")]
-    // SAFETY: `__error` returns this thread's own errno cell.
-    let cell = unsafe { libc::__error() };
-    #[cfg(not(target_os = "macos"))]
-    // SAFETY: `__errno_location` returns this thread's own errno cell.
-    let cell = unsafe { libc::__errno_location() };
-    cell
 }
 
 fn c_string(name: &OsStr) -> std::io::Result<std::ffi::CString> {

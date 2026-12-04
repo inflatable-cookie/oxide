@@ -70,19 +70,12 @@ impl Answer {
     }
 
     fn to_json(&self) -> String {
-        let number = |value: Option<u64>| match value {
-            Some(bytes) => bytes.to_string(),
-            None => "null".to_owned(),
-        };
-        let error = match self.error {
-            Some(error) => format!("\"{error}\""),
-            None => "null".to_owned(),
-        };
-        format!(
-            "{{\"important_usage_bytes\":{},\"opportunistic_usage_bytes\":{},\"error\":{error}}}",
-            number(self.important),
-            number(self.opportunistic)
-        )
+        serde_json::json!({
+            "important_usage_bytes": self.important,
+            "opportunistic_usage_bytes": self.opportunistic,
+            "error": self.error,
+        })
+        .to_string()
     }
 }
 

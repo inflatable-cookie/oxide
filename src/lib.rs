@@ -24,6 +24,8 @@ pub mod lease;
 /// Internal directory reads and safe diagnostic names; deletion is Barge's.
 #[cfg(unix)]
 mod fs_util;
+#[doc(hidden)]
+pub use fs_util::directory_names;
 
 /// Barge-backed storage authority: volumes, areas, marked roots, holds, pins,
 /// pruning, trash and scratch. The one place Oxide declares its areas and

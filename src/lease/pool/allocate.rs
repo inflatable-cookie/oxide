@@ -626,68 +626,29 @@ impl Pool {
         project: &Path,
         profile: Profile,
     ) -> Result<IdleCompatible, LeaseError> {
-        let mut held_by_area = BTreeMap::new();
-        let mut barge_held = None;
-        for slot in &self.ledger.slots {
-            if !(slot.is_idle() && slot.owned && slot.project == project && slot.profile == profile)
-            {
-                continue;
-            }
-            let Some(root) = slot.root.as_deref() else {
-                continue;
-            };
-            let storage = self.storage.as_ref().ok_or(LeaseError::UnknownAccounting)?;
-            let folder = slot.area_folder();
-            if held_by_area
-                .get(&folder)
-                .and_then(|ids: &Option<std::collections::BTreeSet<String>>| ids.as_ref())
-                .is_some_and(|ids| ids.contains(root))
-            {
-                barge_held.get_or_insert(slot.id);
-                continue;
-            }
-            let hold = if barge_held.is_some() {
-                storage.try_hold_once_in(folder, root)
-            } else {
-                storage.try_hold_in(folder, root)
-            }
-            .map_err(LeaseError::Barge)?;
-            match hold {
-                Some(hold) => {
-                    return Ok(IdleCompatible::Ready {
-                        slot_id: slot.id,
-                        incarnation: slot.incarnation,
-                        hold: Box::new(hold),
-                    })
+        Ok(
+            match prelock::takeable_idle_compatible_out_of_lock(
+                self.storage.as_ref(),
+                &self.ledger,
+                project,
+                profile,
+            )? {
+                prelock::PreIdleCompatible::Ready {
+                    slot_id,
+                    incarnation,
+                    hold,
+                    ..
+                } => IdleCompatible::Ready {
+                    slot_id,
+                    incarnation,
+                    hold: Box::new(hold),
+                },
+                prelock::PreIdleCompatible::BargeHeld { slot_id, .. } => {
+                    IdleCompatible::BargeHeld(slot_id)
                 }
-                None => {
-                    barge_held.get_or_insert(slot.id);
-                    // The first refusal gets the spawn retry; use a single-attempt
-                    // snapshot to skip other holders rather than waiting per row.
-                    if held_by_area.is_empty() {
-                        for candidate in &self.ledger.slots {
-                            if !(candidate.is_idle()
-                                && candidate.owned
-                                && candidate.project == project
-                                && candidate.profile == profile
-                                && candidate.root.is_some())
-                            {
-                                continue;
-                            }
-                            let candidate_folder = candidate.area_folder();
-                            if !held_by_area.contains_key(&candidate_folder) {
-                                let held = storage.held_root_ids_in(candidate_folder).ok();
-                                held_by_area.insert(candidate_folder, held);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Ok(match barge_held {
-            Some(slot_id) => IdleCompatible::BargeHeld(slot_id),
-            None => IdleCompatible::None,
-        })
+                prelock::PreIdleCompatible::None => IdleCompatible::None,
+            },
+        )
     }
 
     fn take_idle_with_hold(

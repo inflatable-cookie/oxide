@@ -7,7 +7,7 @@ use std::process::Output;
 
 #[test]
 fn incompatible_profiles_and_exec_stop_before_cargo_or_pool_setup() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let (bin, log) = fake_cargo(scratch.path(), &scratch.path().join("Cargo.toml"));
     let pool = scratch.path().join("pool");
     for args in [
@@ -34,7 +34,7 @@ fn incompatible_profiles_and_exec_stop_before_cargo_or_pool_setup() {
 
 #[test]
 fn quick_without_dependency_debug_preserves_workspace_feedback() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let root = scratch.path();
     let app = root.join("app");
     let pool = root.join("pool");
