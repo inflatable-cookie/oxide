@@ -20,9 +20,12 @@ The file holds machine settings only. It may be up to 64 KiB, and unknown keys a
 path = "~/oxide-pool"   # absolute after ~ expansion; no "." or ".." components
 budget = "100GB"        # or a whole number of bytes
 max_active = 3          # integer from 1 to 32
+
+[compiler_cache]
+mode = "auto"           # or "off"
 ```
 
-All three keys are optional.
+All keys are optional.
 
 ## Pool location
 
@@ -58,6 +61,12 @@ Oxide also protects the host's disk. It creates no pool when less than 20 GiB is
 
 Commands beyond the limit wait in first-in, first-out order. `oxide status` lists them.
 
+## Compiler cache
+
+In `auto` mode, Oxide uses Kache on `PATH` for local leased Cargo commands when it can establish an isolated store and daemon. Set `[compiler_cache] mode = "off"` or `OXIDE_COMPILER_CACHE=off` to disable it; `OXIDE_COMPILER_CACHE=auto` overrides the file. Barge in-slot commands keep the wrapper bypass.
+
+Oxide keeps its private Kache store beside the selected pool's payload, on the same volume, and uses a private runtime and local-only config. It disables Kache's target-directory maintenance and skips Oxide cold-slot seeding while Kache is active. Existing Kache settings are not imported. If a Kache config, host config, socket, runtime or store environment variable is set, a host config exists, or private setup cannot be verified, Oxide bypasses Kache and reports why. `oxide status` shows the cache decision. `OXIDE_ALLOW_RUSTC_WRAPPER=1` instead keeps the inherited wrapper as an unqualified opt-in.
+
 ## Environment variables
 
 | Variable | Purpose |
@@ -67,6 +76,7 @@ Commands beyond the limit wait in first-in, first-out order. `oxide status` list
 | `OXIDE_POOL_CREATE=1` | Allow creating an explicit pool path that does not exist yet. |
 | `OXIDE_POOL_CAP` | Budget for a new pool. An existing pool keeps the budget recorded when it was created. |
 | `OXIDE_MAX_ACTIVE` | Host-wide limit on active builds, from 1 to 32. |
+| `OXIDE_COMPILER_CACHE` | `auto` (default) or `off`; overrides `[compiler_cache] mode`. |
 | `OXIDE_POOL_BACKEND=directory-budget` | The only supported backend. It is a directory pool with a size budget, on every platform. |
 | `OXIDE_ALLOW_RUSTC_WRAPPER=1` | Keep an inherited `rustc` wrapper such as sccache. Leased builds bypass it by default. When you keep it, Oxide's interruption and toolchain-identity guarantees no longer cover the build. |
 | `OXIDE_COLD_SEED=0` | Turn off cold-slot seeding. It is on by default. |

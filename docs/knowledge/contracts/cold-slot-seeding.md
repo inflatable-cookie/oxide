@@ -9,7 +9,7 @@ change them. Cargo alone decides whether a copied unit is fresh.
 
 **Status: implemented and default-on.** `COLD_SEED_QUALIFIED` in
 `src/bin/oxide/main.rs` is true, so seeding runs unless `OXIDE_COLD_SEED` is
-exactly `0`. The items under [Not implemented](#12-not-implemented) are out of
+exactly `0`, or Oxide-managed Kache is active. In the latter case the command reports `seeding skipped: kache active`. The items under [Not implemented](#12-not-implemented) are out of
 scope. This contract states no measured speed, reach or disk saving.
 
 ## 1. What seeding does
