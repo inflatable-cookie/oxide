@@ -55,7 +55,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let scratch = Scratch::new();
+        let scratch = Scratch::new("cli-papercuts");
         let checkout = scratch.path().join("app");
         fs::create_dir(&checkout).unwrap();
         let manifest = checkout.join("Cargo.toml");

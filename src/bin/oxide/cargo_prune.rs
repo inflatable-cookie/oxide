@@ -1586,85 +1586,19 @@ impl SafeDir {
     }
 
     fn names(&self, limit: usize) -> io::Result<Vec<CString>> {
-        // SAFETY: `self.0` is an open directory descriptor.
+        // SAFETY: self.0 is an open directory descriptor.
         let duplicate = unsafe { libc::fcntl(self.0.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
         if duplicate < 0 {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: `duplicate` is a newly duplicated directory descriptor.
-        let raw = unsafe { libc::fdopendir(duplicate) };
-        if raw.is_null() {
-            let error = io::Error::last_os_error();
-            // SAFETY: `fdopendir` failed, so `duplicate` is still ours to close.
-            unsafe { libc::close(duplicate) };
-            return Err(error);
-        }
-        struct Stream(*mut libc::DIR);
-        impl Drop for Stream {
-            fn drop(&mut self) {
-                // SAFETY: `self.0` is a live `DIR*` stream owned by this guard.
-                unsafe {
-                    libc::closedir(self.0);
-                }
-            }
-        }
-        let stream = Stream(raw);
-        let mut names = Vec::new();
-        loop {
-            clear_errno();
-            // SAFETY: `stream.0` is live until `Stream` drops.
-            let entry = unsafe { libc::readdir(stream.0) };
-            if entry.is_null() {
-                let errno = current_errno();
-                if errno != 0 {
-                    return Err(io::Error::from_raw_os_error(errno));
-                }
-                break;
-            }
-            // SAFETY: `readdir` returned a live entry with NUL-terminated `d_name`.
-            let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
-            let bytes = name.to_bytes();
-            if bytes == b"." || bytes == b".." {
-                continue;
-            }
-            names.push(name.to_owned());
-            if names.len() >= limit {
-                break;
-            }
-        }
-        Ok(names)
+        // SAFETY: duplicate is a freshly owned descriptor.
+        oxide_storage::directory_names(unsafe { OwnedFd::from_raw_fd(duplicate) }, limit)
     }
 }
 
 fn c_string(name: &OsStr) -> io::Result<CString> {
     CString::new(name.as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))
-}
-
-fn clear_errno() {
-    #[cfg(target_os = "macos")]
-    // SAFETY: `__error` returns this thread's errno pointer.
-    unsafe {
-        *libc::__error() = 0;
-    }
-    #[cfg(not(target_os = "macos"))]
-    // SAFETY: `__errno_location` returns this thread's errno pointer.
-    unsafe {
-        *libc::__errno_location() = 0;
-    }
-}
-
-fn current_errno() -> i32 {
-    #[cfg(target_os = "macos")]
-    // SAFETY: `__error` returns this thread's errno pointer.
-    unsafe {
-        *libc::__error()
-    }
-    #[cfg(not(target_os = "macos"))]
-    // SAFETY: `__errno_location` returns this thread's errno pointer.
-    unsafe {
-        *libc::__errno_location()
-    }
 }
 
 #[cfg(test)]

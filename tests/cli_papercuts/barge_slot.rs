@@ -25,7 +25,7 @@ const KACHE_MUTATORS: [&str; 7] = [
 
 #[test]
 fn in_slot_wires_cargo_and_exec_without_local_custody() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let root = scratch.path();
     let bin = root.join("bin");
     let cache = root.join("cache");
@@ -87,7 +87,7 @@ fn in_slot_wires_cargo_and_exec_without_local_custody() {
 
 #[test]
 fn in_slot_kache_is_shared_capped_and_used_by_cargo_and_exec() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let root = scratch.path();
     let bin = root.join("bin");
     let pool = root.join("absent-pool");
@@ -183,7 +183,7 @@ fn in_slot_kache_is_shared_capped_and_used_by_cargo_and_exec() {
 
 #[test]
 fn in_slot_kache_uses_short_socket_path_without_host_pool_notice() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let root = scratch.path();
     let task_root = root.join(format!("task-scratch-{}", "x".repeat(120)));
     let work_dir = task_root.join("work");
@@ -266,7 +266,7 @@ impl Drop for RemoveDirOnDrop {
 
 #[test]
 fn in_slot_kache_fails_closed_for_disabled_or_unsafe_inputs() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let root = scratch.path();
     let bin = root.join("bin");
     let pool = root.join("absent-pool");
@@ -364,7 +364,7 @@ fn in_slot_kache_fails_closed_for_disabled_or_unsafe_inputs() {
 
 #[test]
 fn in_slot_refuses_invalid_cache_and_explicit_remote_platform() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let root = scratch.path();
     let bin = root.join("bin");
     let pool = root.join("pool");
@@ -397,7 +397,7 @@ fn in_slot_refuses_invalid_cache_and_explicit_remote_platform() {
 
 #[test]
 fn in_slot_runs_cargo_run_and_honours_execution_budget() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let root = scratch.path();
     let bin = root.join("bin");
     let cache = root.join("cache");
@@ -448,7 +448,7 @@ fn in_slot_runs_cargo_run_and_honours_execution_budget() {
 
 #[test]
 fn partial_slot_environment_keeps_host_placement_and_tool_flags_survive_in_slot() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let root = scratch.path();
     let bin = root.join("bin");
     let pool = root.join("pool");
@@ -505,7 +505,7 @@ fn in_slot_budget_reports_stop_and_spawn_failure() {
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
 
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let root = scratch.path();
     let bin = root.join("bin");
     let cache = root.join("cache");
@@ -562,7 +562,7 @@ fn in_slot_budget_reports_stop_and_spawn_failure() {
 fn in_slot_exec_detaches_terminal_input_and_times_child() {
     use std::os::fd::FromRawFd;
     use std::process::Stdio;
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let root = scratch.path();
     let bin = root.join("bin");
     let cache = root.join("cache");
@@ -616,7 +616,7 @@ fn in_slot_exec_detaches_terminal_input_and_times_child() {
 
 #[test]
 fn in_slot_preserves_inherited_ignored_hangup() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let root = scratch.path();
     let cache = root.join("cache");
     fs::create_dir_all(&cache).unwrap();

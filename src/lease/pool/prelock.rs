@@ -365,7 +365,7 @@ pub(super) fn prepare_lease(
     }
 
     // 1. Try warm reuse outside the pool lock.
-    match takeable_idle_compatible_out_of_lock(storage, ledger, &project, request.profile)? {
+    match takeable_idle_compatible_out_of_lock(Some(storage), ledger, &project, request.profile)? {
         PreIdleCompatible::Ready {
             slot_id,
             incarnation,
@@ -596,7 +596,7 @@ pub(super) fn discard_unused_pre_lease(
     }
 }
 
-enum PreIdleCompatible {
+pub(super) enum PreIdleCompatible {
     Ready {
         slot_id: u64,
         incarnation: u64,
@@ -610,8 +610,8 @@ enum PreIdleCompatible {
     None,
 }
 
-fn takeable_idle_compatible_out_of_lock(
-    storage: &crate::storage::PoolStorage,
+pub(super) fn takeable_idle_compatible_out_of_lock(
+    storage: Option<&crate::storage::PoolStorage>,
     ledger: &Ledger,
     project: &Path,
     profile: Profile,
@@ -627,6 +627,7 @@ fn takeable_idle_compatible_out_of_lock(
             continue;
         };
         checked.insert((slot.id, slot.incarnation));
+        let storage = storage.ok_or(LeaseError::UnknownAccounting)?;
         let folder = slot.area_folder();
         if held_by_area
             .get(&folder)
@@ -690,13 +691,23 @@ fn diagnose_ceiling_refusal_out_of_lock(
         .into_iter()
         .map(|info| (info.path.clone(), info))
         .collect();
+    ceiling_refusal(ledger, &protection, |slot| {
+        slot_path_under(payload_root, slot.id, slot.dir.as_deref())
+    })
+}
+
+pub(super) fn ceiling_refusal(
+    ledger: &Ledger,
+    protection: &BTreeMap<PathBuf, barge::RootInfo>,
+    path_for: impl Fn(&SlotRecord) -> Result<PathBuf, LeaseError>,
+) -> Result<String, LeaseError> {
     let mut held = 0;
     let mut pinned = 0;
     let mut unavailable = 0;
     let mut pending = 0;
     let mut pins = BTreeMap::new();
     for slot in &ledger.slots {
-        let path = slot_path_under(payload_root, slot.id, slot.dir.as_deref())?;
+        let path = path_for(slot)?;
         let info = protection
             .get(&path)
             .filter(|info| slot.root.as_deref() == Some(&info.id));

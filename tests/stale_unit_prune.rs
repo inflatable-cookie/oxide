@@ -13,7 +13,7 @@
 
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::ffi::{CStr, CString};
+use std::ffi::CString;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -24,33 +24,8 @@ const OXIDE: &str = env!("CARGO_BIN_EXE_oxide");
 const TOOLCHAIN: &str = "1.100.0";
 const TOOLCHAIN_LINE: &str = "cargo 1.100.0 (3acc79c0c ";
 
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new() -> Self {
-        let base = std::env::var_os("OXIDE_TEST_INTERNAL_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        let template = base.join("stale-unit-prune.XXXXXX");
-        let mut name = CString::new(template.as_os_str().as_bytes())
-            .unwrap()
-            .into_bytes_with_nul();
-        // SAFETY: `name` is writable, NUL-terminated and ends in XXXXXX.
-        assert!(!unsafe { libc::mkdtemp(name.as_mut_ptr().cast()) }.is_null());
-        let name = CStr::from_bytes_until_nul(&name).unwrap();
-        Self(fs::canonicalize(PathBuf::from(std::ffi::OsStr::from_bytes(name.to_bytes()))).unwrap())
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+mod common;
+use common::Scratch;
 
 fn toolchain_installed() -> bool {
     Command::new("rustup")
@@ -215,7 +190,7 @@ fn oxide_cli_warm_pass_closes_out_and_keeps_active_units_warm() {
         eprintln!("skipped: Cargo {TOOLCHAIN} is not installed");
         return;
     }
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("stale-unit-prune");
     let pool = scratch.path().join("pool");
     let checkout = scratch.path().join("checkout");
     fs::create_dir_all(checkout.join("src")).unwrap();

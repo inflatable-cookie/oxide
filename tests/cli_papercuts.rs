@@ -31,7 +31,6 @@ mod trash_wait;
 
 use serde_json::{json, Value};
 use sha2::Digest;
-use std::ffi::{CStr, CString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
@@ -40,35 +39,8 @@ use std::process::Command;
 
 const OXIDE: &str = env!("CARGO_BIN_EXE_oxide");
 
-/// A fresh owner-only directory under the internal test root, removed on
-/// drop. Only this test's own files are written inside it.
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new() -> Self {
-        let base = std::env::var_os("OXIDE_TEST_INTERNAL_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        let template = base.join("cli-papercuts.XXXXXX");
-        let mut name = CString::new(template.as_os_str().as_bytes())
-            .unwrap()
-            .into_bytes_with_nul();
-        // SAFETY: name is writable, NUL-terminated and ends in XXXXXX.
-        assert!(!unsafe { libc::mkdtemp(name.as_mut_ptr().cast()) }.is_null());
-        let name = CStr::from_bytes_until_nul(&name).unwrap();
-        Self(PathBuf::from(std::ffi::OsStr::from_bytes(name.to_bytes())))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+mod common;
+use common::Scratch;
 
 /// One recording fake `cargo`. It logs its arguments and answers `oxide`'s
 /// workspace lookup so a leased command reaches its primary child; it never
@@ -145,7 +117,7 @@ fn private_env_for(executable: &Path, scratch: &Path, bin: &Path, pool: &Path) -
 /// created and the fake Cargo would have seen the whole argument list.
 #[test]
 fn help_is_cargos_help_without_a_slot_or_pool() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let manifest = scratch.path().join("app/Cargo.toml");
     fs::create_dir_all(manifest.parent().unwrap()).unwrap();
     fs::write(
@@ -268,7 +240,7 @@ fn help_is_cargos_help_without_a_slot_or_pool() {
 /// argument before `--help` was lost.
 #[test]
 fn external_subcommand_help_keeps_every_argument() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let manifest = scratch.path().join("app/Cargo.toml");
     fs::create_dir_all(manifest.parent().unwrap()).unwrap();
     fs::write(
@@ -434,7 +406,7 @@ fn run_environment_survives_an_expired_admission_window() {
 
 #[test]
 fn run_keeps_independent_environment_when_package_facts_fail() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let (manifest, program, bin, _) = run_fixture(&scratch);
     let pool = scratch.path().join("fixture-pool");
     let output = run_command(&scratch, &bin, &pool, &manifest, &program)
@@ -464,7 +436,7 @@ fn assert_run_environment(args: &[&str]) {
 }
 
 fn assert_run_environment_with_delay(args: &[&str], delay: Option<&str>) {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let (manifest, program, bin, _log) = run_fixture(&scratch);
     if delay.is_some() {
         // macOS removes DYLD_* when a platform shell runs, so use a compiled
@@ -573,7 +545,7 @@ fn assert_run_environment_with_delay(args: &[&str], delay: Option<&str>) {
 #[test]
 fn run_keeps_draining_after_a_closed_stdout() {
     use std::os::unix::io::FromRawFd;
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let (manifest, program, bin, _log) = run_fixture(&scratch);
     let pool = scratch.path().join("fixture-pool");
     let mut fds = [0; 2];
@@ -604,7 +576,7 @@ fn run_keeps_draining_after_a_closed_stdout() {
 fn status_exits_cleanly_after_stdout_closes() {
     use std::os::unix::io::FromRawFd;
 
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let bin = scratch.path().join("bin");
     fs::create_dir_all(&bin).unwrap();
     let pool = scratch.path().join("fixture-pool");
@@ -628,7 +600,7 @@ fn status_exits_cleanly_after_stdout_closes() {
 
 #[test]
 fn status_shows_maxima_for_both_admission_locks() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let (manifest, _, bin, _) = run_fixture(&scratch);
     let pool = scratch.path().join("fixture-pool");
     let output = private_env(scratch.path(), &bin, &pool)
@@ -658,7 +630,7 @@ fn status_shows_maxima_for_both_admission_locks() {
 /// anyway and returned its exit code.
 #[test]
 fn a_signal_after_cargo_never_launches_the_program() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let (manifest, program, bin, _log) = run_fixture(&scratch);
     let pool = scratch.path().join("fixture-pool");
     let output = run_command(&scratch, &bin, &pool, &manifest, &program)
@@ -683,7 +655,7 @@ fn a_signal_after_cargo_never_launches_the_program() {
 fn a_signal_during_run_metadata_never_launches_the_program() {
     use std::time::{Duration, Instant};
 
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let (manifest, program, bin, _) = run_fixture(&scratch);
     let pool = scratch.path().join("fixture-pool");
     let marker = scratch.path().join("metadata-started");
@@ -721,7 +693,7 @@ fn a_signal_during_run_metadata_never_launches_the_program() {
 /// created silently, and no Cargo or pool work happens first.
 #[test]
 fn an_explicit_pool_outside_the_task_scratch_root_refuses() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let manifest = scratch.path().join("app/Cargo.toml");
     fs::create_dir_all(manifest.parent().unwrap()).unwrap();
     fs::write(
@@ -810,7 +782,7 @@ fn an_explicit_pool_outside_the_task_scratch_root_refuses() {
 /// fixture's pool is created and the leased command reaches Cargo.
 #[test]
 fn a_pool_inside_the_task_scratch_root_is_still_created() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let manifest = scratch.path().join("app/Cargo.toml");
     fs::create_dir_all(manifest.parent().unwrap()).unwrap();
     fs::write(
@@ -881,7 +853,7 @@ fn write_private(path: &Path, bytes: &[u8]) {
 
 #[test]
 fn existing_pool_ignores_legacy_seed_sidecars() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let app = scratch.path().join("app");
     let manifest = app.join("Cargo.toml");
     fs::create_dir(&app).unwrap();
@@ -1017,7 +989,7 @@ fn whole_target_fixture(scratch: &Scratch, bin: &Path) -> (PathBuf, PathBuf, Pat
 /// `adopt` refuses, and `detach` + `adopt` switches to profile member links.
 #[test]
 fn outputs_plan_status_and_detach_handle_legacy_whole_target_receipts() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let manifest = scratch.path().join("app/Cargo.toml");
     fs::create_dir_all(manifest.parent().unwrap()).unwrap();
     fs::write(
@@ -1196,7 +1168,7 @@ fn the_first_writer_waits_for_admission_before_upgrading_v9() {
     };
     use std::os::fd::AsRawFd;
 
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let app = scratch.path().join("app");
     let manifest = app.join("Cargo.toml");
     fs::create_dir_all(app.join("src")).unwrap();
@@ -1298,7 +1270,7 @@ fn the_first_writer_waits_for_admission_before_upgrading_v9() {
 /// `status`, and reads no pool state: every recorded pool byte is unchanged.
 #[test]
 fn init_readiness_names_the_selected_pool() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let app = scratch.path().join("project");
     let manifest = app.join("Cargo.toml");
     fs::create_dir_all(app.join("src")).unwrap();
@@ -1356,7 +1328,7 @@ fn init_readiness_names_the_selected_pool() {
 /// help requests forward exactly Cargo's help and change nothing.
 #[test]
 fn init_and_new_help_skip_the_handoff_check() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let app = scratch.path().join("app");
     let manifest = app.join("Cargo.toml");
     fs::create_dir_all(app.join("src")).unwrap();
@@ -1430,7 +1402,7 @@ fn output_prune_dry_run_preserves_pool_trash_and_partial_output_accounts() {
     use oxide_storage::lease::control::{OutputsInit, State, OWNED_OUTPUTS_FENCE};
     use oxide_storage::storage::{AreaConfig, Storage};
 
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let app = scratch.path().join("app");
     fs::create_dir(&app).unwrap();
     let app = fs::canonicalize(app).unwrap();
@@ -1584,7 +1556,7 @@ fn output_prune_dry_run_preserves_pool_trash_and_partial_output_accounts() {
 
 #[test]
 fn retired_pool_commands_and_launch_check_refuse_passively() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cli-papercuts");
     let root = scratch.path();
     let pool = root.join("uncreated-pool");
     let run = |args: &[&str]| private_env(root, root, &pool).args(args).output().unwrap();

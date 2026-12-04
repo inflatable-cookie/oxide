@@ -3,9 +3,7 @@
 //! Every fixture lives under `OXIDE_TEST_INTERNAL_ROOT` / `TMPDIR` with an
 //! isolated `HOME`, `CARGO_HOME`, `OXIDE_CONFIG` and `OXIDE_POOL`.
 
-use std::ffi::{CStr, CString};
 use std::fs::{self, OpenOptions};
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -14,33 +12,8 @@ use std::time::Duration;
 
 const OXIDE: &str = env!("CARGO_BIN_EXE_oxide");
 
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new() -> Self {
-        let base = std::env::var_os("OXIDE_TEST_INTERNAL_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        let template = base.join("cargo-cache-clean.XXXXXX");
-        let mut name = CString::new(template.as_os_str().as_bytes())
-            .unwrap()
-            .into_bytes_with_nul();
-        // SAFETY: `name` is writable, NUL-terminated and ends in `XXXXXX`.
-        assert!(!unsafe { libc::mkdtemp(name.as_mut_ptr().cast()) }.is_null());
-        let name = CStr::from_bytes_until_nul(&name).unwrap();
-        Self(PathBuf::from(std::ffi::OsStr::from_bytes(name.to_bytes())))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+mod common;
+use common::Scratch;
 
 fn installed_rustup_home() -> PathBuf {
     let invoking_home = std::env::var_os("HOME").expect("invoking HOME");
@@ -140,7 +113,7 @@ fn create_adopted_workspace(
 }
 
 fn verify_runs_and_skips_for_channel(channel: &str) {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cargo-cache-clean");
     let cargo_home = scratch.path().join("cargo-home");
     fs::create_dir_all(&cargo_home).unwrap();
     let app = create_adopted_workspace(
@@ -238,7 +211,7 @@ fn cargo_cache_clean_preserves_cargo_1_97_1() {
 
 #[test]
 fn cargo_cache_clean_contains_uncached_fetch_with_closed_proxy_on_1_100_0() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cargo-cache-clean");
     let cargo_home = scratch.path().join("cargo-home");
     fs::create_dir_all(&cargo_home).unwrap();
     let lock_body = "\
@@ -304,7 +277,7 @@ checksum = \"baf1de4339761588bc0619e3cbc0120ee582ebb74b53b4efbf79117bd2da40fd\"
 
 #[test]
 fn cargo_cache_clean_refuses_unqualified_cargo_version() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("cargo-cache-clean");
     let cargo_home = scratch.path().join("cargo-home");
     fs::create_dir_all(&cargo_home).unwrap();
     let app = scratch.path().join("app");

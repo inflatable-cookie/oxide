@@ -820,41 +820,11 @@ impl Pool {
             }
         }
 
-        let mut held = 0;
-        let mut pinned = 0;
-        let mut unavailable = 0;
-        let mut pending = 0;
-        let mut pins = BTreeMap::new();
-        for slot in &self.ledger.slots {
-            let path = self.slot_path(slot.id)?;
-            let info = protection
-                .get(&path)
-                .filter(|info| slot.root.as_deref() == Some(&info.id));
-            let is_held =
-                slot.state == SlotPersistState::Held || info.is_some_and(|info| info.held);
-            let is_pinned = info.is_some_and(|info| info.pinned);
-            held += usize::from(is_held);
-            pinned += usize::from(is_pinned);
-            unavailable += usize::from(!is_held && !is_pinned);
-            pending += usize::from(
-                !slot.owned
-                    && !slot.adoption_refused
-                    && slot.is_idle()
-                    && legacy_writer_absent(&slot.holder),
-            );
-            if let Some(info) = info.filter(|info| info.pinned) {
-                let reason = crate::storage::slot_pin_reason(&path, slot.area_folder(), &info.id)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| "unknown".to_owned());
-                *pins.entry(reason).or_insert(0) += 1;
-            }
-        }
-
-        let reasons = describe_pins(&pins, 8);
-        Err(LeaseError::SlotCeiling(format!(
-            "{MAX_SLOTS}-slot ceiling: {held} held, {pinned} pinned, {unavailable} other unavailable ({pending} pending legacy adoption); pin reasons {reasons}"
-        )))
+        Err(LeaseError::SlotCeiling(prelock::ceiling_refusal(
+            &self.ledger,
+            &protection,
+            |slot| self.slot_path(slot.id),
+        )?))
     }
 
     /// Retire the oldest eligible slot. Barge checks the actual hold and pin

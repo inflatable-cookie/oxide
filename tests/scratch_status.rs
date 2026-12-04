@@ -1,50 +1,25 @@
 //! Scratch-pool status: a declared scratch root and a recorded-but-absent
 //! scratch volume are both read-only for `oxide status`.
 
-use std::ffi::{CStr, CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::Command;
 
 const OXIDE: &str = env!("CARGO_BIN_EXE_oxide");
 
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new() -> Self {
-        // Under the Rust recipe the child's TMPDIR is the selected pool's
-        // slot scratch, so an internal pool fixture must use the internal root.
-        let base = std::env::var_os("OXIDE_TEST_INTERNAL_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        let template = base.join("scratch-status.XXXXXX");
-        let mut name = CString::new(template.as_os_str().as_bytes())
-            .unwrap()
-            .into_bytes_with_nul();
-        // SAFETY: name is writable, NUL-terminated and ends in XXXXXX.
-        assert!(!unsafe { libc::mkdtemp(name.as_mut_ptr().cast()) }.is_null());
-        let name = CStr::from_bytes_until_nul(&name).unwrap();
-        Self(PathBuf::from(OsStr::from_bytes(name.to_bytes())))
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        // A panic here would replace the test's own failure during unwinding.
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+mod common;
+use common::Scratch;
 
 #[test]
 fn scratch_drop_tolerates_a_directory_already_removed() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("scratch-status");
     std::fs::remove_dir_all(&scratch.0).expect("remove the fixture early");
     drop(scratch);
 }
 
 #[test]
 fn scratch_declaration_is_inert_for_internal_status() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("scratch-status");
     let home = scratch.0.join("home");
     let cargo_home = scratch.0.join("cargo-home");
     std::fs::create_dir(&home).unwrap();
@@ -76,7 +51,7 @@ fn recorded_absent_scratch_status_is_read_only() {
     use sha2::{Digest, Sha256};
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("scratch-status");
     let home = scratch.0.join("home");
     let cargo_home = scratch.0.join("cargo-home");
     std::fs::create_dir(&home).unwrap();

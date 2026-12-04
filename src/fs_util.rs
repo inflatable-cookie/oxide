@@ -1,10 +1,10 @@
 //! Small no-follow directory reads and diagnostic names used by pool validation.
 //! Storage ownership and deletion belong to Barge.
 
-use std::ffi::{CStr, OsStr};
+use std::ffi::{CStr, CString, OsStr};
 use std::fs;
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 
@@ -60,4 +60,55 @@ pub fn open_directory_at(parent: BorrowedFd<'_>, name: &CStr) -> io::Result<Owne
     }
     // SAFETY: `fd` is a newly owned descriptor.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Read names from an owned directory descriptor. The stream closes it on drop.
+/// The caller chooses whether its offset is shared or independent.
+pub fn directory_names(fd: OwnedFd, limit: usize) -> io::Result<Vec<CString>> {
+    let fd = fd.into_raw_fd();
+    // SAFETY: fd is an owned open directory descriptor.
+    let raw = unsafe { libc::fdopendir(fd) };
+    if raw.is_null() {
+        let error = io::Error::last_os_error();
+        // SAFETY: fdopendir failed and did not take ownership.
+        unsafe { libc::close(fd) };
+        return Err(error);
+    }
+    struct Stream(*mut libc::DIR);
+    impl Drop for Stream {
+        fn drop(&mut self) {
+            // SAFETY: this guard owns the live stream.
+            unsafe { libc::closedir(self.0) };
+        }
+    }
+    let stream = Stream(raw);
+    let mut names = Vec::new();
+    loop {
+        #[cfg(target_os = "macos")]
+        // SAFETY: this is the current thread's errno cell.
+        let errno = unsafe { libc::__error() };
+        #[cfg(not(target_os = "macos"))]
+        // SAFETY: this is the current thread's errno cell.
+        let errno = unsafe { libc::__errno_location() };
+        // SAFETY: errno belongs to this thread; stream is live.
+        unsafe { *errno = 0 };
+        let entry = unsafe { libc::readdir(stream.0) };
+        if entry.is_null() {
+            // SAFETY: errno belongs to this thread.
+            let error = unsafe { *errno };
+            return if error == 0 {
+                Ok(names)
+            } else {
+                Err(io::Error::from_raw_os_error(error))
+            };
+        }
+        // SAFETY: readdir returns a live entry with a NUL-terminated name.
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if name.to_bytes() != b"." && name.to_bytes() != b".." {
+            names.push(name.to_owned());
+            if names.len() >= limit {
+                return Ok(names);
+            }
+        }
+    }
 }
