@@ -53,6 +53,8 @@ const PRUNE_MAX_ENTRIES: usize = 50_000;
 const PRUNE_MAX_DEPTH: usize = 32;
 /// Maximum stale unit directories deleted in one closeout pass.
 const PRUNE_MAX_DELETIONS: usize = 256;
+/// Retain the two newest executable generations per target.
+const SUPERSEDED_EXE_KEEP: usize = 2;
 /// Maximum direct entries in a recognized `<meta>` directory or `fingerprint/`.
 const MAX_UNIT_META_ENTRIES: usize = 16;
 const MAX_FINGERPRINT_ENTRIES: usize = 64;
@@ -308,9 +310,14 @@ pub(crate) fn finish_with(
             else {
                 continue;
             };
-            let Ok(units) = pkg_fd.names(limits.max_units) else {
+            let Ok(units) = pkg_fd.names(limits.max_units.saturating_add(1)) else {
                 continue;
             };
+            if units.len() > limits.max_units {
+                report.stopped_by_bound = true;
+                break;
+            }
+            let mut candidates: BTreeMap<String, Vec<ExeCandidate>> = BTreeMap::new();
             let mut pruned_in_pkg = false;
             for meta_cstr in units {
                 if budget.exhausted() {
@@ -339,6 +346,20 @@ pub(crate) fn finish_with(
                 ) else {
                     continue;
                 };
+
+                if let Some((stem, mtime, output_touched)) =
+                    executable_target(&inspected, build_dev, euid, &mut budget, touch_cutoff)
+                {
+                    candidates.entry(stem).or_default().push(ExeCandidate {
+                        name: meta_cstr.clone(),
+                        key: unit_key.clone(),
+                        mtime,
+                        eligible: allow_delete
+                            && armed_units.contains(&unit_key)
+                            && !inspected.touched_since_cutoff
+                            && !output_touched,
+                    });
+                }
 
                 let observed_mtime_ms = system_time_ms(inspected.max_mtime);
                 let observed_atime_ms = system_time_ms(inspected.max_atime);
@@ -381,6 +402,7 @@ pub(crate) fn finish_with(
                         build_dev,
                         euid,
                         &mut budget,
+                        None,
                     ) {
                         Ok(Some(bytes)) => {
                             report.pruned_units += 1;
@@ -409,6 +431,52 @@ pub(crate) fn finish_with(
                     },
                 );
                 arm_unit_fingerprints(&inspected.fp_fd, &inspected.arm_targets);
+            }
+            // Retention is meaningful only after the whole package was scanned.
+            if !budget.exhausted() && !report.stopped_by_bound {
+                for generations in candidates.values_mut() {
+                    generations
+                        .sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| a.name.cmp(&b.name)));
+                    for candidate in generations.iter().skip(SUPERSEDED_EXE_KEEP) {
+                        if !candidate.eligible {
+                            continue;
+                        }
+                        if report.pruned_units >= limits.max_deletions || budget.exhausted() {
+                            report.stopped_by_bound = true;
+                            break;
+                        }
+                        let Some(inspected) = inspect_v2_unit(
+                            &pkg_fd,
+                            &candidate.name,
+                            build_dev,
+                            euid,
+                            &mut budget,
+                            false,
+                            touch_cutoff,
+                        ) else {
+                            continue;
+                        };
+                        if inspected.touched_since_cutoff {
+                            continue;
+                        }
+                        if let Ok(Some(bytes)) = delete_verified_unit(
+                            &pkg_fd,
+                            &candidate.name,
+                            &inspected.meta_fd,
+                            &inspected.subdirs,
+                            build_dev,
+                            euid,
+                            &mut budget,
+                            Some(touch_cutoff),
+                        ) {
+                            report.pruned_units += 1;
+                            report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(bytes);
+                            updated.remove(&candidate.key);
+                            observed_keys.remove(&candidate.key);
+                            pruned_in_pkg = true;
+                        }
+                    }
+                }
             }
             if pruned_in_pkg {
                 let _ = member_build_fd.unlink(&pkg_cstr, true);
@@ -568,6 +636,72 @@ struct UnitInspect {
     touched_since_cutoff: bool,
 }
 
+struct ExeCandidate {
+    name: CString,
+    key: String,
+    mtime: SystemTime,
+    eligible: bool,
+}
+
+// Accept a single executable and its matching dependency file; other shapes
+// are left to the existing stale-unit policy.
+fn executable_target(
+    unit: &UnitInspect,
+    dev: u64,
+    euid: u32,
+    budget: &mut WalkBudget,
+    cutoff: SystemTime,
+) -> Option<(String, SystemTime, bool)> {
+    if unit.subdirs.iter().any(|name| name.as_c_str() == c"run") {
+        return None;
+    }
+    let out = open_child_verified_dir(&unit.meta_fd, c"out", dev, euid)?;
+    let entries = out.names(3).ok()?;
+    if entries.is_empty() || entries.len() > 2 {
+        return None;
+    }
+    let mut executable = None;
+    let mut dependency = None;
+    for entry in entries {
+        if !budget.take_entry() {
+            return None;
+        }
+        let name = entry.to_str().ok()?;
+        let st = out.entry_stat(&entry).ok()?;
+        if !is_owned_regular(&st, dev, euid) {
+            return None;
+        }
+        if let Some(base) = name.strip_suffix(".d") {
+            if dependency.replace(base.to_owned()).is_some() {
+                return None;
+            }
+        } else {
+            let (stem, hash) = name.rsplit_once('-')?;
+            if stem.is_empty() || !is_unit_hash(hash) || st.st_mode & 0o111 == 0 {
+                return None;
+            }
+            let mtime = stat_mtime(&st)?;
+            let atime = stat_atime(&st)?;
+            if executable
+                .replace((
+                    name.to_owned(),
+                    stem.to_owned(),
+                    mtime,
+                    mtime >= cutoff || atime >= cutoff,
+                ))
+                .is_some()
+            {
+                return None;
+            }
+        }
+    }
+    let (name, stem, mtime, touched) = executable?;
+    if dependency.is_some_and(|base| base != name) {
+        return None;
+    }
+    Some((stem, mtime, touched))
+}
+
 /// Validate a `<meta>` directory as a recognized Cargo layout v2 unit and read
 /// its `fingerprint/` timestamps. Optionally arms primary fingerprint files
 /// (`atime = mtime - 1s`, `mtime` untouched) when `arm_now` is true.
@@ -599,8 +733,8 @@ fn inspect_v2_unit(
     }
     let mut has_fingerprint = false;
     let mut subdirs = Vec::with_capacity(3);
-    let mut touched_since_cutoff = false;
-    let mut max_mtime = SystemTime::UNIX_EPOCH;
+    let mut touched_since_cutoff = stat_mtime(&meta_stat)? >= touch_cutoff;
+    let mut max_mtime = stat_mtime(&meta_stat)?;
     let mut max_atime = SystemTime::UNIX_EPOCH;
 
     for entry in entries {
@@ -749,6 +883,7 @@ fn delete_verified_unit(
     build_dev: u64,
     euid: u32,
     budget: &mut WalkBudget,
+    untouched_since: Option<SystemTime>,
 ) -> Result<Option<u64>, ()> {
     struct VerifiedDir {
         parent_idx: Option<usize>,
@@ -777,7 +912,10 @@ fn delete_verified_unit(
         let Ok(dir_stat) = parent_fd.entry_stat(&name) else {
             return Ok(None);
         };
-        if !is_owned_dir(&dir_stat, build_dev, euid) {
+        if !is_owned_dir(&dir_stat, build_dev, euid)
+            || untouched_since
+                .is_some_and(|cutoff| stat_mtime(&dir_stat).is_none_or(|time| time >= cutoff))
+        {
             return Ok(None);
         }
         let Ok(dir_fd) = parent_fd.open_dir(&name) else {
@@ -803,6 +941,12 @@ fn delete_verified_unit(
                 return Ok(None);
             };
             if is_owned_regular(&child_stat, build_dev, euid) {
+                if untouched_since.is_some_and(|cutoff| {
+                    stat_mtime(&child_stat).is_none_or(|time| time >= cutoff)
+                        || stat_atime(&child_stat).is_none_or(|time| time >= cutoff)
+                }) {
+                    return Ok(None);
+                }
                 bytes = bytes.saturating_add(u64::try_from(child_stat.st_size).unwrap_or(0));
                 files.push(child);
             } else if is_owned_dir(&child_stat, build_dev, euid) {
@@ -1615,6 +1759,85 @@ mod tests {
         fs::create_dir_all(&first.build_dir).unwrap();
         store.release(first, None).unwrap();
         acquire_slot(store, key)
+    }
+
+    #[test]
+    fn retains_two_executable_generations_per_target_and_skips_unsafe_units() {
+        use std::os::unix::fs::PermissionsExt;
+        let _seam = seam::scope();
+        let (root, store, key) = seed_fixture();
+        let held = warm_lease(&store, &key);
+        let now = SystemTime::now();
+        let mut paths = Vec::new();
+        for stem in ["alpha", "beta"] {
+            for i in 0..4 {
+                let hash = format!("{:016x}", i + if stem == "alpha" { 1 } else { 10 });
+                let unit = write_unit(&held.build_dir, "debug", "pkg", &hash, b"x");
+                fs::remove_file(unit.join("out").join(format!("libpkg-{hash}.rmeta"))).unwrap();
+                let exe = unit.join("out").join(format!("{stem}-{hash}"));
+                fs::write(&exe, b"executable").unwrap();
+                fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+                fs::write(unit.join("out").join(format!("{stem}-{hash}.d")), b"dep").unwrap();
+                let age = now - Duration::from_secs(3600 + (3 - i) * 60);
+                backdate_tree(&unit, age, age);
+                paths.push(unit);
+            }
+        }
+        let library = write_unit(&held.build_dir, "debug", "pkg", "0000000000000020", b"lib");
+        backdate_tree(
+            &library,
+            now - Duration::from_secs(4000),
+            now - Duration::from_secs(4000),
+        );
+        let session = prepare_with(&held.build_dir, test_limits()).unwrap();
+        let report = finish_with(&held, store.control(), Some(session), test_limits());
+        assert_eq!(report.pruned_units, 4);
+        for group in paths.chunks(4) {
+            assert!(!group[0].exists() && !group[1].exists());
+            assert!(group[2].exists() && group[3].exists());
+        }
+        assert!(library.exists());
+        store.release(held, None).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn superseded_pass_protects_touched_and_run_units_and_obeys_deletion_limit() {
+        use std::os::unix::fs::PermissionsExt;
+        let _seam = seam::scope();
+        let (root, store, key) = seed_fixture();
+        let held = warm_lease(&store, &key);
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        let mut units = Vec::new();
+        for i in 0..6 {
+            let hash = format!("{i:016x}");
+            let unit = write_unit(&held.build_dir, "debug", "pkg", &hash, b"x");
+            fs::remove_file(unit.join("out").join(format!("libpkg-{hash}.rmeta"))).unwrap();
+            let exe = unit.join("out").join(format!("test-{hash}"));
+            fs::write(&exe, b"exe").unwrap();
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+            if i == 1 {
+                fs::create_dir(unit.join("run")).unwrap();
+            }
+            backdate_tree(
+                &unit,
+                old + Duration::from_secs(i),
+                old + Duration::from_secs(i),
+            );
+            units.push(unit);
+        }
+        let session = prepare_with(&held.build_dir, test_limits()).unwrap();
+        seam::simulate_read(&units[0].join("fingerprint/lib-pkg"), SystemTime::now());
+        let mut limits = test_limits();
+        limits.max_deletions = 1;
+        let report = finish_with(&held, store.control(), Some(session), limits);
+        assert_eq!(report.pruned_units, 1);
+        assert!(report.stopped_by_bound);
+        assert!(units[0].exists(), "read during build");
+        assert!(units[1].exists(), "build-script run unit");
+        assert!(units[4].exists() && units[5].exists(), "newest generations");
+        store.release(held, None).unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
