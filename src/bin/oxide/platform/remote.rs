@@ -208,7 +208,6 @@ pub(super) fn run(
             root: run.root,
             cwd: &host.cwd,
             environment: &host.environment,
-            bypass_wrapper: host.bypass_wrapper,
             release: host.local_release,
             uploaded: &uploaded,
         },
@@ -232,8 +231,8 @@ pub(super) fn run(
         }
         Err(command::BuildError::Failed(error)) => return Err(error),
     };
-    request.command = command::launch(&command.argv);
-    request.prepare = Some(command::launch(&command.prepare));
+    request.command = command.argv;
+    request.prepare = Some(command::launch_prepare(&command.prepare));
     request.env = command.env;
     if let Some(note) = command.note {
         let _ = writeln!(host.stderr, "oxide: {note}");

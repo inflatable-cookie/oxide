@@ -562,18 +562,33 @@ validates the directory and starts both the `prepare` phase and the command
 there. Placement skips awake daemons that do not advertise the `cwd`
 capability.
 
-- The command's Cargo argv is `cargo` with the arguments Oxide would use here.
-  The profile recipe travels as `--config` values. The machine places build
-  and target directories. For remote `exec`, Cargo keeps the wrapped command's
-  own options and gets the same path checks and `--config` handling. Put any
-  Cargo manifest selection after `--` in the wrapped command.
-- Each phase runs through `sh -c` with an explicit launcher that exports Barge's
-  places as Cargo's variables: `CARGO_TARGET_DIR=$BARGE_CACHE_DIR/target`,
+- The command phase (`RunRequest.command`) invokes `oxide` directly on the
+  remote machine inside [Barge in-slot mode](#barge-in-slot-execution)
+  (`BARGE_WORK_DIR`, `BARGE_CACHE_DIR`, `BARGE_SHARED_CACHE_DIR`):
+  - Modelled commands (`check`, `clippy`, `test`) invoke
+    `oxide <subcommand> --profile <quick|debug|release> [--no-dep-debug] ...`
+    with rewritten Cargo options and any trailing `--` arguments.
+  - External `nextest run` invokes `oxide nextest run ... [--no-dep-debug]`
+    with rewritten options and any trailing `--` arguments.
+  - Remote `exec` invokes
+    `oxide exec --profile <quick|debug|release> [--manifest-path <path>] -- cargo [+toolchain] ...`
+    with the wrapped Cargo options checked and rewritten. Put any Cargo
+    manifest selection for `cargo fetch` after `--` in the wrapped command.
+  - Host-only flags (`--platform`, `--run-result`, `--admission-budget`,
+    `--execution-budget`, `--budget-events`) are stripped from the remote argv;
+    `RunRequest.budget` bounds the remote run.
+  - Remote in-slot `oxide` owns `CARGO_TARGET_DIR`, `CARGO_HOME`,
+    `CARGO_BUILD_BUILD_DIR` clearing, profile `CARGO_PROFILE_DEV_*` and legacy
+    `oxide-quick`/`oxide-debug` recipe variables, and `RUSTC_WRAPPER`/Kache
+    policy, so the host does not inject `--config` profile recipes or
+    `RUSTC_WRAPPER=""` on the remote command.
+- `RunRequest.command` runs `oxide` directly without a `sh -c` launcher; Barge
+  applies `RunRequest.cwd` directly to both phases. The `prepare` phase runs
+  through `sh -c` with an explicit launcher that exports Barge's places as
+  Cargo's variables (`CARGO_TARGET_DIR=$BARGE_CACHE_DIR/target`,
   `CARGO_HOME=$BARGE_SHARED_CACHE_DIR/cargo` and
-  `CARGO_NET_GIT_FETCH_WITH_CLI=true`, so Barge's Git URL rewrite applies. The
-  launcher does not change directory; Barge applies `RunRequest.cwd` to both
-  phases. The request's `env` map holds literal values only, so the paths expand
-  on the machine.
+  `CARGO_NET_GIT_FETCH_WITH_CLI=true`), so Barge's Git URL rewrite and
+  credential relay apply without literal expansion in `RunRequest.env`.
 - The prepare argv is `cargo fetch`, with the command's toolchain selector,
   manifest and `--config` values, so a patch or source replacement applies.
   `net.offline` is left out, because prepare has network access. It adds
@@ -616,10 +631,11 @@ capability.
   `CARGO_ENCODED_RUSTFLAGS`, `CARGO_INCREMENTAL`, `CARGO_PROFILE_*` (except
   those the recipe sets), `CARGO_TERM_COLOR`, `NEXTEST_PROFILE`,
   `RUSTDOCFLAGS`, `RUSTFLAGS`, `RUSTUP_TOOLCHAIN`, `RUST_BACKTRACE`,
-  `RUST_LIB_BACKTRACE` and `RUST_TEST_THREADS`. The
-  [wrapper bypass](#inherited-rustc-wrapper) adds `RUSTC_WRAPPER=""`.
-  This also applies to `exec`. Wrapper variables such as `CARGO_TARGET_DIR`
-  stay on the caller, so a wrapper expecting files there needs a local run.
+  `RUST_LIB_BACKTRACE` and `RUST_TEST_THREADS`. Remote in-slot `oxide` owns
+  the [wrapper policy](#inherited-rustc-wrapper), so `RUSTC_WRAPPER=""` is not
+  injected into `RunRequest.env`. This also applies to `exec`. Wrapper
+  variables such as `CARGO_TARGET_DIR` stay on the caller, so a wrapper
+  expecting files there needs a local run.
 - Any other argument or sent value naming a local path refuses: an absolute
   path anywhere (including after `-L` or `=`), `~/`, a `file:` URL, or a
   relative path that climbs out with `..`. Other URLs pass, as do nextest
