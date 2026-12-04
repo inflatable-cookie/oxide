@@ -1,6 +1,14 @@
 //! The durable ledger: persisted config and ledger I/O, validation, capacity policy and slot ranks.
 
-use super::*;
+use super::{
+    admission_cost, occupancy, persist_private_file, read_private_file, snapshot_of,
+    split_slot_dir, LeaseError, Ledger, LedgerSlot, LedgerView, OsStrExt, PassiveSnapshot, Path,
+    PathBuf, Pool, PoolConfig, RecordedVolume, SlotPersistState, SlotRecord,
+    CAPACITY_POLICY_VERSION, CONFIG_NAME, LEASE_VERSION, LEDGER_NAME, LEDGER_VERSION,
+    LEGACY_CAPACITY_POLICY_VERSION, LEGACY_LEDGER_VERSION, LEGACY_MAX_SLOTS, MAX_HOLDER_BYTES,
+    MAX_LEASE_ID_BYTES, MAX_PATH_BYTES, MAX_SLOTS, PREVIOUS_CAPACITY_POLICY_VERSION,
+    RAISED_CAPACITY_POLICY_VERSION, SLOTS_NAME,
+};
 
 /// A record's membership fields, as status and the ledger view show them.
 pub(super) fn ledger_slot(slot: &SlotRecord) -> LedgerSlot {
@@ -157,14 +165,11 @@ pub(super) fn read_ledger(pool: &Path) -> Result<Ledger, LeaseError> {
 impl Pool {
     /// Recorded identity and membership, as this open read them.
     pub(super) fn recorded(&self) -> PassiveSnapshot {
-        let volume = match &self.config.volume {
-            Some(volume) => Some(RecordedVolume {
-                mount_point: volume.mount_point.clone(),
-                volume_uuid: volume.volume_uuid.clone(),
-                payload_dir: volume.payload_dir.clone(),
-            }),
-            None => None,
-        };
+        let volume = self.config.volume.as_ref().map(|volume| RecordedVolume {
+            mount_point: volume.mount_point.clone(),
+            volume_uuid: volume.volume_uuid.clone(),
+            payload_dir: volume.payload_dir.clone(),
+        });
         snapshot_of(
             &self.config,
             &self.ledger,
@@ -235,7 +240,7 @@ impl Pool {
         }
         if !matches!(
             self.ledger.capacity_policy,
-            Some(CAPACITY_POLICY_VERSION) | Some(RAISED_CAPACITY_POLICY_VERSION)
+            Some(CAPACITY_POLICY_VERSION | RAISED_CAPACITY_POLICY_VERSION)
         ) {
             return Err(LeaseError::UnknownAccounting);
         }
@@ -303,14 +308,14 @@ impl Pool {
     }
 
     /// Ledger membership without any walk.
-    pub(super) fn ledger_view(&self) -> Result<LedgerView, LeaseError> {
-        Ok(LedgerView {
+    pub(super) fn ledger_view(&self) -> LedgerView {
+        LedgerView {
             store_id: self.config.store_id.clone(),
             backend: self.config.backend.clone(),
             cap_bytes: self.config.cap_bytes,
             reconciliation_blocked: self.reconciliation_blocked,
             slots: self.ledger.slots.iter().map(ledger_slot).collect(),
-        })
+        }
     }
     /// A recorded slot's path: its recorded directory, or the legacy
     /// `slots/<id>`.

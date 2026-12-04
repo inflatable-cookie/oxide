@@ -91,6 +91,10 @@ impl Transport for Machines {
 }
 
 /// What this command asked for.
+#[allow(
+    clippy::struct_field_names,
+    reason = "run_result matches the CLI option and identifies the result destination"
+)]
 pub(super) struct Run<'a> {
     pub(super) invocation: &'a Invocation,
     pub(super) exec: Option<&'a command::ExecCargo>,
@@ -501,11 +505,7 @@ fn complete_output(
 }
 
 fn digest(streamed: Sha256) -> String {
-    let mut digest = String::from("sha256:");
-    for byte in streamed.finalize() {
-        digest.push_str(&format!("{byte:02x}"));
-    }
-    digest
+    format!("sha256:{}", oxide_storage::lower_hex(&streamed.finalize()))
 }
 
 /// The command's own code is never replaced, and never becomes success.

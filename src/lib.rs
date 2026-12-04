@@ -37,3 +37,16 @@ pub mod storage;
 /// `apfs-volume-v1` pool backend.
 #[cfg(unix)]
 pub mod volume;
+
+/// Encode bytes as lowercase hexadecimal, including leading zeroes.
+#[doc(hidden)]
+#[must_use]
+pub fn lower_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut value = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        value.push(char::from(HEX[usize::from(byte >> 4)]));
+        value.push(char::from(HEX[usize::from(byte & 0xf)]));
+    }
+    value
+}

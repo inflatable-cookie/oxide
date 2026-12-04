@@ -42,6 +42,10 @@ pub(super) fn clear(path: &Path) -> Result<(), String> {
 }
 
 /// Publish the whole record or none of it, with Oxide's extra fields when set.
+#[allow(
+    clippy::option_option,
+    reason = "The wire format distinguishes an absent field from an explicit null"
+)]
 fn write_with_extras(
     path: &Path,
     result: &RunResult,

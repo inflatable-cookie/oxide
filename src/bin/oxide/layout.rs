@@ -154,6 +154,10 @@ fn prefix_of(shorter: &str, longer: &str) -> bool {
 
 /// A value Cargo accepts as a `--target` platform: one plain triple, not a
 /// JSON specification or a path.
+#[allow(
+    clippy::case_sensitive_file_extension_comparisons,
+    reason = "Keep the existing Cargo target name classification"
+)]
 pub(crate) fn plain_triple(text: &str) -> bool {
     !text.is_empty()
         && !text.contains('/')
@@ -381,8 +385,11 @@ mod tests {
             ),
             vec!["x86_64-unknown-linux-gnu".to_owned()]
         );
-        assert!(effective_targets(&[], None).is_empty());
-        assert!(effective_targets(&[], named("")).is_empty());
+        assert_eq!(effective_targets(&[], None), [] as [std::string::String; 0]);
+        assert_eq!(
+            effective_targets(&[], named("")),
+            [] as [std::string::String; 0]
+        );
         // A configured JSON specification is refused, not modelled as a triple.
         let json = effective_targets(&[], named("custom.json"));
         assert!(matches!(

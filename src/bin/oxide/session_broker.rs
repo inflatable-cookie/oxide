@@ -100,10 +100,10 @@ pub(super) struct BorrowWait<'a> {
     deadline: Option<Instant>,
 }
 
-impl<'a> BorrowWait<'a> {
+impl BorrowWait<'_> {
     #[cfg(test)]
-    pub(super) fn for_tests(peer: &'a UnixStream) -> Self {
-        Self {
+    pub(super) fn for_tests(peer: &UnixStream) -> BorrowWait<'_> {
+        BorrowWait {
             peer,
             deadline: None,
         }
@@ -140,6 +140,7 @@ fn time_left(deadline: Option<Instant>, limit: Duration) -> Duration {
     })
 }
 
+#[allow(unsafe_code, reason = "Calls libc poll")]
 fn socket_ready(socket: &UnixStream, limit: Duration) -> io::Result<bool> {
     let mut poll = libc::pollfd {
         fd: socket.as_raw_fd(),
@@ -148,7 +149,7 @@ fn socket_ready(socket: &UnixStream, limit: Duration) -> io::Result<bool> {
     };
     let timeout = i32::try_from(limit.as_millis()).unwrap_or(i32::MAX);
     // SAFETY: one valid pollfd and a bounded, nonnegative timeout.
-    let ready = unsafe { libc::poll(&mut poll, 1, timeout) };
+    let ready = unsafe { libc::poll(&raw mut poll, 1, timeout) };
     if ready < 0 {
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {
@@ -224,6 +225,7 @@ impl SocketDirectory {
 
     /// A fresh `0700` directory named `prefix` plus six random characters.
     /// The caller checks that the socket path fits before it gets here.
+    #[allow(unsafe_code, reason = "Creates a private directory using libc mkdtemp")]
     fn make(parent: &Path, prefix: &str) -> io::Result<Self> {
         let template = parent.join(format!("{prefix}XXXXXX"));
         let mut name = CString::new(template.as_os_str().as_bytes())
@@ -259,6 +261,7 @@ fn socket_fits(parent: &Path, prefix: &str) -> bool {
 }
 
 /// Name prefix for a fallback directory: `oxide-<uid>-`, so it is per user.
+#[allow(unsafe_code, reason = "Calls libc geteuid")]
 fn fallback_prefix() -> String {
     // SAFETY: geteuid takes no arguments and has no preconditions.
     format!("oxide-{}-", unsafe { libc::geteuid() })
@@ -310,28 +313,24 @@ fn check_socket_path(path: &Path) -> io::Result<()> {
 fn random_hex<const N: usize>() -> io::Result<String> {
     let mut bytes = [0u8; N];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut value = String::with_capacity(N * 2);
-    for byte in bytes {
-        value.push(char::from(HEX[usize::from(byte >> 4)]));
-        value.push(char::from(HEX[usize::from(byte & 0xf)]));
-    }
-    Ok(value)
+    Ok(oxide_storage::lower_hex(&bytes))
 }
 
 /// The kernel's effective UID of the connected peer, read through the socket.
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code, reason = "Calls libc getpeereid")]
 fn peer_uid(stream: &UnixStream) -> io::Result<libc::uid_t> {
     let mut uid = 0;
     let mut gid = 0;
     // SAFETY: The socket is open, and both output pointers are valid.
-    if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } != 0 {
+    if unsafe { libc::getpeereid(stream.as_raw_fd(), &raw mut uid, &raw mut gid) } != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(uid)
 }
 
 #[cfg(target_os = "linux")]
+#[allow(unsafe_code, reason = "Calls libc getsockopt")]
 fn peer_uid(stream: &UnixStream) -> io::Result<libc::uid_t> {
     let mut credentials = libc::ucred {
         pid: 0,
@@ -347,8 +346,8 @@ fn peer_uid(stream: &UnixStream) -> io::Result<libc::uid_t> {
             stream.as_raw_fd(),
             libc::SOL_SOCKET,
             libc::SO_PEERCRED,
-            (&mut credentials as *mut libc::ucred).cast(),
-            &mut length,
+            (&raw mut credentials).cast(),
+            &raw mut length,
         )
     };
     if status != 0 {
@@ -358,6 +357,7 @@ fn peer_uid(stream: &UnixStream) -> io::Result<libc::uid_t> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+#[allow(unsafe_code, reason = "Calls libc geteuid")]
 fn check_peer(stream: &UnixStream) -> io::Result<()> {
     let uid = peer_uid(stream)?;
     // SAFETY: geteuid takes no arguments and has no preconditions.
@@ -522,6 +522,10 @@ struct Connection {
     thread: JoinHandle<()>,
 }
 
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "The accept thread owns the receiver and session for its lifetime"
+)]
 fn accept_connections(
     listener: UnixListener,
     commands: Receiver<Option<Instant>>,
@@ -600,6 +604,10 @@ impl Drop for Member<'_> {
     }
 }
 
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "The worker owns and closes its connection"
+)]
 fn serve(
     stream: UnixStream,
     session: &Session,

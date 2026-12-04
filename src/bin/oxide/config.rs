@@ -93,6 +93,7 @@ fn passwd_home() -> Result<OsString, String> {
     HOME.get_or_init(lookup_passwd_home).clone()
 }
 
+#[allow(unsafe_code, reason = "Uses libc geteuid, getpwuid_r")]
 fn lookup_passwd_home() -> Result<OsString, String> {
     use std::ffi::CStr;
     // SAFETY: geteuid has no preconditions.
@@ -107,10 +108,10 @@ fn lookup_passwd_home() -> Result<OsString, String> {
         let code = unsafe {
             libc::getpwuid_r(
                 uid,
-                &mut entry,
+                &raw mut entry,
                 buffer.as_mut_ptr(),
                 buffer.len(),
-                &mut result,
+                &raw mut result,
             )
         };
         if code == libc::ERANGE && size < 1 << 20 {
@@ -191,6 +192,10 @@ fn resolve_home(
 
 /// Where platform directory facts come from.
 #[derive(Clone, Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Resolved platform facts stay inline with the launch directories"
+)]
 pub enum Directories {
     /// Longhorn reads only the variables of the one fact a root needs, when
     /// that root is resolved.
@@ -721,8 +726,7 @@ pub fn pool_annotation_refused(pool: &Path, source: Source) -> Result<(), String
         .unwrap_or(&target)
         .trim_end();
     Err(format!(
-        "OXIDE_POOL is {:?}, which looks pasted from `oxide status`; the trailing {annotation:?} is a display annotation, not part of the path. Set OXIDE_POOL to {bare:?}",
-        target
+        "OXIDE_POOL is {target:?}, which looks pasted from `oxide status`; the trailing {annotation:?} is a display annotation, not part of the path. Set OXIDE_POOL to {bare:?}"
     ))
 }
 
@@ -791,20 +795,16 @@ fn resolve_through_existing_ancestor(path: &Path) -> Option<PathBuf> {
     let mut existing = path.to_path_buf();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     loop {
-        match fs::canonicalize(&existing) {
-            Ok(mut canonical) => {
-                for part in tail.iter().rev() {
-                    canonical.push(part);
-                }
-                return Some(canonical);
+        if let Ok(mut canonical) = fs::canonicalize(&existing) {
+            for part in tail.iter().rev() {
+                canonical.push(part);
             }
-            Err(_) => {
-                let name = existing.file_name()?.to_os_string();
-                tail.push(name);
-                if !existing.pop() {
-                    return None;
-                }
-            }
+            return Some(canonical);
+        }
+        let name = existing.file_name()?.to_os_string();
+        tail.push(name);
+        if !existing.pop() {
+            return None;
         }
     }
 }
@@ -863,7 +863,9 @@ fn resolve_active_build_limit(
             queried = physical_core_count();
             &queried
         }
-        fact => fact,
+        #[cfg(any(target_os = "macos", test))]
+        fact @ PhysicalCoreCount::Available(_) => fact,
+        fact @ PhysicalCoreCount::Unavailable(_) => fact,
     };
     match physical_cores {
         #[cfg(any(target_os = "macos", test))]
@@ -889,6 +891,7 @@ fn resolve_active_build_limit(
 }
 
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code, reason = "Calls libc sysctlbyname")]
 fn physical_core_count() -> PhysicalCoreCount {
     let name = b"hw.physicalcpu\0";
     let mut count: libc::c_int = 0;
@@ -898,8 +901,8 @@ fn physical_core_count() -> PhysicalCoreCount {
     let result = unsafe {
         libc::sysctlbyname(
             name.as_ptr().cast(),
-            (&mut count as *mut libc::c_int).cast(),
-            &mut length,
+            (&raw mut count).cast(),
+            &raw mut length,
             std::ptr::null_mut(),
             0,
         )
@@ -1142,6 +1145,7 @@ pub(crate) fn judge_git_work_tree(path: &Path, canonical: &Path) -> Result<(), P
 }
 
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code, reason = "Calls libc statfs")]
 fn mount_point(path: &Path) -> Result<Option<PathBuf>, String> {
     use std::os::unix::ffi::OsStrExt;
     let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
@@ -1161,12 +1165,16 @@ fn mount_point(path: &Path) -> Result<Option<PathBuf>, String> {
         .f_mntonname
         .iter()
         .take_while(|&&byte| byte != 0)
-        .map(|&byte| byte as u8)
+        .map(|byte| byte.cast_unsigned())
         .collect();
     Ok(Some(PathBuf::from(std::ffi::OsStr::from_bytes(&bytes))))
 }
 
 #[cfg(not(target_os = "macos"))]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "The macOS implementation can report errors through the shared interface"
+)]
 fn mount_point(_path: &Path) -> Result<Option<PathBuf>, String> {
     Ok(None)
 }
@@ -1393,6 +1401,7 @@ pub fn backup_state(pool: &Path) -> Backup {
 /// addexclusion` sets on the root. Present means excluded; absent sends the
 /// caller to [`exclude_from_backup`].
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code, reason = "Calls libc getxattr")]
 pub fn has_sticky_exclusion(pool: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let Ok(c_path) = std::ffi::CString::new(pool.as_os_str().as_bytes()) else {
@@ -1483,8 +1492,7 @@ mod tests {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
+            .map_or_else(std::env::temp_dir, PathBuf::from)
             .canonicalize()
             .expect("canonical test scratch");
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -1704,8 +1712,7 @@ mod tests {
     #[test]
     fn a_config_file_pool_or_honoured_xdg_cache_root_is_not_noticed() {
         let dir = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
+            .map_or_else(std::env::temp_dir, PathBuf::from)
             .join(format!("config-notice-{}", std::process::id()));
         fs::create_dir_all(&dir).expect("scratch");
         let config = dir.join("config.toml");
@@ -1982,7 +1989,7 @@ mod tests {
             assert_eq!(resolved.pool, Path::new("/explicit/pool"));
             assert_eq!(resolved.pool_source, Source::Environment("OXIDE_POOL"));
             assert_eq!(resolved.file.path, Path::new("/explicit/oxide.toml"));
-            assert!(known_pools(&overridden).is_empty());
+            assert_eq!(known_pools(&overridden), [] as [std::path::PathBuf; 0]);
         }
 
         // A relative HOME is not a home.
@@ -2080,8 +2087,7 @@ mod tests {
     impl Scratch {
         fn new(label: &str) -> Self {
             let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-                .map(PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir);
+                .map_or_else(std::env::temp_dir, PathBuf::from);
             let path = base.join(format!("oxide-config-{label}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&path);
             fs::create_dir_all(&path).expect("scratch");
@@ -2364,10 +2370,11 @@ mod tests {
 
     #[test]
     fn an_already_excluded_pool_never_pays_for_addexclusion() {
+        use std::os::unix::fs::PermissionsExt;
+
         if !cfg!(target_os = "macos") {
             return;
         }
-        use std::os::unix::fs::PermissionsExt;
         let scratch = Scratch::new("backup-skip");
         let invocations = scratch.0.join("invocations");
         let excluded_marker = scratch.0.join("excluded");
@@ -2461,14 +2468,14 @@ mod tests {
     #[test]
     fn a_config_that_grows_past_the_cap_is_refused_not_truncated() {
         let named = |error: String| format!("config: {error}");
-        let at_cap = vec![b'#'; MAX_CONFIG_BYTES as usize];
+        let at_cap = vec![b'#'; usize::try_from(MAX_CONFIG_BYTES).unwrap()];
         assert_eq!(
             read_bounded_config(&at_cap[..], named)
                 .expect("a config at the cap")
                 .len(),
             at_cap.len()
         );
-        let grown = vec![b'#'; MAX_CONFIG_BYTES as usize + 1];
+        let grown = vec![b'#'; usize::try_from(MAX_CONFIG_BYTES).unwrap() + 1];
         let error = read_bounded_config(&grown[..], named).expect_err("refused");
         assert!(error.contains("grew past"), "{error}");
     }

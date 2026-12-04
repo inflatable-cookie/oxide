@@ -252,6 +252,11 @@ impl Context {
     /// Stop at a write-ahead point without further state, exactly as a killed
     /// process would leave the fixture. Only a test's own context can ask for
     /// it, and only once.
+    #[allow(
+        clippy::unused_self,
+        clippy::unnecessary_wraps,
+        reason = "Only the test context can inject a failure"
+    )]
     pub(in crate::outputs) fn crash_point(&self, point: &str) -> Result<(), String> {
         #[cfg(test)]
         {

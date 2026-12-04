@@ -183,8 +183,9 @@ pub fn parse_cap(value: &str, _backend: Backend) -> Result<u64, String> {
 
 /// The effective settings: environment, then config file, then defaults.
 pub fn settings() -> Result<Settings, String> {
-    let settings = config::settings(&Facts::from_env())?;
     static NOTICED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    let settings = config::settings(&Facts::from_env())?;
     if let Some(notice) = &settings.home_notice {
         if !NOTICED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             eprintln!("oxide: {notice}");
@@ -797,7 +798,7 @@ impl Store {
             .map_err(|error| lease_error("cannot write control state", &error))?
             .unwrap_or_default();
         oxide_storage::lease::admission_cost::front::count(|sample| {
-            sample.control_records += state.records.len()
+            sample.control_records += state.records.len();
         });
         if state.minimum_writer_generation == Some(WRITER_GENERATION) {
             return Ok(());
@@ -811,7 +812,7 @@ impl Store {
         // no reader or writer can disagree about a valid control document.
         let state = read_state(&self.control.join("state.json"))?.unwrap_or_default();
         oxide_storage::lease::admission_cost::front::count(|sample| {
-            sample.control_records += state.records.len()
+            sample.control_records += state.records.len();
         });
         Ok(state)
     }
@@ -882,7 +883,7 @@ impl Store {
 /// carrying the lowest numeric version its fences allow.
 fn encoded_state(state: &State) -> Result<Vec<u8>, String> {
     oxide_storage::lease::admission_cost::front::count(|sample| {
-        sample.control_records += state.records.len()
+        sample.control_records += state.records.len();
     });
     // The numeric version advances only with the owned-outputs forward
     // fence or its initialization record. An ordinary mutation of a pool

@@ -31,16 +31,19 @@ jobs:
           echo "channel=${channel}" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: ${{ steps.toolchain.outputs.channel }}
-          components: rustfmt
+          components: clippy, rustfmt
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
       - name: Check formatting
         run: cargo fmt --all -- --check
+
+      - name: Check Clippy lints
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
       - name: Check workspace targets
         run: cargo check --workspace --all-targets --locked
@@ -79,7 +82,7 @@ jobs:
           echo "channel=${channel}" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: ${{ steps.toolchain.outputs.channel }}
 
@@ -127,7 +130,7 @@ jobs:
           echo "channel=${channel}" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: ${{ steps.toolchain.outputs.channel }}
 

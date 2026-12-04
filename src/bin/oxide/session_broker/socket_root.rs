@@ -18,6 +18,11 @@ use std::ptr::{self, NonNull};
 /// Establish trust from `/` down so an unchecked parent cannot replace an
 /// already-checked entry. In a sticky directory, each next entry must itself
 /// belong to a trusted owner to be protected against rename or removal.
+#[allow(unsafe_code, reason = "Calls libc geteuid")]
+#[allow(
+    clippy::useless_conversion,
+    reason = "The POSIX sticky-bit constant differs in width across platforms"
+)]
 pub(super) fn verify(root: &Path) -> io::Result<()> {
     // SAFETY: geteuid takes no arguments and has no preconditions.
     let uid = unsafe { libc::geteuid() };
@@ -74,7 +79,7 @@ fn ownership_enforced(mount: &libc::statfs) -> bool {
 /// network, FUSE, FAT and exFAT volumes.
 #[cfg(target_os = "linux")]
 fn ownership_enforced(mount: &libc::statfs) -> bool {
-    linux_enforces_ownership(mount.f_type as u64)
+    linux_enforces_ownership(mount.f_type.cast_unsigned())
 }
 
 /// statfs(2) `f_type` magic numbers for local filesystems that enforce
@@ -93,31 +98,6 @@ fn linux_enforces_ownership(filesystem: u64) -> bool {
     OWNERSHIP_ENFORCING.contains(&filesystem)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::linux_enforces_ownership;
-
-    #[test]
-    fn only_listed_local_filesystems_establish_ownership() {
-        // ext4, XFS, Btrfs, tmpfs and overlayfs.
-        for magic in [0xEF53, 0x5846_5342, 0x9123_683E, 0x0102_1994, 0x794C_7630] {
-            assert!(linux_enforces_ownership(magic), "{magic:#x} should enforce");
-        }
-        // NFS, FUSE, CIFS, SMB2, FAT, exFAT, and an unknown or zero type.
-        for magic in [
-            0x6969,
-            0x6573_5546,
-            0xFF53_4D42,
-            0xFE53_4D42,
-            0x4D44,
-            0x2011_BAB0,
-            0,
-        ] {
-            assert!(!linux_enforces_ownership(magic), "{magic:#x} should refuse");
-        }
-    }
-}
-
 // The macOS SDK's <sys/acl.h> defines these interfaces and values.
 #[cfg(target_os = "macos")]
 const ACL_TYPE_EXTENDED: c_int = 0x100;
@@ -129,6 +109,7 @@ const ACL_NEXT_ENTRY: c_int = -1;
 const ACL_EXTENDED_DENY: c_int = 2;
 
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code, reason = "Declares the macOS system ACL functions")]
 unsafe extern "C" {
     fn acl_get_link_np(path: *const libc::c_char, kind: c_int) -> *mut c_void;
     fn acl_get_entry(acl: *mut c_void, index: c_int, entry: *mut *mut c_void) -> c_int;
@@ -141,6 +122,7 @@ struct Acl(NonNull<c_void>);
 
 #[cfg(target_os = "macos")]
 impl Drop for Acl {
+    #[allow(unsafe_code, reason = "Releases an owned macOS ACL handle")]
     fn drop(&mut self) {
         // SAFETY: this guard owns the ACL allocated by acl_get_link_np.
         unsafe { acl_free(self.0.as_ptr()) };
@@ -149,6 +131,10 @@ impl Drop for Acl {
 
 /// True when the path has no ACL that grants access. A deny-only ACL is clean.
 #[cfg(target_os = "macos")]
+#[allow(
+    unsafe_code,
+    reason = "Reads ACL entries through the macOS C interface"
+)]
 fn acl_is_clean(path: &Path) -> io::Result<bool> {
     let name = CString::new(path.as_os_str().as_bytes())?;
     // SAFETY: name is a live NUL-terminated pathname and the ACL type is valid.
@@ -165,7 +151,7 @@ fn acl_is_clean(path: &Path) -> io::Result<bool> {
     loop {
         let mut entry = ptr::null_mut();
         // SAFETY: acl is live and entry is writable for the borrowed pointer.
-        if unsafe { acl_get_entry(acl.0.as_ptr(), index, &mut entry) } != 0 {
+        if unsafe { acl_get_entry(acl.0.as_ptr(), index, &raw mut entry) } != 0 {
             let error = io::Error::last_os_error();
             // The SDK documents EINVAL at the end of a valid ACL.
             return match error.raw_os_error() {
@@ -175,7 +161,7 @@ fn acl_is_clean(path: &Path) -> io::Result<bool> {
         }
         let mut tag = 0;
         // SAFETY: the successful call supplied an entry valid while acl lives.
-        if unsafe { acl_get_tag_type(entry, &mut tag) } != 0 {
+        if unsafe { acl_get_tag_type(entry, &raw mut tag) } != 0 {
             return Err(io::Error::last_os_error());
         }
         if tag != ACL_EXTENDED_DENY {
@@ -193,6 +179,7 @@ const POSIX_ACL_ACCESS: &CStr = c"system.posix_acl_access";
 
 /// Users whose entries are trusted: the root user and the effective user.
 #[cfg(target_os = "linux")]
+#[allow(unsafe_code, reason = "Calls libc geteuid")]
 fn trusted_principals() -> [u32; 2] {
     // SAFETY: geteuid takes no arguments and has no preconditions.
     [0, unsafe { libc::geteuid() }]
@@ -200,6 +187,7 @@ fn trusted_principals() -> [u32; 2] {
 
 /// The access ACL bytes for `path`, or `None` when it has only mode bits.
 #[cfg(target_os = "linux")]
+#[allow(unsafe_code, reason = "Calls libc lgetxattr")]
 fn access_acl(path: &Path) -> io::Result<Option<Vec<u8>>> {
     let name = CString::new(path.as_os_str().as_bytes())?;
     // SAFETY: the name is NUL-terminated. A zero-size probe writes nothing.
@@ -273,4 +261,29 @@ pub(super) fn verify_private_leaf(path: &Path) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::linux_enforces_ownership;
+
+    #[test]
+    fn only_listed_local_filesystems_establish_ownership() {
+        // ext4, XFS, Btrfs, tmpfs and overlayfs.
+        for magic in [0xEF53, 0x5846_5342, 0x9123_683E, 0x0102_1994, 0x794C_7630] {
+            assert!(linux_enforces_ownership(magic), "{magic:#x} should enforce");
+        }
+        // NFS, FUSE, CIFS, SMB2, FAT, exFAT, and an unknown or zero type.
+        for magic in [
+            0x6969,
+            0x6573_5546,
+            0xFF53_4D42,
+            0xFE53_4D42,
+            0x4D44,
+            0x2011_BAB0,
+            0,
+        ] {
+            assert!(!linux_enforces_ownership(magic), "{magic:#x} should refuse");
+        }
+    }
 }

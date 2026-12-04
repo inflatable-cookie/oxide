@@ -263,13 +263,14 @@ pub(crate) enum BoundaryPoint {
     BeforeConfirm,
 }
 
-fn boundary_fault(_path: &Path, _point: BoundaryPoint) -> Option<std::io::Error> {
+fn boundary_fault(path: &Path, point: BoundaryPoint) -> Option<std::io::Error> {
     #[cfg(test)]
     {
-        guard_faults::apply(_path, _point)
+        guard_faults::apply(path, point)
     }
     #[cfg(not(test))]
     {
+        let _ = (path, point);
         None
     }
 }
@@ -355,9 +356,9 @@ struct InodeRecord {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WalkPoint {
-    BeforeReadDir,
-    BeforeFileType,
-    BeforeSymlinkMetadata,
+    ReadDir,
+    FileType,
+    SymlinkMetadata,
 }
 
 /// One directory still to read, with the identity observed when it was
@@ -471,7 +472,7 @@ impl<'a> Walker<'a> {
                 return Ok(());
             }
             let read_dir = self
-                .test_hook_error(&directory, WalkPoint::BeforeReadDir)
+                .test_hook_error(&directory, WalkPoint::ReadDir)
                 .map_or_else(
                     || {
                         #[cfg(test)]
@@ -522,7 +523,7 @@ impl<'a> Walker<'a> {
                 let path = entry.path();
                 let relative = path.strip_prefix(self.root).unwrap_or(&path);
                 let file_type_result = self
-                    .test_hook_error(&path, WalkPoint::BeforeFileType)
+                    .test_hook_error(&path, WalkPoint::FileType)
                     .map_or_else(|| entry.file_type(), Err);
                 let file_type = match file_type_result {
                     Ok(file_type) => file_type,
@@ -542,7 +543,7 @@ impl<'a> Walker<'a> {
                     self.symlinks[index] += 1;
                 } else if file_type.is_dir() {
                     let metadata = self
-                        .test_hook_error(&path, WalkPoint::BeforeSymlinkMetadata)
+                        .test_hook_error(&path, WalkPoint::SymlinkMetadata)
                         .map_or_else(|| enumerated_entry_metadata(&entry, &path), Err);
                     let metadata = match metadata {
                         // A kind that contradicts the enumerated kind is never
@@ -607,7 +608,7 @@ impl<'a> Walker<'a> {
         point: BoundaryPoint,
     ) -> DirectoryGuard {
         if let Some(error) = boundary_fault(path, point) {
-            return self.guard_error(path, error, is_root);
+            return self.guard_error(path, &error, is_root);
         }
         // The pathname sample is a plain no-follow read: directory entry faults
         // keep their existing debug walk hook and the test-only boundary
@@ -646,14 +647,19 @@ impl<'a> Walker<'a> {
                 }
                 DirectoryGuard::Matched
             }
-            Err(error) => self.guard_error(path, error, is_root),
+            Err(error) => self.guard_error(path, &error, is_root),
         }
     }
 
     /// The unchanged error classes for one directory sample. Only a non-root
     /// `NotFound` is a vanished observation; `ENOTDIR`, `ELOOP` and every other
     /// error keep their conservative categories.
-    fn guard_error(&mut self, path: &Path, error: std::io::Error, is_root: bool) -> DirectoryGuard {
+    fn guard_error(
+        &mut self,
+        path: &Path,
+        error: &std::io::Error,
+        is_root: bool,
+    ) -> DirectoryGuard {
         if is_root {
             return DirectoryGuard::Refused(if error.kind() == std::io::ErrorKind::NotFound {
                 InventoryError::RootMissing(path.to_path_buf())
@@ -672,7 +678,7 @@ impl<'a> Walker<'a> {
 
     fn record_file(&mut self, entry: &fs::DirEntry, path: &Path, index: usize) {
         let metadata = self
-            .test_hook_error(path, WalkPoint::BeforeSymlinkMetadata)
+            .test_hook_error(path, WalkPoint::SymlinkMetadata)
             .map_or_else(|| enumerated_entry_metadata(entry, path), Err);
         let metadata = match metadata {
             // A kind that contradicts the enumerated kind is never counted or
@@ -745,6 +751,10 @@ impl<'a> Walker<'a> {
     }
 
     #[cfg(not(test))]
+    #[allow(
+        clippy::unused_self,
+        reason = "The production implementation shares the fixture hook's method signature"
+    )]
     fn test_hook_error(&mut self, _path: &Path, _point: WalkPoint) -> Option<std::io::Error> {
         None
     }
@@ -898,8 +908,7 @@ mod walk_observer {
                             return None;
                         }
                     }
-                    (Action::DelayBeforeReadDir, _) => return None,
-                    (_, Some(_)) => return None,
+                    (Action::DelayBeforeReadDir, _) | (_, Some(_)) => return None,
                     (_, None) => {}
                 }
                 let candidate = std::fs::canonicalize(&spec.path).ok()?;
@@ -926,21 +935,17 @@ mod walk_observer {
                     && mutation.path == path
                     && matches!(
                         (mutation.action, point),
-                        (Action::RemoveBeforeReadDir, WalkPoint::BeforeReadDir)
-                            | (Action::RemoveBeforeFileType, WalkPoint::BeforeFileType)
+                        (
+                            Action::RemoveBeforeReadDir
+                                | Action::PermissionDeniedBeforeReadDir
+                                | Action::DelayBeforeReadDir,
+                            WalkPoint::ReadDir
+                        ) | (Action::RemoveBeforeFileType, WalkPoint::FileType)
                             | (
-                                Action::RemoveBeforeSymlinkMetadata,
-                                WalkPoint::BeforeSymlinkMetadata
+                                Action::RemoveBeforeSymlinkMetadata
+                                    | Action::PermissionDeniedBeforeSymlinkMetadata,
+                                WalkPoint::SymlinkMetadata
                             )
-                            | (
-                                Action::PermissionDeniedBeforeReadDir,
-                                WalkPoint::BeforeReadDir
-                            )
-                            | (
-                                Action::PermissionDeniedBeforeSymlinkMetadata,
-                                WalkPoint::BeforeSymlinkMetadata
-                            )
-                            | (Action::DelayBeforeReadDir, WalkPoint::BeforeReadDir)
                     )
             })?;
             mutation.fired = true;
@@ -1068,7 +1073,6 @@ pub(crate) mod guard_faults {
         fault: Fault,
         body: impl FnOnce() -> T,
     ) -> T {
-        let path = fs::canonicalize(path).expect("a boundary fault path must exist");
         struct Restore;
         impl Drop for Restore {
             fn drop(&mut self) {
@@ -1077,6 +1081,8 @@ pub(crate) mod guard_faults {
                 });
             }
         }
+
+        let path = fs::canonicalize(path).expect("a boundary fault path must exist");
         ARMED.with(|armed| {
             *armed.borrow_mut() = Some(Armed {
                 path,
@@ -1169,8 +1175,7 @@ mod tests {
     impl Fixture {
         fn new(label: &str) -> Self {
             let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-                .map(PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir);
+                .map_or_else(std::env::temp_dir, PathBuf::from);
             let parent = base.join("inventory");
             fs::create_dir_all(&parent).expect("create inventory fixture parent");
             loop {
@@ -1178,7 +1183,7 @@ mod tests {
                 let path = parent.join(format!("{label}-{:x}-{id:x}", std::process::id()));
                 match fs::create_dir(&path) {
                     Ok(()) => return Self { path },
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                     Err(error) => panic!("create inventory fixture: {error}"),
                 }
             }
@@ -1225,7 +1230,7 @@ mod tests {
 
     fn with_walk_mutations<T>(
         scratch_root: &StdPath,
-        value: serde_json::Value,
+        value: &serde_json::Value,
         body: impl FnOnce() -> T,
     ) -> T {
         walk_observer::with_mutations(scratch_root, value.to_string(), body)
@@ -1252,29 +1257,24 @@ mod tests {
                 { "path": root.join("other"), "action": "delay_before_read_dir", "delay_ms": 30_000 }
             ]),
         ] {
-            let accepted =
-                with_walk_mutations(&root, value.clone(), walk_observer::injection_accepted);
+            let accepted = with_walk_mutations(&root, &value, walk_observer::injection_accepted);
             assert!(!accepted, "injection was accepted: {value}");
         }
-        let accepted = with_walk_mutations(&root, spec(&delayed, 60), || {
+        let accepted = with_walk_mutations(&root, &spec(&delayed, 60), || {
             walk_observer::injection_accepted()
         });
         assert!(accepted, "a bounded delay injection was refused");
 
         // One-shot: the first matching call waits, a second does not.
-        let mut hook = with_walk_mutations(&root, spec(&delayed, 60), || {
+        let mut hook = with_walk_mutations(&root, &spec(&delayed, 60), || {
             walk_observer::WalkHook::from_scope()
         })
         .expect("an accepted hook");
         let first = std::time::Instant::now();
-        assert!(hook
-            .before(&delayed, super::WalkPoint::BeforeReadDir)
-            .is_none());
+        assert!(hook.before(&delayed, super::WalkPoint::ReadDir).is_none());
         let waited = first.elapsed();
         let second = std::time::Instant::now();
-        assert!(hook
-            .before(&delayed, super::WalkPoint::BeforeReadDir)
-            .is_none());
+        assert!(hook.before(&delayed, super::WalkPoint::ReadDir).is_none());
         assert!(waited >= std::time::Duration::from_millis(40), "{waited:?}");
         assert!(
             second.elapsed() < std::time::Duration::from_millis(40),
@@ -1288,7 +1288,7 @@ mod tests {
             max_elapsed_ms: 40,
             ..InventoryLimits::default()
         };
-        let report = with_walk_mutations(&root, spec(&delayed, 200), || {
+        let report = with_walk_mutations(&root, &spec(&delayed, 200), || {
             inventory_directory(&root, limits)
         })
         .expect("walk under the delay");
@@ -1359,7 +1359,7 @@ mod tests {
 
         let report = with_walk_mutations(
             fixture.path(),
-            serde_json::json!([
+            &serde_json::json!([
                 {"path": gone_dir, "action": "remove_before_read_dir"},
                 {"path": gone_file, "action": "remove_before_symlink_metadata"}
             ]),
@@ -1382,7 +1382,7 @@ mod tests {
         let gone = fixture.file("debug/deps/gone.rlib", 99);
         let report = with_walk_mutations(
             fixture.path(),
-            serde_json::json!([
+            &serde_json::json!([
                 {"path": gone, "action": "remove_before_file_type"}
             ]),
             || inventory_directory(fixture.path(), InventoryLimits::default()),
@@ -1403,7 +1403,7 @@ mod tests {
 
         let report = with_walk_mutations(
             fixture.path(),
-            serde_json::json!([
+            &serde_json::json!([
                 {"path": gone, "action": "remove_before_symlink_metadata"}
             ]),
             || inventory_directory(fixture.path(), InventoryLimits::default()),
@@ -1423,7 +1423,7 @@ mod tests {
         let blocked_file = fixture.file("debug/deps/blocked.rlib", 99);
         let report = with_walk_mutations(
             fixture.path(),
-            serde_json::json!([
+            &serde_json::json!([
                 {"path": blocked_dir, "action": "permission_denied_before_read_dir"},
                 {"path": blocked_file, "action": "permission_denied_before_symlink_metadata"}
             ]),
@@ -1443,7 +1443,7 @@ mod tests {
         let scratch_root = fixture.path().parent().unwrap();
         let result = with_walk_mutations(
             scratch_root,
-            serde_json::json!([
+            &serde_json::json!([
                 {"path": fixture.path(), "action": "remove_after_root_open"}
             ]),
             || inventory_directory(fixture.path(), InventoryLimits::default()),
@@ -1630,6 +1630,7 @@ mod tests {
         CString::new(name.as_bytes()).expect("a fixture component has no NUL byte")
     }
 
+    #[allow(unsafe_code, reason = "Calls libc open")]
     fn open_directory(path: &StdPath) -> OwnedFd {
         let name = CString::new(path.as_os_str().as_bytes()).expect("a fixture path has no NUL");
         // SAFETY: `name` is a valid NUL-terminated path and the flags need no
@@ -1650,6 +1651,7 @@ mod tests {
         unsafe { OwnedFd::from_raw_fd(raw) }
     }
 
+    #[allow(unsafe_code, reason = "Calls libc openat")]
     fn open_at(parent: &OwnedFd, name: &OsStr) -> OwnedFd {
         let name = component(name);
         // SAFETY: a valid NUL-terminated single component with plain flags.
@@ -1669,6 +1671,7 @@ mod tests {
         unsafe { OwnedFd::from_raw_fd(raw) }
     }
 
+    #[allow(unsafe_code, reason = "Calls libc mkdirat")]
     fn mkdir_at(parent: &OwnedFd, name: &OsStr) {
         let name = component(name);
         // SAFETY: a valid NUL-terminated single component; the mode is only a
@@ -1682,6 +1685,7 @@ mod tests {
         );
     }
 
+    #[allow(unsafe_code, reason = "Calls libc unlinkat")]
     fn unlink_at(parent: &OwnedFd, name: &OsStr, flags: i32) {
         let name = component(name);
         // SAFETY: a valid NUL-terminated single component below an open parent.
@@ -1694,6 +1698,7 @@ mod tests {
         );
     }
 
+    #[allow(unsafe_code, reason = "Uses libc close, openat, write")]
     fn create_file_at(parent: &OwnedFd, name: &OsStr, bytes: usize) {
         let name = component(name);
         // SAFETY: a valid NUL-terminated single component with plain flags.
@@ -1715,7 +1720,7 @@ mod tests {
         // length.
         let written = unsafe { libc::write(raw, payload.as_ptr().cast(), payload.len()) };
         assert_eq!(
-            written as usize,
+            usize::try_from(written).unwrap(),
             bytes,
             "write fixture file: {}",
             std::io::Error::last_os_error()
@@ -1730,6 +1735,7 @@ mod tests {
         inode: u64,
     }
 
+    #[allow(unsafe_code, reason = "Calls libc fstatat")]
     fn oracle_metadata(parent: &OwnedFd, name: &OsStr) -> OracleMetadata {
         let name = component(name);
         // SAFETY: zeroed storage for exactly one `stat`, read no-follow.
@@ -1740,7 +1746,7 @@ mod tests {
             libc::fstatat(
                 parent.as_raw_fd(),
                 name.as_ptr(),
-                &mut stat,
+                &raw mut stat,
                 libc::AT_SYMLINK_NOFOLLOW,
             )
         };
@@ -1802,7 +1808,7 @@ mod tests {
                 "f".repeat(leaf_bytes % 2)
             ));
             create_file_at(levels.last().expect("a deepest level"), &leaf, 4096);
-            let mut leaf_path = base.to_path_buf();
+            let mut leaf_path = base.clone();
             for name in &names {
                 leaf_path.push(name);
             }
@@ -1919,9 +1925,7 @@ mod tests {
             2,
             "the fallback selection was not used exactly twice: {sources:?}"
         );
-        assert!(sources
-            .iter()
-            .any(|source| *source == MetadataSource::EntryRelative));
+        assert!(sources.contains(&MetadataSource::EntryRelative));
     }
 
     #[test]
@@ -2026,7 +2030,7 @@ mod tests {
         fs::write(victim.join("observed"), vec![b'o'; 256]).unwrap();
         fs::write(victim.join("sub/deep"), vec![b'd'; 256]).unwrap();
         let sibling = fixture.file("b/kept", 256);
-        let observed_allocated = fs::symlink_metadata(&victim.join("observed"))
+        let observed_allocated = fs::symlink_metadata(victim.join("observed"))
             .unwrap()
             .blocks()
             * 512;

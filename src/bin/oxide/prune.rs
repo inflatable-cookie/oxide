@@ -174,6 +174,7 @@ impl Row {
 
 /// A fresh random 128-bit root or transaction nonce, lowercase hex. Entropy
 /// failure refuses; no fallback value is ever derived from a path or clock.
+#[allow(unsafe_code, reason = "Calls libc getentropy")]
 pub fn fresh_nonce() -> Result<String, String> {
     let mut bytes = [0u8; 16];
     // SAFETY: the pointer is valid for the buffer's length and getentropy has
@@ -185,11 +186,7 @@ pub fn fresh_nonce() -> Result<String, String> {
             std::io::Error::last_os_error()
         ));
     }
-    let mut hex = String::with_capacity(32);
-    for byte in bytes {
-        hex.push_str(&format!("{byte:02x}"));
-    }
-    Ok(hex)
+    Ok(oxide_storage::lower_hex(&bytes))
 }
 
 fn registry_path(control: &Path) -> PathBuf {
@@ -291,7 +288,7 @@ fn seed_registry(control: &Path, registry: &mut Registry) -> Result<(), String> 
                 Ok(None) => continue,
                 Err(error) => return Err(error),
             };
-        let checkout_volume_uuid = volume_uuid_of(&stub.checkout).ok().flatten();
+        let checkout_volume_uuid = checkout_volume_uuid(&stub.checkout);
         for placement in receipt.links() {
             let member = placement.member();
             for (selected, is_selected) in placement
@@ -314,7 +311,7 @@ fn seed_registry(control: &Path, registry: &mut Registry) -> Result<(), String> 
                 if registry.rows.len() >= MAX_ROWS {
                     return Err("the receipt seed reached the registry row limit".to_owned());
                 }
-                let identity = root_identity(selected)?;
+                let identity = root_identity(selected);
                 registry.rows.push(Row {
                     checkout_id: stub.checkout_id.clone(),
                     checkout: stub.checkout.clone(),
@@ -571,6 +568,7 @@ fn sync_directory(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("cannot sync {}: {error}", path.display()))
 }
 
+#[allow(unsafe_code, reason = "Calls libc getuid")]
 fn ensure_private_dir(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     match fs::DirBuilder::new().mode(0o700).create(path) {
@@ -617,11 +615,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        hex.push_str(&format!("{byte:02x}"));
-    }
-    hex
+    oxide_storage::lower_hex(&digest)
 }
 
 /// Publish one receipt's live references into the registry. Called from
@@ -638,12 +632,12 @@ pub fn note_receipt(control: &Path, receipt: &Receipt) -> Result<(), String> {
     // revision the receipt advances and whose rows it publishes into.
     let mut registry = read_registry(control)?.ok_or_else(|| registry_missing(control))?;
     if receipt.layout() == outputs::LayoutKind::Profile {
-        registry.version = REGISTRY_VERSION.to_owned();
+        REGISTRY_VERSION.clone_into(&mut registry.version);
         registry.schema = REGISTRY_SCHEMA;
     }
     let checkout_id = receipt.checkout_id().to_owned();
     let receipt_path = outputs::receipt_path_public(control, &checkout_id);
-    let checkout_volume_uuid = volume_uuid_of(receipt.checkout()).ok().flatten();
+    let checkout_volume_uuid = checkout_volume_uuid(receipt.checkout());
     registry.bump()?;
     for placement in receipt.links() {
         note_placement(
@@ -651,7 +645,7 @@ pub fn note_receipt(control: &Path, receipt: &Receipt) -> Result<(), String> {
             receipt,
             placement,
             &receipt_path,
-            checkout_volume_uuid.clone(),
+            checkout_volume_uuid.as_deref(),
         )?;
     }
     // Members this receipt no longer places keep their identity as history but
@@ -710,7 +704,7 @@ fn note_placement(
     receipt: &Receipt,
     placement: &outputs::LinkPlacement,
     receipt_path: &Path,
-    checkout_volume_uuid: Option<String>,
+    checkout_volume_uuid: Option<&str>,
 ) -> Result<(), String> {
     let checkout_id = receipt.checkout_id();
     let checkout = receipt.checkout();
@@ -740,7 +734,7 @@ fn note_placement(
                     // the selection's commit generation (oxide#218), and a
                     // placement that no longer describes the live marker leaves
                     // the recorded history exactly as it is.
-                    let identity = root_identity(selected)?;
+                    let identity = root_identity(selected);
                     if identity.describes(selected) {
                         row.generation = identity.generation(selected);
                         row.root_dev = identity.dev;
@@ -779,14 +773,14 @@ fn note_placement(
     }
     if let Some(selected) = selected {
         if keep_selected && !matched_selected {
-            let identity = root_identity(selected)?;
+            let identity = root_identity(selected);
             if registry.rows.len() >= MAX_ROWS {
                 mark_incomplete(registry, "the registry row limit was reached")?;
             } else {
                 let row = Row {
                     checkout_id: checkout_id.to_owned(),
                     checkout: checkout.to_path_buf(),
-                    checkout_volume_uuid: checkout_volume_uuid.clone(),
+                    checkout_volume_uuid: checkout_volume_uuid.map(str::to_owned),
                     receipt: receipt_path.to_path_buf(),
                     member: member.to_owned(),
                     root: selected.root().to_path_buf(),
@@ -814,11 +808,11 @@ fn note_placement(
             if registry.rows.len() >= MAX_ROWS {
                 mark_incomplete(registry, "the registry row limit was reached")?;
             } else {
-                let identity = root_identity(proposed)?;
+                let identity = root_identity(proposed);
                 registry.rows.push(Row {
                     checkout_id: checkout_id.to_owned(),
                     checkout: checkout.to_path_buf(),
-                    checkout_volume_uuid: checkout_volume_uuid.clone(),
+                    checkout_volume_uuid: checkout_volume_uuid.map(str::to_owned),
                     receipt: receipt_path.to_path_buf(),
                     member: member.to_owned(),
                     root: proposed.root().to_path_buf(),
@@ -862,11 +856,10 @@ fn note_reservation(
     // A reservation is root-level: every member of this checkout shares the
     // pending reference. New rows name the first sorted member (the legacy
     // `target` for a whole-target receipt).
-    let member = receipt
-        .links()
-        .first()
-        .map(|placement| placement.member().to_owned())
-        .unwrap_or_else(|| outputs::MEMBER.to_owned());
+    let member = receipt.links().first().map_or_else(
+        || outputs::MEMBER.to_owned(),
+        |placement| placement.member().to_owned(),
+    );
     let member = member.as_str();
     let reserved = receipt.reserved();
     let current_id = reserved.map(|reserved| reserved.id.as_str());
@@ -1083,49 +1076,47 @@ impl RecordedRoot {
     }
 }
 
-fn root_identity(selected: &Selected) -> Result<RecordedRoot, String> {
-    let Ok(metadata) = fs::symlink_metadata(selected.root()) else {
-        return Ok(RecordedRoot {
-            dev: None,
-            ino: None,
-            digest: None,
-            marker: None,
-        });
-    };
+fn root_identity(selected: &Selected) -> RecordedRoot {
     use std::os::unix::fs::MetadataExt;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return Ok(RecordedRoot {
+
+    let Ok(metadata) = fs::symlink_metadata(selected.root()) else {
+        return RecordedRoot {
             dev: None,
             ino: None,
             digest: None,
             marker: None,
-        });
+        };
+    };
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return RecordedRoot {
+            dev: None,
+            ino: None,
+            digest: None,
+            marker: None,
+        };
     }
     let digest = outputs::marker_digest(selected.root()).ok();
     let marker = outputs::read_marker_for_prune(selected.root())
         .ok()
         .map(|marker| (marker.nonce().map(str::to_owned), marker.generation()));
-    Ok(RecordedRoot {
+    RecordedRoot {
         dev: Some(metadata.dev()),
         ino: Some(metadata.ino()),
         digest,
         marker,
-    })
+    }
 }
 
 /// The checkout's volume UUID for a new marker (shared root/2 field).
 pub fn checkout_volume_uuid(checkout: &Path) -> Option<String> {
-    volume_uuid_of(checkout).ok().flatten()
-}
-
-fn volume_uuid_of(path: &Path) -> Result<Option<String>, String> {
-    match oxide_storage::volume::observe_path(path) {
-        Ok(facts) => Ok(facts.uuid),
-        Err(_) => Ok(None),
-    }
+    oxide_storage::volume::observe_path(checkout)
+        .ok()
+        .and_then(|facts| facts.uuid)
 }
 
 fn write_registry(control: &Path, registry: &Registry) -> Result<(), String> {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
     registry.validate()?;
     let directory = registry_dir(control);
     ensure_private_dir(&directory)?;
@@ -1134,7 +1125,6 @@ fn write_registry(control: &Path, registry: &Registry) -> Result<(), String> {
         return Err("the output registry reached its byte limit".to_owned());
     }
     let path = registry_path(control);
-    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     let (temp, mut file) = loop {
         let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
         let temp = directory.join(format!(".registry.tmp-{}-{seq}", std::process::id()));
@@ -1146,7 +1136,7 @@ fn write_registry(control: &Path, registry: &Registry) -> Result<(), String> {
             .open(&temp)
         {
             Ok(file) => break (temp, file),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(format!("cannot write {}: {error}", temp.display())),
         }
     };
@@ -1562,12 +1552,16 @@ pub(crate) fn hold_outputs(
             selected,
         )?;
         pin_selected(&imported)?;
-        let hold = imported
+        let owner_lock = imported
             .area
             .try_hold(&imported.id, barge::Mode::Shared)
             .map_err(|error| error.to_string())?
             .ok_or("the output root is held exclusively")?;
-        held.push(hold.into_inheritable().map_err(|error| error.to_string())?);
+        held.push(
+            owner_lock
+                .into_inheritable()
+                .map_err(|error| error.to_string())?,
+        );
     }
     Ok(held)
 }
@@ -1744,11 +1738,11 @@ fn execute_plan(
                 println!(
                     "{}: moved to trash; deletion failed: {reason}",
                     root.path.display()
-                )
+                );
             }
             Err(EvictError::Retained(error)) => {
                 not_freed += 1;
-                eprintln!("oxide: kept {}: {error}", root.path.display())
+                eprintln!("oxide: kept {}: {error}", root.path.display());
             }
             Err(EvictError::Publication(error)) => return Err(error),
         }
@@ -1979,7 +1973,7 @@ mod plan_identity_tests {
     use std::os::unix::fs::PermissionsExt;
 
     struct Fixture {
-        _temp: barge::testing::TempDir,
+        temp: barge::testing::TempDir,
         control: PathBuf,
         area: barge::Area,
         original: barge::Root,
@@ -2036,7 +2030,7 @@ mod plan_identity_tests {
         assert_eq!(plan.roots[0].id, original.id);
         assert_eq!(plan.roots[0].area, "oxide/outputs");
         Fixture {
-            _temp: fixture,
+            temp: fixture,
             control,
             area,
             original,
@@ -2082,7 +2076,7 @@ mod plan_identity_tests {
         // The already-unpinned historical root is harmless on repeated finish.
         finish_receipt(&fixture.control, &receipt).unwrap();
         let mut registry = fixture.registry.clone();
-        registry.rows[0].root = fixture._temp.path().join("absent-drive/outputs/gone");
+        registry.rows[0].root = fixture.temp.path().join("absent-drive/outputs/gone");
         registry.rows.truncate(1);
         write_registry(&fixture.control, &registry).unwrap();
         finish_receipt(&fixture.control, &receipt).unwrap();
@@ -2102,7 +2096,7 @@ mod plan_identity_tests {
     #[test]
     fn registry_write_failure_after_eviction_is_a_failed_execution() {
         let Fixture {
-            _temp,
+            temp: _temp,
             control,
             area,
             original,
@@ -2124,7 +2118,7 @@ mod plan_identity_tests {
     #[test]
     fn replacing_a_root_at_the_planned_path_never_deletes_the_replacement() {
         let Fixture {
-            _temp,
+            temp: _temp,
             control,
             area,
             original,
@@ -2166,6 +2160,7 @@ mod plan_identity_tests {
     /// registry must settle that root like any eviction, and the plan must not
     /// count the still-present trash copy as freed.
     #[test]
+    #[allow(unsafe_code, reason = "Calls libc geteuid")]
     fn a_root_moved_to_trash_is_settled_and_not_counted_as_freed() {
         #[cfg(not(target_os = "macos"))]
         {
@@ -2177,6 +2172,7 @@ mod plan_identity_tests {
             use std::ffi::CString;
             use std::os::unix::ffi::OsStrExt;
 
+            #[allow(unsafe_code, reason = "Calls libc chflags")]
             fn set_immutable(path: &Path, immutable: bool) -> std::io::Result<()> {
                 let path = CString::new(path.as_os_str().as_bytes()).map_err(|error| {
                     std::io::Error::new(std::io::ErrorKind::InvalidInput, error)
@@ -2197,7 +2193,7 @@ mod plan_identity_tests {
                 return;
             }
             let Fixture {
-                _temp,
+                temp,
                 control,
                 area,
                 original,
@@ -2235,7 +2231,7 @@ mod plan_identity_tests {
                 .find(|row| row.root == original.path)
                 .unwrap();
             assert!(settled.pruned_ms.is_some());
-            make_writable(_temp.path());
+            make_writable(temp.path());
         }
     }
 
@@ -2243,7 +2239,7 @@ mod plan_identity_tests {
     #[test]
     fn a_kept_root_is_counted_as_not_freed() {
         let Fixture {
-            _temp,
+            temp: _temp,
             control,
             area,
             original,
@@ -2271,7 +2267,7 @@ mod plan_identity_tests {
     #[test]
     fn historical_intents_or_cancelled_overflow_refuse_safely() {
         let Fixture {
-            _temp,
+            temp: _temp,
             control,
             mut registry,
             ..
@@ -2325,7 +2321,7 @@ mod plan_identity_tests {
     #[test]
     fn import_reports_the_pin_its_inventory_already_shows() {
         let Fixture {
-            _temp,
+            temp,
             control,
             area,
             ..
@@ -2333,7 +2329,7 @@ mod plan_identity_tests {
         let pinned = area.create_root("already-pinned").unwrap();
         area.pin(&pinned.id, "earlier pin").unwrap();
         let plain = area.create_root("unpinned").unwrap();
-        let checkout = _temp.path().join("checkout");
+        let checkout = temp.path().join("checkout");
         let checkout_id = "a".repeat(64);
         let import = |root: &barge::Root| {
             let selected = Selected {
@@ -2358,7 +2354,9 @@ mod plan_identity_tests {
     /// its record, this fails before a skip could trust a stale answer.
     #[test]
     fn the_pin_record_reader_agrees_with_barge_pins() {
-        let Fixture { _temp, area, .. } = fixture();
+        let Fixture {
+            temp: _temp, area, ..
+        } = fixture();
         let root = area.create_root("reader").unwrap();
         assert!(!pin_record_exists(&root.path, &root.id).unwrap());
         area.pin(&root.id, "reader pin").unwrap();
@@ -2384,13 +2382,13 @@ mod plan_identity_tests {
         // fails closed in `import_output` rather than returning `pinned: true`
         // and silently skipping `area.pin(...)`.
         let Fixture {
-            _temp,
+            temp,
             control,
             original,
             registry,
             ..
         } = fixture();
-        let checkout = _temp.path().join("checkout");
+        let checkout = temp.path().join("checkout");
         let checkout_id = "a".repeat(64);
         let selected = Selected {
             kind: RootKind::Local,
@@ -2415,7 +2413,7 @@ mod plan_identity_tests {
     #[test]
     fn record_import_serializes_with_publication_guard() {
         let Fixture {
-            _temp,
+            temp,
             control,
             original,
             ..
@@ -2434,7 +2432,7 @@ mod plan_identity_tests {
         let mut extra = registry.rows[0].clone();
         extra.checkout_id = "b".repeat(64);
         extra.member = "release".to_owned();
-        extra.root = _temp.path().join("outputs/other-root");
+        extra.root = temp.path().join("outputs/other-root");
         registry.rows.push(extra.clone());
         registry.bump().unwrap();
         write_registry(&control, &registry).unwrap();
@@ -2479,14 +2477,14 @@ mod plan_identity_tests {
     #[test]
     fn a_recorded_import_reports_the_pin_its_record_shows() {
         let Fixture {
-            _temp,
+            temp,
             control,
             area,
             original,
             registry,
             ..
         } = fixture();
-        let checkout = _temp.path().join("checkout");
+        let checkout = temp.path().join("checkout");
         let checkout_id = "a".repeat(64);
         let selected = Selected {
             kind: RootKind::Local,

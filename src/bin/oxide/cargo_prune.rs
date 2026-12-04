@@ -36,7 +36,7 @@ use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Units unused for at least seven days become eligible for pruning.
-pub(crate) const STALE_UNIT_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+pub(crate) const STALE_UNIT_MAX_AGE: Duration = Duration::from_hours(168);
 /// Pre-Cargo arming deadline; keeps slot preparation bounded.
 const PRE_ARM_MAX_ELAPSED: Duration = Duration::from_millis(200);
 /// Post-Cargo pruning deadline; keeps slot release bounded.
@@ -63,7 +63,7 @@ const UNITS_DIR: &str = "units";
 const UNIT_RECORD_VERSION: u32 = 1;
 const MAX_UNIT_RECORD_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_UNIT_RECORDS_PER_SLOT: usize = 16_384;
-const UNIT_TEMP_MAX_AGE: Duration = Duration::from_secs(60 * 60);
+const UNIT_TEMP_MAX_AGE: Duration = Duration::from_hours(1);
 const UNIT_ORPHAN_CLEANUP_MAX: usize = 8;
 
 /// Pre-Cargo state carried through a leased build so closeout knows when the
@@ -84,6 +84,10 @@ pub(crate) struct PruneReport {
 /// Explicit bounds for a pruning pass, parameterized for unit and integration
 /// tests while production callers use [`Limits::production`].
 #[derive(Clone, Copy, Debug)]
+#[allow(
+    clippy::struct_field_names,
+    reason = "Every maximum applies to a different pruning resource"
+)]
 pub(crate) struct Limits {
     pub(crate) max_age: Duration,
     pub(crate) max_elapsed: Duration,
@@ -275,10 +279,8 @@ pub(crate) fn finish_with(
 
     let units_dir = control_dir.join(UNITS_DIR);
     let prior = read_activity_file(&units_dir, lease, euid);
-    let mut updated: BTreeMap<String, UnitActivityEntry> = prior
-        .as_ref()
-        .map(|doc| doc.units.clone())
-        .unwrap_or_default();
+    let mut updated: BTreeMap<String, UnitActivityEntry> =
+        prior.as_ref().map_or_default(|doc| doc.units.clone());
 
     let mut budget = WalkBudget::new(limits);
     let mut report = PruneReport::default();
@@ -366,8 +368,8 @@ pub(crate) fn finish_with(
                     );
 
                 let observed_mtime_ms = system_time_ms(inspected.max_mtime);
-                let observed_atime_ms = system_time_ms(inspected.max_atime);
-                let disk_latest_ms = observed_mtime_ms.max(observed_atime_ms);
+                let latest_access_ms = system_time_ms(inspected.max_atime);
+                let disk_latest_ms = observed_mtime_ms.max(latest_access_ms);
 
                 if !allow_delete || inspected.touched_since_cutoff {
                     if let Some((stem, candidate)) = candidate {
@@ -404,8 +406,7 @@ pub(crate) fn finish_with(
                     match delete_verified_unit(
                         &pkg_fd,
                         &meta_cstr,
-                        &inspected.meta_fd,
-                        &inspected.subdirs,
+                        &inspected,
                         build_dev,
                         euid,
                         &mut budget,
@@ -472,8 +473,7 @@ pub(crate) fn finish_with(
                         if let Ok(Some(bytes)) = delete_verified_unit(
                             &pkg_fd,
                             &candidate.name,
-                            &inspected.meta_fd,
-                            &inspected.subdirs,
+                            &inspected,
                             build_dev,
                             euid,
                             &mut budget,
@@ -626,10 +626,11 @@ fn profile_v2_build_dirs(
 /// that must remain completely untouched.
 fn has_layout_v1_dirs(member_fd: &SafeDir) -> bool {
     for name in [c"deps", c".fingerprint"] {
-        match member_fd.entry_stat(name) {
-            Ok(_) => return true,
-            Err(error) if error.raw_os_error() == Some(libc::ENOENT) => {}
-            Err(_) => return true,
+        if !member_fd
+            .entry_stat(name)
+            .is_err_and(|error| error.raw_os_error() == Some(libc::ENOENT))
+        {
+            return true;
         }
     }
     false
@@ -705,10 +706,10 @@ fn executable_target(
     let object_prefix = format!("{name}.");
     if companions.iter().any(|entry| {
         entry != &depfile
-            && !entry
+            && entry
                 .strip_prefix(&object_prefix)
                 .and_then(|suffix| suffix.strip_suffix(".rcgu.o"))
-                .is_some_and(|part| !part.is_empty())
+                .is_none_or(str::is_empty)
     }) {
         return None;
     }
@@ -748,7 +749,7 @@ fn inspect_v2_unit(
     let mut subdirs = Vec::with_capacity(3);
     let mut touched_since_cutoff = stat_mtime(&meta_stat)? >= touch_cutoff;
     let mut max_mtime = stat_mtime(&meta_stat)?;
-    let mut max_atime = SystemTime::UNIX_EPOCH;
+    let mut latest_access = SystemTime::UNIX_EPOCH;
 
     for entry in entries {
         if !budget.take_entry() {
@@ -804,8 +805,8 @@ fn inspect_v2_unit(
         if mtime > max_mtime {
             max_mtime = mtime;
         }
-        if atime > max_atime {
-            max_atime = atime;
+        if atime > latest_access {
+            latest_access = atime;
         }
         if mtime >= touch_cutoff || atime >= touch_cutoff {
             touched_since_cutoff = true;
@@ -846,11 +847,15 @@ fn inspect_v2_unit(
         arm_targets,
         all_primary_armed,
         max_mtime,
-        max_atime,
+        max_atime: latest_access,
         touched_since_cutoff,
     })
 }
 
+#[allow(
+    clippy::case_sensitive_file_extension_comparisons,
+    reason = "Cargo's fingerprint file names are case sensitive"
+)]
 fn is_primary_fingerprint_file(name: &str) -> bool {
     !name.ends_with(".json")
         && name != "invoked.timestamp"
@@ -858,6 +863,10 @@ fn is_primary_fingerprint_file(name: &str) -> bool {
         && !name.starts_with("output-")
 }
 
+#[allow(
+    clippy::case_sensitive_file_extension_comparisons,
+    reason = "Cargo's fingerprint file names are case sensitive"
+)]
 fn is_secondary_fingerprint_file(name: &str) -> bool {
     !name.ends_with(".json") && name != "invoked.timestamp"
 }
@@ -891,8 +900,7 @@ fn arm_one_file(fp_fd: &SafeDir, name: &CStr, mtime: SystemTime) -> bool {
 fn delete_verified_unit(
     pkg_fd: &SafeDir,
     meta_name: &CStr,
-    meta_fd: &SafeDir,
-    subdirs: &[CString],
+    inspected: &UnitInspect,
     build_dev: u64,
     euid: u32,
     budget: &mut WalkBudget,
@@ -911,8 +919,11 @@ fn delete_verified_unit(
     let max_depth = budget.max_depth;
 
     // Stack of (parent_verified_idx, parent_fd_cloned_or_borrowed_via_idx, name, depth)
-    let mut stack: Vec<(Option<usize>, CString, usize)> =
-        subdirs.iter().map(|name| (None, name.clone(), 1)).collect();
+    let mut stack: Vec<(Option<usize>, CString, usize)> = inspected
+        .subdirs
+        .iter()
+        .map(|name| (None, name.clone(), 1))
+        .collect();
 
     while let Some((parent_idx, name, depth)) = stack.pop() {
         if depth > max_depth || !budget.take_entry() {
@@ -920,7 +931,7 @@ fn delete_verified_unit(
         }
         let parent_fd = match parent_idx {
             Some(idx) => &verified_dirs[idx].fd,
-            None => meta_fd,
+            None => &inspected.meta_fd,
         };
         let Ok(dir_stat) = parent_fd.entry_stat(&name) else {
             return Ok(None);
@@ -996,7 +1007,7 @@ fn delete_verified_unit(
                 return Err(());
             }
         }
-        if dir.parent_idx.is_none() && meta_fd.unlink(&dir.name, true).is_err() {
+        if dir.parent_idx.is_none() && inspected.meta_fd.unlink(&dir.name, true).is_err() {
             return Err(());
         }
     }
@@ -1023,6 +1034,8 @@ struct UnitActivityEntry {
 }
 
 fn read_activity_file(units_dir: &Path, lease: &Lease, euid: u32) -> Option<UnitActivityFile> {
+    use std::io::Read as _;
+
     let dir_meta = fs::symlink_metadata(units_dir).ok()?;
     if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() || dir_meta.uid() != euid {
         return None;
@@ -1042,7 +1055,6 @@ fn read_activity_file(units_dir: &Path, lease: &Lease, euid: u32) -> Option<Unit
         return None;
     }
     let mut bytes = Vec::new();
-    use std::io::Read as _;
     file.take(MAX_UNIT_RECORD_BYTES + 1)
         .read_to_end(&mut bytes)
         .ok()?;
@@ -1062,6 +1074,8 @@ fn read_activity_file(units_dir: &Path, lease: &Lease, euid: u32) -> Option<Unit
 }
 
 fn write_activity_file(units_dir: &Path, lease: &Lease, doc: &UnitActivityFile) -> io::Result<()> {
+    static TEMP_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
     let bytes = serde_json::to_vec(doc).map_err(io::Error::other)?;
     if bytes.len() as u64 > MAX_UNIT_RECORD_BYTES {
         return Err(io::Error::other("unit activity sidecar exceeds byte cap"));
@@ -1074,7 +1088,12 @@ fn write_activity_file(units_dir: &Path, lease: &Lease, doc: &UnitActivityFile) 
     let euid = effective_uid();
     let dir_fd = SafeDir::open(units_dir)?;
     let dir_stat = dir_fd.stat()?;
-    if !is_owned_dir(&dir_stat, dir_stat.st_dev as u64, euid) || dir_stat.st_mode & 0o077 != 0 {
+    if !is_owned_dir(
+        &dir_stat,
+        oxide_storage::volume::metadata_device_number(dir_stat.st_dev),
+        euid,
+    ) || dir_stat.st_mode & 0o077 != 0
+    {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "units sidecar directory is not owner-only",
@@ -1084,7 +1103,6 @@ fn write_activity_file(units_dir: &Path, lease: &Lease, doc: &UnitActivityFile) 
     // Created exclusively under a name unique to this process and call, so a
     // temp can never be opened over or followed; `reap_old_temps` still matches
     // the `.json.tmp-` infix.
-    static TEMP_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let sequence = TEMP_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let temp = units_dir.join(format!(
         "{}.json.tmp-{}-{sequence}",
@@ -1141,7 +1159,18 @@ fn reap_old_temps(dir_fd: &SafeDir) {
 
 /// Runtime kernel proof that reading a file with `atime < mtime` on `slot_dir`'s
 /// filesystem updates `atime` and that `NOATIME` is not set on the mount.
+#[allow(unsafe_code, reason = "Uses libc fstat, futimens, openat, pread")]
 pub(crate) fn supports_atime(slot_dir: &Path) -> bool {
+    struct UnlinkGuard<'a> {
+        dir: &'a SafeDir,
+        name: &'a CStr,
+    }
+    impl Drop for UnlinkGuard<'_> {
+        fn drop(&mut self) {
+            let _ = self.dir.unlink(self.name, false);
+        }
+    }
+
     if let Some(supported) = seam_supports_atime() {
         return supported;
     }
@@ -1168,15 +1197,6 @@ pub(crate) fn supports_atime(slot_dir: &Path) -> bool {
     }
     // SAFETY: `raw` is a newly created descriptor we exclusively own.
     let file = unsafe { File::from_raw_fd(raw) };
-    struct UnlinkGuard<'a> {
-        dir: &'a SafeDir,
-        name: &'a CStr,
-    }
-    impl Drop for UnlinkGuard<'_> {
-        fn drop(&mut self) {
-            let _ = self.dir.unlink(self.name, false);
-        }
-    }
     let _guard = UnlinkGuard {
         dir: &dir_fd,
         name: &name,
@@ -1190,10 +1210,10 @@ pub(crate) fn supports_atime(slot_dir: &Path) -> bool {
     let Some(past_atime) = now.checked_sub(Duration::from_secs(10)) else {
         return false;
     };
-    let Some(past_mtime) = now.checked_sub(Duration::from_secs(5)) else {
+    let Some(older_modified) = now.checked_sub(Duration::from_secs(5)) else {
         return false;
     };
-    let (Some(atime_ts), Some(mtime_ts)) = (to_timespec(past_atime), to_timespec(past_mtime))
+    let (Some(atime_ts), Some(mtime_ts)) = (to_timespec(past_atime), to_timespec(older_modified))
     else {
         return false;
     };
@@ -1210,7 +1230,7 @@ pub(crate) fn supports_atime(slot_dir: &Path) -> bool {
     }
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `file` is open and `st` is valid for writes.
-    if unsafe { libc::fstat(file.as_raw_fd(), &mut st) } != 0 {
+    if unsafe { libc::fstat(file.as_raw_fd(), &raw mut st) } != 0 {
         return false;
     }
     let Some(observed_atime) = stat_atime(&st) else {
@@ -1223,10 +1243,11 @@ pub(crate) fn supports_atime(slot_dir: &Path) -> bool {
 #[cfg(target_os = "macos")]
 fn mount_has_noatime(path: &Path) -> bool {
     crate::store::statfs(path)
-        .is_some_and(|sample| (sample.f_flags as u32) & (libc::MNT_NOATIME as u32) != 0)
+        .is_some_and(|sample| sample.f_flags & (libc::MNT_NOATIME as u32) != 0)
 }
 
 #[cfg(target_os = "linux")]
+#[allow(unsafe_code, reason = "Calls libc statvfs")]
 fn mount_has_noatime(path: &Path) -> bool {
     let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
         return true;
@@ -1252,7 +1273,7 @@ fn open_verified_dir(path: &Path, euid: u32) -> Option<(SafeDir, u64)> {
     if !is_dir_mode(&st) || st.st_uid != euid {
         return None;
     }
-    Some((fd, st.st_dev as u64))
+    Some((fd, oxide_storage::volume::metadata_device_number(st.st_dev)))
 }
 
 fn open_child_verified_dir(
@@ -1316,13 +1337,18 @@ fn is_regular_mode(st: &libc::stat) -> bool {
 }
 
 fn is_owned_dir(st: &libc::stat, expected_dev: u64, euid: u32) -> bool {
-    is_dir_mode(st) && st.st_dev as u64 == expected_dev && st.st_uid == euid
+    is_dir_mode(st)
+        && oxide_storage::volume::metadata_device_number(st.st_dev) == expected_dev
+        && st.st_uid == euid
 }
 
 fn is_owned_regular(st: &libc::stat, expected_dev: u64, euid: u32) -> bool {
-    is_regular_mode(st) && st.st_dev as u64 == expected_dev && st.st_uid == euid
+    is_regular_mode(st)
+        && oxide_storage::volume::metadata_device_number(st.st_dev) == expected_dev
+        && st.st_uid == euid
 }
 
+#[allow(unsafe_code, reason = "Calls libc geteuid")]
 fn effective_uid() -> u32 {
     // SAFETY: `geteuid` has no preconditions and cannot fail.
     unsafe { libc::geteuid() }
@@ -1444,7 +1470,11 @@ fn seam_supports_atime() -> Option<bool> {
 #[cfg(test)]
 fn seam_read_atime(st: &libc::stat) -> Option<SystemTime> {
     let mtime = from_sec_nsec(st.st_mtime, st.st_mtime_nsec)?;
-    seam::read_at(st.st_dev as u64, st.st_ino as u64, mtime)
+    seam::read_at(
+        oxide_storage::volume::metadata_device_number(st.st_dev),
+        st.st_ino,
+        mtime,
+    )
 }
 
 #[cfg(not(test))]
@@ -1455,7 +1485,11 @@ fn seam_read_atime(_st: &libc::stat) -> Option<SystemTime> {
 #[cfg(test)]
 fn seam_note_armed(fp_fd: &SafeDir, name: &CStr, at: SystemTime) {
     if let Ok(st) = fp_fd.entry_stat(name) {
-        seam::note_armed(st.st_dev as u64, st.st_ino as u64, at);
+        seam::note_armed(
+            oxide_storage::volume::metadata_device_number(st.st_dev),
+            st.st_ino,
+            at,
+        );
     }
 }
 
@@ -1477,14 +1511,18 @@ fn from_sec_nsec(sec: libc::time_t, nsec: libc::c_long) -> Option<SystemTime> {
 
 fn to_timespec(time: SystemTime) -> Option<libc::timespec> {
     let elapsed = time.duration_since(UNIX_EPOCH).ok()?;
-    let tv_sec = libc::time_t::try_from(elapsed.as_secs()).ok()?;
-    let tv_nsec = libc::c_long::try_from(elapsed.subsec_nanos()).ok()?;
-    Some(libc::timespec { tv_sec, tv_nsec })
+    let seconds = libc::time_t::try_from(elapsed.as_secs()).ok()?;
+    let nanoseconds = libc::c_long::from(elapsed.subsec_nanos().cast_signed());
+    Some(libc::timespec {
+        tv_sec: seconds,
+        tv_nsec: nanoseconds,
+    })
 }
 
 struct SafeDir(OwnedFd);
 
 impl SafeDir {
+    #[allow(unsafe_code, reason = "Calls libc open")]
     fn open(path: &Path) -> io::Result<Self> {
         let name = c_string(path.as_os_str())?;
         // SAFETY: `name` is a NUL-terminated string live for the call.
@@ -1501,6 +1539,7 @@ impl SafeDir {
         Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
     }
 
+    #[allow(unsafe_code, reason = "Calls libc openat")]
     fn open_dir(&self, name: &CStr) -> io::Result<Self> {
         // SAFETY: `self.0` and `name` are live for the call.
         let fd = unsafe {
@@ -1517,16 +1556,18 @@ impl SafeDir {
         Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
     }
 
+    #[allow(unsafe_code, reason = "Calls libc fstat")]
     fn stat(&self) -> io::Result<libc::stat> {
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: `self.0` is an open descriptor and `stat` is valid for writes.
-        if unsafe { libc::fstat(self.0.as_raw_fd(), &mut stat) } == 0 {
+        if unsafe { libc::fstat(self.0.as_raw_fd(), &raw mut stat) } == 0 {
             Ok(stat)
         } else {
             Err(io::Error::last_os_error())
         }
     }
 
+    #[allow(unsafe_code, reason = "Calls libc fstatat")]
     fn entry_stat(&self, name: &CStr) -> io::Result<libc::stat> {
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: `self.0` and `name` are live for the call and `stat` is valid for writes.
@@ -1534,7 +1575,7 @@ impl SafeDir {
             libc::fstatat(
                 self.0.as_raw_fd(),
                 name.as_ptr(),
-                &mut stat,
+                &raw mut stat,
                 libc::AT_SYMLINK_NOFOLLOW,
             )
         } == 0
@@ -1545,6 +1586,7 @@ impl SafeDir {
         }
     }
 
+    #[allow(unsafe_code, reason = "Calls libc unlinkat")]
     fn unlink(&self, name: &CStr, is_dir: bool) -> io::Result<()> {
         let flags = if is_dir { libc::AT_REMOVEDIR } else { 0 };
         // SAFETY: `self.0` and `name` are live for the call.
@@ -1555,6 +1597,7 @@ impl SafeDir {
         }
     }
 
+    #[allow(unsafe_code, reason = "Calls libc utimensat")]
     fn set_atime(&self, name: &CStr, atime: SystemTime) -> io::Result<()> {
         let Some(atime_ts) = to_timespec(atime) else {
             return Err(io::Error::new(
@@ -1585,6 +1628,7 @@ impl SafeDir {
         }
     }
 
+    #[allow(unsafe_code, reason = "Calls libc fcntl")]
     fn names(&self, limit: usize) -> io::Result<Vec<CString>> {
         // SAFETY: self.0 is an open directory descriptor.
         let duplicate = unsafe { libc::fcntl(self.0.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
@@ -1612,6 +1656,7 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::path::PathBuf;
 
+    #[allow(unsafe_code, reason = "Calls libc utimensat")]
     fn set_times(path: &Path, atime: SystemTime, mtime: SystemTime) {
         let name = c_string(path.as_os_str()).unwrap();
         let times = [to_timespec(atime).unwrap(), to_timespec(mtime).unwrap()];
@@ -1672,7 +1717,7 @@ mod tests {
 
     fn test_limits() -> Limits {
         Limits {
-            max_age: Duration::from_secs(7 * 86_400),
+            max_age: Duration::from_hours(168),
             max_elapsed: Duration::from_secs(5),
             max_profiles: PRUNE_MAX_PROFILES,
             max_packages: PRUNE_MAX_PACKAGES,
@@ -1792,7 +1837,7 @@ mod tests {
         let _seam = seam::scope();
         let (root, store, key) = private_lease_fixture();
         let held = warm_lease(&store, &key);
-        let old = SystemTime::now() - Duration::from_secs(30 * 86_400);
+        let old = SystemTime::now() - Duration::from_hours(720);
 
         let stale = write_unit(
             &held.build_dir,
@@ -1857,7 +1902,7 @@ mod tests {
         let _seam = seam::scope();
         let (root, store, key) = private_lease_fixture();
         let held = warm_lease(&store, &key);
-        let old = SystemTime::now() - Duration::from_secs(30 * 86_400);
+        let old = SystemTime::now() - Duration::from_hours(720);
 
         let read = write_unit(
             &held.build_dir,
@@ -1896,7 +1941,7 @@ mod tests {
         let _seam = seam::scope();
         let (root, store, key) = private_lease_fixture();
         let held = warm_lease(&store, &key);
-        let old = SystemTime::now() - Duration::from_secs(30 * 86_400);
+        let old = SystemTime::now() - Duration::from_hours(720);
 
         let stale = write_unit(
             &held.build_dir,
@@ -1929,7 +1974,7 @@ mod tests {
         let _seam = seam::scope();
         let (root, store, key) = private_lease_fixture();
         let mut held = warm_lease(&store, &key);
-        let old = SystemTime::now() - Duration::from_secs(30 * 86_400);
+        let old = SystemTime::now() - Duration::from_hours(720);
         let stale = write_unit(
             &held.build_dir,
             "debug",
@@ -1965,7 +2010,7 @@ mod tests {
         let held = warm_lease(&store, &key);
         let outside = Fixture::new("prune-outside");
         outside.file("secret.txt");
-        let old = SystemTime::now() - Duration::from_secs(30 * 86_400);
+        let old = SystemTime::now() - Duration::from_hours(720);
 
         // Profile member with v1 `deps/`: entire member must be untouched even if
         // a matching `<pkg>/<16-hex>/fingerprint` subtree exists inside `build/`.
@@ -2043,7 +2088,7 @@ mod tests {
         let _seam = seam::scope();
         let (root, store, key) = private_lease_fixture();
         let held = warm_lease(&store, &key);
-        let old = SystemTime::now() - Duration::from_secs(30 * 86_400);
+        let old = SystemTime::now() - Duration::from_hours(720);
 
         let u1 = write_unit(&held.build_dir, "debug", "pkg1", "0000000000000001", b"1");
         let u2 = write_unit(&held.build_dir, "debug", "pkg2", "0000000000000002", b"2");

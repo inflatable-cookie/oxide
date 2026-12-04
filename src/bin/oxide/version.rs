@@ -22,6 +22,7 @@
 //! `git` or touches the network.
 
 use crate::handoff::{self, CANDIDATE_MAX_BYTES};
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -72,13 +73,11 @@ pub fn print_identity() {
     );
     match (wellformed_pin(EMBEDDED_PIN), wellformed_instance(EMBEDDED_INSTANCE)) {
         (Some(pin), Some(instance)) => {
-            text.push_str(&format!(
-                "  build: source pin {pin}, installer instance {instance}\n"
-            ));
+            let _ = writeln!(text, "  build: source pin {pin}, installer instance {instance}");
             let running = std::env::current_exe().ok();
             let home = crate::config::Facts::from_env().account_home();
             let provenance = provenance_in(running.as_deref(), home.as_deref(), pin, instance);
-            text.push_str(&format!("  provenance: {}\n", provenance.describe()));
+            let _ = writeln!(text, "  provenance: {}", provenance.describe());
         }
         _ => text.push_str(
             "  build: source pin unknown (this build carries no installer stamp)\n  provenance: unknown (an unstamped build cannot name its source)\n",
@@ -143,6 +142,7 @@ fn unverified(reason: impl Into<String>) -> Provenance {
 
 /// Provenance with the running executable and HOME injected, so unit tests
 /// never touch the process environment or a real installation.
+#[allow(unsafe_code, reason = "Calls libc geteuid")]
 pub(crate) fn provenance_in(
     running: Option<&Path>,
     home: Option<&Path>,
@@ -264,10 +264,7 @@ pub(crate) fn provenance_in(
 /// SHA-256 over exactly these receipt bytes.
 fn sha256(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    oxide_storage::lower_hex(&Sha256::digest(bytes))
 }
 
 #[cfg(test)]
@@ -294,7 +291,7 @@ mod tests {
                         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
                         break root;
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                     Err(error) => panic!("cannot create version fixture: {error}"),
                 }
             };

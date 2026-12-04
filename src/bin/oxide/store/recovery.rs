@@ -6,7 +6,7 @@
 //! positively closed.
 
 use super::control_io::{idle_slot_evicted_message, lease_error, probe_lock, Probe};
-use super::*;
+use super::{Backend, Flush, Lease, Lost, Phase, Record, Recovery, State, Store};
 use crate::process;
 use oxide_storage::lease::managed::{evict_idle_slot, flush_volume, recover};
 use oxide_storage::lease::{LeaseError, LedgerSlot, LedgerView, SlotOccupancy};
@@ -216,8 +216,9 @@ impl Store {
     }
 
     fn sample_return_flush(&self) -> Result<std::time::Duration, LeaseError> {
-        let _timing = oxide_storage::timing::span(oxide_storage::timing::Phase::Flush);
         use oxide_storage::lease::admission_cost::front;
+
+        let _timing = oxide_storage::timing::span(oxide_storage::timing::Phase::Flush);
         let _flush = front::span(front::Phase::Flush);
         flush_volume(&self.pool)
     }

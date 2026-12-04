@@ -164,17 +164,17 @@ pub fn report_status(measured: bool, remaining_ms: u64) {
             return;
         }
     };
-    if !measured {
-        println!(
-            "cargo home: {} not measured by status; use `oxide status --measure`",
-            home.display()
-        );
-    } else {
+    if measured {
         match measure_with(&home, remaining_ms) {
             Ok(Some(measure)) => println!("cargo home: {} {}", home.display(), measure.describe()),
             Ok(None) => println!("cargo home: {} absent", home.display()),
             Err(error) => println!("cargo home: {} not measured ({error})", home.display()),
         }
+    } else {
+        println!(
+            "cargo home: {} not measured by status; use `oxide status --measure`",
+            home.display()
+        );
     }
     println!(
         "  Cargo cleans it itself only at the end of an online build or fetch, at most once a day; --offline, --frozen or net.offline, a held cache lock or an earlier failure skip it. `oxide clean --cargo-cache` asks for one pass"
@@ -397,14 +397,13 @@ fn bounded_stdout(
     // keeps the pipe open cannot extend the caller's wait past `timeout` in
     // total, as a second full bound after the child exited would.
     let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-    let bytes = match receiver.recv_timeout(remaining) {
-        Ok(read) => read.map_err(|error| format!("cannot read Cargo -V output: {error}"))?,
-        Err(_) => {
-            // A process in the group still holds the pipe open. Stop the whole
-            // group so it cannot keep running unseen.
-            crate::describe::stop_group_and_reap(&mut child);
-            return Err("Cargo -V output did not finish".to_owned());
-        }
+    let bytes = if let Ok(read) = receiver.recv_timeout(remaining) {
+        read.map_err(|error| format!("cannot read Cargo -V output: {error}"))?
+    } else {
+        // A process in the group still holds the pipe open. Stop the whole
+        // group so it cannot keep running unseen.
+        crate::describe::stop_group_and_reap(&mut child);
+        return Err("Cargo -V output did not finish".to_owned());
     };
     if bytes.len() as u64 > cap {
         return Err(format!("Cargo -V output is over {cap} bytes"));
@@ -504,15 +503,12 @@ pub(crate) fn read_config(path: &Path) -> Result<serde_json::Value, String> {
     };
     let text = String::from_utf8(bytes).map_err(|_| unreadable("is not UTF-8".to_owned()))?;
     toml::from_str(&text).map_err(|error| {
-        let line = error
-            .span()
-            .map(|span| {
-                format!(
-                    " (line {})",
-                    text[..span.start].bytes().filter(|&b| b == b'\n').count() + 1
-                )
-            })
-            .unwrap_or_default();
+        let line = error.span().map_or_default(|span| {
+            format!(
+                " (line {})",
+                text[..span.start].bytes().filter(|&b| b == b'\n').count() + 1
+            )
+        });
         unreadable(format!(
             "cannot be parsed as TOML{line}; Oxide refuses a config it cannot read"
         ))
@@ -672,6 +668,10 @@ fn closed_proxy() -> Result<ClosedProxy, String> {
 
 /// What Cargo's `gc` trace showed for one run.
 #[derive(Debug, Default)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "A Cargo trace can report more than one signal"
+)]
 struct Signals {
     running: bool,
     frequency_skip: bool,
@@ -832,7 +832,7 @@ pub fn run_cache_clean(args: &[OsString]) -> Result<u8, String> {
                 lock.display()
             )))
         }
-        Err(FileRead::NotRegular) | Err(FileRead::Oversize) => {
+        Err(FileRead::NotRegular | FileRead::Oversize) => {
             return Err(refuse(format!(
                 "{} is not a regular file of at most 16 MiB",
                 lock.display()
@@ -976,6 +976,7 @@ mod tests {
     /// the caller for nearly twice the timeout. One deadline covers both, and
     /// the timeout stops the whole group.
     #[test]
+    #[allow(unsafe_code, reason = "Calls libc kill")]
     fn output_held_open_by_a_grandchild_stays_within_one_deadline() {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

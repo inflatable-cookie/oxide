@@ -290,7 +290,7 @@ pub(in crate::outputs) fn transition_at(
     let sibling = sibling_link(&link, generation);
     match fs::symlink_metadata(&sibling) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            symlink(&member_destination(&to.root, member), &sibling).map_err(|error| {
+            symlink(member_destination(&to.root, member), &sibling).map_err(|error| {
                 format!(
                     "cannot create the transition link {}: {error}",
                     sibling.display()
@@ -343,11 +343,10 @@ pub(in crate::outputs) fn transition_at(
     context.crash_point("renamed")?;
     let prepared = writing
         .prepared_ref()
-        .clone()
         .ok_or("the prepared receipt lost its transition")?;
     // Commit from the write-ahead receipt: it is the one that carries this
     // placement, which a first member link adds here.
-    finish_commit(context, &writing, &prepared)
+    finish_commit(context, &writing, prepared)
 }
 
 /// Commit a prepared transition whose new link is live.
@@ -413,10 +412,10 @@ pub(in crate::outputs) fn finish_commit(
 }
 
 pub(in crate::outputs) fn sibling_link(link: &Path, generation: u64) -> PathBuf {
-    let name = link
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "target".to_owned());
+    let name = link.file_name().map_or_else(
+        || "target".to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
     link.with_file_name(format!(".{name}.oxide-new-{generation}"))
 }
 
@@ -436,6 +435,7 @@ pub(in crate::outputs) fn publish_link(
 }
 
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code, reason = "Calls libc renamex_np")]
 pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     let from = path_c_string(from)?;
     let to = path_c_string(to)?;
@@ -472,7 +472,6 @@ pub(in crate::outputs) fn replay(context: &Context, receipt: Receipt) -> Result<
     }
     let prepared = receipt
         .prepared_ref()
-        .clone()
         .ok_or("the prepared receipt names no transition")?;
     // A first conversion publishes its link during replay too: the same
     // prerequisite is rechecked under the caller's binding mutex, with no
@@ -483,7 +482,7 @@ pub(in crate::outputs) fn replay(context: &Context, receipt: Receipt) -> Result<
         .map(|placement| placement.member.clone())
         .ok_or_else(|| {
             stop_unknown(
-                &prepared,
+                prepared,
                 "its link is not this checkout's target or a profile member of this receipt",
             )
         })?;
@@ -507,7 +506,7 @@ pub(in crate::outputs) fn replay(context: &Context, receipt: Receipt) -> Result<
     let link = prepared.link.clone();
     if link_path(&context.workspace, &member) != link {
         return Err(stop_unknown(
-            &prepared,
+            prepared,
             "its link is not this checkout's link for that placement",
         ));
     }
@@ -524,7 +523,7 @@ pub(in crate::outputs) fn replay(context: &Context, receipt: Receipt) -> Result<
             Ok(read) if read == expected => true,
             Ok(read) => {
                 return Err(stop_unknown(
-                    &prepared,
+                    prepared,
                     &format!(
                         "{} selects {}, not the prepared root {}",
                         sibling.display(),
@@ -535,20 +534,20 @@ pub(in crate::outputs) fn replay(context: &Context, receipt: Receipt) -> Result<
             }
             Err(error) => {
                 return Err(stop_unknown(
-                    &prepared,
+                    prepared,
                     &format!("cannot read {}: {error}", sibling.display()),
                 ))
             }
         },
         Ok(_) => {
             return Err(stop_unknown(
-                &prepared,
+                prepared,
                 &format!("{} exists and is not a link", sibling.display()),
             ))
         }
         Err(error) => {
             return Err(stop_unknown(
-                &prepared,
+                prepared,
                 &format!("cannot inspect {}: {error}", sibling.display()),
             ))
         }
@@ -559,7 +558,7 @@ pub(in crate::outputs) fn replay(context: &Context, receipt: Receipt) -> Result<
     // already-renamed target is contradictory.
     if renamed && sibling_live {
         return Err(stop_unknown(
-            &prepared,
+            prepared,
             "the target already selects the prepared root but the prepared sibling still exists",
         ));
     }
@@ -578,15 +577,15 @@ pub(in crate::outputs) fn replay(context: &Context, receipt: Receipt) -> Result<
     // both roots and the prepared receipt exactly as they are.
     let _binding = if owned_new && (renamed || (sibling_live && old_live)) {
         Some(
-            validate_prepared(context, &prepared)
-                .map_err(|reason| stop_unknown(&prepared, &reason))?,
+            validate_prepared(context, prepared)
+                .map_err(|reason| stop_unknown(prepared, &reason))?,
         )
     } else {
         None
     };
     // 1. The rename already happened: commit.
     if owned_new && renamed {
-        return finish_commit(context, &receipt, &prepared);
+        return finish_commit(context, &receipt, prepared);
     }
     // 2. The sibling link is live: retry the rename under the barrier.
     if owned_new && sibling_live && old_live {
@@ -604,24 +603,24 @@ pub(in crate::outputs) fn replay(context: &Context, receipt: Receipt) -> Result<
             .map_err(|error| format!("cannot read {}: {error}", link.display()))?;
         if live != expected {
             return Err(stop_unknown(
-                &prepared,
+                prepared,
                 "the replayed link does not read back as the prepared member destination",
             ));
         }
-        return finish_commit(context, &receipt, &prepared);
+        return finish_commit(context, &receipt, prepared);
     }
     // 3. Nothing was published: roll the preparation back, keeping the old
     //    selection and any root the attempt created. Only a positively absent
     //    sibling means nothing was published.
     if sibling_live {
         return Err(stop_unknown(
-            &prepared,
+            prepared,
             "the prepared sibling exists but neither its rename nor a rollback is safe",
         ));
     }
     if !old_live {
         return Err(stop_unknown(
-            &prepared,
+            prepared,
             "neither the prepared sibling nor the receipt's old target link is live",
         ));
     }

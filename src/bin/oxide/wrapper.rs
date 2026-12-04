@@ -14,6 +14,7 @@
 
 use crate::cargo_home;
 use std::ffi::{OsStr, OsString};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -171,6 +172,7 @@ fn kache_program() -> Result<PathBuf, String> {
     Ok(program)
 }
 
+#[allow(unsafe_code, reason = "Calls libc geteuid")]
 fn candidate_for(
     program: PathBuf,
     cache: PathBuf,
@@ -180,10 +182,7 @@ fn candidate_for(
     use sha2::{Digest, Sha256};
     use std::os::unix::ffi::OsStrExt;
     let hash = Sha256::digest(identity.as_os_str().as_bytes());
-    let tag = hash[..8]
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
+    let tag = oxide_storage::lower_hex(&hash[..8]);
     let temp_dir = std::env::temp_dir();
     let primary_runtime = temp_dir.join(format!("ok-{tag}"));
     let primary_socket = primary_runtime.join("k.sock");
@@ -213,10 +212,7 @@ fn candidate_for(
     let config = runtime.join("kache.toml");
     let socket = runtime.join("k.sock");
     let program_hash = Sha256::digest(program.as_os_str().as_bytes());
-    let program_tag = program_hash[..8]
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
+    let program_tag = oxide_storage::lower_hex(&program_hash[..8]);
     let shim = runtime.join(format!("shim-{program_tag}"));
     if (!runtime.is_absolute() && !test_relative_runtime)
         || socket.as_os_str().as_bytes().len() >= KACHE_SOCKET_PATH_LIMIT
@@ -268,7 +264,7 @@ fn kache_short_runtime_root() -> Result<Option<PathBuf>, &'static str> {
         if !current_dir.starts_with(task_root) {
             return Err("test working directory is outside assigned scratch");
         }
-        return Ok(Some(PathBuf::new()));
+        Ok(Some(PathBuf::new()))
     }
     #[cfg(not(debug_assertions))]
     Ok(None)
@@ -292,8 +288,7 @@ impl Kache {
         };
         let max_size = self
             .max_size
-            .map(|size| format!("local_max_size = {size:?}\n"))
-            .unwrap_or_default();
+            .map_or_default(|size| format!("local_max_size = {size:?}\n"));
         Ok(format!("[cache]\nlocal_store = {}\n{max_size}runtime_dir = {}\nlocal_only = true\nignore_env = false\nauto_clean_orphaned_targets = false\nauto_share_target_files = false\nauto_clean_unused_units_days = 0\nauto_clean_outdated_units = false\nauto_clean_idle_targets_days = 0\nauto_recover_targets = false\nseed_new_targets = false\n", path(&self.cache)?, path(&self.runtime)?))
     }
 
@@ -304,18 +299,17 @@ impl Kache {
         };
         let mut script = format!("#!/bin/sh\nunset KACHE_HOST_CONFIG KACHE_TRUST_DOMAIN\nKACHE_CONFIG={}\nKACHE_CACHE_DIR={}\nKACHE_RUNTIME_DIR={}\nKACHE_SOCKET_PATH={}\nKACHE_LOCAL_ONLY=1\nexport KACHE_CONFIG KACHE_CACHE_DIR KACHE_RUNTIME_DIR KACHE_SOCKET_PATH KACHE_LOCAL_ONLY\n", quote(&self.config)?, quote(&self.cache)?, quote(&self.runtime)?, quote(&self.socket)?);
         for name in MUTATORS {
-            script.push_str(&format!("{name}=0; export {name}\n"));
+            let _ = writeln!(script, "{name}=0; export {name}");
         }
         if let Some(max_size) = self.max_size {
-            script.push_str(&format!(
-                "KACHE_MAX_SIZE={max_size}; export KACHE_MAX_SIZE\n"
-            ));
+            let _ = writeln!(script, "KACHE_MAX_SIZE={max_size}; export KACHE_MAX_SIZE");
         }
-        script.push_str(&format!("exec {} \"$@\"\n", quote(&self.program)?));
+        let _ = writeln!(script, "exec {} \"$@\"", quote(&self.program)?);
         Ok(script)
     }
 
     /// Check existing state without creating it; missing state is prepared on a build.
+    #[allow(unsafe_code, reason = "Calls libc geteuid")]
     pub fn inspect(&self) -> Result<(), String> {
         use std::os::unix::fs::MetadataExt;
         for path in [&self.cache, &self.runtime] {
@@ -422,6 +416,7 @@ fn write_private_file(path: &Path, text: &[u8], mode: u32) -> Result<(), String>
     verify_private_file(path, text, mode)
 }
 
+#[allow(unsafe_code, reason = "Calls libc geteuid")]
 fn verify_private_file(path: &Path, text: &[u8], mode: u32) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
     let metadata = std::fs::symlink_metadata(path)
@@ -471,6 +466,7 @@ fn private_cache_dir(path: &Path) -> Result<(), String> {
     verify_cache_marker(path)
 }
 
+#[allow(unsafe_code, reason = "Calls libc geteuid")]
 fn verify_cache_marker(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
     let marker = path.join(".oxide-kache-v1");
@@ -488,6 +484,7 @@ fn verify_cache_marker(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[allow(unsafe_code, reason = "Calls libc geteuid")]
 fn private_dir(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     let mut builder = std::fs::DirBuilder::new();
@@ -541,7 +538,7 @@ pub fn inherited(config_args: &[OsString]) -> Inherited {
         config_values(config_args),
         std::env::var_os("CARGO_BUILD_RUSTC_WRAPPER").as_deref(),
         files,
-        |path| cargo_home::read_config(path),
+        cargo_home::read_config,
     )
 }
 
@@ -628,9 +625,8 @@ fn inherited_from(
     };
     for file in &files {
         let source = shown(&file.display().to_string());
-        let parsed = match read(file) {
-            Ok(parsed) => parsed,
-            Err(_) => return Inherited::Unknown(format!("{source} cannot be read")),
+        let Ok(parsed) = read(file) else {
+            return Inherited::Unknown(format!("{source} cannot be read"));
         };
         match from_document(&parsed) {
             Found::Value(value) => return program(value, &source),
@@ -703,10 +699,7 @@ pub(crate) fn config_values(args: &[OsString]) -> Result<Vec<String>, String> {
             break;
         }
         if text == "--config" {
-            let value = match iter.next() {
-                Some(value) => value,
-                None => break,
-            };
+            let Some(value) = iter.next() else { break };
             match value.to_str() {
                 Some(value) => values.push(value.to_owned()),
                 None => return Err("a --config value is not valid UTF-8".to_owned()),
@@ -778,6 +771,10 @@ mod tests {
     use super::*;
     use std::os::unix::ffi::OsStrExt;
 
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "Test cases use this constructor for a present environment value"
+    )]
     fn os(value: &str) -> Option<&OsStr> {
         Some(OsStr::new(value))
     }
@@ -956,8 +953,7 @@ mod tests {
     #[test]
     fn config_files_follow_cargos_choice_of_one_file_per_directory() {
         let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+            .map_or_else(std::env::temp_dir, PathBuf::from);
         let root = base.join(format!("oxide-wrapper-files-{}", std::process::id()));
         let cwd = root.join("work/app");
         let home = root.join("cargo-home");

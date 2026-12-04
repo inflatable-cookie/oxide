@@ -224,7 +224,7 @@ fn idle_exec_yields_and_concurrent_nested_builds_share_one_permit() {
     let fixture = Fixture::new();
     let other = fixture.install_blocking_cargo();
     let mut outer = fixture.spawn(
-        &mut fixture
+        fixture
             .command()
             .env("GATES", fixture.scratch.path())
             .args([
@@ -266,7 +266,7 @@ fn idle_exec_yields_and_concurrent_nested_builds_share_one_permit() {
     // before the test does. It ends when the test writes `other.done`, or when
     // teardown releases its gate after a failed assertion.
     let mut unrelated = fixture.spawn(
-        &mut fixture
+        fixture
             .command()
             .current_dir(&other)
             .env("BUILD_GATE", fixture.scratch.path().join("other"))
@@ -321,7 +321,7 @@ fn a_crashed_nested_build_returns_its_borrow_while_exec_keeps_the_slot() {
     let fixture = Fixture::new();
     let other = fixture.install_blocking_cargo();
     let mut outer = fixture.spawn(
-        &mut fixture
+        fixture
             .command()
             .env("GATES", fixture.scratch.path())
             .args([
@@ -367,12 +367,13 @@ fn a_crashed_nested_build_returns_its_borrow_while_exec_keeps_the_slot() {
 /// admission lock only once the wait has begun, and drops it only after the
 /// budget has ended, so no clock decides the outcome.
 #[test]
+#[allow(unsafe_code, reason = "Calls libc flock")]
 fn an_admission_budget_ending_during_a_release_wait_exits_124_and_releases() {
     let fixture = Fixture::new();
     let stderr_path = fixture.scratch.path().join("check.stderr");
     let stderr = fs::File::create(&stderr_path).unwrap();
     let mut check = fixture.spawn(
-        &mut fixture
+        fixture
             .command()
             .env("OXIDE_TEST_RELEASE_GATE", fixture.scratch.path())
             .stderr(std::process::Stdio::from(stderr))
@@ -418,26 +419,24 @@ fn an_admission_budget_ending_during_a_release_wait_exits_124_and_releases() {
 /// A failed assertion drops its handles while a scenario is still waiting.
 /// Teardown must release and reap the process before the fixture is removed.
 #[test]
+#[allow(unsafe_code, reason = "Calls libc kill")]
 fn teardown_reaps_a_waiting_scenario_before_removing_its_fixture() {
     let fixture = Fixture::new();
     let pid = {
-        let mut outer = fixture.spawn(
-            &mut fixture
-                .command()
-                .env("GATES", fixture.scratch.path())
-                .args([
-                    "exec",
-                    "--execution-budget",
-                    OUTER_WINDOW,
-                    "--",
-                    "/bin/sh",
-                    "-ec",
-                    r#"
+        let mut outer = fixture.spawn(fixture.command().env("GATES", fixture.scratch.path()).args(
+            [
+                "exec",
+                "--execution-budget",
+                OUTER_WINDOW,
+                "--",
+                "/bin/sh",
+                "-ec",
+                r#"
             touch "$GATES/outer.ready"
             while [ ! -f "$GATES/outer.done" ]; do sleep 0.02; done
             "#,
-                ]),
-        );
+            ],
+        ));
         fixture.await_gate("outer.ready", &mut outer);
         outer.id()
     };
@@ -681,7 +680,7 @@ fn a_nested_command_that_joins_the_fallback_takes_the_outer_window() {
     let record = fixture.scratch.path().join("endpoint");
     let release = fixture.scratch.path().join("release");
     let mut outer = fixture.spawn(
-        &mut fixture
+        fixture
             .command()
             .env("TMPDIR", &long)
             .env("TMP", &long)
@@ -804,7 +803,7 @@ fn with_broker(
         reader.read_line(&mut line).unwrap();
         let join: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(join["body"]["type"], "join");
-        assert!(join["body"]["token"].as_str() == Some(TOKEN));
+        assert_eq!(join["body"]["token"].as_str(), Some(TOKEN));
         writeln!(
             reader.get_mut(),
             "{{\"version\":1,\"body\":{{\"type\":\"joined\",\"session_id\":\"test\",\"member_id\":1,\"permit_mode\":\"inherited\",\"remaining_execution_ms\":{remaining_ms}}}}}"
@@ -855,6 +854,7 @@ fn exhausted_outer_window_refuses_before_opening_a_pool() {
     assert!(!fixture.scratch.path().join("cargo.log").exists());
 }
 
+#[allow(unsafe_code, reason = "Calls libc fcntl")]
 fn pass_budget_event_pipe(command: &mut Command, writer: std::io::PipeWriter) {
     let fd = writer.as_raw_fd();
     // SAFETY: the pipe is new and writer owns the open descriptor.

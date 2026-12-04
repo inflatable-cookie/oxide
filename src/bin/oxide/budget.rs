@@ -291,6 +291,10 @@ struct LiveExecution {
     stop: Option<Instant>,
 }
 
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "Budget warning and event flags are independent"
+)]
 struct State {
     started: Instant,
     invocation: String,
@@ -367,7 +371,7 @@ pub(super) fn cap_to_outer(deadline: Instant) -> Result<(), String> {
             .map_or(deadline, |entry| entry.expires.min(deadline));
         let limit = expires.saturating_duration_since(state.started);
         state.options.admission = Some(limit);
-        state.admission = Some(Admission { expires, limit });
+        state.admission = Some(Admission { limit, expires });
         state.outer_deadline = Some(deadline);
         oxide_storage::lease::set_admission_deadline(Some(expires));
     });
@@ -669,7 +673,7 @@ pub fn finished(
             "seq": seq,
             "event": "finished",
             "outcome": outcome.label(),
-            "stop_origin": state.origin.map(|origin| origin.label()),
+            "stop_origin": state.origin.map(Origin::label),
             "child_exit_code": code.and_then(|code| u32::try_from(code).ok()),
             "child_signal": signal.map(|signal| u64::try_from(signal).unwrap_or(0)),
             "admission_ms": state.options.admission.map(millis),
@@ -742,6 +746,7 @@ impl Events {
     /// Validate the caller's descriptor before any store effect, then take a
     /// private close-on-exec duplicate. Nothing here mutates shared open-file
     /// description flags or the parent's descriptor table.
+    #[allow(unsafe_code, reason = "Uses POSIX descriptor and file operations")]
     fn open(fd: RawFd) -> Result<Self, String> {
         if !sigpipe_ignored() {
             return Err(
@@ -751,7 +756,7 @@ impl Events {
         }
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: `stat` is a live, writable struct.
-        if unsafe { libc::fstat(fd, &mut stat) } != 0 {
+        if unsafe { libc::fstat(fd, &raw mut stat) } != 0 {
             return Err(format!(
                 "--budget-events {fd} is not an open descriptor ({}); pass a writable pipe",
                 std::io::Error::last_os_error()
@@ -803,6 +808,7 @@ impl Events {
     }
 
     /// One `write(2)` of one bounded record. Never retries, never waits.
+    #[allow(unsafe_code, reason = "Calls libc write")]
     fn write(&mut self, record: &str) -> bool {
         let mut line = record.as_bytes().to_vec();
         line.push(b'\n');
@@ -823,10 +829,11 @@ impl Events {
 
 /// Whether this process ignores SIGPIPE, as pinned Rust 1.100.0 `std` does at
 /// startup. Read-only query: no disposition is installed or changed.
+#[allow(unsafe_code, reason = "Calls libc sigaction")]
 pub fn sigpipe_ignored() -> bool {
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
     // SAFETY: a null request with a valid output pointer only reads.
-    if unsafe { libc::sigaction(libc::SIGPIPE, std::ptr::null(), &mut action) } != 0 {
+    if unsafe { libc::sigaction(libc::SIGPIPE, std::ptr::null(), &raw mut action) } != 0 {
         return false;
     }
     action.sa_sigaction == libc::SIG_IGN
@@ -1239,7 +1246,7 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(options.events, Some(3));
-        assert!(rest.is_empty());
+        assert_eq!(rest, [] as [std::ffi::OsString; 0]);
     }
 
     #[test]
@@ -1310,7 +1317,10 @@ mod tests {
         let outer = admission + Duration::from_secs(8);
         cap_to_outer(outer).unwrap();
         assert_eq!(admission_deadline(), Some(admission));
-        arm_execution(admission - Duration::from_secs(1), Phase::PrimaryCargo);
+        arm_execution(
+            admission.checked_sub(Duration::from_secs(1)).unwrap(),
+            Phase::PrimaryCargo,
+        );
         assert_eq!(execution_deadline(), Some(outer));
         clear();
 
@@ -1321,8 +1331,14 @@ mod tests {
         });
         cap_to_outer(outer).unwrap();
         assert_eq!(admission_deadline(), Some(outer));
-        arm_execution(outer - Duration::from_secs(3), Phase::PrimaryCargo);
-        assert_eq!(execution_deadline(), Some(outer - Duration::from_secs(2)));
+        arm_execution(
+            outer.checked_sub(Duration::from_secs(3)).unwrap(),
+            Phase::PrimaryCargo,
+        );
+        assert_eq!(
+            execution_deadline(),
+            Some(outer.checked_sub(Duration::from_secs(2)).unwrap())
+        );
         clear();
     }
 
@@ -1518,7 +1534,10 @@ mod tests {
         clear();
     }
 
+    #[allow(unsafe_code, reason = "Uses POSIX pipe or terminal descriptors")]
     fn pipe(nonblocking: bool) -> (std::fs::File, std::fs::File) {
+        use std::os::unix::io::FromRawFd;
+
         let mut fds = [0_i32; 2];
         // SAFETY: two valid output slots.
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
@@ -1535,7 +1554,6 @@ mod tests {
             libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC);
             libc::fcntl(fds[1], libc::F_SETFD, libc::FD_CLOEXEC);
         }
-        use std::os::unix::io::FromRawFd;
         // SAFETY: both descriptors are owned by the returned files.
         unsafe {
             (
@@ -1626,7 +1644,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(unsafe_code, reason = "Uses POSIX pipe or terminal descriptors")]
     fn a_broken_reader_disables_the_stream_and_never_panics() {
+        use std::os::unix::fs::MetadataExt;
+
         let (reader, writer) = pipe(true);
         clear();
         install(Options {
@@ -1636,7 +1657,6 @@ mod tests {
         })
         .unwrap();
         let fd = events_fd().unwrap();
-        use std::os::unix::fs::MetadataExt;
         let reader_info = reader.metadata().unwrap();
         let writer_info = writer.metadata().unwrap();
         drop(reader);
@@ -1647,7 +1667,7 @@ mod tests {
             revents: 0,
         };
         // SAFETY: one initialized descriptor row; timeout zero never waits.
-        let polled = unsafe { libc::poll(&mut observation, 1, 0) };
+        let polled = unsafe { libc::poll(&raw mut observation, 1, 0) };
         // SAFETY: read-only flag observations on the still-owned descriptors.
         let (duplicate_flags, writer_flags) = unsafe {
             (
@@ -1664,6 +1684,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(unsafe_code, reason = "Calls libc write")]
     fn a_full_pipe_loses_later_records_without_blocking() {
         let (_reader, writer) = pipe(true);
         clear();
@@ -1807,8 +1828,13 @@ mod lock_wait_tests {
     }
 
     #[test]
+    #[allow(unsafe_code, reason = "Uses POSIX pipe or terminal descriptors")]
     fn arm_execution_clears_admission_deadline_while_preserving_program_started_limit() {
+        use std::os::unix::io::AsRawFd;
+
         let (mut reader, writer) = {
+            use std::os::unix::io::FromRawFd;
+
             let mut fds = [0_i32; 2];
             assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
             unsafe {
@@ -1817,7 +1843,6 @@ mod lock_wait_tests {
                 libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC);
                 libc::fcntl(fds[1], libc::F_SETFD, libc::FD_CLOEXEC);
             }
-            use std::os::unix::io::FromRawFd;
             unsafe {
                 (
                     std::fs::File::from_raw_fd(fds[0]),
@@ -1825,7 +1850,6 @@ mod lock_wait_tests {
                 )
             }
         };
-        use std::os::unix::io::AsRawFd;
         clear();
         install(Options {
             admission: Some(Duration::from_millis(1)),
@@ -1841,7 +1865,9 @@ mod lock_wait_tests {
         // RunProgram, while clearing the admission deadline so post-build
         // locks are never refused on admission expiry.
         arm_execution(
-            Instant::now() - Duration::from_millis(5),
+            Instant::now()
+                .checked_sub(Duration::from_millis(5))
+                .unwrap(),
             Phase::PrimaryCargo,
         );
         assert_eq!(admission_deadline(), None);

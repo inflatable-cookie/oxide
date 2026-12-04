@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 pub struct Scratch(pub PathBuf);
 
 impl Scratch {
+    #[allow(unsafe_code, reason = "Calls libc mkdtemp")]
     pub fn new(prefix: &str) -> Self {
         let base = std::env::var_os("OXIDE_TEST_INTERNAL_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+            .map_or_else(std::env::temp_dir, PathBuf::from);
         let template = base.join(format!("{prefix}.XXXXXX"));
         let mut name = CString::new(template.as_os_str().as_bytes())
             .unwrap()

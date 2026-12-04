@@ -69,9 +69,10 @@ fn quick_without_dependency_debug_preserves_workspace_feedback() {
     )
     .unwrap();
 
-    let rustup_home = std::env::var_os("RUSTUP_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap()).join(".rustup"));
+    let rustup_home = std::env::var_os("RUSTUP_HOME").map_or_else(
+        || PathBuf::from(std::env::var_os("HOME").unwrap()).join(".rustup"),
+        PathBuf::from,
+    );
     let invoke = |args: &[&str]| -> Output {
         let output = private_env(root, &root.join("bin"), &pool)
             .current_dir(&app)

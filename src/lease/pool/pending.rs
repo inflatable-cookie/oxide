@@ -55,6 +55,10 @@ pub struct PendingEviction {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+#[allow(
+    clippy::struct_field_names,
+    reason = "records is the persisted document field name"
+)]
 struct Records {
     version: u32,
     store_id: String,
@@ -106,14 +110,11 @@ pub(super) fn read(pool: &Path) -> Result<Vec<PendingEviction>, LeaseError> {
 pub(super) fn read_quarantining(pool: &Path) -> Result<(Vec<PendingEviction>, bool), LeaseError> {
     match read(pool) {
         Ok(records) => Ok((records, false)),
-        Err(error)
-            if matches!(
-                error,
-                LeaseError::UnknownAccounting
-                    | LeaseError::UnexpectedEntry { .. }
-                    | LeaseError::LedgerExhausted
-            ) =>
-        {
+        Err(
+            LeaseError::UnknownAccounting
+            | LeaseError::UnexpectedEntry { .. }
+            | LeaseError::LedgerExhausted,
+        ) => {
             let aside = pool
                 .join(MANAGED_NAME)
                 .join(format!("{RECORDS_NAME}.quarantine-{}", random_hex(8)?));
@@ -174,8 +175,7 @@ pub(super) fn remove_settled(pool: &Path, settled: &[PendingEviction]) -> Result
     let mut records = read(pool)?;
     let store_id = records
         .first()
-        .map(|record| record.store_id.clone())
-        .unwrap_or_else(|| String::new());
+        .map_or_else(String::new, |record| record.store_id.clone());
     records.retain(|known| {
         !settled.iter().any(|done| {
             done.slot_id == known.slot_id
@@ -269,7 +269,7 @@ pub fn settle(pool: &Path) -> Result<Vec<String>, LeaseError> {
     // Recovery trash may remain even after its pending record was dropped.
     // Sweep it here, never while opening the pool under its lock.
     #[cfg(test)]
-    POOL_LOCK_FREE.with(|free| free.set(!crate::lease::pool::pool_lock_is_held(pool)));
+    POOL_LOCK_FREE.with(|free| free.set(!super::lock::pool_lock_is_held(pool)));
     #[cfg(test)]
     let swept = if FAIL_SWEEP.with(|flag| flag.replace(false)) {
         Err("injected sweep failure".to_owned())
@@ -298,12 +298,12 @@ pub fn settle(pool: &Path) -> Result<Vec<String>, LeaseError> {
             // is held, so a large tree's deletion cannot delay another
             // admission (oxide#324). A non-blocking exclusive flock from this
             // same process succeeds only when nobody holds it.
-            let free = !crate::lease::pool::pool_lock_is_held(pool);
+            let free = !super::lock::pool_lock_is_held(pool);
             POOL_LOCK_FREE.with(|flag| flag.set(flag.get() && free));
         }
         match storage.evict_in(record.area_folder.as_deref(), &record.root_id) {
             Ok(evicted) => {
-                if let Err(error) = require_deleted(evicted) {
+                if let Err(error) = require_deleted(&evicted) {
                     // The root is out of the way; only the trash copy stayed.
                     messages.push(error.to_string());
                 }
@@ -359,10 +359,11 @@ fn bump_writer_on_next_settle() {
 
 #[cfg(test)]
 fn maybe_bump_writer(pool: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
     if !BUMP_WRITER.with(|flag| flag.replace(false)) {
         return;
     }
-    use std::os::unix::fs::PermissionsExt;
     let control = pool.join(MANAGED_NAME);
     fs::create_dir_all(&control).expect("the control directory");
     fs::set_permissions(&control, fs::Permissions::from_mode(0o700)).expect("control mode");
@@ -401,8 +402,7 @@ mod regressions {
 
     fn fixture(label: &str) -> (PathBuf, PathBuf, PathBuf) {
         let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+            .map_or_else(std::env::temp_dir, PathBuf::from);
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_nanos());

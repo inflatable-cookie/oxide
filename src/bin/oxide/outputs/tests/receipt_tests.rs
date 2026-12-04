@@ -116,12 +116,11 @@ fn a_contradictory_version_one_receipt_is_refused_by_both_readers() {
     }
 }
 
-/// The real run's terminal image for an actually pruned version-1 root is
-/// the current receipt shape; it is deterministic, pinned by the caller's
-/// digest, and published only through the existing terminal transaction.
-
-/// A committed profile receipt for `debug` and `release` on one root.
-
+/// A profile receipt places members independently: a detach leaves every
+/// member unselected, and the per-member transitions that re-adopt them
+/// must be able to write a receipt where one member is committed while the
+/// others are still unselected. The whole-target receipt keeps the strict
+/// rule, and no profile receipt may select nothing at all.
 #[test]
 fn profile_receipts_place_members_independently_but_always_select_one() {
     let fixture = Fixture::new();
@@ -374,6 +373,9 @@ fn a_prepared_profile_placement_keeps_the_others_committed() {
     assert!(orphan.validate(&fixture.checkout, &id).is_err());
 }
 
+/// A receipt write publishes through the registry authority: a committed
+/// transition has one selected row, and a prepared transition keeps that
+/// committed root selected while the proposed root is pending.
 #[test]
 fn a_receipt_write_publishes_registry_rows_and_prepared_keeps_selection() {
     let fixture = Fixture::new();
@@ -434,6 +436,10 @@ fn a_receipt_write_publishes_registry_rows_and_prepared_keeps_selection() {
     );
 }
 
+/// A future root's nonce is reserved durably (receipt plus pending
+/// registry row), the transition that creates the root uses exactly that
+/// nonce and consumes the reservation, and cancellation runs through its
+/// journal so a stale starter holding the old nonce refuses.
 #[test]
 fn a_reserved_root_nonce_is_created_exactly_and_cancels_through_its_journal() {
     let fixture = Fixture::new();
@@ -632,11 +638,6 @@ fn profile_reservation_drop_history_and_cancellation_controls() {
     assert_eq!(authority_tree(&fixture.control), before);
 }
 
-/// The future-root shape this seam can build without a registered volume:
-/// the checkout's own local root, held by a durable reservation on the same
-/// fixture receipt the existing reservation test uses. The only variable
-/// these tests add is the nonce AUTHORITY.
-
 /// `Pruned` selects nothing, exactly as `Detached` does: a slot keyed for
 /// a local target is not "converted", and an owned key is a real
 /// mismatch. Historical receipts carrying a `pruned` object also still
@@ -663,11 +664,6 @@ fn a_pruned_receipt_selects_nothing_in_every_reader() {
     assert_eq!(parsed.state, ReceiptState::Pruned);
     assert!(parsed.selects_nothing());
 }
-
-/// A member directory is created component by component beneath the
-/// root's own descriptor: a symlinked intermediate is refused and nothing
-/// is created outside the root, where `create_dir_all` used to walk
-/// through it.
 
 /// Round 2-A: an owned directory is created owner-only, and an entry that
 /// already exists (including a creator that raced the create) is accepted

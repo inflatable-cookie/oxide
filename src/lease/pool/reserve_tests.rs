@@ -58,7 +58,7 @@ fn removable_admission_reads_space_and_evicts_only_needed_ledger_roots() {
         opened.lease(&request(&pool, &fixture.dir("floor"), &workspace, "floor"))
     });
     assert!(matches!(refused, Err(LeaseError::Full)));
-    assert!(walks.is_empty());
+    assert_eq!(walks, [] as [PoolWalk; 0]);
 
     let mut projects = Vec::new();
     let mut roots = Vec::new();
@@ -81,7 +81,7 @@ fn removable_admission_reads_space_and_evicts_only_needed_ledger_roots() {
             count_pool_walks(|| opened.lease(&request(&pool, project, &workspace, "above")));
         let leased = leased.unwrap();
         assert_eq!(leased.grant.reused_slot, reused);
-        assert!(walks.is_empty());
+        assert_eq!(walks, [] as [PoolWalk; 0]);
         assert!(os.reads.lock().unwrap().is_empty());
         opened.release_or_recover(&leased.grant.lease_id).unwrap();
     }

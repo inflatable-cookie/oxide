@@ -67,13 +67,14 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+#[allow(unsafe_code, reason = "Calls libc utimensat")]
 fn set_times(path: &Path, atime: SystemTime, mtime: SystemTime) {
     let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
     let to_ts = |time: SystemTime| {
         let elapsed = time.duration_since(UNIX_EPOCH).unwrap();
         libc::timespec {
             tv_sec: libc::time_t::try_from(elapsed.as_secs()).unwrap(),
-            tv_nsec: libc::c_long::try_from(elapsed.subsec_nanos()).unwrap(),
+            tv_nsec: libc::c_long::from(elapsed.subsec_nanos().cast_signed()),
         }
     };
     let times = [to_ts(atime), to_ts(mtime)];
@@ -116,7 +117,7 @@ fn probe_unit_dirs(build_dir: &Path) -> Vec<PathBuf> {
 
 fn limits() -> Limits {
     Limits {
-        max_age: Duration::from_secs(7 * 86_400),
+        max_age: Duration::from_hours(168),
         max_elapsed: Duration::from_secs(5),
         max_profiles: 16,
         max_packages: 4_096,
@@ -181,7 +182,7 @@ fn old_unused_v2_units_are_pruned_while_active_units_remain_warm_and_usable() {
     let third = lease(&store, &key, None).expect("third lease");
     assert!(third.reused);
     assert!(third.has_exclusive_hold());
-    let old = SystemTime::now() - Duration::from_secs(30 * 86_400);
+    let old = SystemTime::now() - Duration::from_hours(720);
     for unit in &all_units {
         backdate_tree(unit, old, old);
     }
@@ -333,7 +334,7 @@ fn real_cargo_1_100_v1_opt_out_slot_is_never_pruned() {
     assert!(first.build_dir.join("debug/.fingerprint").is_dir());
     store.release(first, None).unwrap();
 
-    let old = SystemTime::now() - Duration::from_secs(30 * 86_400);
+    let old = SystemTime::now() - Duration::from_hours(720);
     backdate_tree(&store.payload, old, old);
 
     let second = lease(&store, &v1_key, None).expect("v1 second lease");

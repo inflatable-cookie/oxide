@@ -1,6 +1,10 @@
 //! The pool's exclusive lock: bounded waits, probes and the trash-sweep test hooks.
 
-use super::*;
+use super::{
+    admission_cost, current_uid, fs, io_error, read_ledger, AsRawFd, Duration, File, Instant,
+    LeaseError, MetadataExt, OpenOptions, OpenOptionsExt, Path, PermissionsExt, SlotPersistState,
+    LOCK_NAME,
+};
 
 pub(super) fn lock_pool(pool: &Path) -> Result<File, LeaseError> {
     lock_pool_inner(pool, true, false)
@@ -10,6 +14,7 @@ pub(super) fn lock_pool(pool: &Path) -> Result<File, LeaseError> {
 /// fresh non-blocking exclusive `flock` fails while a holder exists, so a test
 /// can assert that a pass ran with the lock released.
 #[cfg(test)]
+#[allow(unsafe_code, reason = "Calls libc flock")]
 pub(crate) fn pool_lock_is_held(pool: &Path) -> bool {
     let Ok(file) = OpenOptions::new()
         .read(true)
@@ -31,12 +36,12 @@ pub(crate) fn pool_lock_is_held(pool: &Path) -> bool {
 /// pool lock released.
 #[cfg(test)]
 pub(crate) fn last_settle_held_no_pool_lock() -> bool {
-    pending::last_settle_held_no_pool_lock()
+    super::pending::last_settle_held_no_pool_lock()
 }
 
 #[cfg(test)]
 pub(crate) fn fail_next_trash_sweep() {
-    pending::fail_next_sweep();
+    super::pending::fail_next_sweep();
 }
 
 pub(super) fn lock_pool_inner(pool: &Path, create: bool, notice: bool) -> Result<File, LeaseError> {
@@ -137,6 +142,7 @@ pub(super) fn pool_lock_deadline(now: Instant) -> (Instant, &'static str) {
 /// Take the pool lock with a poll that stops at `deadline`. `holder` names
 /// what the wait is on; it is read for the one progress line after
 /// `notice_after` and again for a refusal.
+#[allow(unsafe_code, reason = "Calls libc flock")]
 fn wait_for_pool_lock(
     file: &File,
     notice_after: Option<Duration>,

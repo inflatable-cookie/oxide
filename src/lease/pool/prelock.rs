@@ -8,7 +8,15 @@
 //! pool-lock holds O(1) in inventory size while preserving every admission,
 //! eviction, and unknown-accounting invariant.
 
-use super::*;
+use super::{
+    admission_cost, barge_label, canonical_existing_dir, check_control_writer, current_uid,
+    describe_pins, ensure_private_dir, fs, legacy_writer_absent, max_barge_label_bytes,
+    observed_size, pool_storage, read_consistent_pair, read_ledger, refuse_foreign_pool_entries,
+    refuse_retired_image_pool, require_holder, split_slot_dir, valid_slot_name, BTreeMap,
+    BackingPaths, Duration, Instant, LeaseError, LeaseRequest, Ledger, MetadataExt, Path, PathBuf,
+    PoolConfig, Profile, SlotPersistState, SlotRecord, ACCOUNTING_MAX_ELAPSED_MS,
+    BUDGET_BACKEND_DIRECTORY_V1, MANAGED_NAME, MAX_SLOTS, SLOTS_NAME, VOLUME_BACKEND_APFS_V1,
+};
 use std::collections::BTreeSet;
 
 /// Maximum retries when a concurrent ledger or protection change invalidates
@@ -596,6 +604,10 @@ pub(super) fn discard_unused_pre_lease(
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "The selected slot keeps its Barge hold inline until the lease is decided"
+)]
 pub(super) enum PreIdleCompatible {
     Ready {
         slot_id: u64,
@@ -643,34 +655,29 @@ pub(super) fn takeable_idle_compatible_out_of_lock(
             storage.try_hold_in(folder, root)
         }
         .map_err(LeaseError::Barge)?;
-        match hold {
-            Some(hold) => {
-                return Ok(PreIdleCompatible::Ready {
-                    slot_id: slot.id,
-                    incarnation: slot.incarnation,
-                    root_id: root.to_owned(),
-                    hold,
-                });
-            }
-            None => {
-                barge_held.get_or_insert(slot.id);
-                if held_by_area.is_empty() {
-                    for candidate in &ledger.slots {
-                        if !(candidate.is_idle()
-                            && candidate.owned
-                            && candidate.project == project
-                            && candidate.profile == profile
-                            && candidate.root.is_some())
-                        {
-                            continue;
-                        }
-                        let candidate_folder = candidate.area_folder();
-                        if !held_by_area.contains_key(&candidate_folder) {
-                            let held = storage.held_root_ids_in(candidate_folder).ok();
-                            held_by_area.insert(candidate_folder, held);
-                        }
-                    }
+        if let Some(hold) = hold {
+            return Ok(PreIdleCompatible::Ready {
+                slot_id: slot.id,
+                incarnation: slot.incarnation,
+                root_id: root.to_owned(),
+                hold,
+            });
+        }
+        barge_held.get_or_insert(slot.id);
+        if held_by_area.is_empty() {
+            for candidate in &ledger.slots {
+                if !(candidate.is_idle()
+                    && candidate.owned
+                    && candidate.project == project
+                    && candidate.profile == profile
+                    && candidate.root.is_some())
+                {
+                    continue;
                 }
+                let candidate_folder = candidate.area_folder();
+                held_by_area
+                    .entry(candidate_folder)
+                    .or_insert_with(|| storage.held_root_ids_in(candidate_folder).ok());
             }
         }
     }

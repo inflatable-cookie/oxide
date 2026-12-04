@@ -107,7 +107,7 @@ fn automatic_first_conversion_creates_the_profile_layout() {
         .map(|selected| selected.nonce().map(str::to_owned))
         .collect::<Vec<_>>();
     assert_eq!(nonces.len(), 2);
-    assert!(nonces.iter().all(|nonce| nonce.is_some()));
+    assert!(nonces.iter().all(std::option::Option::is_some));
     assert_eq!(nonces[0], nonces[1], "the pair shares one root nonce");
     // Explicit adoption publishes the same one-nonce pair (the nonce value
     // itself is random per conversion).
@@ -199,7 +199,7 @@ fn a_whole_target_receipt_is_untouched_by_a_build() {
     assert_eq!(committed.layout(), LayoutKind::WholeTarget);
     let path = receipt_path(&fixture.control, &context.checkout_id);
     let before = fs::read(&path).unwrap();
-    assert!(derived_exec(&fixture).is_empty());
+    assert_eq!(derived_exec(&fixture), [] as [std::string::String; 0]);
     let declaration = declaration_of(&["debug".to_owned(), "release".to_owned()]);
     let plan = planned_destination(
         Some(&fixture.control),
@@ -487,6 +487,7 @@ fn an_automatic_conversion_keys_the_committed_destination() {
 
 /// A metadata error on the target is an error, never a missing target.
 #[test]
+#[allow(unsafe_code, reason = "Calls libc geteuid")]
 fn an_unreadable_checkout_is_an_error_not_an_absent_target() {
     // SAFETY: geteuid has no preconditions. Root reads through mode 000.
     if unsafe { libc::geteuid() } == 0 {

@@ -149,6 +149,7 @@ impl Profile {
         }
     }
 
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Dev => "dev",
@@ -302,6 +303,7 @@ impl LeaseError {
     /// 0 is success. 1 usage/invalid/io. 2 busy or holder conflict. 3 full,
     /// unknown accounting or ledger exhaustion. 4 unsafe path or mismatched
     /// backing. 5 unknown lease.
+    #[must_use]
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::InvalidInput(_) | Self::Io(_) | Self::Unsupported(_) => 1,
@@ -325,13 +327,14 @@ impl LeaseError {
         }
     }
 
+    #[must_use]
     pub fn reason(&self) -> &'static str {
         match self {
             Self::InvalidInput(_) => "invalid_input",
             Self::Busy => "busy",
             Self::BargeHeld(_) => "barge_held",
             Self::WriterUpdated => "writer_updated",
-            Self::Full => "full",
+            Self::Full | Self::CapacityCharged { .. } => "full",
             Self::UnknownAccounting
             | Self::Barge(_)
             | Self::UnexpectedEntry { .. }
@@ -339,7 +342,6 @@ impl LeaseError {
             | Self::EvictionIncomplete(_) => "unknown_accounting",
             Self::ControlState(_) => "control_state",
             Self::WriterFenceBusy => "writer_fence_busy",
-            Self::CapacityCharged { .. } => "full",
             Self::UnsafePath(_) => "unsafe_path",
             Self::HolderConflict => "holder_conflict",
             Self::NotFound => "not_found",
@@ -370,8 +372,7 @@ impl std::fmt::Display for LeaseError {
             Self::UnknownAccounting => {
                 formatter.write_str("owned accounting is unknown or a foreign entry is present")
             }
-            Self::Barge(message) => formatter.write_str(message),
-            Self::ControlState(message) => formatter.write_str(message),
+            Self::Barge(message) | Self::ControlState(message) | Self::Io(message) | Self::SlotCeiling(message) | Self::EvictionIncomplete(message) => formatter.write_str(message),
             Self::WriterFenceBusy => {
                 formatter.write_str("the admission lock is held during the writer generation upgrade")
             }
@@ -434,8 +435,7 @@ impl std::fmt::Display for LeaseError {
                 "compatible legacy slot {slot} needs its previous writer verified closed before Oxide can use it"
             ),
             Self::Unsupported(message) => formatter.write_str(message),
-            Self::Io(message) | Self::SlotCeiling(message) | Self::EvictionIncomplete(message) => formatter.write_str(message),
-        }
+            }
     }
 }
 
@@ -752,6 +752,7 @@ pub enum AccountingGapKind {
 }
 
 impl AccountingGapKind {
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::EntryLimit => "entry_limit",
@@ -831,15 +832,24 @@ impl std::fmt::Display for AccountingScan {
     }
 }
 
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "Serde skip_serializing_if takes a reference"
+)]
 fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
+#[allow(unsafe_code, reason = "Calls libc getuid")]
 fn current_uid() -> u32 {
     // SAFETY: getuid has no preconditions and cannot fail.
     unsafe { libc::getuid() }
 }
 
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "Result::map_err transfers the standard I/O error"
+)]
 fn io_error(error: std::io::Error) -> LeaseError {
     LeaseError::Io(error.to_string())
 }
@@ -1229,9 +1239,8 @@ fn open_control_admission(control: &Path, create: bool) -> Result<File, LeaseErr
             "control admission lock must be a private regular file",
         ));
     }
-    match crate::lock_retry::exclusive(&file).map_err(io_error)? {
-        true => {}
-        false => return Err(LeaseError::WriterFenceBusy),
+    if !crate::lock_retry::exclusive(&file).map_err(io_error)? {
+        return Err(LeaseError::WriterFenceBusy);
     }
     Ok(file)
 }

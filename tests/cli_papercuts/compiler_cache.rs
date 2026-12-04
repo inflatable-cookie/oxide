@@ -1,4 +1,5 @@
 use super::{private_env, Scratch};
+use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -181,7 +182,10 @@ fn config_precedence_and_inherited_kache_settings_fail_closed() {
     run(command(root)
         .arg("check")
         .env("OXIDE_COMPILER_CACHE", "auto"));
-    assert!(!super::environment_file(&root.join("record"))["RUSTC_WRAPPER"].is_empty());
+    assert_ne!(
+        super::environment_file(&root.join("record"))["RUSTC_WRAPPER"],
+        ""
+    );
     fs::write(&config, "[compiler_cache]\nmode = 'auto'\n").unwrap();
     run(command(root)
         .arg("check")
@@ -276,7 +280,7 @@ fn cargo_forced_kache_settings_cannot_escape_the_shim() {
         "KACHE_HOST_CONFIG",
         "KACHE_TRUST_DOMAIN",
     ]) {
-        config.push_str(&format!("{name} = {{ value = 'forced', force = true }}\n"));
+        let _ = writeln!(config, "{name} = {{ value = 'forced', force = true }}");
     }
     fs::write(root.join("app/.cargo/config.toml"), config).unwrap();
     let kache = root.join("bin/kache");
@@ -293,11 +297,10 @@ fn cargo_forced_kache_settings_cannot_escape_the_shim() {
             format!("pub fn probe() {{ /* {} */ }}\n", args[0]),
         )
         .unwrap();
-        let rustup_home = std::env::var_os("RUSTUP_HOME")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".rustup")
-            });
+        let rustup_home = std::env::var_os("RUSTUP_HOME").map_or_else(
+            || std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".rustup"),
+            std::path::PathBuf::from,
+        );
         let out = run(command(root)
             .args(args)
             .env("RUSTUP_HOME", rustup_home)
@@ -345,7 +348,7 @@ fn barge_kache_overrides_cargo_forced_settings_and_caps_the_store() {
         "KACHE_TRUST_DOMAIN",
         "KACHE_MAX_SIZE",
     ]) {
-        config.push_str(&format!("{name} = {{ value = 'forced', force = true }}\n"));
+        let _ = writeln!(config, "{name} = {{ value = 'forced', force = true }}");
     }
     fs::write(root.join("app/.cargo/config.toml"), config).unwrap();
     let kache = root.join("bin/kache");
@@ -361,11 +364,10 @@ fn barge_kache_overrides_cargo_forced_settings_and_caps_the_store() {
             format!("pub fn probe() {{ /* {} */ }}\n", args[0]),
         )
         .unwrap();
-        let rustup_home = std::env::var_os("RUSTUP_HOME")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".rustup")
-            });
+        let rustup_home = std::env::var_os("RUSTUP_HOME").map_or_else(
+            || std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".rustup"),
+            std::path::PathBuf::from,
+        );
         let out = run(command(root)
             .args(args)
             .env("TMPDIR", root.parent().unwrap())

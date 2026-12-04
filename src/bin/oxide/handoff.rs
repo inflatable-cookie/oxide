@@ -51,6 +51,8 @@ pub(crate) const CANDIDATE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 /// `main` answers the installer's capability probe before any other work.
 pub fn hidden() -> Option<u8> {
+    use oxide_storage::lease::{control::WRITER_GENERATION, LEDGER_VERSION};
+
     let mut args = std::env::args_os().skip(1);
     if args.next()? != CAPABILITIES_PROBE {
         return None;
@@ -61,7 +63,6 @@ pub fn hidden() -> Option<u8> {
     }
     // `test_controls`: whether this artifact honours the debug-only proof
     // controls (`OXIDE_TEST_*`). The installer refuses an artifact that does.
-    use oxide_storage::lease::{control::WRITER_GENERATION, LEDGER_VERSION};
     println!(
         "{{\"control_state_version\":{STATE_VERSION},\"registration_version\":{REGISTRATION_VERSION},\"ledger_version\":{LEDGER_VERSION},\"writer_generation\":{WRITER_GENERATION},\"test_controls\":{}}}",
         cfg!(debug_assertions)
@@ -76,11 +77,8 @@ pub fn hidden() -> Option<u8> {
 /// inheritance across an exec is not part of this feature. An unbudgeted
 /// command hands off exactly as before.
 pub fn preflight(budgeted: bool) -> Option<u8> {
-    let control = match Store::existing_control() {
-        Ok(Some(control)) => control,
-        // No pool or no recognizable control directory: nothing to compare.
-        // A read error here is not proof of a newer format.
-        Ok(None) | Err(_) => return None,
+    let Ok(Some(control)) = Store::existing_control() else {
+        return None;
     };
     let observed = observe(&control);
     if !observed.any() {
@@ -157,6 +155,7 @@ fn peek_version(path: &Path, cap: u64, current: u32) -> Option<u32> {
 /// A private, user-owned regular control file, opened without following a
 /// final symlink. `version`'s identity line reads install receipts with the
 /// same rule.
+#[allow(unsafe_code, reason = "Calls libc geteuid")]
 pub(crate) fn open_control_file(path: &Path, cap: u64) -> Result<File, String> {
     let file = fs::OpenOptions::new()
         .read(true)
@@ -259,6 +258,7 @@ struct Refusal(#[allow(dead_code)] &'static str);
 /// foreign receipt, a mismatching path, hash, size or capability, an
 /// untrusted destination, another `oxide` on `PATH`, the running binary
 /// itself, or a replaced candidate refuses.
+#[allow(unsafe_code, reason = "Calls libc geteuid")]
 fn attempt(inputs: &Inputs, observed: Observed) -> Result<Prepared, Refusal> {
     if inputs.marker {
         return Err(Refusal("the internal hand-off marker is already set"));
@@ -328,11 +328,11 @@ fn verify_unchanged(file: &File, destination: &Path, identity: Identity) -> Resu
 /// replace this process. Returns only the `exec` failure.
 fn exec(prepared: &Prepared) -> std::io::Error {
     let mut argv = std::env::args_os();
-    let arg0 = argv.next().unwrap_or_else(|| OsString::from("oxide"));
+    let program_name = argv.next().unwrap_or_else(|| OsString::from("oxide"));
     let rest: Vec<OsString> = argv.collect();
     eprintln!("{NOTICE}");
     Command::new(&prepared.destination)
-        .arg0(arg0)
+        .arg0(program_name)
         .args(rest)
         .env(INTERNAL_MARKER, "1")
         .exec()
@@ -390,6 +390,11 @@ fn newest_receipt(home: &Path, destination: &Path) -> Result<Receipt, Refusal> {
 /// receipts an older installer left at 0644. `version`'s identity line reads
 /// the same bytes, so its receipt digest is over exactly what was parsed, and
 /// it alone requires the private mode a new receipt gets.
+#[allow(unsafe_code, reason = "Calls libc geteuid")]
+#[allow(
+    clippy::verbose_bit_mask,
+    reason = "Octal file-mode bits describe exactly which permissions are forbidden"
+)]
 pub(crate) fn newest_receipt_bytes(home: &Path) -> Result<(String, Vec<u8>, bool), String> {
     let directory = home.join(".local/state/oxide/install");
     let metadata =
@@ -452,6 +457,7 @@ fn capability(value: &serde_json::Value, name: &'static str) -> Result<u32, Refu
 /// Every component from `HOME` to the destination's parent is a real
 /// directory owned by this user; none below `HOME` is group or world
 /// writable. The same predicate the installer applies.
+#[allow(unsafe_code, reason = "Calls libc geteuid")]
 fn verify_owned_directories(home: &Path, destination: &Path) -> Result<(), Refusal> {
     let parent = destination
         .parent()
@@ -542,11 +548,7 @@ pub(crate) fn digest_bounded(file: &File, cap: u64) -> Result<String, String> {
         }
         hasher.update(&buffer[..read]);
     }
-    Ok(hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    Ok(oxide_storage::lower_hex(&hasher.finalize()))
 }
 
 /// Debug-only fault injection for the fixture proof: replace the destination
@@ -593,7 +595,7 @@ mod tests {
                         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
                         return Self { root };
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                     Err(error) => panic!("cannot create hand-off fixture: {error}"),
                 }
             }
@@ -610,7 +612,7 @@ mod tests {
         fn prepare_home(&self) {
             let bin = self.home().join(".local/bin");
             fs::create_dir_all(&bin).unwrap();
-            fs::set_permissions(&self.home(), fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(self.home(), fs::Permissions::from_mode(0o700)).unwrap();
             fs::set_permissions(
                 self.home().join(".local"),
                 fs::Permissions::from_mode(0o700),
@@ -674,10 +676,7 @@ mod tests {
     }
 
     fn hash(bytes: &[u8]) -> String {
-        Sha256::digest(bytes)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+        oxide_storage::lower_hex(&Sha256::digest(bytes))
     }
 
     #[test]
@@ -709,7 +708,7 @@ mod tests {
             "{\"version\":-1}".to_owned(),
             "{\"version\":4294967296}".to_owned(),
             "{\"version\":1.5}".to_owned(),
-            format!("{{\"version\":1}}"),
+            "{\"version\":1}".to_string(),
         ] {
             write(&no_proof);
             assert_eq!(observe(&control), Observed::default(), "{no_proof}");

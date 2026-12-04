@@ -68,7 +68,7 @@ fn recorded_absent_scratch_status_is_read_only() {
     let records = state.join("scratch-pools");
     std::fs::create_dir_all(&records).unwrap();
     let hash = Sha256::digest(pool.as_os_str().as_bytes());
-    let name = hash.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let name = oxide_storage::lower_hex(&hash);
     let record_path = records.join(format!("{name}.json"));
     let run = || {
         Command::new(OXIDE)

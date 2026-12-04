@@ -243,8 +243,9 @@ impl Identity {
             .is_some_and(|value| value == "true");
         if shallow {
             return git(workspace, &["config", "--get", "remote.origin.url"])
-                .map(|origin| Self::Origin(normalize_origin(&origin)))
-                .unwrap_or_else(path_identity);
+                .map_or_else(path_identity, |origin| {
+                    Self::Origin(normalize_origin(&origin))
+                });
         }
         let Some(roots) = git(workspace, &["rev-list", "--max-parents=0", "HEAD"])
             .filter(|roots| !roots.is_empty())
@@ -313,8 +314,7 @@ pub fn project_label(workspace: &Path) -> String {
         });
     let directory = || {
         git(workspace, &["rev-parse", "--show-toplevel"])
-            .map(PathBuf::from)
-            .unwrap_or_else(|| workspace.to_path_buf())
+            .map_or_else(|| workspace.to_path_buf(), PathBuf::from)
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
     };
@@ -398,10 +398,7 @@ pub(crate) fn normalize_origin(origin: &str) -> String {
 }
 
 pub fn digest(value: &str) -> String {
-    Sha256::digest(value.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    oxide_storage::lower_hex(&Sha256::digest(value.as_bytes()))
 }
 
 /// The package facts Cargo exports to a program it runs as `CARGO_PKG_*`.
@@ -450,16 +447,13 @@ impl PackageFacts {
                 .is_some_and(|path| same_path(Path::new(path), manifest))
         })?;
         let text = |field: &str| package[field].as_str().unwrap_or_default().to_owned();
-        let authors = package["authors"]
-            .as_array()
-            .map(|authors| {
-                authors
-                    .iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(":")
-            })
-            .unwrap_or_default();
+        let authors = package["authors"].as_array().map_or_default(|authors| {
+            authors
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect::<Vec<_>>()
+                .join(":")
+        });
         Some(Self {
             name: text("name"),
             version: text("version"),
@@ -696,7 +690,7 @@ mod tests {
         );
         let envs: Vec<_> = command
             .get_envs()
-            .map(|(key, value)| (key.to_owned(), value.map(|v| v.to_owned())))
+            .map(|(key, value)| (key.to_owned(), value.map(std::borrow::ToOwned::to_owned)))
             .collect();
         assert!(envs.contains(&(OsString::from("GIT_DIR"), None)));
         assert!(envs.contains(&(OsString::from("GIT_INDEX_FILE"), None)));
@@ -790,8 +784,7 @@ mod tests {
 
     fn scratch(label: &str) -> PathBuf {
         let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+            .map_or_else(std::env::temp_dir, PathBuf::from);
         let dir = base.join(format!("identity-{label}-{:x}", std::process::id()));
         fs::create_dir(&dir).expect("scratch dir");
         fs::canonicalize(dir).expect("canonical scratch")
@@ -1006,11 +999,7 @@ mod tests {
         for _ in 0..1000 {
             streaming.update(block);
         }
-        let million: String = streaming
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let million: String = oxide_storage::lower_hex(&streaming.finalize());
         assert_eq!(
             million,
             "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"

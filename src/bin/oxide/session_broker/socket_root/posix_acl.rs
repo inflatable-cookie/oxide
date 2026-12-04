@@ -56,14 +56,13 @@ fn entries(acl: &[u8]) -> Result<Vec<Entry>, Malformed> {
     if u32::from_le_bytes([*v0, *v1, *v2, *v3]) != VERSION {
         return Err(Malformed("unknown ACL version"));
     }
-    let chunks = body.chunks_exact(ENTRY_BYTES);
-    if !chunks.remainder().is_empty() {
+    let (entries, remainder) = body.as_chunks::<ENTRY_BYTES>();
+    if !remainder.is_empty() {
         return Err(Malformed("truncated entry"));
     }
-    chunks
-        .map(|chunk| {
-            let entry: [u8; ENTRY_BYTES] =
-                chunk.try_into().map_err(|_| Malformed("truncated entry"))?;
+    entries
+        .iter()
+        .map(|entry| {
             let perm = u16::from_le_bytes([entry[2], entry[3]]);
             if perm & !ALL != 0 {
                 return Err(Malformed("permission outside rwx"));

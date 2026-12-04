@@ -235,7 +235,6 @@ pub fn run(args: &[OsString]) -> Result<u8, String> {
         .collect::<Result<_, _>>()?;
     match args.as_slice() {
         ["describe", "--json"] => crate::describe::print_json(),
-        ["describe", ..] => Err(USAGE.to_owned()),
         ["register-removable", rest @ ..] => {
             let mut mount = None;
             let mut reserve = None;
@@ -250,16 +249,16 @@ pub fn run(args: &[OsString]) -> Result<u8, String> {
                     "--cap" => cap = Some(*rest.next().ok_or("--cap needs a size")?),
                     "--payload-dir" => {
                         payload_dir =
-                            Some(*rest.next().ok_or("--payload-dir needs a relative path")?)
+                            Some(*rest.next().ok_or("--payload-dir needs a relative path")?);
                     }
                     "--outputs-dir" => {
                         outputs_dir =
-                            Some(*rest.next().ok_or("--outputs-dir needs a relative path")?)
+                            Some(*rest.next().ok_or("--outputs-dir needs a relative path")?);
                     }
                     "--mode" => {
                         mode = Some(DriveMode::parse(
                             rest.next().ok_or("--mode needs ephemeral or permanent")?,
-                        )?)
+                        )?);
                     }
                     other if other.starts_with('-') => {
                         return Err(format!("unknown option {other}\n{USAGE}"))
@@ -286,7 +285,6 @@ pub fn run(args: &[OsString]) -> Result<u8, String> {
             )
         }
         ["set-mode", mode] => set_mode(DriveMode::parse(mode)?),
-        ["set-mode", ..] => Err(USAGE.to_owned()),
         ["recover-interrupted", slot] => {
             let Some(internal) = Store::open_existing()? else {
                 return Err("no pool exists".to_owned());
@@ -635,6 +633,7 @@ pub(crate) fn write_registration(
 static REGISTRATION_TEMP_SEQUENCE: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+#[allow(unsafe_code, reason = "Uses POSIX descriptor and file operations")]
 fn write_registration_with_temp_name(
     control: &Path,
     registration: &Registration,
@@ -712,6 +711,7 @@ fn write_registration_with_temp_name(
     })
 }
 
+#[allow(unsafe_code, reason = "Uses libc fstatat, getuid")]
 fn validate_registration_destination(
     directory: &File,
     destination: &CString,
@@ -752,6 +752,7 @@ fn validate_registration_destination(
     Ok(())
 }
 
+#[allow(unsafe_code, reason = "Calls libc unlinkat")]
 fn with_temp_cleanup(directory: &File, temp: &CString, error: String) -> String {
     // SAFETY: `temp` is a live CString with initialized bytes through its
     // terminator, and `directory` owns a live descriptor. The caller created
@@ -787,6 +788,7 @@ pub(crate) fn read_registration(control: &Path) -> Result<Option<Registration>, 
 }
 
 /// An older Oxide may have moved an area before publishing its new registration.
+#[allow(unsafe_code, reason = "Calls libc fstatat")]
 fn refuse_incomplete_relocation(directory: &File) -> Result<(), String> {
     let journal = c"pool-relocation.json";
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
@@ -810,6 +812,7 @@ fn refuse_incomplete_relocation(directory: &File) -> Result<(), String> {
 }
 
 /// Read a bounded registration through the verified control descriptor.
+#[allow(unsafe_code, reason = "Uses libc getuid, openat")]
 fn read_registration_at(directory: &File) -> Result<Option<Registration>, String> {
     refuse_incomplete_relocation(directory)?;
     let name = CString::new(REGISTRATION).map_err(|error| error.to_string())?;
@@ -845,7 +848,9 @@ fn read_registration_at(directory: &File) -> Result<Option<Registration>, String
     {
         return Err("the removable registration is not a small owner-only regular file".to_owned());
     }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    let capacity = usize::try_from(metadata.len())
+        .map_err(|_| "the removable registration exceeds its byte limit".to_owned())?;
+    let mut bytes = Vec::with_capacity(capacity);
     file.take(MAX_REGISTRATION_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("cannot read the removable registration: {error}"))?;
@@ -1229,7 +1234,7 @@ mod tests {
                         fs::set_permissions(&control, fs::Permissions::from_mode(0o700)).unwrap();
                         return Self(control);
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                     Err(error) => panic!("cannot create drive-mode test fixture: {error}"),
                 }
             }
@@ -1685,7 +1690,7 @@ mod layout_tests {
 
     #[test]
     fn v1_and_v2_registrations_read_with_the_default_layout() {
-        let v1 = format!(r#"{{{}}}"#, common(1));
+        let v1 = format!(r"{{{}}}", common(1));
         let v1 = parse_registration(v1.as_bytes()).unwrap();
         assert_eq!(v1.mode, DriveMode::Ephemeral);
         assert_eq!(v1.payload_dir(), PAYLOAD_DIR);

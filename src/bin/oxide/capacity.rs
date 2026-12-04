@@ -191,7 +191,7 @@ fn diagnose_command(command: &mut Command) -> String {
     // KILL, its positive reap and the pipe drain all share it. Nothing below
     // adds a window of its own; each phase is given what is left.
     let deadline = Instant::now() + LIMIT;
-    let answer_by = deadline - TERMINATION_RESERVE;
+    let answer_by = deadline.checked_sub(TERMINATION_RESERVE).unwrap();
     // The probe is its own process group, so a bounded stop reaches exactly
     // what this run started and nothing else.
     let mut group = match process::start_group(command) {
@@ -277,6 +277,7 @@ fn unknown_line(reason: &str) -> String {
 /// KILL the probe's group and positively reap its leader, using only what is
 /// left of the caller's [`LIMIT`] budget. Returns whether the leader was
 /// reaped; a false answer is reported as unknown, never as a clean stop.
+#[allow(unsafe_code, reason = "Calls libc kill")]
 fn kill_and_reap(group: &mut process::Group, deadline: Instant) -> bool {
     if group.id > 1 {
         // SAFETY: a negative PID addresses the process group this run
@@ -309,7 +310,7 @@ fn read_bounded(mut pipe: impl Read) -> (Vec<u8>, bool) {
                 }
                 bytes.extend_from_slice(&buffer[..read]);
             }
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => return (bytes, true),
         }
     }
@@ -347,6 +348,10 @@ fn parse(bytes: &[u8]) -> Result<Answer, &'static str> {
     })
 }
 
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "The capacity line is rounded to one decimal place"
+)]
 fn answer_line(answer: &Answer) -> String {
     let figure = |value: Option<u64>| match value {
         Some(bytes) => format!("{:.1} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
@@ -412,6 +417,10 @@ mod macos {
     }
 
     impl Api {
+        #[allow(
+            unsafe_code,
+            reason = "Loads the macOS CoreFoundation symbols with their C ABI"
+        )]
         fn load() -> Result<Self, &'static str> {
             let image = CString::new(FRAMEWORK).map_err(|_| "probe-error")?;
             // SAFETY: the path is NUL-terminated and names a system framework
@@ -435,17 +444,33 @@ mod macos {
             // SAFETY: each symbol is cast to the exact signature CoreFoundation
             // declares for it; dlsym returned a non-null address for that name.
             Ok(Self {
-                create_string: unsafe { std::mem::transmute(symbol("CFStringCreateWithBytes")?) },
+                create_string: unsafe {
+                    std::mem::transmute::<*mut c_void, CreateString>(symbol(
+                        "CFStringCreateWithBytes",
+                    )?)
+                },
                 create_url: unsafe {
-                    std::mem::transmute(symbol("CFURLCreateWithFileSystemPath")?)
+                    std::mem::transmute::<*mut c_void, CreateUrl>(symbol(
+                        "CFURLCreateWithFileSystemPath",
+                    )?)
                 },
                 copy_property: unsafe {
-                    std::mem::transmute(symbol("CFURLCopyResourcePropertyForKey")?)
+                    std::mem::transmute::<*mut c_void, CopyProperty>(symbol(
+                        "CFURLCopyResourcePropertyForKey",
+                    )?)
                 },
-                type_id: unsafe { std::mem::transmute(symbol("CFGetTypeID")?) },
-                number_type_id: unsafe { std::mem::transmute(symbol("CFNumberGetTypeID")?) },
-                number_value: unsafe { std::mem::transmute(symbol("CFNumberGetValue")?) },
-                release: unsafe { std::mem::transmute(symbol("CFRelease")?) },
+                type_id: unsafe {
+                    std::mem::transmute::<*mut c_void, TypeId>(symbol("CFGetTypeID")?)
+                },
+                number_type_id: unsafe {
+                    std::mem::transmute::<*mut c_void, TypeIdQuery>(symbol("CFNumberGetTypeID")?)
+                },
+                number_value: unsafe {
+                    std::mem::transmute::<*mut c_void, NumberValue>(symbol("CFNumberGetValue")?)
+                },
+                release: unsafe {
+                    std::mem::transmute::<*mut c_void, Release>(symbol("CFRelease")?)
+                },
             })
         }
     }
@@ -463,6 +488,7 @@ mod macos {
     }
 
     impl Drop for Owned {
+        #[allow(unsafe_code, reason = "Releases an owned CoreFoundation reference")]
         fn drop(&mut self) {
             if !self.value.is_null() {
                 // SAFETY: `value` is a live object this module created or
@@ -472,6 +498,10 @@ mod macos {
         }
     }
 
+    #[allow(
+        unsafe_code,
+        reason = "Creates a CoreFoundation string through its C ABI"
+    )]
     fn string(api: &Api, text: &str) -> Result<Owned, &'static str> {
         let length = isize::try_from(text.len()).map_err(|_| "unsupported-property")?;
         // SAFETY: the bytes are valid for `length` and CF copies them.
@@ -485,6 +515,7 @@ mod macos {
 
     /// `(important, opportunistic)` caller-available bytes, each absent when
     /// the volume does not report it.
+    #[allow(unsafe_code, reason = "Creates a CoreFoundation URL through its C ABI")]
     pub fn available(path: &Path) -> Result<(Option<u64>, Option<u64>), &'static str> {
         let api = Api::load()?;
         let text = std::str::from_utf8(path.as_os_str().as_bytes()).map_err(|_| "no-volume")?;
@@ -501,13 +532,17 @@ mod macos {
         ))
     }
 
+    #[allow(
+        unsafe_code,
+        reason = "Reads a CoreFoundation capacity property through its C ABI"
+    )]
     fn property(api: &Api, url: Ref, name: &'static str) -> Result<Option<u64>, &'static str> {
         let key = string(api, name)?;
         let mut value: Ref = std::ptr::null();
         let mut error: Ref = std::ptr::null();
         // SAFETY: `url` and the key are live; CF writes at most one owned
         // object into `value`, or one into `error`.
-        let found = unsafe { (api.copy_property)(url, key.value, &mut value, &mut error) };
+        let found = unsafe { (api.copy_property)(url, key.value, &raw mut value, &raw mut error) };
         let error = Owned::new(error, api.release);
         let value = Owned::new(value, api.release);
         if found == 0 {
@@ -543,8 +578,7 @@ mod tests {
 
     fn scratch() -> PathBuf {
         let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+            .map_or_else(std::env::temp_dir, PathBuf::from);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = base.join(format!("oxide-capacity-{}-{id}", std::process::id()));
         std::fs::create_dir_all(&path).expect("capacity scratch");

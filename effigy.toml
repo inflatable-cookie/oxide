@@ -16,6 +16,21 @@ description = "Compile workspace binaries in release mode with warnings denied."
 group = "Rust"
 run = "RUSTFLAGS='-D warnings' oxide check --release --workspace --bins --locked"
 
+[tasks."rust:clippy"]
+description = "Check Clippy lints across all workspace targets and features."
+group = "Rust"
+run = "oxide clippy --workspace --all-targets --all-features -- -D warnings"
+
+[tasks."rust:machete"]
+description = "Check for unused Cargo dependencies."
+group = "Rust"
+run = "cargo machete"
+
+[tasks."rust:deny"]
+description = "Check Cargo dependency advisories, licenses, bans and sources."
+group = "Rust"
+run = "cargo deny check"
+
 # Reads the lock; builds nothing.
 [tasks."rust:tree-duplicates"]
 description = "List duplicate packages in the normal dependency closure."

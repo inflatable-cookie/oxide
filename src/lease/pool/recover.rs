@@ -1,9 +1,18 @@
 //! Recovery and cleanup: abandoned holds, legacy adoption, idle eviction and the release path.
 
-use super::*;
+use super::{
+    admission_cost, current_uid, fs, legacy_root_id, observed_size, pending, prelock,
+    validate_lease_id, BTreeMap, Duration, Evicted, Instant, LeaseError, MetadataExt, Path,
+    PathBuf, Phase, Pool, ReleaseReceipt, SlotOccupancy, SlotPersistState, SlotRecord,
+    LEASE_VERSION, LEGACY_ADOPTION_BATCH, RELEASE_WALK_MAX_ELAPSED_MS,
+};
+
+#[cfg(test)]
+use super::injected::FAIL_ADOPTION;
 
 /// Only the front door's holder format supplies a PID that can be checked.
 /// An opaque or malformed legacy token supplies no evidence of closure.
+#[allow(unsafe_code, reason = "Calls libc kill")]
 pub(super) fn legacy_writer_absent(holder: &str) -> bool {
     let Some((pid, ticket)) = holder
         .strip_prefix("oxide-")
@@ -27,7 +36,7 @@ pub(super) fn legacy_writer_absent(holder: &str) -> bool {
     result != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
-pub(super) fn require_deleted(evicted: barge::area::Eviction) -> Result<(), LeaseError> {
+pub(super) fn require_deleted(evicted: &barge::area::Eviction) -> Result<(), LeaseError> {
     if evicted.deleted {
         Ok(())
     } else {
@@ -606,7 +615,7 @@ impl Pool {
             bytes_approximate: recorded.is_none(),
         };
         if !defer {
-            return self.retire_inline(id, &root, area_folder);
+            return self.retire_inline(id, &root, area_folder.as_deref());
         }
         // Barge refuses a held or pinned root only when its eviction runs, and
         // that now runs after this lock is released. Decide the same fact here
@@ -650,7 +659,9 @@ impl Pool {
             }
             // A full hand-off list falls back to the inline eviction rather
             // than growing the record file without bound.
-            Err(LeaseError::LedgerExhausted) => self.retire_inline(id, &root, area_folder),
+            Err(LeaseError::LedgerExhausted) => {
+                self.retire_inline(id, &root, area_folder.as_deref())
+            }
             Err(error) => Err(error),
         }
     }
@@ -667,23 +678,19 @@ impl Pool {
         &mut self,
         id: u64,
         root: &str,
-        area_folder: Option<String>,
+        area_folder: Option<&str>,
     ) -> Result<Option<String>, LeaseError> {
         let storage = self.storage.as_ref().ok_or(LeaseError::UnknownAccounting)?;
-        let evicted = storage
-            .evict_in(area_folder.as_deref(), root)
-            .map_err(|error| {
-                if crate::storage::eviction_protected(&error) {
-                    LeaseError::Busy
-                } else {
-                    LeaseError::EvictionIncomplete(format!(
-                        "cannot evict slot root {root}: {error}"
-                    ))
-                }
-            })?;
+        let evicted = storage.evict_in(area_folder, root).map_err(|error| {
+            if crate::storage::eviction_protected(&error) {
+                LeaseError::Busy
+            } else {
+                LeaseError::EvictionIncomplete(format!("cannot evict slot root {root}: {error}"))
+            }
+        })?;
         self.ledger.slots.retain(|slot| slot.id != id);
         self.persist_revised()?;
-        match require_deleted(evicted) {
+        match require_deleted(&evicted) {
             Ok(()) => Ok(None),
             Err(kept) => Ok(Some(kept.to_string())),
         }
@@ -853,7 +860,7 @@ impl Pool {
             match admission_cost::in_phase(phase, || self.retire_idle_slot_known(id, None, defer)) {
                 Ok(None) => return Ok(Evicted::Retired),
                 Ok(Some(kept)) => return Ok(Evicted::KeptTrash(kept)),
-                Err(LeaseError::Busy) => continue,
+                Err(LeaseError::Busy) => {}
                 Err(error) => return Err(error),
             }
         }

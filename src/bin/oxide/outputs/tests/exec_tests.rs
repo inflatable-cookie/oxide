@@ -2,13 +2,16 @@ use super::*;
 use std::fs;
 use std::os::unix::fs::symlink;
 
+/// S1 counterfactual 1 + 10: the derived set is the receipt's placement,
+/// rendered exactly as the equivalent complete declaration is, so the two
+/// share one slot key.
 #[test]
 fn exec_derives_the_receipt_pair_and_matches_a_complete_declaration() {
     let fixture = Fixture::new();
     placed_profile(&fixture, &["debug", "release"], &[]);
     assert_eq!(derived_exec(&fixture), ["debug", "release"]);
     let declaration = exec_declaration(Some(&fixture.control), &fixture.checkout, None).unwrap();
-    let plan = planned_destination(
+    let destination = planned_destination(
         Some(&fixture.control),
         &fixture.checkout,
         &declaration,
@@ -16,7 +19,7 @@ fn exec_derives_the_receipt_pair_and_matches_a_complete_declaration() {
     )
     .unwrap()
     .unwrap();
-    let facts = destination_facts(Some(&plan));
+    let facts = destination_facts(Some(&destination));
     assert_eq!(facts.lines().count(), 2, "{facts}");
     assert!(
         facts.lines().all(|line| line.starts_with("outputs-3 ")),
@@ -96,7 +99,7 @@ fn a_detached_profile_receipt_plans_no_destination_and_binds_locally() {
     }
     receipt.state = ReceiptState::Detached;
     write_receipt(&fixture.control, &receipt).unwrap();
-    assert!(derived_exec(&fixture).is_empty());
+    assert_eq!(derived_exec(&fixture), [] as [std::string::String; 0]);
     assert!(planned_destination(
         Some(&fixture.control),
         &fixture.checkout,
@@ -164,7 +167,7 @@ fn exec_refuses_a_pending_or_pruned_profile_receipt() {
 fn exec_derives_nothing_for_a_whole_target_or_unconverted_checkout() {
     let fixture = Fixture::new();
     // Never converted.
-    assert!(derived_exec(&fixture).is_empty());
+    assert_eq!(derived_exec(&fixture), [] as [std::string::String; 0]);
     assert!(planned_destination(
         Some(&fixture.control),
         &fixture.checkout,
@@ -183,7 +186,7 @@ fn exec_derives_nothing_for_a_whole_target_or_unconverted_checkout() {
     )
     .unwrap();
     assert_eq!(committed.layout(), LayoutKind::WholeTarget);
-    assert!(derived_exec(&fixture).is_empty());
+    assert_eq!(derived_exec(&fixture), [] as [std::string::String; 0]);
     // A modelled command keeps the legacy plan and key, untouched.
     let declaration = declaration_of(&["debug".to_owned()]);
     let plan = planned_destination(
@@ -236,8 +239,8 @@ fn exec_refuses_every_member_shaped_path_it_does_not_own() {
     let (context, _receipt, root) = placed_profile(&unplaced, &["debug"], &[]);
     fs::create_dir_all(member_destination(&root, "release")).unwrap();
     symlink(
-        &member_destination(&root, "release"),
-        &unplaced.checkout.join("target/release"),
+        member_destination(&root, "release"),
+        unplaced.checkout.join("target/release"),
     )
     .unwrap();
     let refused = exec_declaration(Some(&unplaced.control), &unplaced.checkout, None).unwrap_err();
@@ -295,7 +298,7 @@ fn exec_creates_an_absent_member_of_the_verified_owned_root() {
     let outcome = match bind_profile(&context, &store, 0, &receipt, Some(&plan), true) {
         Bind::Bound { outcome, .. } => outcome,
         Bind::Refuse(reason) => {
-            let reason = reason.to_string();
+            let reason = reason.clone();
             panic!("an absent member of the verified root refused: {reason}")
         }
         Bind::Wait => panic!("an absent member of the verified root waited"),
@@ -317,7 +320,7 @@ fn exec_creates_an_absent_member_of_the_verified_owned_root() {
     // A second binding sees the member as an ordinary owned link.
     match bind_profile(&context, &store, 0, &receipt, Some(&plan), true) {
         Bind::Bound { outcome, .. } => {
-            assert_eq!(outcome.root.as_deref(), Some(root.as_path()))
+            assert_eq!(outcome.root.as_deref(), Some(root.as_path()));
         }
         Bind::Refuse(reason) => panic!("the created member refused a second binding: {reason}"),
         Bind::Wait => panic!("the created member waited"),
@@ -431,7 +434,7 @@ fn exec_creates_no_member_directory_for_a_root_with_another_nonce() {
     }
     let store = pool_store(&fixture.root.join("pool"));
     let refused = match bind_profile(&context, &store, 0, &receipt, Some(&plan), true) {
-        Bind::Refuse(reason) => reason.to_string(),
+        Bind::Refuse(reason) => reason.clone(),
         Bind::Bound { .. } => panic!("another root nonce was accepted"),
         Bind::Wait => panic!("another root nonce waited"),
     };
@@ -561,7 +564,7 @@ fn an_external_subcommand_derives_the_receipt_pair_like_exec() {
         external.cargo_args,
         [OsString::from("oxfixture"), OsString::from("run")]
     );
-    assert!(external.declared_outputs.is_empty());
+    assert_eq!(external.declared_outputs, [] as [std::string::String; 0]);
     assert!(crate::cli::derives_from_receipt(
         &external.command,
         &external.declared_outputs
@@ -642,7 +645,7 @@ fn an_external_subcommand_is_unchanged_for_whole_target_and_unconverted_checkout
     let declaration =
         lease_declaration(&external, Some(&fixture.control), &fixture.checkout, None).unwrap();
     assert!(declaration.is_empty());
-    let plan = planned_destination(
+    let destination = planned_destination(
         Some(&fixture.control),
         &fixture.checkout,
         &declaration,
@@ -650,8 +653,8 @@ fn an_external_subcommand_is_unchanged_for_whole_target_and_unconverted_checkout
     )
     .unwrap()
     .unwrap();
-    assert!(plan.whole_target);
-    let facts = destination_facts(Some(&plan));
+    assert!(destination.whole_target);
+    let facts = destination_facts(Some(&destination));
     assert!(
         facts.lines().all(|line| line.starts_with("outputs-2 ")),
         "{facts}"
@@ -691,10 +694,10 @@ fn an_external_subcommand_creates_an_absent_member_of_the_verified_owned_root() 
     let store = pool_store(&fixture.root.join("pool"));
     match bind_profile(&context, &store, 0, &receipt, Some(&plan), repair) {
         Bind::Bound { outcome, .. } => {
-            assert_eq!(outcome.root.as_deref(), Some(root.as_path()))
+            assert_eq!(outcome.root.as_deref(), Some(root.as_path()));
         }
         Bind::Refuse(reason) => {
-            let reason = reason.to_string();
+            let reason = reason.clone();
             panic!("an absent member of the verified root refused: {reason}")
         }
         Bind::Wait => panic!("an absent member of the verified root waited"),
@@ -977,6 +980,10 @@ fn profile_members_select_distinct_destinations_and_run_maps_only_owned_members(
     assert!(owned.is_file());
 }
 
+/// oxide#164 review finding: an external subcommand derives an EMPTY set in
+/// a whole-target checkout, and the shipped whole-target plan there can
+/// name a FUTURE root (the first local fallback to an absent root,
+/// oxide#117). The reservation must therefore still happen, or binding
 /// refuses the keyed plan with no nonce.
 ///
 /// Counterfactual: skipping the reservation for every derived command (the
@@ -1043,7 +1050,7 @@ fn an_external_subcommand_reserves_a_future_whole_target_root() {
             "the whole-target fallback did not bind the local root"
         ),
         Bind::Refuse(reason) => {
-            let reason = reason.to_string();
+            let reason = reason.clone();
             panic!("the external subcommand's future whole-target root refused: {reason}")
         }
         Bind::Wait => panic!("the external subcommand's future whole-target root waited"),

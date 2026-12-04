@@ -37,13 +37,14 @@ fn toolchain_installed() -> bool {
         })
 }
 
+#[allow(unsafe_code, reason = "Calls libc utimensat")]
 fn set_times(path: &Path, atime: SystemTime, mtime: SystemTime) {
     let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
     let to_ts = |time: SystemTime| {
         let elapsed = time.duration_since(UNIX_EPOCH).unwrap();
         libc::timespec {
             tv_sec: libc::time_t::try_from(elapsed.as_secs()).unwrap(),
-            tv_nsec: libc::c_long::try_from(elapsed.subsec_nanos()).unwrap(),
+            tv_nsec: libc::c_long::from(elapsed.subsec_nanos().cast_signed()),
         }
     };
     let times = [to_ts(atime), to_ts(mtime)];
@@ -244,7 +245,7 @@ fn oxide_cli_warm_pass_closes_out_and_keeps_active_units_warm() {
     let supported = host_reports_atime(scratch.path());
 
     // 3. Age every unit and checkout source, then run the warm pass.
-    let old = SystemTime::now() - Duration::from_secs(30 * 86_400);
+    let old = SystemTime::now() - Duration::from_hours(720);
     let old_ms = now_ms() - 30 * 86_400 * 1000;
     for unit in &all_units {
         backdate_tree(unit, old, old);

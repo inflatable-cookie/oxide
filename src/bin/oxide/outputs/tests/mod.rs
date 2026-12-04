@@ -147,7 +147,7 @@ fn version_one_receipt(
         "checkout_id": context_id(fixture),
         "generation": 1,
         "state": state,
-        "updated_ms": 1700000000000u64,
+        "updated_ms": 1_700_000_000_000_u64,
     });
     if let Some(root) = selected {
         let selection = serde_json::json!({
@@ -195,10 +195,6 @@ fn receipt_proof_at(control: &Path, checkout_id: &str) -> (Vec<u8>, u64, u64, u3
 fn receipt_proof(fixture: &Fixture) -> (Vec<u8>, u64, u64, u32, i64) {
     receipt_proof_at(&fixture.control, &context_id(fixture))
 }
-
-/// oxide#152: prune reads a valid version-1 whole-target receipt as the
-/// current in-memory whole-target form, every other reader keeps refusing
-/// it, and a read never rewrites a byte.
 
 /// A committed profile receipt over the fixture's own local root: every
 /// `placed` member is a live owned link into one root and every
@@ -252,10 +248,7 @@ fn declaration_of(names: &[String]) -> crate::layout::Declaration {
     .unwrap()
 }
 
-/// S1 counterfactual 1 + 10: the derived set is the receipt's placement,
-/// rendered exactly as the equivalent complete declaration is, so the two
-/// share one slot key.
-
+/// A committed profile receipt for `debug` and `release` on one root.
 fn profile_receipt(fixture: &Fixture) -> Receipt {
     let mut receipt = Receipt::first_with(
         &fixture.checkout,
@@ -272,12 +265,6 @@ fn profile_receipt(fixture: &Fixture) -> Receipt {
     receipt.place_member("release").selected = Some(selected);
     receipt
 }
-
-/// A profile receipt places members independently: a detach leaves every
-/// member unselected, and the per-member transitions that re-adopt them
-/// must be able to write a receipt where one member is committed while the
-/// others are still unselected. The whole-target receipt keeps the strict
-/// rule, and no profile receipt may select nothing at all.
 
 /// A committed whole-target checkout in a Git work tree that ignores
 /// `target/`, with a root that carries its marker.
@@ -341,6 +328,7 @@ fn registry_document(store: &Store) -> PathBuf {
     store.control().join("outputs").join("registry.json")
 }
 
+/// A committed whole-target receipt for this fixture's checkout.
 fn committed_receipt(fixture: &Fixture) -> Receipt {
     let mut receipt = fixture.receipt();
     receipt.state = ReceiptState::Committed;
@@ -360,12 +348,6 @@ fn write_receipt_bytes(control: &Path, checkout_id: &str, receipt: &Receipt) {
     fs::write(&path, serde_json::to_vec_pretty(receipt).unwrap()).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
 }
-
-/// oxide#217: on a fresh pool the outputs registry does not exist yet, and
-/// the first explicit adoption of a real nonempty target whose profile
-/// members are both absent used to reach `transition_at` with no registry
-/// and refuse. Every conversion path that can publish a transition has it
-/// ready first, so the documented first adoption succeeds.
 
 fn committed_whole_target_external(fixture: &Fixture) -> (Context, Selected) {
     let context = fixture.context();
@@ -406,11 +388,6 @@ fn committed_whole_target_external(fixture: &Fixture) -> (Context, Selected) {
     (context, external)
 }
 
-/// oxide#164 review finding: an external subcommand derives an EMPTY set in
-/// a whole-target checkout, and the shipped whole-target plan there can
-/// name a FUTURE root (the first local fallback to an absent root,
-/// oxide#117). The reservation must therefore still happen, or binding
-
 fn os_symlink_exists(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
 }
@@ -443,10 +420,6 @@ fn status_entries_naming(checkout: &Path, relative: &str) -> Vec<String> {
         })
         .collect()
 }
-
-/// A prepared receipt replacing a committed external root rolls back when
-/// its target is still the exact old link (the ordinary crash-before-work
-/// case), and never touches a different link.
 
 fn register(fixture: &Fixture, mode: DriveMode) {
     register_at(fixture, &fixture.control, mode);
@@ -488,9 +461,6 @@ fn committed_external(fixture: &Fixture) -> (Receipt, PathBuf) {
     (receipt, root)
 }
 
-/// Ephemeral mode never relinks, so a converted checkout plans the root
-/// its committed link selects (here external), not the local fallback.
-
 fn reservation_for(root: &Path, generation: u64) -> Reservation {
     Reservation {
         id: crate::prune::fresh_nonce().unwrap(),
@@ -503,11 +473,10 @@ fn reservation_for(root: &Path, generation: u64) -> Reservation {
     }
 }
 
-/// A future root's nonce is reserved durably (receipt plus pending
-/// registry row), the transition that creates the root uses exactly that
-/// nonce and consumes the reservation, and cancellation runs through its
-/// journal so a stale starter holding the old nonce refuses.
-
+/// The future-root shape this seam can build without a registered volume:
+/// the checkout's own local root, held by a durable reservation on the same
+/// fixture receipt the existing reservation test uses. The only variable
+/// these tests add is the nonce AUTHORITY.
 fn keyed_fixture(fixture: &Fixture) -> (Receipt, RootSpec) {
     let spec = fixture.local();
     let future = spec.root().to_path_buf();
@@ -553,12 +522,8 @@ fn publish_reservation(fixture: &Fixture, receipt: &mut Receipt, root: &Path) ->
     reservation
 }
 
-/// A keyed future-root slot binds only the exact uncancelled reservation it
-/// was keyed with (oxide#152). The positive arm: the surviving reservation's
-/// nonce creates the root and the owned link, and the commit consumes it.
-/// No Cargo process exists below this seam, so the whole authority surface a
-/// lease would expose is the root, the receipt and the registry.
-
+/// A committed profile checkout whose owned local root and both member
+/// destinations exist, so every member link resolves (`OwnedLink`).
 fn committed_local_profile(fixture: &Fixture, context: &Context) -> Receipt {
     let mut receipt = profile_receipt(fixture);
     receipt.reserved = None;
@@ -606,14 +571,6 @@ fn declared(members: &[&str]) -> crate::layout::Declaration {
     )
     .unwrap()
 }
-
-/// oxide#152 publication seam: a requested member whose owned link dangles
-/// is a destination binding refuses, so the pre-lease reservation publishes
-/// NOTHING — every control byte, the receipt bytes and the registry revision
-/// stay identical, no root appears and no Cargo runs. The explicit
-/// `oxide outputs adopt` the refusal names then recovers with a FRESH nonce
-/// (superseding the old committed row through the ordinary rules) and the
-/// next ordinary build binds the recovered root.
 
 fn all_facts() -> AutoFacts {
     AutoFacts {

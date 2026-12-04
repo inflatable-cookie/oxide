@@ -101,6 +101,10 @@ pub(super) fn short_manifest(command: &str, arguments: &[std::ffi::OsString]) ->
 }
 
 /// Whether a `--target` or `CARGO_BUILD_TARGET` value is a specification file.
+#[allow(
+    clippy::case_sensitive_file_extension_comparisons,
+    reason = "Keep the existing Cargo target name classification"
+)]
 pub(super) fn is_target_path(value: &str) -> bool {
     value.contains('/') || value.ends_with(".json")
 }

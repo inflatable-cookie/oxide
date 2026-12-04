@@ -383,6 +383,9 @@ fn a_first_conversion_never_renames_over_a_link_that_appeared_after_the_crash() 
     assert!(spec.root().is_dir());
 }
 
+/// A prepared receipt replacing a committed external root rolls back when
+/// its target is still the exact old link (the ordinary crash-before-work
+/// case), and never touches a different link.
 #[test]
 fn a_prepared_replacement_of_a_committed_root_rolls_back_only_over_its_old_link() {
     let fixture = Fixture::new();
@@ -529,7 +532,7 @@ fn a_root_with_a_wrong_volume_or_kind_is_not_owned() {
     external.kind = RootKind::External;
     let refused =
         validate_selected(&fixture.checkout, &context.checkout_id, &external, None, 1).unwrap_err();
-    let text = refused.to_string();
+    let text = refused.clone();
     assert!(
         text.contains("another root kind or volume") || text.contains("not usable"),
         "{text}"
@@ -563,14 +566,11 @@ fn replay_refuses_a_contradictory_prepared_root_before_renaming() {
         let context = fixture.context();
         let spec = fixture.local();
         let mut to = spec.selected(1);
-        match contradiction {
-            "ahead" => {
-                ensure_root(&context, &spec, 4).unwrap();
-            }
-            _ => {
-                ensure_root(&context, &spec, 1).unwrap();
-                to.volume_uuid = Some("00000000-0000-0000-0000-000000000000".to_owned());
-            }
+        if contradiction == "ahead" {
+            ensure_root(&context, &spec, 4).unwrap();
+        } else {
+            ensure_root(&context, &spec, 1).unwrap();
+            to.volume_uuid = Some("00000000-0000-0000-0000-000000000000".to_owned());
         }
         let prepared = Prepared {
             generation: 1,
@@ -631,7 +631,7 @@ fn a_symlinked_local_ancestor_is_refused_without_mutation() {
 
     match check_root(&context, receipt.generation, &selected) {
         RootCheck::Contradiction(reason) => {
-            assert!(reason.contains("not a real directory"), "{reason}")
+            assert!(reason.contains("not a real directory"), "{reason}");
         }
         _ => panic!("a symlinked local ancestor must contradict"),
     }
@@ -648,9 +648,14 @@ fn a_symlinked_local_ancestor_is_refused_without_mutation() {
     fs::create_dir_all(elsewhere.join(LOCAL_ROOT)).unwrap();
     symlink(&elsewhere, fresh.checkout.join(LOCAL_DIR)).unwrap();
     assert!(ensure_root(&context, &fresh.local(), 1).is_err());
-    assert!(listing(&elsewhere.join(LOCAL_ROOT)).is_empty());
+    assert_eq!(
+        listing(&elsewhere.join(LOCAL_ROOT)),
+        [] as [std::ffi::OsString; 0]
+    );
 }
 
+/// Ephemeral mode never relinks, so a converted checkout plans the root
+/// its committed link selects (here external), not the local fallback.
 #[test]
 fn ephemeral_mode_plans_the_committed_root() {
     let fixture = Fixture::new();
@@ -672,9 +677,8 @@ fn ephemeral_mode_plans_the_committed_root() {
         .context()
         .with_pool_fallback(Some("container mismatch"));
     let receipt = context.receipt().unwrap().expect("the committed receipt");
-    let refused = match bind_ephemeral(&context, receipt, Some(&planned)) {
-        Ok(_) => panic!("an unsupervised external root was bound"),
-        Err(reason) => reason,
+    let Err(refused) = bind_ephemeral(&context, receipt, Some(&planned)) else {
+        panic!("an unsupervised external root was bound")
     };
     assert!(refused.contains("would not be supervised"), "{refused}");
 }
@@ -703,6 +707,8 @@ fn a_detached_receipt_plans_no_root_in_permanent_mode() {
     assert!(!auto_adopts(&facts));
 }
 
+/// A prepared receipt whose link names another checkout's target is
+/// refused when read, and replay never renames over that target.
 #[test]
 fn a_prepared_link_outside_this_checkout_is_never_renamed() {
     let fixture = Fixture::new();
@@ -1335,11 +1341,6 @@ fn an_explicit_adopt_settles_a_prepared_transition_after_task_local_cleanup() {
     }
     assert_eq!(read_marker(&root).unwrap().generation, 1);
 }
-
-/// In permanent mode a checkout with no receipt never hands Cargo a
-/// link: a foreign link and a marked link whose receipt is missing both
-/// refuse with nothing written through them, while a real or missing
-/// target keeps the unconverted behaviour.
 
 /// A member directory is created component by component beneath the
 /// root's own descriptor: a symlinked intermediate is refused and nothing

@@ -60,6 +60,7 @@ fn open_real_directory(path: &Path) -> Result<File, String> {
 /// Create one directory component beneath `parent` and return its descriptor.
 /// An existing entry is opened only while it really is a directory: a symlink,
 /// a file or any other entry at that name refuses and is never followed.
+#[allow(unsafe_code, reason = "Uses POSIX descriptor and file operations")]
 fn create_directory_component(
     parent: &File,
     component: &str,
@@ -222,6 +223,7 @@ pub(in crate::outputs) fn ensure_member_ancestors(
 /// that concurrent creator's result. The caller holds this checkout's binding
 /// mutex and has cleared writer custody, so no cooperative command can be
 /// racing this, and the missing-member transitions run immediately after it.
+#[allow(unsafe_code, reason = "Uses POSIX descriptor and file operations")]
 pub(in crate::outputs) fn recreate_target_directory(checkout: &Path) -> Result<(), String> {
     let target = checkout.join("target");
     let directory = OpenOptions::new()
@@ -913,7 +915,7 @@ pub(in crate::outputs) fn ensure_root_with(
             root.display()
         )),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            create_root(context, spec, &binding)?;
+            create_root(context, spec, binding.as_ref())?;
             create_marker(context, spec, generation, binding.as_ref(), nonce)
         }
         Err(error) => Err(format!("cannot inspect {}: {error}", root.display())),
@@ -945,7 +947,7 @@ pub(in crate::outputs) fn binding_for(context: &Context, uuid: &str) -> Result<B
 fn create_root(
     context: &Context,
     spec: &RootSpec,
-    binding: &Option<Binding>,
+    binding: Option<&Binding>,
 ) -> Result<(), String> {
     match (spec, binding) {
         (RootSpec::External { root, leaf, .. }, Some(binding)) => {
@@ -1113,8 +1115,7 @@ pub(in crate::outputs) fn spec_for(selected: &Selected) -> RootSpec {
             leaf: selected
                 .root
                 .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default(),
+                .map_or_default(|name| name.to_string_lossy().into_owned()),
             root: selected.root.clone(),
             uuid: selected.volume_uuid.clone().unwrap_or_default(),
         },

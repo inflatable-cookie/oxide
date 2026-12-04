@@ -5,7 +5,10 @@
 //! publishes the claim while the selected ledger generation is locked.
 //! [`Store::acquire`] polls, accounts the wait and ends the ticket.
 
-use super::*;
+use super::{
+    control_io, fenced_state, lock_admission, snapshot, Holder, Path, Phase, Record, State, Store,
+    Ticket, MAX_RECORDS, MAX_TICKETS, WRITER_GENERATION,
+};
 use crate::cli::Profile;
 use crate::freshness::{Built, Prior};
 use crate::identity::{self, SlotKey};
@@ -193,6 +196,10 @@ impl WaitCategory {
 
 /// Measured monotonic waiting observed by one Oxide command.
 #[derive(Debug)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "Admission records each kind of wait independently"
+)]
 pub(crate) struct WaitAccounting {
     totals: [Duration; WaitCategory::ALL.len()],
     total: Duration,
@@ -248,7 +255,7 @@ impl WaitAccounting {
             return;
         }
         if self.reason_lines < 8 {
-            eprintln!("oxide: waiting for {}; Ctrl-C cancels", reason);
+            eprintln!("oxide: waiting for {reason}; Ctrl-C cancels");
             self.reason_lines += 1;
             self.last_announced = Some(category);
         } else {
@@ -345,6 +352,10 @@ pub(super) fn format_duration(duration: Duration) -> Option<String> {
 
 /// One held slot for the life of a command. The record lock is the liveness
 /// proof other commands check before recovering.
+#[allow(
+    clippy::struct_field_names,
+    reason = "lease_id distinguishes the lease token from the record and slot IDs"
+)]
 pub struct Lease {
     pub slot_id: String,
     pub reused: bool,
@@ -374,7 +385,7 @@ pub struct Lease {
     /// The cooperative hold on the slot's Barge root, kept for as long as the
     /// command uses it. A child that kept the inherited descriptor keeps the
     /// root held after this lease is dropped.
-    pub(super) _root_hold: Option<barge::Hold>,
+    pub(super) root_hold: Option<barge::Hold>,
 }
 
 impl Lease {
@@ -391,15 +402,19 @@ impl Lease {
 
     /// Whether this lease currently carries its exclusive Barge root hold.
     pub(crate) fn has_exclusive_hold(&self) -> bool {
-        self._root_hold.is_some()
+        self.root_hold.is_some()
     }
 
     #[cfg(test)]
     pub(crate) fn drop_hold_for_tests(&mut self) {
-        self._root_hold.take();
+        self.root_hold.take();
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "The acquired slot carries its lease inline through admission"
+)]
 pub enum Acquired {
     Lease(Lease),
     Interrupted(i32),
@@ -587,6 +602,10 @@ impl PermitQueue {
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "The ready state moves directly into the admission attempt"
+)]
 enum Readiness {
     Retry,
     Wait(Wait),
@@ -601,6 +620,10 @@ struct GrantedAttempt {
     _victim: Option<File>,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "A successful attempt moves its grant directly into publication"
+)]
 enum DecidedAttempt {
     Wait(Wait),
     Granted(GrantedAttempt),
@@ -671,10 +694,9 @@ fn count_host_permits(
             continue;
         }
         match exec_permit_with(control, record.id, &mut exemption_held)? {
-            Some(ExecPermit::Yielded) => {}
             Some(ExecPermit::Borrowed) => count += 1,
             None if !exemption_held(&permit_path(control, record.id))? => count += 1,
-            None => {}
+            Some(ExecPermit::Yielded) | None => {}
         }
     }
     Ok(count)
@@ -1469,7 +1491,7 @@ impl Store {
                 Readiness::Wait(wait) => return Ok(Err(wait)),
                 Readiness::Ready(state, readiness) => (state, readiness),
                 Readiness::Retry => {
-                    self.wait_for_changed_slot(started)?;
+                    Self::wait_for_changed_slot(started)?;
                     if attempt.independent_limit().is_some() {
                         if let Some(wait) = self.queued_behind_live_ticket(ticket)? {
                             return Ok(Err(wait));
@@ -1518,7 +1540,7 @@ impl Store {
             };
             let released_placement = if matches!(attempt.permit, Permit::Reserved) {
                 let mut released = original.clone();
-                self.remove_placement_for_slot(&mut released, &attempt)?;
+                Self::remove_placement_for_slot(&mut released, &attempt)?;
                 Some(self.stage_state(&released)?)
             } else {
                 None
@@ -1570,7 +1592,7 @@ impl Store {
                 }
                 None => {}
             }
-            self.wait_for_changed_slot(started)?;
+            Self::wait_for_changed_slot(started)?;
             if attempt.independent_limit().is_some() {
                 if let Some(wait) = self.queued_behind_live_ticket(ticket)? {
                     return Ok(Err(wait));
@@ -1579,7 +1601,7 @@ impl Store {
         }
     }
 
-    fn wait_for_changed_slot(&self, started: Instant) -> Result<(), String> {
+    fn wait_for_changed_slot(started: Instant) -> Result<(), String> {
         if crate::budget::admission_expired() {
             return Err("the admission budget expired while preparing a slot".to_owned());
         }
@@ -1652,12 +1674,12 @@ impl Store {
 
         let release_placement = matches!(attempt.permit, Permit::Reserved) && cleaning;
         if release_placement {
-            self.remove_placement_for_slot(&mut state, attempt)?;
+            Self::remove_placement_for_slot(&mut state, attempt)?;
         }
         let update = (!dead.is_empty() || release_placement)
             .then(|| self.stage_state(&state))
             .transpose()?;
-        let _sibling = self.sibling_admission()?;
+        let sibling = self.sibling_admission()?;
         let admission = lock_admission(&self.control)?;
         if !readiness.still_current(state_path)? {
             return Ok(Readiness::Retry);
@@ -1675,7 +1697,7 @@ impl Store {
             self.set_ticket_blocked(attempt.ticket, false)?;
         }
         drop(admission);
-        drop(_sibling);
+        drop(sibling);
         self.remove_dead_waiter_files(dead);
         Ok(waiting.map_or(Readiness::Retry, Readiness::Wait))
     }
@@ -1805,7 +1827,6 @@ impl Store {
     }
 
     fn remove_placement_for_slot(
-        &self,
         state: &mut State,
         attempt: &SlotAttempt<'_>,
     ) -> Result<(), String> {
@@ -1861,7 +1882,7 @@ impl Store {
         let refusal = outcome
             .as_ref()
             .err()
-            .map(|error| self.slot_refusal(&choice, error));
+            .map(|error| Self::slot_refusal(&choice, error));
         let lease_id = outcome
             .as_ref()
             .ok()
@@ -1968,7 +1989,7 @@ impl Store {
             _lock: claimed.lock,
             _inherited_permit: inherited_permit,
             yielded_permit: None,
-            _root_hold: root_hold,
+            root_hold,
         })))
     }
 
@@ -2035,7 +2056,6 @@ impl Store {
         let own = self.find_own_slot(state, key, view, &mut barge_holds)?;
         let mut existing = own.existing;
         let busy = own.busy;
-        let barge_held = own.barge_held_slot;
         let mut shared_from = None;
         // A project-cap replacement the library performs as part of the
         // admission below; choosing it never deletes anything itself.
@@ -2061,22 +2081,14 @@ impl Store {
             shared_from = state.records[index].checkout.replace(key.checkout.clone());
             existing = Some(index);
         } else if !existing.is_some_and(|index| self.record_has_slot(&state.records[index], view)) {
-            match self.project_cap_replacement(
-                state,
-                key,
-                view,
-                existing,
-                busy,
-                barge_held.as_deref(),
-                &mut barge_holds,
-            ) {
+            match self.project_cap_replacement(state, key, view, &own, &mut barge_holds) {
                 Ok(ProjectCap::Room) => {}
                 Ok(ProjectCap::Replace(id, slot_id)) => replace = Some((id, slot_id)),
                 Ok(ProjectCap::Wait(wait)) => {
                     return Ok(SlotChoice {
                         existing,
                         busy,
-                        barge_held,
+                        barge_held: own.barge_held_slot,
                         shared_from,
                         forgotten,
                         replace,
@@ -2089,7 +2101,7 @@ impl Store {
         Ok(SlotChoice {
             existing,
             busy,
-            barge_held,
+            barge_held: own.barge_held_slot,
             shared_from,
             forgotten,
             replace,
@@ -2115,14 +2127,12 @@ impl Store {
     /// Decide what this project's slot cap allows a record that owns no slot
     /// of it. A record that is held, retired, Barge-held or uncertain (a live
     /// or unattributable lock) is never a candidate for replacement.
-    pub(super) fn project_cap_replacement(
+    fn project_cap_replacement(
         &self,
         state: &State,
         key: &SlotKey,
         view: &LedgerView,
-        existing: Option<usize>,
-        busy: bool,
-        own_barge_held: Option<&str>,
+        own: &OwnSlotProbe,
         barge_holds: &mut BargeHolds<'_>,
     ) -> Result<ProjectCap, String> {
         let project_slots = state
@@ -2172,7 +2182,7 @@ impl Store {
                     Phase::Acquiring | Phase::Spawning | Phase::Running
                 )
         });
-        let chosen = existing.map(|index| state.records[index].id);
+        let chosen = own.existing.map(|index| state.records[index].id);
         let mut barge_held_victim: Option<String> = None;
         candidates.sort();
         for (_, _, _, id, slot_id) in candidates {
@@ -2195,10 +2205,10 @@ impl Store {
         // a Barge-held slot whose hold is kept by another process. With no such
         // slot and no safely evictable idle one, refuse honestly instead of
         // promising a deletion that a safety gate forbids.
-        if busy || compatible_busy {
+        if own.busy || compatible_busy {
             return Ok(ProjectCap::Wait(Wait::Checkout));
         }
-        if let Some(slot_id) = own_barge_held.map(str::to_owned).or(barge_held_victim) {
+        if let Some(slot_id) = own.barge_held_slot.clone().or(barge_held_victim) {
             return Ok(ProjectCap::Wait(Wait::BargeHeld(slot_id)));
         }
         Err(format!(
@@ -2213,31 +2223,30 @@ impl Store {
         existing: Option<usize>,
         holder: &str,
     ) -> Result<PreparedClaim, String> {
-        let index = match existing {
-            Some(index) => index,
-            None => {
-                if state.records.len() >= MAX_RECORDS {
-                    return Err("Oxide control state reached its record limit".to_owned());
-                }
-                let id = state.take_id()?;
-                state.records.push(Record {
-                    id,
-                    identity: attempt.key.identity.clone(),
-                    compatibility: attempt.key.compatibility.clone(),
-                    profile: attempt.profile.label().to_owned(),
-                    checkout: Some(attempt.key.checkout.clone()),
-                    phase: Phase::Idle,
-                    process_group: None,
-                    last_used: 0,
-                    holder: None,
-                    lease_id: None,
-                    pending_recovery: None,
-                    retired: None,
-                    lost: None,
-                    last_used_ms: None,
-                });
-                state.records.len() - 1
+        let index = if let Some(index) = existing {
+            index
+        } else {
+            if state.records.len() >= MAX_RECORDS {
+                return Err("Oxide control state reached its record limit".to_owned());
             }
+            let id = state.take_id()?;
+            state.records.push(Record {
+                id,
+                identity: attempt.key.identity.clone(),
+                compatibility: attempt.key.compatibility.clone(),
+                profile: attempt.profile.label().to_owned(),
+                checkout: Some(attempt.key.checkout.clone()),
+                phase: Phase::Idle,
+                process_group: None,
+                last_used: 0,
+                holder: None,
+                lease_id: None,
+                pending_recovery: None,
+                retired: None,
+                lost: None,
+                last_used_ms: None,
+            });
+            state.records.len() - 1
         };
         let previous_mark = existing.map(|index| state.records[index].last_used);
         let record = &mut state.records[index];
@@ -2253,7 +2262,7 @@ impl Store {
         state.touch(index)?;
         let id = state.records[index].id;
         let last_used = state.records[index].last_used;
-        self.remove_placement_for_slot(state, attempt)?;
+        Self::remove_placement_for_slot(state, attempt)?;
         Ok(PreparedClaim {
             id,
             new: existing.is_none(),
@@ -2309,7 +2318,7 @@ impl Store {
 
     /// Wait only for a specific compatible holder. Completion of an
     /// unrelated build need not free a count or byte ceiling.
-    fn slot_refusal(&self, choice: &SlotChoice, error: &LeaseError) -> Result<Wait, String> {
+    fn slot_refusal(choice: &SlotChoice, error: &LeaseError) -> Result<Wait, String> {
         match error {
             LeaseError::BargeHeld(slot_id) => Ok(Wait::BargeHeld(slot_id.to_string())),
             LeaseError::Busy => Ok(Wait::Uncertain),
@@ -2399,7 +2408,7 @@ impl Store {
                 && record.checkout.as_deref() == Some(key.checkout.as_path())
                 && record.compatibility == key.compatibility
         };
-        let stale: Vec<u64> = state
+        let expired_tickets: Vec<u64> = state
             .records
             .iter()
             .filter(|record| {
@@ -2409,8 +2418,10 @@ impl Store {
             })
             .map(|record| record.id)
             .collect();
-        state.records.retain(|record| !stale.contains(&record.id));
-        stale
+        state
+            .records
+            .retain(|record| !expired_tickets.contains(&record.id));
+        expired_tickets
     }
 
     /// Choose a folder already used by this repository, or derive a new one.
@@ -2530,9 +2541,9 @@ impl Store {
         &self,
         id: u64,
         mark: u64,
-        origin: Option<Built>,
+        origin: Option<&Built>,
     ) -> Result<(), String> {
-        self.publish_origin(id, self.stage_origin(id, mark, origin.as_ref())?)
+        self.publish_origin(id, self.stage_origin(id, mark, origin)?)
     }
 
     fn stage_origin(
@@ -2592,7 +2603,7 @@ impl Store {
             let admission = lock_admission(&self.control)?;
             if !file_still_current(stamp.as_ref(), &path)? {
                 drop(admission);
-                self.wait_for_changed_slot(started)?;
+                Self::wait_for_changed_slot(started)?;
                 continue;
             }
             self.check_waiter_pool()?;
@@ -2738,8 +2749,7 @@ mod marker_tests {
 
     fn marker_path(name: &str) -> PathBuf {
         let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+            .map_or_else(std::env::temp_dir, PathBuf::from);
         let dir = base.join(format!("oxide-marker-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();

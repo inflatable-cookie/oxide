@@ -1,6 +1,13 @@
 //! Lease allocation: idle reuse, fresh slot roots, and the admission charges and accounting the reserve reads.
 
-use super::*;
+use super::{
+    admission_cost, barge_label, canonical_existing_dir, ensure_private_dir, fs,
+    legacy_writer_absent, max_barge_label_bytes, prelock, read_ledger, require_holder,
+    valid_slot_name, AccountingCoverage, AccountingScan, BTreeMap, Evicted, Instant,
+    LeaseEnvironment, LeaseError, LeaseGrant, LeaseRequest, Leased, MetadataExt, Path, PathBuf,
+    Phase, Pool, PoolStatus, Profile, SlotOccupancy, SlotPersistState, SlotRecord, SlotStatus,
+    UnmeasuredSlot, LEASE_VERSION, MAX_SLOTS, SLOTS_NAME,
+};
 
 pub(super) fn observed_size(
     slot: &SlotRecord,
@@ -363,7 +370,7 @@ impl Pool {
                     .min_by_key(|slot| (slot.rank, slot.id))
                     .is_some_and(|slot| {
                         slot.root.as_deref().is_some_and(|root_id| {
-                            self.slot_path(slot.id).ok().is_some_and(|path| {
+                            self.slot_path(slot.id).is_ok_and(|path| {
                                 crate::storage::slot_is_unprotected(
                                     &path,
                                     slot.area_folder(),
@@ -672,7 +679,7 @@ impl Pool {
             slot.state = SlotPersistState::Held;
             slot.project = project;
             slot.workspace = workspace;
-            slot.holder = request.holder.clone();
+            slot.holder.clone_from(&request.holder);
             slot.lease_id = Some(lease_id.clone());
             slot.last_lease_id = lease_id;
             // A held slot never borrows or keeps an idle observation, and it
@@ -687,6 +694,10 @@ impl Pool {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "Allocation owns the preflight replacement candidate for the transaction"
+    )]
     fn allocate_with_prelock(
         &mut self,
         project: PathBuf,
@@ -1051,7 +1062,7 @@ impl Pool {
 
     /// Passive status reads recorded sizes. Explicit measurement supplies the
     /// caller's deadline and walks one recorded slot at a time.
-    pub(super) fn accounted(&self, measure: bool) -> Result<PoolStatus, LeaseError> {
+    pub(super) fn accounted(&self, measure: bool) -> PoolStatus {
         let mut slots = Vec::new();
         let mut incomplete = 0_u64;
         let mut total = 0_u64;
@@ -1092,7 +1103,7 @@ impl Pool {
             AccountingCoverage::Partial
         };
         let full = (incomplete == 0).then_some(total >= self.config.cap_bytes);
-        Ok(PoolStatus {
+        PoolStatus {
             version: LEASE_VERSION,
             store_id: self.config.store_id.clone(),
             backend: self.config.backend.clone(),
@@ -1103,7 +1114,7 @@ impl Pool {
             payload_accounting: barge_scan((incomplete == 0).then_some(total)),
             full,
             slots,
-        })
+        }
     }
 }
 

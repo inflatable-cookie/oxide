@@ -390,11 +390,11 @@ impl Receipt {
         checkout: &Path,
         checkout_id: &str,
     ) -> Result<(), String> {
-        let format_ok = match (self.version.as_str(), self.layout) {
-            (RECEIPT_VERSION, LayoutKind::WholeTarget) => true,
-            (PROFILE_RECEIPT_VERSION, LayoutKind::Profile) => true,
-            _ => false,
-        };
+        let format_ok = matches!(
+            (self.version.as_str(), self.layout),
+            (RECEIPT_VERSION, LayoutKind::WholeTarget)
+                | (PROFILE_RECEIPT_VERSION, LayoutKind::Profile)
+        );
         if !format_ok {
             return Err(format!(
                 "the owned-output receipt has an unsupported version {:?}",
@@ -995,6 +995,8 @@ pub(in crate::outputs) fn receipt_path(control: &Path, checkout_id: &str) -> Pat
 }
 
 pub(in crate::outputs) fn write_receipt(control: &Path, receipt: &Receipt) -> Result<(), String> {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
     receipt.validate(&receipt.checkout, &receipt.checkout_id)?;
     // One critical section for the registry and the receipt. The registry's
     // revision advances before the changed receipt becomes visible.
@@ -1011,7 +1013,6 @@ pub(in crate::outputs) fn write_receipt(control: &Path, receipt: &Receipt) -> Re
     // Only the admission-lock holder writes, but a stale temp file from a
     // killed process can still carry this PID: each candidate name is tried
     // exclusively, so no writer ever appends to another's file.
-    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     let (temp, mut file) = loop {
         let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
         let temp = directory.join(format!(
@@ -1027,7 +1028,7 @@ pub(in crate::outputs) fn write_receipt(control: &Path, receipt: &Receipt) -> Re
             .open(&temp)
         {
             Ok(file) => break (temp, file),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(format!("cannot write {}: {error}", temp.display())),
         }
     };
@@ -1162,11 +1163,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = sha2::Sha256::new();
     hasher.update(bytes);
     let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        hex.push_str(&format!("{byte:02x}"));
-    }
-    hex
+    oxide_storage::lower_hex(&digest)
 }
 
 /// SHA-256 of one file's exact bytes.

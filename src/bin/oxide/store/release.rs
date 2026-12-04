@@ -4,7 +4,7 @@
 //! Every path here runs after the caller saw its own writer group close, and
 //! every one keeps the slot held when a later step cannot confirm closure.
 
-use super::*;
+use super::{Lease, Store};
 use crate::freshness::Built;
 use oxide_storage::lease::admission_cost::front;
 use oxide_storage::lease::managed::{evict_idle_slot, release};
@@ -29,6 +29,10 @@ pub enum ReleaseDisposition {
 impl Store {
     /// Release after every writer in the group has exited, recording the
     /// slot's compile origin (`None`: untrusted from now on).
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "Release consumes the lease and drops its holds after settlement"
+    )]
     pub fn release(
         &self,
         held: Lease,
@@ -39,7 +43,7 @@ impl Store {
         let _admission =
             oxide_storage::release_trace::phase("admission lock", || self.release_admission(None))?;
         if !oxide_storage::release_trace::phase("temporary directory removal", || {
-            self.discard_scratch(&held)
+            Self::discard_scratch(&held)
         }) || !oxide_storage::release_trace::phase("removable flush", || {
             self.flush_before_idle(&held.slot_id, held.record)
         })? {
@@ -56,7 +60,7 @@ impl Store {
             {
                 state.settle_idle(index);
                 state.touch(index)?;
-                self.write_origin(held.record, state.records[index].last_used, origin)?;
+                self.write_origin(held.record, state.records[index].last_used, origin.as_ref())?;
             }
             self.save(&state)
         })
@@ -65,11 +69,15 @@ impl Store {
 
     /// The gate refused a slot taken from another checkout before Cargo ran:
     /// release it and give it back, origin unchanged.
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "Unshare consumes the lease and drops its holds after settlement"
+    )]
     pub fn unshare(&self, held: Lease) -> Result<(), String> {
         let _cost = front::track();
         let _timing = timing::span(timing::Phase::Release);
         let _admission = self.release_admission(Some(crate::budget::UNBUDGETED_LOCK_BOUND))?;
-        if !self.discard_scratch(&held) || !self.flush_before_idle(&held.slot_id, held.record)? {
+        if !Self::discard_scratch(&held) || !self.flush_before_idle(&held.slot_id, held.record)? {
             return Ok(());
         }
         release(&self.pool, &held.lease_id)
@@ -81,9 +89,9 @@ impl Store {
             .position(|record| record.id == held.record)
         {
             state.settle_idle(index);
-            state.records[index].checkout = held.shared_from.clone();
+            state.records[index].checkout.clone_from(&held.shared_from);
             let origin = held.prior.unchanged();
-            self.write_origin(held.record, state.records[index].last_used, origin)?;
+            self.write_origin(held.record, state.records[index].last_used, origin.as_ref())?;
         }
         self.save(&state)
     }
@@ -97,7 +105,7 @@ impl Store {
     /// incarnation's, a foreign entry, an unreadable tree): the slot is not
     /// marked idle then, exactly as for an unconfirmed group closure, and a
     /// later command recovers it once its closure and ownership rules pass.
-    pub(super) fn discard_scratch(&self, held: &Lease) -> bool {
+    pub(super) fn discard_scratch(held: &Lease) -> bool {
         let Some(scratch) = held.scratch.as_ref() else {
             return true;
         };
@@ -124,7 +132,7 @@ impl Store {
         // discarding its own generation, so its cooperative hold is dropped
         // before the eviction; any child that kept the inherited descriptor
         // still keeps the root held, and the eviction then refuses as it should.
-        drop(held._root_hold.take());
+        drop(held.root_hold.take());
         // Even an evicted removable slot is flushed first: a failed flush
         // retires it held instead of releasing and deleting it.
         if !self.flush_before_idle(&held.slot_id, held.record)? {

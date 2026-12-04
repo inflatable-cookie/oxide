@@ -31,6 +31,7 @@ thread_local! {
     static TEST_WAIT: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
 }
 
+#[allow(unsafe_code, reason = "Calls libc flock")]
 fn retry(file: &File, mut wait: impl FnMut()) -> io::Result<bool> {
     for attempt in 0..ATTEMPTS {
         // SAFETY: the file keeps the descriptor open throughout the call.
@@ -58,6 +59,10 @@ mod tests {
     use std::os::unix::process::CommandExt;
     use std::process::Command;
 
+    #[allow(
+        unsafe_code,
+        reason = "Takes ownership of the two libc pipe descriptors"
+    )]
     fn pipe() -> (File, File) {
         let mut fds = [0; 2];
         // SAFETY: fds points to two writable descriptor slots.
@@ -67,6 +72,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(unsafe_code, reason = "Uses POSIX pipe or terminal descriptors")]
     fn retries_until_spawned_child_exec_closes_inherited_lock() {
         let dir = std::env::temp_dir().join(format!("oxide-spawn-lock-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
@@ -112,7 +118,7 @@ mod tests {
                 observed.set(observed.get() + 1);
                 release_write.write_all(&[1]).unwrap();
                 assert!(spawn.take().unwrap().join().unwrap().success());
-            }))
+            }));
         });
         let contender = crate::lease::test_open_control_admission(&dir).unwrap();
         TEST_WAIT.with(|hook| *hook.borrow_mut() = None);

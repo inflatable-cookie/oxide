@@ -446,6 +446,7 @@ const ACL_UNDEFINED: u32 = u32::MAX;
 
 /// Write a POSIX access ACL in the kernel's version-2 xattr encoding.
 #[cfg(target_os = "linux")]
+#[allow(unsafe_code, reason = "Calls libc lsetxattr")]
 fn set_access_acl(path: &Path, entries: &[(u16, u16, u32)]) {
     let mut blob = 2u32.to_le_bytes().to_vec();
     for &(tag, perm, id) in entries {
