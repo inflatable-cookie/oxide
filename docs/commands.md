@@ -53,9 +53,9 @@ oxide run --execution-budget 120s
 - `--budget-events <fd>` writes one JSON record per line to an already-open, non-blocking pipe. If the pipe is lost, the run is reported as unknown rather than successful.
 
 An omitted budget is unlimited unless a nested call inherits a deadline. On
-macOS, a leased `oxide` call inside another leased command shares the outer
-host build permit and gets its own slot. Its admission and execution each use
-the tighter of their own budget and the outer execution time left. Help,
+macOS and Linux, a leased `oxide` call inside another leased command shares the
+outer host build permit and gets its own slot. Its admission and execution each
+use the tighter of their own budget and the outer execution time left. Help,
 passthrough and inspection commands do not join.
 
 ## Platform runs
@@ -98,7 +98,7 @@ oxide exec --manifest-path crates/app/Cargo.toml -- ./scripts/package.sh
 - Final outputs go to `<workspace>/target`, or to the profile links in a converted checkout (see [configuration](configuration.md#owned-outputs)). `--output <member>` declares the complete set of output directories. If you leave it out, Oxide derives the set from the checkout's recorded output receipt.
 - A tool that passes its own `--target` needs a matching `--output <triple>/debug` or `--output <triple>/release`.
 - The tool leads its own process group. Oxide holds the slot until that group is empty. Ctrl-C and termination signals reach the whole group.
-- On macOS an independent `exec` yields its host build permit after the tool starts. Nested Oxide builds borrow one shared permit through the session, waiting if the host is at its limit. The last nested build returns it. Direct Cargo calls made by the tool do not participate in permit borrowing.
+- On macOS and Linux an independent `exec` yields its host build permit after the tool starts. Nested Oxide builds borrow one shared permit through the session, waiting if the host is at its limit. The last nested build returns it. Direct Cargo calls made by the tool do not participate in permit borrowing.
 - Exit codes: the tool's own code, or 128 plus the signal number. **127** means the command was not found and **126** means it could not start.
 
 `exec` is cooperative. A tool that sets its own build directory, changes its workspace or toolchain, or detaches with `setsid` escapes Oxide's custody, and Oxide makes no guarantee about it.
@@ -110,7 +110,7 @@ oxide exec --manifest-path crates/app/Cargo.toml -- ./scripts/package.sh
 ## `oxide status`
 
 - `oxide status` is read-only and fast. It reports the selected pool, slots and holders (including ledger-idle slots whose Barge hold is still held by another process, when observable), waiting commands, the last recorded size of each slot and its age, the config file in use and the effective host limit.
-- A yielded macOS `exec` shows as holding a slot without a host build permit. A session with active borrowers shows the borrowed permit.
+- A yielded `exec` shows as holding a slot without a host build permit. A session with active borrowers shows the borrowed permit.
 - `oxide status --measure` adds bounded walks of the pool, the slots, the checkout's stray output and the Cargo home, under one 60-second budget. It still writes nothing.
 
 ## `oxide pool`

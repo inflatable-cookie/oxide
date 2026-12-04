@@ -124,7 +124,8 @@ another command in the checkout wait for it. Use `--budget-events <fd>` with
 a nonblocking pipe for typed JSON records (start phase, late start, terminal
 outcome); a lost stream makes the run unknown, never a typed success. Budgets
 do not cover kernel-blocking operations, a `setsid` escapee, or sleep time on
-macOS, and there is no deadline inheritance for nested `oxide` calls.
+macOS. Nested `oxide` calls on macOS and Linux inherit the tighter outer
+execution deadline through the session broker.
 
 ## Platform runs
 
@@ -258,7 +259,8 @@ absolute or outside-the-checkout path in arguments or flags such as `RUSTFLAGS`.
   ineligibility, not a failure: that build keeps its real local `target/`,
   stays unconverted and prints one notice, so a throwaway stage outside Git
   needs no preparation. `oxide init` warns with the rule that covers the
-  member links and never rewrites your `.gitignore`. Already-created links,
+  member links. It appends `/.oxide-outputs/` to `.gitignore` when needed,
+  leaves other rules alone and never adds `target/` rules. Already-created links,
   `detach`, `status`, `plan` and ordinary builds are unaffected.
 - A root whose checkout is gone is never cleaned automatically. Inspect it
   with `oxide outputs prune --dry-run`, which prints a bounded preview and its
@@ -325,7 +327,6 @@ remembers nothing; switching a selector to `oxide` is the project's choice.
 
 When switching selectors:
 - **Escapes:** none per project, and no `:cargo` sibling beside each main selector. The only escapes are machine-wide and explicit: Effigy's `[programs.oxide] fallback = "cargo"` in `~/.effigy/config.toml` (installed with `force = false`, so it acts only when `oxide` is missing; `force = true` while `oxide` is broken) or `EFFIGY_OXIDE_ESCAPE=cargo`.
-- **CI:** if CI calls the same selectors, run `cargo` when `GITHUB_ACTIONS=true` and `oxide` otherwise, failing loudly when `oxide` is missing.
 - **Stay on `cargo`:**
   - scripts that set their own `CARGO_TARGET_DIR`, because Oxide replaces it;
   - tools that run Cargo themselves, such as the Tauri CLI, unless run through `oxide exec` and checked in that project;

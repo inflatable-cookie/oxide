@@ -63,7 +63,7 @@ Commands beyond the limit wait in first-in, first-out order. `oxide status` list
 
 ## Compiler cache
 
-In `auto` mode, Oxide uses Kache on `PATH` for leased Cargo commands when it can establish an isolated store and daemon. Set `[compiler_cache] mode = "off"` or `OXIDE_COMPILER_CACHE=off` to disable it. `OXIDE_COMPILER_CACHE=auto` overrides the file. [Barge in-slot commands](knowledge/contracts/workflow.md#barge-in-slot-execution) use a shared cache directory.
+In `auto` mode, Oxide uses Kache on `PATH` for leased Cargo commands when it can establish an isolated store and daemon. Set `[compiler_cache] mode = "off"` or `OXIDE_COMPILER_CACHE=off` to disable it. `OXIDE_COMPILER_CACHE=auto` overrides the file. [Barge in-slot commands](knowledge/contracts/workflow.md#barge-in-slot-execution) also use isolated Kache when `kache` is on `PATH` and `BARGE_SHARED_CACHE_DIR` names an existing directory; inherited wrapper or Kache settings can disable setup.
 
 For local leases, Oxide keeps its private Kache store beside the selected pool's payload, on the same volume, and uses a private runtime and local-only config. An owner-only wrapper restores the isolated settings after Cargo applies its configuration and disables Kache target-directory maintenance. Existing Kache settings are not imported. If a Kache config, host config, socket, runtime or store environment variable is set, a host config exists, or private setup cannot be verified, Oxide bypasses Kache and reports why. `oxide status` shows the cache decision. `OXIDE_ALLOW_RUSTC_WRAPPER=1` instead keeps the inherited wrapper as an unqualified opt-in.
 
@@ -79,6 +79,8 @@ For local leases, Oxide keeps its private Kache store beside the selected pool's
 | `OXIDE_COMPILER_CACHE` | `auto` (default) or `off`; overrides `[compiler_cache] mode`. |
 | `OXIDE_ALLOW_RUSTC_WRAPPER=1` | Keep an inherited `rustc` wrapper such as sccache. Leased builds bypass it by default. When you keep it, Oxide's interruption and toolchain-identity guarantees no longer cover the build. |
 | `OXIDE_RUN_RESULT` | File to write result JSON for direct `oxide check`, `clippy`, `test` or `nextest run`. `--run-result` wins. |
+| `OXIDE_TIMING` | `1` prints per-command phase timing; `trace` also records admission-lock intervals. |
+| `OXIDE_TRACE_RELEASE=1` | Print phase lines to stderr for command closeout diagnosis. |
 
 Pools written by the retired sparse-image backend are refused with a message, and `oxide status` lists them as legacy. Nothing in them is changed or deleted.
 
@@ -116,7 +118,7 @@ oxide pool describe --json
 In `permanent` mode, Oxide places a checkout's final binaries on the registered drive and links them into the project. Oxide owns those links and only follows links that point at its own marked directories.
 
 - **Roots** live at `<mount-point>/<outputs-dir>/<project>-<checkout id>/`, where `<outputs-dir>` is `oxide-outputs` unless the registration names another directory. If the drive is unavailable, outputs stay in `<checkout>/.oxide-outputs/local/`.
-- **Git rules.** Before the first link is published, Git must ignore the member paths (`target/debug`, `target/release`, and their triple variants). A rule such as `/target` covers them. A tracked or negated path does not. Oxide never rewrites `.gitignore`. If the rules are missing, an explicit adoption refuses and names the fix. Automatic conversion leaves the checkout unconverted and prints one notice.
+- **Git rules.** Before the first link is published, Git must ignore the member paths (`target/debug`, `target/release`, and their triple variants). A rule such as `/target` covers them. A tracked or negated path does not. `oxide init` adds `/.oxide-outputs/` for the local fallback root, but leaves other rules alone and never adds `target/` rules. If the rules are missing, an explicit adoption refuses and names the fix. Automatic conversion leaves the checkout unconverted and prints one notice.
 - **Automatic conversion.** A fresh checkout with no existing `target/` converts itself on its first build, when the permanent drive is usable. Existing output is never moved.
 - **Commands.** `oxide outputs status` and `oxide outputs plan` are read-only. `oxide outputs adopt` converts a checkout explicitly. `oxide outputs detach` restores a real, empty `target/` and keeps every output that is already on the drive. `oxide outputs prune` removes old output roots. Use `--dry-run` first, then apply the exact plan with `--plan <file> --plan-sha256 <hex>`.
 - **Limits.** A single command handles at most eight member directories, and a checkout's output receipt records at most 32.
