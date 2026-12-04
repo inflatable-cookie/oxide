@@ -24,8 +24,9 @@ Cargo releases independently.
 checkout ([Cargo home hygiene](contracts/workflow.md#cargo-home-hygiene)).
 
 The unpublished root package uses Rust edition 2021 and declares
-`rust-version = "1.100.0"`. Its internal name is `oxide-storage`; publication
-names remain subject to [Q-005](questions.md#q-005--what-names-are-safe-to-publish).
+`rust-version = "1.100.0"`. Its internal name is `oxide-storage`; the package
+remains `publish = false`, and its public identity and distribution rules are
+in the [release contract](contracts/release.md).
 It contains a Unix-only local storage library, the unpublished `oxide` binary
 (the standalone lease binary was retired in oxide#102; the storage-inventory
 binary in oxide#340), and pins `sha2` `=0.11.3` for

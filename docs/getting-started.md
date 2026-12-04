@@ -85,4 +85,4 @@ You can stop using Oxide in a project at any time:
 - **Restore a real `target/`.** If the project's final outputs were moved to a removable drive, run `oxide outputs detach`. It restores a real, empty `target/` and keeps every output that was already on the drive.
 - **Remove the guidance.** Delete the marked block from `AGENTS.md` by hand. Oxide does not remove it for you.
 
-Oxide never rewrites your `.gitignore` rules, so a `target/` rule that you added yourself stays as it is.
+`oxide init` adds `/.oxide-outputs/` for the local fallback output root and leaves other `.gitignore` rules, including your `target/` rule, unchanged.

@@ -84,6 +84,20 @@ space and actual disk writes must be measured separately.
   TTL or holder loss alone does not establish closure.
 - Oxide applies its development profile recipes per Cargo invocation.
 
+## Retained-surface register
+
+These surfaces were deliberately kept in the 2026-12-04 red-pen pass:
+
+- `oxide outputs cancel-reservation` lets an operator discard an unused
+  checkout reservation so the next build reserves afresh.
+- `--no-dep-debug` keeps workspace debug locations while reducing dependency
+  debug information in the quick profile.
+- Legacy whole-target output links remain supported provisionally until existing
+  checkouts, including Acowtancy, migrate to profile member links.
+- Direct `oxide --platform` stays as the verification interface; remote runs
+  invoke in-slot `oxide`, keeping the same Oxide command policy on either
+  placement.
+
 ## Storage invariants
 
 1. **Soft budgets, no artificial ceiling.** Tom's 2026-10-20 ruling replaced

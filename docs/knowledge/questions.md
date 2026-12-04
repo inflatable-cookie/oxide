@@ -10,10 +10,6 @@ Open. A per-user local daemon remains the recommended production hub for one dur
 
 Open for useful cross-path reuse. The mapped-root and logical-path route is retired. Ordinary Cargo reuse across fresh checkout paths is limited to the narrower result in [project adoption](contracts/project-adoption.md). Open: whether a consumer can supply a finite pool of physical task-worktree roots with exclusive allocation and recycling. Remapping stays off until a supported Cargo demonstrates reuse without a per-root map; each Cargo or rustc upgrade needs reassessment.
 
-## Q-005 — What names are safe to publish?
-
-Settled by Tom's 2026-11-20 ruling: the public GitHub repository and binary keep the name `oxide`, the package stays `publish = false` and is not published to crates.io, and distribution is by git tag for now with prebuilt binaries later. The [README](../../README.md#name) states that Oxide is not affiliated with Oxide Computer Company or `oxidecomputer/oxide.rs`. Owner: [release](contracts/release.md).
-
 ## Q-006 — What experience and budgets define light Rust development?
 
 Open for numeric targets. Tom's direction is confirmed. Still to choose: representative workflows, acceptable disk footprint, write volume, feedback latency, memory and operator-effort targets. Owner: [vision](vision.md).

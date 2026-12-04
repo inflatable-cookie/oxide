@@ -105,8 +105,8 @@ oxide exec [--manifest-path <Cargo.toml>] [--profile quick|debug|release] [--out
   means it could not start.
 - A terminal standard input is replaced by `/dev/null`. Interactive prompts are
   not supported.
-- On macOS an independent `exec` yields its startup permit once the tool's
-  process group is recorded. Nested Oxide builds borrow a shared host permit
+- On macOS and Linux, an independent `exec` yields its startup permit once the
+  tool's process group is recorded. Nested Oxide builds borrow a shared host permit
   on demand. A nested `exec` passes that capability through to its children
   or uses an already-active outer build permit. Direct Cargo calls have no
   permit handshake.
@@ -261,8 +261,8 @@ At the project slot cap, Oxide prefers idle slots whose recorded checkout is pos
   `min(4, max(2, floor(physical_cores / 4)))` from `hw.physicalcpu`. Other
   platforms, and any failed or implausible query, use 2. The count covers
   commands in both the internal and the removable pool. Lowering the limit leaves
-  running commands alone. On macOS a nested leased Oxide command shares the
-  outer command's permit through its [session broker](session-broker.md).
+  running commands alone. On macOS and Linux, a nested leased Oxide command
+  shares the outer command's permit through its [session broker](session-broker.md).
   A build under a yielded `exec` competes for the permit after slot admission.
   The joined slot follows the same custody rules and counts against storage
   caps as usual.
@@ -330,8 +330,8 @@ oxide exec --execution-budget 300s -- npm run tauri build
   window.
 - `--budget-events <fd>` writes newline JSON records to a non-blocking pipe. A
   lost stream makes the run unknown, never a typed success.
-- On macOS a nested leased command uses the tighter of its own budget and the
-  outer execution time still available at each phase. Admission consumes
+- On macOS and Linux, a nested leased command uses the tighter of its own
+  budget and the outer execution time still available at each phase. Admission consumes
   that same outer interval. An exhausted interval refuses before slot
   acquisition with exit 124. Budgets do not cover kernel-blocking operations,
   a `setsid` escapee, or sleep time on macOS.
@@ -417,8 +417,8 @@ other threads counts only while the command waits for it.
 4. Run Cargo as the leader of a new process group, with the build directory on
    the slot, the target directory at `<checkout>/target`, the recipe variables,
    a managed Kache wrapper or `RUSTC_WRAPPER=""` (see [inherited wrapper](#inherited-rustc-wrapper)),
-   and the temporary-directory choice. On macOS the child also receives the
-   session broker endpoint and token.
+   and the temporary-directory choice. On macOS and Linux the child also
+   receives the session broker endpoint and token.
 5. `run` releases the lease after the build and executes the binary from the
    checkout's target directory, unless a budget or converted output custody keeps
    the lease through the program. A joined `run` also keeps its membership
@@ -1075,8 +1075,9 @@ to the registered drive, and Oxide owns the links that point there.
   ignore each member path (`target/debug`, `target/release`, and so on). A rule
   such as `/target`, `target` or `target/` covers them. A tracked or negated path
   is not covered. Explicit adoption refuses, naming the fix. Automatic conversion
-  instead leaves the checkout unconverted, with one notice. Oxide never rewrites
-  `.gitignore`.
+  instead leaves the checkout unconverted, with one notice. `oxide init` adds
+  `/.oxide-outputs/` for the local fallback root, leaves other ignore rules alone,
+  and never adds `target/` rules.
 - **Automatic first conversion.** A leased build converts a fresh checkout only
   when all of these hold: the selected pool is the permanent drive, the drive is
   usable now, the checkout has no receipt of any state, and `<checkout>/target` is
@@ -1280,9 +1281,9 @@ Dev directory:
   it acts only when `oxide` is missing; set `force = true` while `oxide` is broken),
   `EFFIGY_OXIDE_ESCAPE=cargo`, or running `cargo` by hand. The fallback runs
   `cargo` with the same arguments. It does not cover `oxide exec` or Oxide-only flags.
-- **CI.** Where CI calls the same selectors and its runners lack `oxide`, the
-  selector runs `cargo` when `GITHUB_ACTIONS=true` and `oxide` otherwise. Locally, a
-  missing `oxide` fails loudly.
+- **CI.** CI selectors call `oxide` like local selectors. If an Effigy runner
+  cannot provide `oxide`, use Effigy's machine-wide per-program fallback instead
+  of adding a project-side `GITHUB_ACTIONS` switch.
 - **Stays on Cargo:** CI and release workflows, container and VM builds without
   Oxide, product code that runs Cargo as part of its own behaviour, test fixtures,
   and scripts that set their own `CARGO_TARGET_DIR`. Oxide replaces that variable.
