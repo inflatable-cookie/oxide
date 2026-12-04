@@ -21,7 +21,7 @@ use longhorn_storage_layout::{
     TargetPlatform,
 };
 use serde::Deserialize;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
@@ -546,6 +546,18 @@ pub enum CompilerCacheMode {
     Off,
 }
 
+/// Read an explicit compiler-cache mode without resolving any host settings.
+pub(crate) fn compiler_cache_mode_from_env(
+    value: Option<&OsStr>,
+) -> Result<Option<CompilerCacheMode>, String> {
+    match value {
+        None => Ok(None),
+        Some(value) if value == "auto" => Ok(Some(CompilerCacheMode::Auto)),
+        Some(value) if value == "off" => Ok(Some(CompilerCacheMode::Off)),
+        Some(_) => Err("OXIDE_COMPILER_CACHE must be auto or off".to_owned()),
+    }
+}
+
 #[derive(Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct PoolSection {
@@ -625,16 +637,14 @@ pub fn settings(facts: &Facts) -> Result<Settings, String> {
     } else {
         FileConfig::default()
     };
-    let compiler_cache = match facts.oxide_compiler_cache.as_deref() {
-        Some(value) if value == "auto" => CompilerCacheMode::Auto,
-        Some(value) if value == "off" => CompilerCacheMode::Off,
-        Some(_) => return Err("OXIDE_COMPILER_CACHE must be auto or off".to_owned()),
-        None => parsed
-            .compiler_cache
-            .unwrap_or_default()
-            .mode
-            .unwrap_or_default(),
-    };
+    let compiler_cache = compiler_cache_mode_from_env(facts.oxide_compiler_cache.as_deref())?
+        .unwrap_or_else(|| {
+            parsed
+                .compiler_cache
+                .unwrap_or_default()
+                .mode
+                .unwrap_or_default()
+        });
     let section = parsed.pool.unwrap_or_default();
     let named = |error: String| format!("{}: {error}", file.path.display());
     let (pool, pool_source) = match &facts.oxide_pool {

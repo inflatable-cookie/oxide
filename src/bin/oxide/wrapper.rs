@@ -73,6 +73,8 @@ pub struct Kache {
 }
 
 const BARGE_KACHE_MAX_SIZE: &str = "12GiB";
+/// Keep Unix-domain socket paths below the supported 100-byte limit.
+const KACHE_SOCKET_PATH_LIMIT: usize = 100;
 
 const MUTATORS: &[&str] = &[
     "KACHE_AUTO_CLEAN_ORPHANED_TARGETS",
@@ -179,7 +181,15 @@ fn candidate_for(
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
-    let runtime = std::env::temp_dir().join(format!("ok-{tag}"));
+    let primary_runtime = std::env::temp_dir().join(format!("ok-{tag}"));
+    let primary_socket = primary_runtime.join("k.sock");
+    let runtime = if primary_socket.as_os_str().as_bytes().len() >= KACHE_SOCKET_PATH_LIMIT {
+        // SAFETY: geteuid has no arguments or memory preconditions.
+        let uid = unsafe { libc::geteuid() };
+        PathBuf::from(format!("/tmp/ok-{uid}-{tag}"))
+    } else {
+        primary_runtime
+    };
     let config = runtime.join("kache.toml");
     let socket = runtime.join("k.sock");
     let program_hash = Sha256::digest(program.as_os_str().as_bytes());
@@ -188,7 +198,7 @@ fn candidate_for(
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
     let shim = runtime.join(format!("shim-{program_tag}"));
-    if !runtime.is_absolute() || socket.as_os_str().as_bytes().len() >= 100 {
+    if !runtime.is_absolute() || socket.as_os_str().as_bytes().len() >= KACHE_SOCKET_PATH_LIMIT {
         return Err("disabled (private runtime socket path is too long)".into());
     }
     Ok(Kache {
