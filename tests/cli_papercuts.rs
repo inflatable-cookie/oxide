@@ -99,6 +99,9 @@ fn private_env(scratch: &Path, bin: &Path, pool: &Path) -> Command {
 
 fn private_env_for(executable: &Path, scratch: &Path, bin: &Path, pool: &Path) -> Command {
     let home = scratch.join("home");
+    let test_internal_root = std::env::var_os("OXIDE_TEST_INTERNAL_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
     fs::create_dir_all(&home).unwrap();
     let mut command = Command::new(executable);
     command
@@ -113,6 +116,8 @@ fn private_env_for(executable: &Path, scratch: &Path, bin: &Path, pool: &Path) -
         )
         .env("HOME", &home)
         .env("OXIDE_TEST_HOME_FROM_ENV", "1")
+        .env("OXIDE_TEST_INTERNAL_ROOT", &test_internal_root)
+        .env("OXIDE_TASK_SCRATCH_ROOT", &test_internal_root)
         .env("OXIDE_CONFIG", scratch.join("config.toml"))
         .env("OXIDE_POOL", pool)
         .env("OXIDE_POOL_BACKEND", "directory-budget")

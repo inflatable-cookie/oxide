@@ -181,12 +181,13 @@ fn candidate_for(
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
-    let primary_runtime = std::env::temp_dir().join(format!("ok-{tag}"));
+    let temp_dir = std::env::temp_dir();
+    let primary_runtime = temp_dir.join(format!("ok-{tag}"));
     let primary_socket = primary_runtime.join("k.sock");
     let runtime = if primary_socket.as_os_str().as_bytes().len() >= KACHE_SOCKET_PATH_LIMIT {
         // SAFETY: geteuid has no arguments or memory preconditions.
         let uid = unsafe { libc::geteuid() };
-        PathBuf::from(format!("/tmp/ok-{uid}-{tag}"))
+        kache_short_runtime_root(&temp_dir).join(format!("ok-{uid}-{tag}"))
     } else {
         primary_runtime
     };
@@ -210,6 +211,23 @@ fn candidate_for(
         shim,
         max_size,
     })
+}
+
+fn kache_short_runtime_root(_temp_dir: &Path) -> PathBuf {
+    // Debug test runs keep the fallback inside the assigned scratch root.
+    #[cfg(debug_assertions)]
+    if let (Some(root), Some(task_root)) = (
+        std::env::var_os("OXIDE_TEST_INTERNAL_ROOT").map(PathBuf::from),
+        std::env::var_os("OXIDE_TASK_SCRATCH_ROOT").map(PathBuf::from),
+    ) {
+        if root == task_root
+            && root.is_absolute()
+            && (root.starts_with(_temp_dir) || _temp_dir.starts_with(&root))
+        {
+            return root;
+        }
+    }
+    PathBuf::from("/tmp")
 }
 
 fn check_host_config(path: &Path) -> Result<(), String> {

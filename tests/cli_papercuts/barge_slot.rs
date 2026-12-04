@@ -1,7 +1,7 @@
 use super::{private_env, Scratch};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 const KACHE_MUTATORS: [&str; 7] = [
     "KACHE_AUTO_CLEAN_ORPHANED_TARGETS",
@@ -180,11 +180,23 @@ fn in_slot_kache_uses_short_socket_path_without_host_pool_notice() {
     let cache = root.join("cache");
     let shared = root.join("shared");
     let long_tmp = root.join("runs/barged/builds/slot-0123456789abcdef-2/tmp");
+    let test_internal_root = std::env::var_os("OXIDE_TEST_INTERNAL_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
     fs::create_dir_all(&bin).unwrap();
     fs::create_dir_all(&cache).unwrap();
     fs::create_dir_all(&shared).unwrap();
     fs::create_dir_all(&long_tmp).unwrap();
     assert!(long_tmp.as_os_str().as_bytes().len() > 75);
+    assert!(
+        test_internal_root
+            .join("ok-4294967295-0123456789abcdef/k.sock")
+            .as_os_str()
+            .as_bytes()
+            .len()
+            < 100,
+        "task scratch root must leave room for a private short socket path"
+    );
 
     let cargo = bin.join("cargo");
     let record = root.join("cargo.env");
@@ -226,9 +238,12 @@ fn in_slot_kache_uses_short_socket_path_without_host_pool_notice() {
         !env["RUSTC_WRAPPER"].is_empty(),
         "Kache was not selected: {env:#?}"
     );
-    assert_eq!(runtime.parent(), Some(std::path::Path::new("/tmp")));
+    assert_eq!(runtime.parent(), Some(test_internal_root.as_path()));
+    assert!(runtime.starts_with(&test_internal_root));
     let metadata = fs::symlink_metadata(&runtime).unwrap();
     assert!(metadata.is_dir(), "runtime must not be a symlink");
+    // SAFETY: geteuid has no arguments or memory preconditions.
+    assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
     assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
     assert!(env["KACHE_SOCKET_PATH"].len() < 100, "{env:#?}");
 }
