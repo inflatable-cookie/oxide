@@ -347,25 +347,32 @@ pub(crate) fn finish_with(
                     continue;
                 };
 
-                if let Some((stem, mtime, output_touched)) =
-                    executable_target(&inspected, build_dev, euid, &mut budget, touch_cutoff)
-                {
-                    candidates.entry(stem).or_default().push(ExeCandidate {
-                        name: meta_cstr.clone(),
-                        key: unit_key.clone(),
-                        mtime,
-                        eligible: allow_delete
-                            && armed_units.contains(&unit_key)
-                            && !inspected.touched_since_cutoff
-                            && !output_touched,
-                    });
-                }
+                let candidate =
+                    executable_target(&inspected, build_dev, euid, &mut budget, touch_cutoff).map(
+                        |(stem, mtime, output_touched)| {
+                            (
+                                stem,
+                                ExeCandidate {
+                                    name: meta_cstr.clone(),
+                                    key: unit_key.clone(),
+                                    mtime,
+                                    eligible: allow_delete
+                                        && armed_units.contains(&unit_key)
+                                        && !inspected.touched_since_cutoff
+                                        && !output_touched,
+                                },
+                            )
+                        },
+                    );
 
                 let observed_mtime_ms = system_time_ms(inspected.max_mtime);
                 let observed_atime_ms = system_time_ms(inspected.max_atime);
                 let disk_latest_ms = observed_mtime_ms.max(observed_atime_ms);
 
                 if !allow_delete || inspected.touched_since_cutoff {
+                    if let Some((stem, candidate)) = candidate {
+                        candidates.entry(stem).or_default().push(candidate);
+                    }
                     let active_ms = if allow_delete || !lease.reused {
                         now_ms
                     } else {
@@ -422,6 +429,9 @@ pub(crate) fn finish_with(
                     report.stopped_by_bound = true;
                 }
 
+                if let Some((stem, candidate)) = candidate {
+                    candidates.entry(stem).or_default().push(candidate);
+                }
                 observed_keys.insert(unit_key.clone());
                 updated.insert(
                     unit_key,
@@ -643,8 +653,7 @@ struct ExeCandidate {
     eligible: bool,
 }
 
-// Accept a single executable and its matching dependency file; other shapes
-// are left to the existing stale-unit policy.
+// Cargo's codegen objects and depfile must belong to the one executable.
 fn executable_target(
     unit: &UnitInspect,
     dev: u64,
@@ -656,12 +665,10 @@ fn executable_target(
         return None;
     }
     let out = open_child_verified_dir(&unit.meta_fd, c"out", dev, euid)?;
-    let entries = out.names(3).ok()?;
-    if entries.is_empty() || entries.len() > 2 {
-        return None;
-    }
+    let remaining = budget.max_entries.saturating_sub(budget.entries);
+    let entries = out.names(remaining.saturating_add(1)).ok()?;
     let mut executable = None;
-    let mut dependency = None;
+    let mut companions = Vec::new();
     for entry in entries {
         if !budget.take_entry() {
             return None;
@@ -671,32 +678,38 @@ fn executable_target(
         if !is_owned_regular(&st, dev, euid) {
             return None;
         }
-        if let Some(base) = name.strip_suffix(".d") {
-            if dependency.replace(base.to_owned()).is_some() {
-                return None;
-            }
-        } else {
-            let (stem, hash) = name.rsplit_once('-')?;
-            if stem.is_empty() || !is_unit_hash(hash) || st.st_mode & 0o111 == 0 {
-                return None;
-            }
-            let mtime = stat_mtime(&st)?;
-            let atime = stat_atime(&st)?;
-            if executable
-                .replace((
-                    name.to_owned(),
-                    stem.to_owned(),
-                    mtime,
-                    mtime >= cutoff || atime >= cutoff,
-                ))
-                .is_some()
-            {
-                return None;
-            }
+        if st.st_mode & 0o111 == 0 {
+            companions.push(name.to_owned());
+            continue;
+        }
+        let (stem, hash) = name.rsplit_once('-')?;
+        if stem.is_empty() || !is_unit_hash(hash) {
+            return None;
+        }
+        let mtime = stat_mtime(&st)?;
+        let atime = stat_atime(&st)?;
+        if executable
+            .replace((
+                name.to_owned(),
+                stem.to_owned(),
+                mtime,
+                mtime >= cutoff || atime >= cutoff,
+            ))
+            .is_some()
+        {
+            return None;
         }
     }
     let (name, stem, mtime, touched) = executable?;
-    if dependency.is_some_and(|base| base != name) {
+    let depfile = format!("{name}.d");
+    let object_prefix = format!("{name}.");
+    if companions.iter().any(|entry| {
+        entry != &depfile
+            && !entry
+                .strip_prefix(&object_prefix)
+                .and_then(|suffix| suffix.strip_suffix(".rcgu.o"))
+                .is_some_and(|part| !part.is_empty())
+    }) {
         return None;
     }
     Some((stem, mtime, touched))

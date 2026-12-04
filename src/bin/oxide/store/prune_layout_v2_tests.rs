@@ -233,6 +233,85 @@ fn old_unused_v2_units_are_pruned_while_active_units_remain_warm_and_usable() {
 }
 
 #[test]
+fn real_cargo_test_generations_with_codegen_objects_are_pruned() {
+    if !toolchain_installed() {
+        eprintln!("skipped: Cargo {TOOLCHAIN} is not installed");
+        return;
+    }
+    let _seam = seam::scope();
+    let (root, store, key) = seed_fixture();
+    write_project(&key.checkout);
+    fs::write(
+        key.checkout.join("Cargo.toml"),
+        format!("{MANIFEST}\nfirst = []\nsecond = []\n"),
+    )
+    .unwrap();
+    fs::create_dir_all(key.checkout.join("tests")).unwrap();
+    fs::write(
+        key.checkout.join("tests/generation.rs"),
+        "#[test] fn works() { assert_eq!(probe::f(), 7); }\n",
+    )
+    .unwrap();
+    let first = lease(&store, &key, None).expect("first lease");
+    store.release(first, None).unwrap();
+    let held = lease(&store, &key, None).expect("warm lease");
+    assert!(held.reused);
+    let mut generations = Vec::new();
+    for features in ["", "first", "second", "first,second"] {
+        let mut command = cargo_1_100(&key.checkout);
+        command
+            .args(["test", "--offline", "--test", "generation", "--no-run"])
+            .env("CARGO_BUILD_BUILD_DIR", &held.build_dir)
+            .env("CARGO_TARGET_DIR", key.checkout.join("target"))
+            .env("CARGO_INCREMENTAL", "1")
+            .env_remove("__CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT");
+        if !features.is_empty() {
+            command.args(["--features", features]);
+        }
+        let output = command.output().expect("cargo 1.100.0 test");
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        let units: Vec<_> = probe_unit_dirs(&held.build_dir)
+            .into_iter()
+            .filter(|unit| {
+                fs::read_dir(unit.join("out")).unwrap().any(|entry| {
+                    entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("generation-")
+                })
+            })
+            .collect();
+        let new: Vec<_> = units
+            .into_iter()
+            .filter(|unit| !generations.contains(unit))
+            .collect();
+        assert_eq!(new.len(), 1, "one new test unit for {features:?}");
+        assert!(
+            fs::read_dir(new[0].join("out")).unwrap().any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".rcgu.o")),
+            "real Cargo test unit has codegen objects"
+        );
+        generations.push(new[0].clone());
+    }
+    let old = SystemTime::now() - Duration::from_secs(3600);
+    for (i, unit) in generations.iter().enumerate() {
+        let time = old + Duration::from_secs(i as u64 * 60);
+        backdate_tree(unit, time, time);
+    }
+    let session = prepare_with(&held.build_dir, limits()).expect("pre-build session");
+    let report = finish_with(&held, store.control(), Some(session), limits());
+    assert_eq!(report.pruned_units, 2);
+    assert!(!generations[0].exists() && !generations[1].exists());
+    assert!(generations[2].exists() && generations[3].exists());
+    store.release(held, None).unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn real_cargo_1_100_v1_opt_out_slot_is_never_pruned() {
     if !toolchain_installed() {
         eprintln!("skipped: Cargo {TOOLCHAIN} is not installed");
