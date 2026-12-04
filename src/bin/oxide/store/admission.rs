@@ -41,6 +41,12 @@ use super::status::{Observation, ObservationSource};
 /// slot of that project (oxide#118, raised to twelve by oxide#177).
 pub(crate) const PROJECT_SLOT_CAP: usize = 12;
 
+pub(super) fn checkout_is_orphaned(checkout: Option<&std::path::Path>) -> bool {
+    checkout.is_some_and(|path| {
+        fs::symlink_metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
 /// Largest origin document read; the origin is a small JSON record.
 pub(super) const MAX_ORIGIN_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -2125,7 +2131,7 @@ impl Store {
         // Replace the least-recently-used eligible idle whole slot of this
         // project by ledger rank; foreign and unmeasurable slots fail the
         // library's own ownership and accounting checks.
-        let mut candidates: Vec<(u64, u64, u64, String)> = state
+        let mut candidates: Vec<(bool, u64, u64, u64, String)> = state
             .records
             .iter()
             .filter(|record| {
@@ -2133,6 +2139,7 @@ impl Store {
                     && record.identity == key.identity
                     && self.record_has_slot(record, view)
             })
+            .take(oxide_storage::lease::MAX_SLOTS)
             .filter_map(|record| {
                 let project = self.affinity_dir(record.id);
                 view.slots
@@ -2140,6 +2147,7 @@ impl Store {
                     .find(|slot| slot.project == project && slot.state == SlotOccupancy::Idle)
                     .map(|slot| {
                         (
+                            !checkout_is_orphaned(record.checkout.as_deref()),
                             slot.rank,
                             slot.slot_id.parse::<u64>().unwrap_or(u64::MAX),
                             record.id,
@@ -2162,7 +2170,7 @@ impl Store {
         let chosen = existing.map(|index| state.records[index].id);
         let mut barge_held_victim: Option<String> = None;
         candidates.sort();
-        for (_, _, id, slot_id) in candidates {
+        for (_, _, _, id, slot_id) in candidates {
             if Some(id) == chosen {
                 continue;
             }

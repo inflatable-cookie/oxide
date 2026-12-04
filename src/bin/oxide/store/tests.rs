@@ -5176,3 +5176,54 @@ fn barge_held_idle_slot_recovers_via_second_slot_and_surfaces_in_status() {
     drop(hold_1);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn project_cap_prefers_newer_orphan_over_older_live_checkout() {
+    let (root, store, key) = lease_fixture("orphan-project-cap");
+    let orphan_path = root.join("orphan");
+    fs::create_dir(&orphan_path).unwrap();
+    let orphan_key = SlotKey {
+        checkout: orphan_path.clone(),
+        identity: key.identity.clone(),
+        compatibility: key.compatibility.clone(),
+    };
+    let live = lease_as(&store, &key, false).unwrap();
+    let orphan = lease_as(&store, &orphan_key, false).unwrap();
+    let live_id = live.slot_id.clone();
+    let orphan_id = orphan.slot_id.clone();
+    let mut held = Vec::new();
+    while held.len() < PROJECT_SLOT_CAP - 2 {
+        held.push(lease_as(&store, &key, false).unwrap());
+    }
+    store.release(live, None).unwrap();
+    store.release(orphan, None).unwrap();
+    fs::remove_dir_all(orphan_path).unwrap();
+    let next_path = root.join("next");
+    fs::create_dir(&next_path).unwrap();
+    let next_key = SlotKey {
+        checkout: next_path,
+        ..key
+    };
+    let _next = lease_as(&store, &next_key, false).unwrap();
+    let view = store.ledger().unwrap();
+    assert!(view.slots.iter().any(|slot| slot.slot_id == live_id));
+    assert!(!view.slots.iter().any(|slot| slot.slot_id == orphan_id));
+    drop(held);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn orphan_checkout_observation_is_conservative() {
+    let (root, _store, _key) = lease_fixture("orphan-observation");
+    let file = root.join("file");
+    fs::write(&file, b"file").unwrap();
+    assert!(!super::admission::checkout_is_orphaned(None));
+    assert!(!super::admission::checkout_is_orphaned(Some(&root)));
+    assert!(!super::admission::checkout_is_orphaned(Some(
+        &file.join("child")
+    )));
+    assert!(super::admission::checkout_is_orphaned(Some(
+        &root.join("missing")
+    )));
+    fs::remove_dir_all(root).unwrap();
+}

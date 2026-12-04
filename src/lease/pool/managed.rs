@@ -389,6 +389,10 @@ pub fn lease_measured(request: LeaseRequest) -> Result<Leased, LeaseError> {
     for _ in 0..MAX_CONCURRENT_RETRIES {
         let pre_open = prepare_open(&request.pool, None);
         let cleanup_storage = pre_open.as_ref().and_then(|pre| pre.storage.clone());
+        let orphans = pre_open
+            .as_ref()
+            .map(super::prelock::orphaned_checkouts)
+            .unwrap_or_default();
         let mut pre_lease = match pre_open.as_ref() {
             Some(pre) => prepare_lease(&request, pre, false)?,
             None => PreLease::None,
@@ -397,6 +401,7 @@ pub fn lease_measured(request: LeaseRequest) -> Result<Leased, LeaseError> {
             match Pool::open_observed_with_prelock(&request.pool, Phase::Accounting, pre_open, true)
             {
                 Ok(LockedOutcome::Done(mut pool)) => {
+                    pool.orphaned_checkouts = orphans;
                     pool.lease_with_prelock(&request, &mut pre_lease, true)
                 }
                 Ok(LockedOutcome::Retry) => Ok(LockedOutcome::Retry),
@@ -465,6 +470,10 @@ pub fn with_current_lease<P, T>(
     }
     let pre_open = prepare_open(pool_root, None);
     let cleanup_storage = pre_open.as_ref().and_then(|pre| pre.storage.clone());
+    let orphans = pre_open
+        .as_ref()
+        .map(super::prelock::orphaned_checkouts)
+        .unwrap_or_default();
     let mut prepared = match (request, pre_open.as_ref()) {
         (Some(request), Some(pre)) => prepare_lease(request, pre, true)?,
         _ => PreLease::None,
@@ -476,6 +485,7 @@ pub fn with_current_lease<P, T>(
         else {
             return Ok(None);
         };
+        pool.orphaned_checkouts = orphans;
         let current = pool.ledger_view()?;
         if selection.store_id != current.store_id
             || selection.backend != current.backend

@@ -288,6 +288,22 @@ pub(super) fn prepare_open(root: &Path, releasing: Option<&str>) -> Option<PreOp
     })
 }
 
+/// Advisory checkout observations, bounded by the pool's slot ceiling. A
+/// changed generation or workspace does not inherit an old observation.
+pub(super) fn orphaned_checkouts(pre: &PreOpen) -> BTreeSet<(u64, u64, PathBuf)> {
+    pre.planned_ledger
+        .slots
+        .iter()
+        .filter(|slot| slot.is_idle())
+        .take(MAX_SLOTS)
+        .filter(|slot| {
+            fs::symlink_metadata(&slot.workspace)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        })
+        .map(|slot| (slot.id, slot.incarnation, slot.workspace.clone()))
+        .collect()
+}
+
 /// Prepare warm reuse, ceiling eviction selection, or fresh root creation
 /// before acquiring the pool lock.
 pub(super) fn prepare_lease(
@@ -405,7 +421,14 @@ pub(super) fn prepare_lease(
             })
             .map(|slot| (slot.rank, slot))
             .collect();
-        candidates.sort_unstable_by_key(|(rank, slot)| (*rank, slot.id));
+        let orphans = orphaned_checkouts(pre_open);
+        candidates.sort_unstable_by_key(|(rank, slot)| {
+            (
+                !orphans.contains(&(slot.id, slot.incarnation, slot.workspace.clone())),
+                *rank,
+                slot.id,
+            )
+        });
         for (_, slot) in candidates {
             let Some(root_id) = slot.root.as_deref() else {
                 continue;

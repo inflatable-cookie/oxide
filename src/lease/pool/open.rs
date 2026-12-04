@@ -512,6 +512,7 @@ impl Pool {
             admission_note: None,
             eviction_notes: Vec::new(),
             reconciliation_blocked: false,
+            orphaned_checkouts: Default::default(),
         };
         if reconcile {
             if let Some(intent) = pending {
@@ -626,6 +627,7 @@ impl Pool {
             admission_note: None,
             eviction_notes: Vec::new(),
             reconciliation_blocked: false,
+            orphaned_checkouts: Default::default(),
         })
     }
 }

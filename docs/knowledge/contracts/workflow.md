@@ -200,6 +200,8 @@ digest and the receipt digest are reported under separate labels.
 
 ## Slots and admission
 
+At the project slot cap, Oxide prefers idle slots whose recorded checkout is positively absent, then other idle slots, using least-recently-used order within each tier. It checks a bounded candidate set outside admission; missing checkout records and errors other than not-found remain in the latter tier.
+
 ### Identity and compatibility key
 
 - **Repository identity:** the Git root commit(s) plus the workspace path inside

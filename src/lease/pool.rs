@@ -440,6 +440,7 @@ pub(super) struct Pool {
     /// so it kept that object out of service instead of refusing every
     /// command. [`LedgerView::reconciliation_blocked`] reports it.
     reconciliation_blocked: bool,
+    orphaned_checkouts: std::collections::BTreeSet<(u64, u64, PathBuf)>,
 }
 
 impl Drop for Pool {
