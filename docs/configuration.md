@@ -63,9 +63,9 @@ Commands beyond the limit wait in first-in, first-out order. `oxide status` list
 
 ## Compiler cache
 
-In `auto` mode, Oxide uses Kache on `PATH` for local leased Cargo commands when it can establish an isolated store and daemon. Set `[compiler_cache] mode = "off"` or `OXIDE_COMPILER_CACHE=off` to disable it; `OXIDE_COMPILER_CACHE=auto` overrides the file. Barge in-slot commands keep the wrapper bypass.
+In `auto` mode, Oxide uses Kache on `PATH` for leased Cargo commands when it can establish an isolated store and daemon. Set `[compiler_cache] mode = "off"` or `OXIDE_COMPILER_CACHE=off` to disable it. `OXIDE_COMPILER_CACHE=auto` overrides the file. [Barge in-slot commands](knowledge/contracts/workflow.md#barge-in-slot-execution) use a shared cache directory.
 
-Oxide keeps its private Kache store beside the selected pool's payload, on the same volume, and uses a private runtime and local-only config. An owner-only wrapper restores the isolated settings after Cargo applies its configuration, disables Kache target-directory maintenance, and skips Oxide cold-slot seeding while Kache is active. Existing Kache settings are not imported. If a Kache config, host config, socket, runtime or store environment variable is set, a host config exists, or private setup cannot be verified, Oxide bypasses Kache and reports why. `oxide status` shows the cache decision. `OXIDE_ALLOW_RUSTC_WRAPPER=1` instead keeps the inherited wrapper as an unqualified opt-in.
+For local leases, Oxide keeps its private Kache store beside the selected pool's payload, on the same volume, and uses a private runtime and local-only config. An owner-only wrapper restores the isolated settings after Cargo applies its configuration and disables Kache target-directory maintenance. Existing Kache settings are not imported. If a Kache config, host config, socket, runtime or store environment variable is set, a host config exists, or private setup cannot be verified, Oxide bypasses Kache and reports why. `oxide status` shows the cache decision. `OXIDE_ALLOW_RUSTC_WRAPPER=1` instead keeps the inherited wrapper as an unqualified opt-in.
 
 ## Environment variables
 
@@ -79,7 +79,6 @@ Oxide keeps its private Kache store beside the selected pool's payload, on the s
 | `OXIDE_COMPILER_CACHE` | `auto` (default) or `off`; overrides `[compiler_cache] mode`. |
 | `OXIDE_POOL_BACKEND=directory-budget` | The only supported backend. It is a directory pool with a size budget, on every platform. |
 | `OXIDE_ALLOW_RUSTC_WRAPPER=1` | Keep an inherited `rustc` wrapper such as sccache. Leased builds bypass it by default. When you keep it, Oxide's interruption and toolchain-identity guarantees no longer cover the build. |
-| `OXIDE_COLD_SEED=0` | Turn off cold-slot seeding. It is on by default. |
 | `OXIDE_RUN_RESULT` | File to write result JSON for direct `oxide check`, `clippy`, `test` or `nextest run`. `--run-result` wins. |
 
 Pools written by the retired sparse-image backend are refused with a message, and `oxide status` lists them as legacy. Nothing in them is changed or deleted.

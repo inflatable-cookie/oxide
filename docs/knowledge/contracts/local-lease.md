@@ -43,10 +43,11 @@ reconciliation-blocked; it no longer refuses every later command.
 ## Front-door control directory
 
 `oxide-managed` holds the front door's state: record locks, clean barriers,
-affinity and seed sidecars. These describe Rust command workflow, not generic
-storage ownership. Output receipts describe selected member links. Barge pins
-protect the selected roots independently of command lifetime. Newer control
-formats keep the existing forward refusal and installed-binary handoff.
+and affinity. These describe Rust command workflow, not generic storage
+ownership. Output receipts describe selected member links. Barge pins protect
+the selected roots independently of command lifetime. Newer control formats
+keep the existing forward refusal and installed-binary handoff. Existing pools
+can retain legacy `oxide-managed/seeds/` sidecars. Oxide ignores them.
 
 ## Commands
 
@@ -64,10 +65,6 @@ formats keep the existing forward refusal and installed-binary handoff.
 - **Children** inherit the actual root hold on Oxide's launch route. A child that
   closes inherited descriptors, or an unrelated unheld writer, is outside the
   guarantee.
-- **Seeding** keeps a shared donor hold beside the recipient's exclusive hold.
-  Catalog, compatibility, source verification and clone-failure policy stay
-  Oxide's. A failure before recipient writes can skip; a failure after them cannot
-  publish a trusted origin.
 
 ## Capacity and eviction
 

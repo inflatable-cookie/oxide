@@ -8,7 +8,7 @@ Every new checkout and worktree normally starts with an empty `target/` and reco
 
 - **Shared, bounded storage.** Build directories ("slots") live in one pool with a soft budget (100 GB by default). Idle slots are evicted when the pool is full. Storage bookkeeping (roots, holds, pins, pruning and trash) is delegated to Barge, a storage library Oxide builds on.
 - **Profiles.** `quick` (the default) gives fastest feedback with line-table debug info. `debug` keeps full debug info for a debugger. `release` uses your project's own release profile.
-- **Cross-checkout reuse.** A checkout can reuse a compatible idle slot after a freshness check. On Cargo 1.100.0, Oxide seeds a cold slot from an idle donor slot and prunes stale units from warm slots, so reuse does not grow without limit.
+- **Cross-checkout reuse.** A checkout can reuse a compatible idle slot after a freshness check. Kache shares compiler results across worktrees when available. On Cargo 1.100.0, Oxide prunes stale units from warm slots.
 - **Removable drives.** A removable APFS volume can hold the pool, and in permanent mode it can hold final binaries too, so the internal disk does less writing.
 - **Cooperative wrapper for other tools.** `oxide exec -- <command>` runs a tool that calls Cargo itself, such as a Tauri build, under the same storage and profile rules.
 - **Cleanup you control.** `oxide clean` removes a checkout's own build output. `oxide clean --cargo-cache` runs one pass of Cargo's own cache cleanup with the network switched off.

@@ -14,7 +14,6 @@ mod open;
 mod pending;
 mod prelock;
 mod recover;
-mod seed_view;
 
 #[cfg(test)]
 mod barge_label_tests;
@@ -69,17 +68,11 @@ use recover::*;
 pub(super) use allocate::check_ample_reserve;
 #[cfg(test)]
 pub(super) use injected::{
-    create_injected, fail_next_adoption, lease_injected, prune_injected, release_injected,
-    rewrite_removable_backend_injected, take_deferred_hold_drops_unlocked,
-    tamper_idle_generations_injected, with_before_lock_hook, with_passive_open_delay,
-    with_repeating_before_lock_hook,
+    fail_next_adoption, prune_injected, take_deferred_hold_drops_unlocked, with_before_lock_hook,
+    with_passive_open_delay, with_repeating_before_lock_hook,
 };
 #[cfg(test)]
 pub(super) use lock::{fail_next_trash_sweep, last_settle_held_no_pool_lock};
-pub(super) use open::seed_record_matches;
-pub(super) use seed_view::{open_seed, open_seed_writer, SeedPoolView, SeedSlotView};
-#[cfg(test)]
-pub(in crate::lease) use seed_view::{recipient_probe_is_single_attempt, RECIPIENT_PROBES};
 
 /// Where a refused entry sits, for [`LeaseError::UnexpectedEntry`].
 const POOL_PLACE: &str = "pool directory";

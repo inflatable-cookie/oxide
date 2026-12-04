@@ -1,8 +1,5 @@
 //! Scratch-pool status: a declared scratch root and a recorded-but-absent
 //! scratch volume are both read-only for `oxide status`.
-//!
-//! Relocated out of the cold-seed file (oxide#358): these cases are about
-//! scratch selection, not seeding, and each fixture is independent of it.
 
 use std::ffi::{CStr, CString, OsStr};
 use std::os::unix::ffi::OsStrExt;

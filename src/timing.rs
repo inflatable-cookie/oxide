@@ -47,14 +47,11 @@ phases! {
     AdmissionPoll => "admission_poll",
     Lease => "lease",
     Freshness => "freshness",
-    Seeding => "seeding",
-    SeedLock => "seed_lock",
     ChildSetup => "child_setup",
     Spawn => "spawn",
     Child => "child",
     GroupClosure => "group_closure",
     Program => "program",
-    SeedPublish => "seed_publish",
     Prune => "prune",
     Trash => "trash",
     Flush => "flush",
@@ -66,7 +63,7 @@ phases! {
 const COUNT: usize = PHASES.len();
 
 /// The lock-wait phases also report how many waits there were and the longest.
-const LOCKS: [Phase; 3] = [Phase::AdmissionLock, Phase::PoolLock, Phase::SeedLock];
+const LOCKS: [Phase; 2] = [Phase::AdmissionLock, Phase::PoolLock];
 
 struct Frame {
     phase: Phase,
@@ -231,14 +228,9 @@ impl Recorder {
         });
     }
 
-    /// Open a span and return the depth that closes it. A lock wait inside
-    /// seeding or seed publication is reported as a seeding lock wait.
-    fn push(&mut self, mut phase: Phase, now: Instant) -> usize {
+    /// Open a span and return the depth that closes it.
+    fn push(&mut self, phase: Phase, now: Instant) -> usize {
         self.settle(now);
-        let seeding = |frame: &Frame| matches!(frame.phase, Phase::Seeding | Phase::SeedPublish);
-        if LOCKS.contains(&phase) && self.open.iter().any(seeding) {
-            phase = Phase::SeedLock;
-        }
         self.open.push(Frame {
             phase,
             own: Duration::ZERO,
@@ -580,22 +572,21 @@ mod tests {
     }
 
     #[test]
-    fn a_renamed_span_and_a_seeding_lock_report_under_their_own_phases() {
+    fn a_renamed_span_and_a_nested_lock_report_under_their_own_phases() {
         let base = Instant::now();
         let mut recorder = Recorder::new(Duration::ZERO, base);
         let attempt = recorder.push(Phase::Lease, base);
         recorder.open[attempt].phase = Phase::AdmissionPoll;
         recorder.close(attempt, at(base, 4));
-        let seeding = recorder.push(Phase::Seeding, at(base, 4));
+        let release = recorder.push(Phase::Release, at(base, 4));
         recorder.push(Phase::PoolLock, at(base, 6));
         // Closing the outer span also closes the lock wait inside it.
-        recorder.close(seeding, at(base, 9));
+        recorder.close(release, at(base, 9));
         let value = report(&recorder.finish(at(base, 9)));
         assert_eq!(value["phases_ms"]["admission_poll"], 4.0);
         assert_eq!(value["phases_ms"]["lease"], 0.0);
-        assert_eq!(value["phases_ms"]["seeding"], 2.0);
-        assert_eq!(value["phases_ms"]["seed_lock"], 3.0);
-        assert_eq!(value["phases_ms"]["pool_lock"], 0.0);
+        assert_eq!(value["phases_ms"]["release"], 2.0);
+        assert_eq!(value["phases_ms"]["pool_lock"], 3.0);
     }
 
     #[test]

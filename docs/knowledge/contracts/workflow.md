@@ -149,9 +149,8 @@ digest and the receipt digest are reported under separate labels.
   dependency source locations can be lost. See the
   [Cargo profile contract](stable-cargo-profiles.md#quick-without-dependency-debug-information)
   for the override's scope and debugging tradeoff.
-- The opt-in has a distinct slot and donor recipe key. A caller-supplied
-  `--config`, even with the same value, still disables cold-slot seeding.
-  `debug`, `release` and `exec` refuse `--no-dep-debug` before a lease. Cargo
+- The opt-in has a distinct slot recipe key. `debug`, `release` and
+  `exec` refuse `--no-dep-debug` before a lease. Cargo
   has no environment override for this setting that `exec` could pass to the
   tool. Help forwards without the Oxide flag and takes no lease.
 - Oxide keeps this `dev` environment recipe for `--profile debug` on Cargo
@@ -378,12 +377,9 @@ other threads counts only while the command waits for it.
 | `admission_poll` | Work of blocked polls, without their lock waits and pool opens. |
 | `lease` | Taking the ticket, the granted poll, and slot lease and adoption. |
 | `freshness` | The [freshness gate](#cross-checkout-freshness), before and after Cargo. |
-| `seeding` | [Seed](cold-slot-seeding.md) preparation and the seed itself. The seed holds admission. |
-| `seed_lock` | Lock waits inside seeding and seed publication. |
 | `child_setup` | Child environment, temporary directory and the records written around the start. |
 | `spawn`, `child`, `group_closure` | Starting the child, until its leader exits, and until its group is empty. |
 | `program` | A `run` program that keeps the lease. |
-| `seed_publish` | Publishing the seed catalog after the build, which holds admission. |
 | `prune` | [Stale-unit pruning](#stale-unit-pruning-layout-v2). |
 | `trash` | Barge eviction and reserve pruning, and waiting for the trash sweep once the slot is released. |
 | `flush` | The removable volume flush. |
@@ -394,7 +390,7 @@ other threads counts only while the command waits for it.
 - `attempts` counts polls (`total`, `blocked`). `blocked_ms` is the whole length
   of the blocked ones, so it overlaps the lock and pool phases.
 - `lock_waits` counts timed acquisition attempts and reports the longest
-  wait for `admission_lock`, `pool_lock` and `seed_lock`.
+  wait for `admission_lock` and `pool_lock`.
   `admission_lock_holds` gives the front door's actual admission-lock
   acquisitions, their total hold time and the longest hold.
 - `OXIDE_TIMING=trace` adds `admission_lock_trace`. Each interval contains
@@ -506,7 +502,7 @@ and executes a remote run; Oxide builds the request and maps the result
 
 | Placement | What Oxide does |
 | --- | --- |
-| This host | Takes a local slot, using the reservation when supplied, and runs with local seeding. |
+| This host | Takes a local slot, using the reservation when supplied. |
 | This host (display) | Holds Barge's host display lease through the local command, takes a local slot, and returns the display lease once the command stops. |
 | A machine | Runs there. No local slot is leased and no host build permit is taken. |
 | A local container | Returns the lease and refuses; not supported yet. |
@@ -806,10 +802,10 @@ only on Cargo releases listed in `VERIFIED_CARGO` (`src/bin/oxide/freshness.rs`)
 1.95.0, 1.96.1, 1.97.1, 1.98.1, 1.99.1 and 1.100.0, matched by their `cargo -V`
 prefix. Oxide itself is pinned to 1.100.0 in `rust-toolchain.toml`.
 
-| Cargo | Default build-dir layout | Stray detection reads | Cold-slot seeding |
-| --- | --- | --- | --- |
-| 1.95.0, 1.96.1, 1.97.1, 1.98.1, 1.99.1 | v1: `<profile>/deps`, `.fingerprint`, `incremental` | `deps/`, `incremental/` | adapter `cargo-1.97.1/c980f4866/build-dir-v1` (1.97.1 only) |
-| 1.100.0 (`3acc79c0c`) | v2: `<profile>/build/<pkg>/<meta>/{out,fingerprint,run}`, `incremental/`, `build/` | `deps/`, `incremental/` and, under a profile that holds v2 units, `build/` | adapter `cargo-1.100.0/3acc79c0c/build-dir-v2` (1.100.0 only; the private opt-out is refused) |
+| Cargo | Default build-dir layout | Stray detection reads |
+| --- | --- | --- |
+| 1.95.0, 1.96.1, 1.97.1, 1.98.1, 1.99.1 | v1: `<profile>/deps`, `.fingerprint`, `incremental` | `deps/`, `incremental/` |
+| 1.100.0 (`3acc79c0c`) | v2: `<profile>/build/<pkg>/<meta>/{out,fingerprint,run}`, `incremental/`, `build/` | `deps/`, `incremental/` and, under a profile that holds v2 units, `build/` |
 
 - Layout is read from the directories Cargo wrote, not from the version alone.
   Cargo 1.100.0's private opt-out (`__CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT`)
@@ -921,30 +917,9 @@ explicit recovery.
   invisible to `killpg`. If it still writes in the slot, the slot can be reused
   under it.
 
-## Cold-slot seeding
-
-Seeding is on by default. Only the exact value `OXIDE_COLD_SEED=0` opts out.
-
-- A fresh slot of a supported command is warmed once, before any child starts.
-  Matching plain registry library compile units are cloned from an idle donor
-  slot on the same pool. The clone runs under a shared donor hold, the recipient's
-  exclusive hold and the donor's record lock.
-- Each cloned artifact, `.d` file and fingerprint is re-hashed against a
-  generation-bound catalog. The recipient publishes only after a complete,
-  ownership-clean post-clone walk. The donor is never mutated.
-- Only plain registry library units are offered. Not offered: non-leaf packages,
-  proc macros, build-script units, dependencies that read `OUT_DIR` or lie outside
-  the root, Git and path sources, unprovable dep-info, a differing producer
-  context and run-only fingerprints.
-- A failure before the first recipient write falls back to a normal cold build. A
-  later clone, digest or custody fault refuses. It releases the slot with no
-  trusted origin and leaves the untrusted generation to whole-root eviction.
-- The catalog lives in `oxide-managed/seeds/`. Both internal and removable pools
-  seed, and the reserve gate applies to the start.
-
 ## Inherited rustc wrapper
 
-**Rustc wrapper.** For local leased commands, Oxide uses Kache found on `PATH` when `[compiler_cache] mode` (or `OXIDE_COMPILER_CACHE`) is `auto` and private setup succeeds. It creates a private same-volume store and a private local-only config, runtime and socket. A private wrapper restores those settings after Cargo applies its environment configuration, disables target-directory maintenance and skips cold-slot seeding. Ambient Kache connection settings or a host config cause a fail-closed bypass, as does unverified private state. Status reports the decision. Barge in-slot commands do not auto-enable Kache.
+**Rustc wrapper.** For local leased commands, Oxide uses Kache found on `PATH` when `[compiler_cache] mode` (or `OXIDE_COMPILER_CACHE`) is `auto` and private setup succeeds. It creates a private same-volume store and a private local-only config, runtime and socket. A private wrapper restores those settings after Cargo applies its environment configuration and disables target-directory maintenance. Ambient Kache connection settings or a host config cause a fail-closed bypass, as does unverified private state. Status reports the decision. [Barge in-slot commands](#barge-in-slot-execution) use their shared cache directory.
 
 Otherwise Oxide sets `RUSTC_WRAPPER=""`, bypassing inherited wrappers such as sccache. The override beats Cargo config and child Cargo calls inherit it. Plain Cargo is untouched. `RUSTC_WORKSPACE_WRAPPER` and the clippy driver are untouched. `OXIDE_ALLOW_RUSTC_WRAPPER=1` keeps the inherited wrapper instead; interruption and toolchain identity for that path remain unqualified.
 

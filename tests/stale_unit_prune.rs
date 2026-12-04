@@ -114,7 +114,6 @@ fn run_oxide(scratch: &Path, checkout: &Path, pool: &Path, args: &[&str]) -> Out
         .env("OXIDE_POOL_CREATE", "1")
         .env("OXIDE_POOL_CAP", "1GiB")
         .env("OXIDE_SCRATCH_ROOT", scratch)
-        .env("OXIDE_COLD_SEED", "0")
         // Prints each closeout phase, so a pass that reached pruning is visible.
         .env("OXIDE_TRACE_RELEASE", "1")
         .env("RUSTUP_TOOLCHAIN", TOOLCHAIN)
