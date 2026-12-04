@@ -1,26 +1,12 @@
-//! Bounded, read-only inventory of one explicitly selected Rust target
-//! directory.
+//! Bounded, read-only inventory of one explicitly selected Rust target directory.
 //!
-//! The inventory answers what occupies space in an operator-named directory
-//! without invoking Cargo or the compiler, without following symlinks, without
-//! crossing mounts and without reading file payloads, configuration or
-//! secrets. It reports logical bytes and allocated bytes separately, counts the
-//! global `(device, inode)` union so hardlink overlap is visible, and marks
-//! partial coverage explicitly when a bound, an unreadable entry or a
-//! filesystem limitation is hit. It never infers a cache hit rate and never
-//! recommends deleting objects.
-//!
-//! The owning contract is
-//! `docs/knowledge/contracts/storage-inventory.md`. This module has no daemon,
-//! scheduler, dependency scanner, parser graph or cleanup authority.
+//! Traversal does not follow symlinks, cross mounts, or read file payloads.
+//! Partial coverage is explicit, and hardlinks count once in global allocation.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::ffi::CString;
 use std::fmt;
-use std::fmt::Write as _;
 use std::fs;
-use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
@@ -30,14 +16,12 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_MAX_ENTRIES: u64 = 200_000;
 /// Default finite maximum directory depth read below the selected root.
 pub const DEFAULT_MAX_DEPTH: usize = 64;
-/// Default finite output cap in bytes for one rendered report.
+/// Default output-cap field retained for current inventory callers.
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 64 * 1024;
 /// Default cooperative traversal deadline in milliseconds.
 pub const DEFAULT_MAX_ELAPSED_MS: u64 = 30_000;
 
-/// Hard-limit list field for one rendered report. The report body is bounded by
-/// construction; these caps are still enforced so a future field cannot make
-/// output unbounded.
+/// Bounds used by the directory walker and its current callers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InventoryLimits {
@@ -45,7 +29,7 @@ pub struct InventoryLimits {
     pub max_entries: u64,
     /// Maximum directory depth read below the root. `0` reads only root entries.
     pub max_depth: usize,
-    /// Maximum rendered bytes for one report. Must be at least 64.
+    /// Retained output-cap field; inventory traversal does not render output.
     pub max_output_bytes: usize,
     /// Cooperative traversal deadline in milliseconds. `0` stops immediately.
     pub max_elapsed_ms: u64,
@@ -63,7 +47,7 @@ impl Default for InventoryLimits {
 }
 
 impl InventoryLimits {
-    /// Reject limits that cannot produce a bounded report.
+    /// Reject invalid traversal and retained output limits.
     pub fn validate(&self) -> Result<(), InventoryError> {
         if self.max_entries == 0 {
             return Err(InventoryError::InvalidLimits(
@@ -95,7 +79,7 @@ pub enum Category {
     Other,
 }
 
-/// Fixed output order and classification priority.
+/// Fixed category order and classification priority.
 const CATEGORY_ORDER: [Category; 5] = [
     Category::Deps,
     Category::Incremental,
@@ -137,7 +121,7 @@ fn classify(relative: &Path) -> Category {
     found.unwrap_or(Category::Other)
 }
 
-/// Why a report is not exact.
+/// Why an inventory is not complete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GapKind {
@@ -155,8 +139,6 @@ pub enum GapKind {
     MissingMetadata,
     /// Metadata could not be interpreted for accounting.
     UnsupportedMetadata,
-    /// A rendered report exceeded the output cap.
-    OutputLimit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,21 +192,6 @@ pub struct TreeAccounting {
     pub allocated_bytes: u64,
 }
 
-/// Cross-category hardlink sharing. None of these values are physical disk
-/// usage and none are reclaimable space.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HardlinkOverlap {
-    /// Names beyond the first for a repeated inode.
-    pub extra_names: u64,
-    /// Inodes present in two or more categories.
-    pub shared_inodes: u64,
-    /// Apparent bytes counted more than once across names.
-    pub logical_bytes_shared: u64,
-    /// Allocated bytes counted more than once because categories overlap.
-    pub allocated_bytes_shared: u64,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CategoryInventory {
@@ -232,78 +199,22 @@ pub struct CategoryInventory {
     pub accounting: Accounting,
 }
 
-/// Raw filesystem capacity for the selected root's device. This is deliberately
-/// separate from inventory accounting and is not reclaimable space.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum FilesystemFree {
-    Measured {
-        device: u64,
-        block_size: u64,
-        total_bytes: u64,
-        free_bytes: u64,
-        available_bytes: u64,
-    },
-    Unavailable {
-        reason: String,
-    },
-}
-
-/// A factual pointer to an existing supported policy area. It never recommends
-/// deletion or predicts reuse.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PolicyHint {
-    pub topic: String,
-    pub reference: String,
-    pub note: String,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InventoryReport {
-    pub root: PathBuf,
     pub coverage: Coverage,
-    /// Enumerated non-root paths that disappeared before a deferred read.
-    /// This diagnostic does not claim their inode allocation was reclaimed.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub vanished: u64,
-    /// Hard-stopped subtrees, counted only by a [`scope_directory`] walk.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub stopped: u64,
-    pub limits: InventoryLimits,
-    pub elapsed_ms: u64,
-    pub entries_visited: u64,
-    pub directories_visited: u64,
-    pub max_depth_reached: usize,
-    pub dominant_category: Option<Category>,
     pub categories: Vec<CategoryInventory>,
     pub total: TreeAccounting,
-    pub hardlink_overlap: HardlinkOverlap,
-    pub filesystem_free: FilesystemFree,
-    pub notes: Vec<String>,
-    pub policy: Vec<PolicyHint>,
 }
 
-/// One rendered report, bounded to `InventoryLimits::max_output_bytes`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Rendered {
-    pub bytes: Vec<u8>,
-    pub truncated: bool,
-}
-
-/// Refusals that prevent any report from being produced. Partial results are
-/// returned as a report with incomplete coverage, never as an error.
+/// Refusals that prevent an inventory from being produced. Partial results are
+/// returned with incomplete coverage, never as an error.
 #[derive(Debug)]
 pub enum InventoryError {
     RootMissing(PathBuf),
     RootNotDirectory(PathBuf),
     RootUnreadable { root: PathBuf, reason: String },
     InvalidLimits(&'static str),
-}
-
-fn is_zero(value: &u64) -> bool {
-    *value == 0
 }
 
 impl fmt::Display for InventoryError {
@@ -398,7 +309,7 @@ fn full_path_metadata(path: &Path) -> std::io::Result<fs::Metadata> {
     fs::symlink_metadata(path)
 }
 
-/// Walk one canonical root with finite bounds and return a report.
+/// Walk one canonical root with finite bounds and return its accounting.
 ///
 /// The root is canonicalized once so the operator's explicit path resolves to a
 /// real directory. Traversal below the root never follows symlinks and never
@@ -406,40 +317,6 @@ fn full_path_metadata(path: &Path) -> std::io::Result<fs::Metadata> {
 pub fn inventory_directory(
     root: &Path,
     limits: InventoryLimits,
-) -> Result<InventoryReport, InventoryError> {
-    inventory_with(root, limits, &[], &[])
-}
-
-/// Walk `root` but skip the subtrees named by `stops`, which are paths
-/// relative to `root`.
-///
-/// A stop is a **hard stop**: the named directory is neither descended into nor
-/// counted, so a caller that owns those subtrees elsewhere (a pool's recorded
-/// slot roots) can account for them exactly once. Stops are matched by relative
-/// path name only, so they express no ownership: the caller must verify each
-/// stop's own root identity before passing it. Entries that are not a stopped
-/// directory are walked exactly as [`inventory_directory`] walks them, so a
-/// stray region still counts and a stop that is a symlink or a file is counted
-/// as the ordinary walk counts it (symlinks never contribute bytes).
-///
-/// This is a *different* entry point from `inventory_directory` on purpose, so
-/// a caller can tell a shallow scope pass from a payload walk.
-pub fn scope_directory(
-    root: &Path,
-    stops: &[PathBuf],
-    limits: InventoryLimits,
-) -> Result<InventoryReport, InventoryError> {
-    inventory_with(root, limits, stops, &[])
-}
-
-/// Exclude exact pending names before metadata lookup. This is only for
-/// admission accounting that separately charges each isolated name; it is
-/// never evidence of ownership or authority to mutate the excluded tree.
-pub(crate) fn inventory_with(
-    root: &Path,
-    limits: InventoryLimits,
-    stops: &[PathBuf],
-    isolated: &[PathBuf],
 ) -> Result<InventoryReport, InventoryError> {
     limits.validate()?;
     let canonical = fs::canonicalize(root).map_err(|error| match error.kind() {
@@ -464,13 +341,10 @@ pub(crate) fn inventory_with(
     }
     let root_device = root_metadata.dev();
     let root_inode = root_metadata.ino();
-    let started = Instant::now();
-    let mut walker = Walker::new(&canonical, root_device, root_inode, limits, started, stops);
-    walker.isolated = isolated;
+    let mut walker = Walker::new(&canonical, root_device, root_inode, limits);
     walker.run()?;
     walker.verify_root()?;
-    let filesystem_free = probe_filesystem_free(&canonical, root_device);
-    Ok(walker.finish(filesystem_free))
+    Ok(walker.finish())
 }
 
 struct InodeRecord {
@@ -504,20 +378,13 @@ enum DirectoryGuard {
 
 struct Walker<'a> {
     root: &'a Path,
-    /// Relative paths whose subtrees belong to another owner: hard stops.
-    stops: &'a [PathBuf],
-    isolated: &'a [PathBuf],
-    stopped: u64,
     limits: InventoryLimits,
-    started: Instant,
     /// The walk's cooperative deadline.
     deadline: Instant,
     root_device: u64,
     root_inode: u64,
     deadline_exceeded: bool,
     entries_visited: u64,
-    directories_visited: u64,
-    max_depth_reached: usize,
     gaps: std::collections::BTreeMap<GapKind, u64>,
     files: [u64; 5],
     directories: [u64; 5],
@@ -525,37 +392,24 @@ struct Walker<'a> {
     other: [u64; 5],
     logical_by_name: [u64; 5],
     inodes: HashMap<(u64, u64), InodeRecord>,
-    vanished: u64,
     #[cfg(test)]
     test_hook: Option<walk_observer::WalkHook>,
 }
 
 impl<'a> Walker<'a> {
-    fn new(
-        root: &'a Path,
-        root_device: u64,
-        root_inode: u64,
-        limits: InventoryLimits,
-        started: Instant,
-        stops: &'a [PathBuf],
-    ) -> Self {
+    fn new(root: &'a Path, root_device: u64, root_inode: u64, limits: InventoryLimits) -> Self {
+        let started = Instant::now();
         let deadline = started
             .checked_add(limits.elapsed_limit())
             .unwrap_or(started);
         Self {
             root,
-            stops,
-            isolated: &[],
-            stopped: 0,
             limits,
-            started,
             deadline,
             root_device,
             root_inode,
             deadline_exceeded: false,
             entries_visited: 0,
-            directories_visited: 0,
-            max_depth_reached: 0,
             gaps: std::collections::BTreeMap::new(),
             files: [0; 5],
             directories: [0; 5],
@@ -563,7 +417,6 @@ impl<'a> Walker<'a> {
             other: [0; 5],
             logical_by_name: [0; 5],
             inodes: HashMap::new(),
-            vanished: 0,
             #[cfg(test)]
             test_hook: walk_observer::WalkHook::from_scope(),
         }
@@ -639,10 +492,7 @@ impl<'a> Walker<'a> {
                 {
                     return Err(InventoryError::RootMissing(self.root.to_path_buf()));
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    self.vanished += 1;
-                    continue;
-                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(_) => {
                     self.gap(GapKind::UnreadableEntry);
                     continue;
@@ -651,10 +501,6 @@ impl<'a> Walker<'a> {
             #[cfg(test)]
             if is_root {
                 self.test_hook_remove_after_open(&directory);
-            }
-            self.directories_visited += 1;
-            if depth > self.max_depth_reached {
-                self.max_depth_reached = depth;
             }
             // Children queued by this directory are exactly the entries above
             // this pre-enumeration depth; a failed second sample discards only
@@ -675,30 +521,17 @@ impl<'a> Walker<'a> {
                 self.entries_visited += 1;
                 let path = entry.path();
                 let relative = path.strip_prefix(self.root).unwrap_or(&path);
-                if self.isolated.iter().any(|name| name == relative) {
-                    self.stopped += 1;
-                    continue;
-                }
                 let file_type_result = self
                     .test_hook_error(&path, WalkPoint::BeforeFileType)
                     .map_or_else(|| entry.file_type(), Err);
                 let file_type = match file_type_result {
                     Ok(file_type) => file_type,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        self.vanished += 1;
-                        continue;
-                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                     Err(_) => {
                         self.gap(GapKind::MissingMetadata);
                         continue;
                     }
                 };
-                // A hard stop owns its subtree elsewhere: neither descend nor
-                // count it, so the caller's other accounting is the only one.
-                if file_type.is_dir() && self.stops.iter().any(|stop| stop == relative) {
-                    self.stopped += 1;
-                    continue;
-                }
                 let class_path = if file_type.is_dir() {
                     relative
                 } else {
@@ -723,10 +556,7 @@ impl<'a> Walker<'a> {
                             continue;
                         }
                         Ok(metadata) => metadata,
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                            self.vanished += 1;
-                            continue;
-                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                         Err(_) => {
                             self.gap(GapKind::MissingMetadata);
                             continue;
@@ -834,9 +664,7 @@ impl<'a> Walker<'a> {
                 }
             });
         }
-        if error.kind() == std::io::ErrorKind::NotFound {
-            self.vanished += 1;
-        } else {
+        if error.kind() != std::io::ErrorKind::NotFound {
             self.gap(GapKind::MissingMetadata);
         }
         DirectoryGuard::Diverged
@@ -854,10 +682,7 @@ impl<'a> Walker<'a> {
                 return;
             }
             Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                self.vanished += 1;
-                return;
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
             Err(_) => {
                 self.gap(GapKind::MissingMetadata);
                 return;
@@ -931,13 +756,11 @@ impl<'a> Walker<'a> {
         }
     }
 
-    fn finish(self, filesystem_free: FilesystemFree) -> InventoryReport {
-        let elapsed_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    fn finish(self) -> InventoryReport {
         let mut category_allocated = [0u64; 5];
         let mut category_distinct = [0u64; 5];
         let mut tree_logical_by_inode = 0u64;
         let mut tree_allocated = 0u64;
-        let mut shared_inodes = 0u64;
         for record in self.inodes.values() {
             tree_logical_by_inode = tree_logical_by_inode.saturating_add(record.logical);
             tree_allocated = tree_allocated.saturating_add(record.allocated);
@@ -947,9 +770,6 @@ impl<'a> Walker<'a> {
                         category_allocated[index].saturating_add(record.allocated);
                     category_distinct[index] += 1;
                 }
-            }
-            if record.categories.count_ones() >= 2 {
-                shared_inodes += 1;
             }
         }
 
@@ -980,19 +800,6 @@ impl<'a> Walker<'a> {
         total.logical_bytes_by_inode = tree_logical_by_inode;
         total.allocated_bytes = tree_allocated;
 
-        let sum_category_allocated = category_allocated
-            .iter()
-            .fold(0u64, |sum, bytes| sum.saturating_add(*bytes));
-        let hardlink_overlap = HardlinkOverlap {
-            extra_names: total.files.saturating_sub(total.distinct_files),
-            shared_inodes,
-            logical_bytes_shared: total
-                .logical_bytes_by_name
-                .saturating_sub(total.logical_bytes_by_inode),
-            allocated_bytes_shared: sum_category_allocated.saturating_sub(total.allocated_bytes),
-        };
-
-        let dominant_category = dominant_category(&categories);
         let gaps = self
             .gaps
             .into_iter()
@@ -1002,386 +809,12 @@ impl<'a> Walker<'a> {
             complete: gaps.is_empty(),
             gaps,
         };
-        let notes = build_notes(&coverage, self.vanished, &total, &hardlink_overlap);
-        let policy = build_policy(dominant_category);
 
         InventoryReport {
-            root: self.root.to_path_buf(),
             coverage,
-            vanished: self.vanished,
-            stopped: self.stopped,
-            limits: self.limits,
-            elapsed_ms,
-            entries_visited: self.entries_visited,
-            directories_visited: self.directories_visited,
-            max_depth_reached: self.max_depth_reached,
-            dominant_category,
             categories,
             total,
-            hardlink_overlap,
-            filesystem_free,
-            notes,
-            policy,
         }
-    }
-}
-
-fn dominant_category(categories: &[CategoryInventory]) -> Option<Category> {
-    let mut best: Option<(Category, u64)> = None;
-    for entry in categories {
-        let bytes = entry.accounting.allocated_bytes;
-        if best.is_none_or(|(_, current)| bytes > current) {
-            best = Some((entry.category, bytes));
-        }
-    }
-    match best {
-        Some((category, bytes)) if bytes > 0 => Some(category),
-        // The same first-wins rule as the allocated pass: a tie keeps the
-        // category that appears first, never whichever the last one happened
-        // to be.
-        _ => {
-            let mut best: Option<(Category, u64)> = None;
-            for entry in categories {
-                let bytes = entry.accounting.logical_bytes;
-                if best.is_none_or(|(_, current)| bytes > current) {
-                    best = Some((entry.category, bytes));
-                }
-            }
-            match best {
-                Some((category, bytes)) if bytes > 0 => Some(category),
-                _ => None,
-            }
-        }
-    }
-}
-
-fn build_notes(
-    coverage: &Coverage,
-    vanished: u64,
-    total: &TreeAccounting,
-    overlap: &HardlinkOverlap,
-) -> Vec<String> {
-    let mut notes = Vec::new();
-    if coverage.complete {
-        notes.push("Coverage is complete for the visited bounds.".to_owned());
-    } else {
-        notes.push(
-            "Coverage is partial: unvisited or unreadable entries are not represented, so the \
-             reported totals are lower bounds and not an exact total."
-                .to_owned(),
-        );
-    }
-    if vanished > 0 {
-        notes.push(
-            "Enumerated paths vanished during this best-effort walk. The observation is not \
-             atomic and does not establish that their inode allocation was freed or reclaimable."
-                .to_owned(),
-        );
-    }
-    notes.push(
-        "Allocated bytes count each (device, inode) once across the whole root; per-category \
-         allocated bytes overlap through hardlinks and must never be added to estimate physical \
-         disk usage."
-            .to_owned(),
-    );
-    notes.push(
-        "APFS clone and snapshot sharing, Finder reclaimable space and attributable disk writes \
-         are not measured here and remain unknown."
-            .to_owned(),
-    );
-    notes.push(
-        "Raw filesystem free and available bytes are a separate filesystem value; they are not \
-         reclaimable space attributable to this root."
-            .to_owned(),
-    );
-    notes.push(
-        "Names, sizes and age never establish that an entry is stale, unused or safe to delete."
-            .to_owned(),
-    );
-    if total.logical_bytes_by_inode > total.allocated_bytes {
-        notes.push(
-            "Apparent (logical) bytes exceed allocated bytes; sparse files, compression or clone \
-             sharing can explain the difference and it does not prove reclaimable space."
-                .to_owned(),
-        );
-    }
-    if overlap.shared_inodes > 0 {
-        notes.push(
-            "Repeated hardlinks were observed; category totals share those inodes and only the \
-             global union is a non-overlapping allocation figure."
-                .to_owned(),
-        );
-    }
-    notes.push(
-        "The elapsed limit is cooperative between filesystem calls; a blocked filesystem syscall \
-         cannot be preempted by this process, so the deadline is not a hard wall-clock ceiling."
-            .to_owned(),
-    );
-    notes.push(
-        "This read-only snapshot is not storage ownership, cleanup authority or a validation \
-         result."
-            .to_owned(),
-    );
-    notes
-}
-
-fn build_policy(dominant: Option<Category>) -> Vec<PolicyHint> {
-    let mut policy = vec![PolicyHint {
-        topic: "read-only inventory".to_owned(),
-        reference: "docs/knowledge/contracts/storage-inventory.md".to_owned(),
-        note: "The inventory reports occupancy only; it grants no ownership, eviction or cleanup \
-               authority and infers no cache hit or miss rate."
-            .to_owned(),
-    }];
-    let hint = match dominant {
-        Some(Category::Incremental) => Some(PolicyHint {
-            topic: "incremental build state".to_owned(),
-            reference: "docs/knowledge/contracts/build-context-policy.md".to_owned(),
-            note: "Incremental state dominates allocation here. Lifecycle-aware incremental-on \
-                   versus incremental-off is a proposed context policy, not an activated default; \
-                   disabling incremental does not by itself reduce cumulative writes."
-                .to_owned(),
-        }),
-        Some(Category::Deps) => Some(PolicyHint {
-            topic: "reusable intermediate slots".to_owned(),
-            reference: "docs/knowledge/contracts/project-adoption.md".to_owned(),
-            note: "Compiled dependencies dominate allocation here. Reusable intermediate slots \
-                   require authenticated consumer integration and exclusive leases; no consumer \
-                   binding is activated."
-                .to_owned(),
-        }),
-        Some(Category::Build) => Some(PolicyHint {
-            topic: "build-script output".to_owned(),
-            reference: "docs/knowledge/contracts/project-adoption.md".to_owned(),
-            note: "Build-script output dominates allocation here. These directories are \
-                   Cargo-managed inputs to later units; editing or removing them is not an \
-                   inventory action."
-                .to_owned(),
-        }),
-        Some(Category::Fingerprints) => Some(PolicyHint {
-            topic: "Cargo freshness state".to_owned(),
-            reference: "docs/knowledge/qualification-readiness.md".to_owned(),
-            note: "Fingerprint state dominates allocation here. It encodes Cargo freshness and \
-                   must not be edited or removed to force or avoid rebuilds."
-                .to_owned(),
-        }),
-        Some(Category::Other) | None => None,
-    };
-    if let Some(hint) = hint {
-        policy.push(hint);
-    }
-    policy.push(PolicyHint {
-        topic: "no automatic recommendation".to_owned(),
-        reference: "docs/knowledge/contracts/optimization-adoption.md".to_owned(),
-        note: "A dominating category is not a cleanup recommendation, a stale marker or a \
-               predicted saving."
-            .to_owned(),
-    });
-    policy
-}
-
-/// Probe raw filesystem capacity for the root's device. Failure is reported as
-/// unavailable rather than guessed.
-fn probe_filesystem_free(root: &Path, device: u64) -> FilesystemFree {
-    let path = match CString::new(root.as_os_str().as_bytes()) {
-        Ok(path) => path,
-        Err(_) => {
-            return FilesystemFree::Unavailable {
-                reason: "root path contains a NUL byte".to_owned(),
-            };
-        }
-    };
-    let mut stat = MaybeUninit::<libc::statvfs>::uninit();
-    // SAFETY: `path` is a valid NUL-terminated C string and `stat` points to
-    // writable storage for exactly one `statvfs` value.
-    let status = unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) };
-    if status != 0 {
-        return FilesystemFree::Unavailable {
-            reason: std::io::Error::last_os_error().to_string(),
-        };
-    }
-    // SAFETY: a zero return status means `statvfs` initialized the structure.
-    let stat = unsafe { stat.assume_init() };
-    let block_size = u64::from(stat.f_frsize);
-    let multiply =
-        |blocks: libc::fsblkcnt_t| -> Option<u64> { u64::from(blocks).checked_mul(block_size) };
-    let (Some(total_bytes), Some(free_bytes), Some(available_bytes)) = (
-        multiply(stat.f_blocks),
-        multiply(stat.f_bfree),
-        multiply(stat.f_bavail),
-    ) else {
-        return FilesystemFree::Unavailable {
-            reason: "filesystem byte counts overflowed".to_owned(),
-        };
-    };
-    FilesystemFree::Measured {
-        device,
-        block_size,
-        total_bytes,
-        free_bytes,
-        available_bytes,
-    }
-}
-
-impl InventoryReport {
-    /// Render concise human output bounded to `limits.max_output_bytes`.
-    pub fn render_human(&self) -> Rendered {
-        let mut text = String::new();
-        let _ = writeln!(text, "oxide storage inventory (read-only)");
-        let _ = writeln!(text, "root: {}", self.root.display());
-        if self.coverage.complete {
-            let _ = writeln!(text, "coverage: complete");
-        } else {
-            let gaps = self
-                .coverage
-                .gaps
-                .iter()
-                .map(|gap| format!("{:?}={}", gap.kind, gap.occurrences))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let _ = writeln!(text, "coverage: partial ({gaps})");
-        }
-        let _ = writeln!(text, "vanished paths: {}", self.vanished);
-        let _ = writeln!(
-            text,
-            "elapsed: {} ms, entries visited: {}, directories visited: {}, max depth: {}",
-            self.elapsed_ms, self.entries_visited, self.directories_visited, self.max_depth_reached
-        );
-        let _ = writeln!(
-            text,
-            "{:<14} {:>9} {:>7} {:>7} {:>7} {:>15} {:>15}",
-            "category", "files", "dirs", "links", "other", "logical bytes", "allocated bytes"
-        );
-        for entry in &self.categories {
-            let _ = writeln!(
-                text,
-                "{:<14} {:>9} {:>7} {:>7} {:>7} {:>15} {:>15}",
-                format!("{:?}", entry.category).to_lowercase(),
-                entry.accounting.files,
-                entry.accounting.directories,
-                entry.accounting.symlinks,
-                entry.accounting.other,
-                entry.accounting.logical_bytes,
-                entry.accounting.allocated_bytes
-            );
-        }
-        let _ = writeln!(
-            text,
-            "total by name: files {}, logical bytes {}, symlinks {}, other {}, directories {}",
-            self.total.files,
-            self.total.logical_bytes_by_name,
-            self.total.symlinks,
-            self.total.other,
-            self.total.directories
-        );
-        let _ = writeln!(
-            text,
-            "global unique inodes: distinct files {}, logical bytes {}, allocated bytes {}",
-            self.total.distinct_files,
-            self.total.logical_bytes_by_inode,
-            self.total.allocated_bytes
-        );
-        let _ = writeln!(
-            text,
-            "hardlink overlap: extra names {}, shared inodes {}, logical bytes shared {}, \
-             allocated bytes shared {}",
-            self.hardlink_overlap.extra_names,
-            self.hardlink_overlap.shared_inodes,
-            self.hardlink_overlap.logical_bytes_shared,
-            self.hardlink_overlap.allocated_bytes_shared
-        );
-        match &self.filesystem_free {
-            FilesystemFree::Measured {
-                total_bytes,
-                free_bytes,
-                available_bytes,
-                ..
-            } => {
-                let _ = writeln!(
-                    text,
-                    "filesystem: total bytes {total_bytes}, free bytes {free_bytes}, available \
-                     bytes {available_bytes} (raw filesystem values, not reclaimable space)"
-                );
-            }
-            FilesystemFree::Unavailable { reason } => {
-                let _ = writeln!(text, "filesystem: unavailable ({reason})");
-            }
-        }
-        if let Some(category) = self.dominant_category {
-            let _ = writeln!(text, "dominant category: {:?}", category);
-        }
-        for note in &self.notes {
-            let _ = writeln!(text, "note: {note}");
-        }
-        for hint in &self.policy {
-            let _ = writeln!(text, "policy: {} -> {}", hint.topic, hint.reference);
-            let _ = writeln!(text, "  {}", hint.note);
-        }
-        bound_utf8(text, self.limits.max_output_bytes)
-    }
-
-    /// Render machine-readable JSON bounded to `limits.max_output_bytes`.
-    ///
-    /// The schema is fixed-size, so truncation is expected only for a
-    /// deliberately tiny cap. The fallback is a small fixed object so a long
-    /// root, note or escaped field cannot exceed the cap or produce invalid
-    /// JSON.
-    pub fn render_json(&self) -> Result<Rendered, serde_json::Error> {
-        let mut bytes = serde_json::to_vec_pretty(self)?;
-        if bytes.len() <= self.limits.max_output_bytes {
-            append_newline_within(&mut bytes, self.limits.max_output_bytes);
-            return Ok(Rendered {
-                bytes,
-                truncated: false,
-            });
-        }
-        Ok(truncated_json(self.limits.max_output_bytes))
-    }
-}
-
-/// Compact truncated JSON, including the trailing newline, stays well under
-/// the 64-byte minimum output cap and has no path or note fields.
-const JSON_TRUNCATED_FALLBACK: &[u8] = b"{\"truncated\":true,\"partial\":true}\n";
-const HUMAN_TRUNCATION_MARKER: &[u8] = b"\n[output truncated at max_output_bytes]\n";
-
-fn truncated_json(limit: usize) -> Rendered {
-    assert!(
-        JSON_TRUNCATED_FALLBACK.len() <= limit,
-        "truncated JSON fallback must fit the minimum output cap"
-    );
-    Rendered {
-        bytes: JSON_TRUNCATED_FALLBACK.to_vec(),
-        truncated: true,
-    }
-}
-
-fn append_newline_within(bytes: &mut Vec<u8>, limit: usize) {
-    if !bytes.ends_with(b"\n") && bytes.len() < limit {
-        bytes.push(b'\n');
-    }
-}
-
-fn bound_utf8(text: String, limit: usize) -> Rendered {
-    let bytes = text.into_bytes();
-    if bytes.len() <= limit {
-        return Rendered {
-            bytes,
-            truncated: false,
-        };
-    }
-    let marker = HUMAN_TRUNCATION_MARKER;
-    let body_budget = limit.saturating_sub(marker.len());
-    let mut cut = body_budget.min(bytes.len());
-    while cut > 0 && (bytes[cut] & 0b1100_0000) == 0b1000_0000 {
-        cut -= 1;
-    }
-    let mut bounded = Vec::with_capacity(cut + marker.len());
-    bounded.extend_from_slice(&bytes[..cut]);
-    bounded.extend_from_slice(marker);
-    debug_assert!(bounded.len() <= limit);
-    Rendered {
-        bytes: bounded,
-        truncated: true,
     }
 }
 
@@ -1801,65 +1234,6 @@ mod tests {
     /// The debug-only delay action is strictly bounded, scoped, one-shot and
     /// can drive a real walk deadline. It never exists outside debug builds.
     #[test]
-    fn scope_directory_hard_stops_at_named_subtrees_and_counts_everything_else() {
-        // A payload-shaped tree: `slots/` holds one legacy root and one
-        // labelled root, plus out-of-slot metadata, a stray file and a stray
-        // subtree that belongs to no slot. Logical bytes are exact file sizes,
-        // so they are the deterministic oracle here.
-        let fixture = Fixture::new("scope");
-        fixture.file("slots/3/build/blob", 40_000);
-        fixture.file("slots/oxide-ab/quick-7/build/blob", 50_000);
-        fixture.file("slots/.DS_Store", 1_000);
-        fixture.file("slots/stray.bin", 20_000);
-        fixture.file("slots/orphan/nested/blob", 30_000);
-        fixture.file(".DS_Store", 2_000);
-        let outside = 20_000 + 30_000 + 1_000 + 2_000;
-        let inside = 40_000 + 50_000;
-        let stops = [
-            PathBuf::from("slots/3"),
-            PathBuf::from("slots/oxide-ab/quick-7"),
-        ];
-
-        let scoped = scope_directory(fixture.path(), &stops, InventoryLimits::default())
-            .expect("the scope root is a directory");
-        assert!(scoped.coverage.complete, "{:?}", scoped.coverage.gaps);
-        assert_eq!(scoped.stopped, 2, "both stop predicates must be live");
-        assert_eq!(
-            scoped.total.logical_bytes_by_name, outside,
-            "the scope pass did not count exactly the out-of-slot files"
-        );
-        assert_eq!(
-            scoped.total.files, 4,
-            "the scope pass counted stopped content"
-        );
-
-        // Without the stops the same tree counts the slot content too, so the
-        // stop predicate is exactly what makes the two figures a partition.
-        let whole = scope_directory(fixture.path(), &[], InventoryLimits::default())
-            .expect("the scope root is a directory");
-        assert!(whole.coverage.complete);
-        assert_eq!(whole.stopped, 0);
-        assert_eq!(whole.total.logical_bytes_by_name, outside + inside);
-        assert_eq!(
-            whole.total.logical_bytes_by_name - scoped.total.logical_bytes_by_name,
-            inside,
-            "the stopped content is not exactly the difference"
-        );
-
-        // A stop that names a path which is not a directory stops nothing and
-        // changes no figure: it is walked as the ordinary pass walks it.
-        let absent = [PathBuf::from("slots/absent")];
-        let unchanged = scope_directory(fixture.path(), &absent, InventoryLimits::default())
-            .expect("the scope root is a directory");
-        assert!(unchanged.coverage.complete);
-        assert_eq!(unchanged.stopped, 0);
-        assert_eq!(
-            unchanged.total.logical_bytes_by_name,
-            whole.total.logical_bytes_by_name
-        );
-    }
-
-    #[test]
     fn debug_delay_injection_is_bounded_scoped_one_shot_and_reaches_the_deadline() {
         let fixture = Fixture::new("delay");
         fixture.file("debug/deps/pkg.rlib", 10);
@@ -1949,7 +1323,7 @@ mod tests {
     }
 
     #[test]
-    fn hardlink_overlap_is_counted_once_globally() {
+    fn hardlinks_are_counted_once_in_global_accounting() {
         let fixture = Fixture::new("hardlink");
         let original = fixture.file("debug/deps/shared.rlib", 4096);
         let linked = fixture.path().join("debug/incremental/shared.rlib");
@@ -1962,23 +1336,18 @@ mod tests {
         assert_eq!(report.total.files, 2);
         assert_eq!(report.total.distinct_files, 1);
         assert_eq!(report.total.allocated_bytes, expected_allocated);
-        assert_eq!(report.hardlink_overlap.extra_names, 1);
-        assert_eq!(report.hardlink_overlap.shared_inodes, 1);
-        assert_eq!(report.hardlink_overlap.logical_bytes_shared, 4096);
         let sum: u64 = report
             .categories
             .iter()
             .map(|entry| entry.accounting.allocated_bytes)
             .sum();
         assert_eq!(sum, expected_allocated * 2);
-        assert_eq!(
-            report.hardlink_overlap.allocated_bytes_shared,
-            expected_allocated
-        );
+        assert_eq!(category(&report, Category::Deps).distinct_inodes, 1);
+        assert_eq!(category(&report, Category::Incremental).distinct_inodes, 1);
     }
 
     #[test]
-    fn enumerated_paths_that_vanish_are_separate_from_gaps_and_keep_seen_bytes() {
+    fn removed_paths_do_not_create_gaps_or_change_seen_accounting() {
         let fixture = Fixture::new("vanished");
         let kept = fixture.file("debug/deps/kept.rlib", 37);
         let gone_dir = fixture.path().join("debug/deps/gone");
@@ -2000,31 +1369,15 @@ mod tests {
 
         assert!(report.coverage.complete);
         assert_eq!(report.coverage.gaps, Vec::new());
-        assert_eq!(report.vanished, 2);
         assert_eq!(report.total.files, 1);
         assert_eq!(report.total.logical_bytes_by_name, 37);
         assert_eq!(report.total.allocated_bytes, kept_allocated);
         assert!(!gone_dir.exists());
         assert!(!gone_file.exists());
-        assert!(report
-            .notes
-            .iter()
-            .any(|note| { note.contains("not atomic") && note.contains("not establish") }));
-        assert_eq!(
-            serde_json::to_value(&report).unwrap()["vanished"],
-            serde_json::json!(2)
-        );
-        let mut old_report = serde_json::to_value(&report).unwrap();
-        old_report.as_object_mut().unwrap().remove("vanished");
-        let decoded: InventoryReport = serde_json::from_value(old_report).unwrap();
-        assert_eq!(decoded.vanished, 0);
-        assert!(String::from_utf8(report.render_human().bytes)
-            .unwrap()
-            .contains("vanished paths: 2"));
     }
 
     #[test]
-    fn not_found_at_file_type_is_counted_after_the_entry_was_enumerated() {
+    fn not_found_at_file_type_does_not_create_a_coverage_gap() {
         let fixture = Fixture::new("vanished-file-type");
         let gone = fixture.file("debug/deps/gone.rlib", 99);
         let report = with_walk_mutations(
@@ -2037,13 +1390,12 @@ mod tests {
         .unwrap();
 
         assert!(report.coverage.complete);
-        assert_eq!(report.vanished, 1);
         assert_eq!(report.total.files, 0);
         assert_eq!(report.total.allocated_bytes, 0);
     }
 
     #[test]
-    fn not_found_at_directory_metadata_is_counted_as_vanished() {
+    fn not_found_at_directory_metadata_does_not_create_a_gap() {
         let fixture = Fixture::new("vanished-directory-metadata");
         let gone = fixture.path().join("debug/build/gone");
         fs::create_dir_all(&gone).unwrap();
@@ -2059,7 +1411,6 @@ mod tests {
         .unwrap();
 
         assert!(report.coverage.complete);
-        assert_eq!(report.vanished, 1);
         assert_eq!(report.total.directories, 2);
         assert!(!gone.exists());
     }
@@ -2083,7 +1434,6 @@ mod tests {
         assert!(!report.coverage.complete);
         assert_eq!(gap(&report, GapKind::UnreadableEntry), 1);
         assert_eq!(gap(&report, GapKind::MissingMetadata), 1);
-        assert_eq!(report.vanished, 0);
     }
 
     #[test]
@@ -2179,7 +1529,6 @@ mod tests {
         let report = inventory_directory(fixture.path(), limits).unwrap();
         assert!(!report.coverage.complete);
         assert!(gap(&report, GapKind::EntryLimit) >= 1);
-        assert_eq!(report.entries_visited, 5);
         assert!(report.total.files < 20);
     }
 
@@ -2195,7 +1544,6 @@ mod tests {
         assert!(!report.coverage.complete);
         assert!(gap(&report, GapKind::DepthLimit) >= 1);
         assert_eq!(report.total.files, 0);
-        assert_eq!(report.max_depth_reached, 1);
     }
 
     #[test]
@@ -2209,73 +1557,6 @@ mod tests {
         let report = inventory_directory(fixture.path(), limits).unwrap();
         assert!(!report.coverage.complete);
         assert!(gap(&report, GapKind::ElapsedDeadline) >= 1);
-    }
-
-    #[test]
-    fn rendering_is_bounded_and_reports_truncation() {
-        let fixture = Fixture::new("output");
-        fixture.file("debug/deps/f.rlib", 10);
-        let limits = InventoryLimits {
-            max_output_bytes: 64,
-            ..InventoryLimits::default()
-        };
-        let report = inventory_directory(fixture.path(), limits).unwrap();
-
-        let human = report.render_human();
-        assert!(human.truncated);
-        assert!(human.bytes.len() <= 64);
-        let human_text = String::from_utf8(human.bytes.clone()).unwrap();
-        assert!(human_text.contains("truncated"));
-
-        let json = report.render_json().unwrap();
-        assert!(json.truncated);
-        assert!(json.bytes.len() <= 64);
-        let value: serde_json::Value = serde_json::from_slice(&json.bytes).unwrap();
-        assert_eq!(value["truncated"], serde_json::Value::Bool(true));
-        assert_eq!(value["partial"], serde_json::Value::Bool(true));
-        assert!(value.get("root").is_none());
-    }
-
-    #[test]
-    fn tiny_output_cap_holds_with_long_multibyte_root_and_notes() {
-        let fixture = Fixture::new("output-multibyte");
-        fixture.file("debug/deps/f.rlib", 10);
-        let limits = InventoryLimits {
-            max_output_bytes: 64,
-            ..InventoryLimits::default()
-        };
-        let mut report = inventory_directory(fixture.path(), limits).unwrap();
-        report.root = PathBuf::from(format!("{}{}", "é".repeat(80), "/debug"));
-        report.notes = vec![format!("{}{}", "α".repeat(40), " remaining note")];
-
-        let human = report.render_human();
-        assert!(human.truncated);
-        assert!(human.bytes.len() <= 64);
-        let human_text = String::from_utf8(human.bytes).unwrap();
-        assert!(human_text.contains("truncated"));
-
-        let json = report.render_json().unwrap();
-        assert!(json.truncated);
-        assert!(json.bytes.len() <= 64);
-        let json_text = String::from_utf8(json.bytes.clone()).unwrap();
-        serde_json::from_str::<serde_json::Value>(&json_text).unwrap();
-        assert!(!json_text.contains("é"));
-        assert!(!json_text.contains("α"));
-    }
-
-    #[test]
-    fn default_output_cap_is_honored_for_complete_reports() {
-        let fixture = Fixture::new("output-default");
-        fixture.file("debug/deps/f.rlib", 10);
-        let report = inventory_directory(fixture.path(), InventoryLimits::default()).unwrap();
-        let human = report.render_human();
-        assert!(!human.truncated);
-        assert!(human.bytes.len() <= DEFAULT_MAX_OUTPUT_BYTES);
-        assert!(String::from_utf8(human.bytes.clone()).is_ok());
-        let json = report.render_json().unwrap();
-        assert!(!json.truncated);
-        assert!(json.bytes.len() <= DEFAULT_MAX_OUTPUT_BYTES);
-        serde_json::from_slice::<serde_json::Value>(&json.bytes).unwrap();
     }
 
     #[test]
@@ -2332,57 +1613,13 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         worker.join().unwrap();
 
-        assert!(report.entries_visited >= 200);
+        assert!(report.total.files >= 200);
         if !report.coverage.complete {
             assert!(report.coverage.gaps.iter().all(|gap| matches!(
                 gap.kind,
                 GapKind::MissingMetadata | GapKind::UnreadableEntry | GapKind::EntryLimit
             )));
         }
-    }
-
-    #[test]
-    fn filesystem_capacity_is_a_distinct_measured_value() {
-        let fixture = Fixture::new("filesystem");
-        fixture.file("debug/deps/f.rlib", 10);
-        let report = inventory_directory(fixture.path(), InventoryLimits::default()).unwrap();
-        match &report.filesystem_free {
-            FilesystemFree::Measured {
-                total_bytes,
-                free_bytes,
-                available_bytes,
-                ..
-            } => {
-                assert!(available_bytes <= free_bytes);
-                assert!(free_bytes <= total_bytes);
-            }
-            FilesystemFree::Unavailable { reason } => {
-                panic!("expected a measured filesystem reading: {reason}")
-            }
-        }
-        assert!(report
-            .notes
-            .iter()
-            .any(|note| note.contains("reclaimable space")));
-    }
-
-    #[test]
-    fn notes_avoid_stale_and_savings_claims() {
-        let fixture = Fixture::new("notes");
-        fixture.file("debug/deps/f.rlib", 10);
-        let report = inventory_directory(fixture.path(), InventoryLimits::default()).unwrap();
-        assert!(report
-            .notes
-            .iter()
-            .any(|note| note.contains("safe to delete")));
-        assert!(report
-            .notes
-            .iter()
-            .any(|note| note.contains("not storage ownership")));
-        assert!(report
-            .policy
-            .iter()
-            .all(|hint| !hint.note.to_lowercase().contains("delet")));
     }
 
     fn path_bytes(path: &StdPath) -> usize {
@@ -2666,7 +1903,6 @@ mod tests {
         let report = report.expect("the fixture root is unchanged");
         assert!(!report.coverage.complete);
         assert_eq!(gap(&report, GapKind::MissingMetadata), 2);
-        assert_eq!(report.vanished, 0);
         assert_eq!(report.total.files, 1);
         assert_eq!(report.total.distinct_files, 1);
         assert_eq!(report.total.allocated_bytes, oracle.allocated);
@@ -2705,7 +1941,6 @@ mod tests {
         );
         assert!(!report.coverage.complete);
         assert_eq!(gap(&report, GapKind::UnsupportedMetadata), 1);
-        assert_eq!(report.vanished, 0);
         assert_eq!(report.total.files, 1);
 
         // A directory that is a symlink when read is never followed or read.
@@ -2717,7 +1952,6 @@ mod tests {
             guard_faults::Fault::ReplaceWithSymlink(target),
         );
         assert_eq!(gap(&report, GapKind::UnsupportedMetadata), 1);
-        assert_eq!(report.vanished, 0);
         assert_eq!(report.total.files, 1);
     }
 
@@ -2749,7 +1983,6 @@ mod tests {
             guard_faults::Fault::ReplaceWithDirectory,
             &|report| {
                 assert_eq!(gap(report, GapKind::UnsupportedMetadata), 1);
-                assert_eq!(report.vanished, 0);
             },
         );
         case(
@@ -2757,7 +1990,6 @@ mod tests {
             guard_faults::Fault::ReplaceWithFile,
             &|report| {
                 assert_eq!(gap(report, GapKind::UnsupportedMetadata), 1);
-                assert_eq!(report.vanished, 0);
             },
         );
         case(
@@ -2765,28 +1997,23 @@ mod tests {
             guard_faults::Fault::ReplaceWithSymlink(PathBuf::from("/nonexistent-boundary-target")),
             &|report| {
                 assert_eq!(gap(report, GapKind::UnsupportedMetadata), 1);
-                assert_eq!(report.vanished, 0);
             },
         );
-        // One vanished event for the observed directory, and none for its
-        // never-observed children. A vanished path is not a coverage gap, as
-        // everywhere else in this walk.
+        // A vanished path is not a coverage gap, and its children are never read.
         case(
             "guard-before-remove",
             guard_faults::Fault::Remove,
             &|report| {
                 assert!(report.coverage.complete);
-                assert_eq!(report.vanished, 1);
             },
         );
-        // ELOOP and ENOTDIR are never turned into vanished observations.
+        // ELOOP and ENOTDIR remain metadata gaps.
         for (label, code) in [
             ("guard-before-loop", libc::ELOOP),
             ("guard-before-notdir", libc::ENOTDIR),
         ] {
             case(label, guard_faults::Fault::Fail(code), &|report| {
                 assert_eq!(gap(report, GapKind::MissingMetadata), 1);
-                assert_eq!(report.vanished, 0);
             });
         }
     }
@@ -2813,8 +2040,6 @@ mod tests {
         );
         assert!(!report.coverage.complete);
         assert_eq!(gap(&report, GapKind::UnsupportedMetadata), 1);
-        // Discarded children are never invented as vanished observations.
-        assert_eq!(report.vanished, 0);
         // The already observed file inside the replaced directory is kept, the
         // sibling directory queued before it is still read, and the deeper
         // child queued by the replaced directory is never read.
@@ -2893,36 +2118,5 @@ mod tests {
             case("root-guard-denied", guard_faults::Fault::Fail(libc::EACCES)),
             InventoryError::RootUnreadable { .. }
         ));
-    }
-
-    /// Both measures break a tie the same way: the category that appears first
-    /// in the fixed order wins, never whichever entry the iteration ended on.
-    #[test]
-    fn dominant_category_breaks_ties_first_wins_on_either_measure() {
-        let entry = |category, allocated_bytes, logical_bytes| CategoryInventory {
-            category,
-            accounting: Accounting {
-                allocated_bytes,
-                logical_bytes,
-                ..Accounting::default()
-            },
-        };
-        // Equal allocation keeps the first category.
-        let allocated_tie = [
-            entry(Category::Incremental, 16, 0),
-            entry(Category::Build, 16, 0),
-        ];
-        assert_eq!(
-            dominant_category(&allocated_tie),
-            Some(Category::Incremental)
-        );
-        // No allocation at all: the logical fallback keeps it too.
-        let logical_tie = [entry(Category::Deps, 0, 8), entry(Category::Other, 0, 8)];
-        assert_eq!(dominant_category(&logical_tie), Some(Category::Deps));
-        // A larger later allocation still wins outright.
-        let clear = [entry(Category::Deps, 16, 0), entry(Category::Other, 32, 0)];
-        assert_eq!(dominant_category(&clear), Some(Category::Other));
-        assert_eq!(dominant_category(&[entry(Category::Other, 0, 0)]), None);
-        assert_eq!(dominant_category(&[]), None);
     }
 }
