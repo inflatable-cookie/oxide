@@ -134,10 +134,6 @@ impl Binding {
     /// [`Binding::open`] under another parent, without the parent rule.
     /// Tests use it to bind a plain directory standing in for a stale mount
     /// point.
-    #[allow(
-        clippy::useless_conversion,
-        reason = "The raw stat device field is already u64 on Linux"
-    )]
     pub fn open_in(parent: &Path, name: &str, expected_uuid: Option<&str>) -> Result<Self, String> {
         let mount_point = parent.join(name);
         let parent_fd = open_dir(None, parent)?;
@@ -145,7 +141,7 @@ impl Binding {
             .map_err(|error| format!("{} is not available: {error}", mount_point.display()))?;
         let facts = observe(fd.as_fd())?;
         judge(&mount_point, &facts, expected_uuid)?;
-        if u64::try_from(fstat(parent_fd.as_fd())?.st_dev).unwrap_or(u64::MAX) == facts.dev {
+        if metadata_device_number(fstat(parent_fd.as_fd())?.st_dev) == facts.dev {
             return Err(format!(
                 "{} is on its parent's device, so it is not a mounted volume root",
                 mount_point.display()
@@ -435,7 +431,12 @@ fn open_checked(
         // SAFETY: valid descriptor and NUL-terminated name.
         if unsafe { libc::mkdirat(dir.as_raw_fd(), text.as_ptr(), 0o700) } == 0 {
             // SAFETY: valid descriptor; fsync has no other precondition.
-            unsafe { libc::fsync(dir.as_raw_fd()) };
+            if unsafe { libc::fsync(dir.as_raw_fd()) } != 0 {
+                let error = std::io::Error::last_os_error();
+                return Err(format!(
+                    "cannot sync the parent directory after creating {name}: {error}"
+                ));
+            }
         } else {
             let error = std::io::Error::last_os_error();
             if error.raw_os_error() != Some(libc::EEXIST) {
@@ -526,7 +527,7 @@ fn observe(fd: BorrowedFd<'_>) -> Result<Facts, String> {
         read_only: sample.f_flags & libc::MNT_RDONLY as u32 != 0,
         root_fs: sample.f_flags & libc::MNT_ROOTFS as u32 != 0,
         uuid: volume_uuid(fd),
-        dev: u64::try_from(stat.st_dev).unwrap_or(u64::MAX),
+        dev: metadata_device_number(stat.st_dev),
         capacity_bytes: sample.f_blocks.checked_mul(block),
         available_bytes: sample.f_bavail.checked_mul(block),
     })

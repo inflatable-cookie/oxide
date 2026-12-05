@@ -293,8 +293,8 @@ impl Store {
                 let _sibling = self.sibling_admission()?;
                 let _admission = self.admission()?;
                 let mut state = self.load()?;
-                self.drop_dead_tickets(&mut state)?;
-                self.recover_settled(&mut state)?;
+                let tickets_dropped = self.drop_dead_tickets(&mut state)?;
+                let records_changed = self.recover_settled(&mut state)?;
                 let busy = state.cleans.iter().any(|clean| clean.checkout == checkout)
                     || state.records.iter().any(|record| {
                         record.checkout.as_deref() == Some(checkout) && record.active()
@@ -316,7 +316,9 @@ impl Store {
                     self.save(&state)?;
                     return Ok(Some(CleanGuard { id, lock }));
                 }
-                self.save(&state)?;
+                if tickets_dropped || records_changed {
+                    self.save(&state)?;
+                }
                 Ok(None)
             })();
             match attempt {

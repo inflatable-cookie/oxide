@@ -86,27 +86,20 @@ pub(super) fn verify_scratch_initializer(
     {
         return Err(incomplete());
     }
-    let list = |path: &Path| -> Result<Vec<String>, LeaseError> {
-        std::fs::read_dir(path)
-            .map_err(|_| incomplete())?
-            .map(|entry| {
-                entry
-                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                    .map_err(|_| incomplete())
-            })
-            .collect()
-    };
-    let names = list(pool)?;
-    let has_managed = names.iter().any(|n| n == "oxide-managed");
-    let has_lock = names.iter().any(|n| n == "lock");
+    let directory = open_directory_at(current.as_fd(), c".").map_err(|_| incomplete())?;
+    let names = crate::fs_util::directory_names(directory, 3).map_err(|_| incomplete())?;
+    let has_managed = names.iter().any(|n| n.as_c_str() == c"oxide-managed");
+    let has_lock = names.iter().any(|n| n.as_c_str() == c"lock");
     if !has_managed || names.len() != 1 + usize::from(has_lock) || (locked && !has_lock) {
         return Err(incomplete());
     }
-    let managed_names = list(&pool.join("oxide-managed"))?;
-    if managed_names.len() != 1 || managed_names[0] != "scratch.json" {
+    let managed = open_directory_at(current.as_fd(), c"oxide-managed").map_err(|_| incomplete())?;
+    let managed_names =
+        crate::fs_util::directory_names(managed.try_clone().map_err(|_| incomplete())?, 2)
+            .map_err(|_| incomplete())?;
+    if managed_names.len() != 1 || managed_names[0].as_c_str() != c"scratch.json" {
         return Err(incomplete());
     }
-    let managed = open_directory_at(current.as_fd(), c"oxide-managed").map_err(|_| incomplete())?;
     let raw = unsafe {
         libc::openat(
             managed.as_raw_fd(),

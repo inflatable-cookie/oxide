@@ -492,8 +492,9 @@ impl Store {
 
     /// Own-command crash recovery: a non-idle record whose lock is free has
     /// no live Oxide owner. [`settle`] decides whether its held lease can be
-    /// recovered; each recovery is logged for `oxide status`.
-    pub(super) fn recover_settled(&self, state: &mut State) -> Result<(), String> {
+    /// recovered; each recovery is logged for `oxide status`. Returns
+    /// whether any record was settled without a subsequent save.
+    pub(super) fn recover_settled(&self, state: &mut State) -> Result<bool, String> {
         self.recover_settled_with(state, Self::flush_before_idle)
     }
 
@@ -505,7 +506,8 @@ impl Store {
         &self,
         state: &mut State,
         flush: impl Fn(&Store, &str, u64) -> Result<bool, String>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
+        let mut needs_save = false;
         let mut view: Option<LedgerView> = None;
         let candidates: Vec<u64> = state
             .records
@@ -550,6 +552,7 @@ impl Store {
                     // event is durable before the ledger changes.
                     state.records[index].pending_recovery = Some(recovery.clone());
                     self.save(state)?;
+                    needs_save = false;
                     let flushed = flush(self, &recovery.slot_id, id)?;
                     // The flush saved its receipt (and any retirement);
                     // continue from that state so it is not overwritten.
@@ -583,8 +586,9 @@ impl Store {
                 }
             }
             state.settle_idle(index);
+            needs_save = true;
         }
-        Ok(())
+        Ok(needs_save)
     }
 
     /// Explicit release of an interrupted slot that automatic recovery keeps

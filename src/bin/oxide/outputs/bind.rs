@@ -1268,16 +1268,27 @@ pub(in crate::outputs) fn check_root(
         }
         Ok(_) => {}
     }
-    if fs::symlink_metadata(root.join(MARKER)).is_err() {
-        let empty = fs::read_dir(root).is_ok_and(|mut entries| entries.next().is_none());
-        return if empty {
-            RootCheck::Missing
-        } else {
-            RootCheck::Contradiction(format!(
-                "{} holds content and carries no Oxide owner marker",
-                root.display()
+    let marker = root.join(MARKER);
+    match fs::symlink_metadata(&marker) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return match fs::read_dir(root).and_then(|mut entries| entries.next().transpose()) {
+                Ok(None) => RootCheck::Missing,
+                Ok(Some(_)) => RootCheck::Contradiction(format!(
+                    "{} holds content and carries no Oxide owner marker",
+                    root.display()
+                )),
+                Err(error) => {
+                    RootCheck::Contradiction(format!("cannot read {}: {error}", root.display()))
+                }
+            };
+        }
+        Err(error) => {
+            return RootCheck::Contradiction(format!(
+                "cannot inspect {}: {error}",
+                marker.display()
             ))
-        };
+        }
+        Ok(_) => {}
     }
     match check_bound_root(context, receipt_generation, wanted) {
         Ok(()) => RootCheck::Valid,
@@ -1516,8 +1527,7 @@ pub(in crate::outputs) fn cancel_at(
         cancel_reservation(internal, &control, context, &mut receipt)?;
         Ok(Some(reserved))
     })();
-    release_barrier(internal, guard)?;
-    match outcome? {
+    match release_barrier(internal, guard, outcome)? {
         Some(reserved) => println!(
             "outputs: cancelled the unused reservation {} for {}; its nonce is never reused",
             reserved.id,

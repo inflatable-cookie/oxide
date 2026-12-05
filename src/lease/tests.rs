@@ -654,6 +654,30 @@ fn a_passive_measurement_reports_logical_bytes_without_claiming_allocation() {
 }
 
 #[test]
+fn an_evicting_slot_makes_coverage_unknown_even_when_its_root_is_readable() {
+    let fixture = Fixture::new("measure-evicting");
+    let pool = fixture.pool();
+    let project = fixture.dir("project");
+    let leased = managed::lease(request(&pool, &project, &project, "a")).unwrap();
+    let lease_id = leased.grant.lease_id.clone();
+    drop(leased);
+    managed::release(&pool, &lease_id).unwrap();
+
+    let path = pool.join("ledger.json");
+    let mut ledger: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    // A predecessor can leave an eviction recorded before the root moves.
+    ledger["slots"][0]["state"] = serde_json::json!("evicting");
+    let bytes = serde_json::to_vec(&ledger).unwrap();
+    fs::write(&path, &bytes).unwrap();
+
+    let status = managed::measure(&pool).unwrap().status;
+    assert!(status.slots[0].logical_bytes.is_some());
+    assert_eq!(status.coverage, super::AccountingCoverage::Unknown);
+    assert_eq!(status.full, None);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
 fn an_unreadable_slot_makes_a_passive_measurement_partial() {
     let fixture = Fixture::new("measure-partial");
     let pool = fixture.pool();

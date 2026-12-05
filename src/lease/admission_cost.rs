@@ -6,11 +6,11 @@ use super::{
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
 use std::fs::{File, OpenOptions};
-use std::io::Write as _;
+use std::io::{self, Write as _};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub mod front;
 
@@ -18,6 +18,8 @@ const HISTORY: &str = "admission-cost.json";
 const HISTORY_LEN: usize = 32;
 const SLOW_HOLD_MICROS: u64 = 2_000_000;
 const HISTORY_BYTES: u64 = 32 * 1024;
+const HISTORY_LOCK_WAIT: Duration = Duration::from_millis(50);
+const HISTORY_LOCK_POLL: Duration = Duration::from_millis(5);
 const PHASES: [Phase; 4] = [
     Phase::Accounting,
     Phase::Adoption,
@@ -537,9 +539,24 @@ fn record_history<T: Serialize + serde::de::DeserializeOwned>(
     if !metadata.is_file() || metadata.uid() != current_uid() || metadata.mode() & 0o077 != 0 {
         return Err("admission cost lock is not private".into());
     }
-    // SAFETY: the open descriptor stays live until the durable write ends.
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(std::io::Error::last_os_error().to_string());
+    // Recording is best-effort and can run from Drop. A stuck history
+    // writer must not hold up the command indefinitely.
+    let deadline = Instant::now() + HISTORY_LOCK_WAIT;
+    loop {
+        // SAFETY: the open descriptor stays live until the write ends.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            break;
+        }
+        let error = io::Error::last_os_error();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(error.to_string());
+        }
+        match error.kind() {
+            io::ErrorKind::Interrupted => {}
+            io::ErrorKind::WouldBlock => std::thread::sleep(remaining.min(HISTORY_LOCK_POLL)),
+            _ => return Err(error.to_string()),
+        }
     }
     let mut history = parse::<T>(&read_bytes(control, name)?).unwrap_or_default();
     if history.len() == HISTORY_LEN {

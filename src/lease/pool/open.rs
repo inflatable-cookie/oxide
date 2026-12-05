@@ -327,6 +327,21 @@ pub(super) fn measurement_remaining(deadline: std::time::Instant) -> Result<(), 
     }
 }
 
+#[derive(Clone, Copy)]
+enum Reconcile {
+    Skip,
+    Prepared { allow_retry: bool },
+    Fallback,
+}
+
+#[derive(Clone, Copy)]
+struct OpenOptions<'a> {
+    trace_release: bool,
+    releasing: Option<&'a str>,
+    observed_phase: Option<Phase>,
+    reconcile: Reconcile,
+}
+
 impl Pool {
     /// Open a budget-only directory or removable-volume pool. Any other
     /// recorded backend, including the retired `apfs-sparse-image-v1`,
@@ -340,7 +355,13 @@ impl Pool {
     }
 
     pub(super) fn open_observed_fallback(root: &Path, phase: Phase) -> Result<Self, LeaseError> {
-        match Self::open_with_prelock(root, false, None, true, Some(phase), None, false, true)? {
+        let options = OpenOptions {
+            trace_release: false,
+            releasing: None,
+            observed_phase: Some(phase),
+            reconcile: Reconcile::Fallback,
+        };
+        match Self::open_with_prelock(root, options, None)? {
             prelock::LockedOutcome::Done(pool) => Ok(pool),
             prelock::LockedOutcome::Retry => unreachable!("fallback open never retries"),
         }
@@ -352,16 +373,13 @@ impl Pool {
         pre_open: Option<prelock::PreOpen>,
         allow_retry: bool,
     ) -> Result<prelock::LockedOutcome<Self>, LeaseError> {
-        Self::open_with_prelock(
-            root,
-            false,
-            None,
-            true,
-            Some(phase),
-            pre_open,
-            allow_retry,
-            false,
-        )
+        let options = OpenOptions {
+            trace_release: false,
+            releasing: None,
+            observed_phase: Some(phase),
+            reconcile: Reconcile::Prepared { allow_retry },
+        };
+        Self::open_with_prelock(root, options, pre_open)
     }
 
     pub(super) fn open_for_release(
@@ -382,69 +400,54 @@ impl Pool {
         reconcile: bool,
         observed_phase: Option<Phase>,
     ) -> Result<Self, LeaseError> {
+        let options = OpenOptions {
+            trace_release,
+            releasing,
+            observed_phase,
+            reconcile: if reconcile {
+                Reconcile::Prepared { allow_retry: true }
+            } else {
+                Reconcile::Skip
+            },
+        };
         if !reconcile {
-            return match Self::open_with_prelock(
-                root,
-                trace_release,
-                releasing,
-                false,
-                observed_phase,
-                None,
-                false,
-                false,
-            )? {
+            return match Self::open_with_prelock(root, options, None)? {
                 prelock::LockedOutcome::Done(pool) => Ok(pool),
                 prelock::LockedOutcome::Retry => unreachable!("non-reconciling open never retries"),
             };
         }
         for _ in 0..prelock::MAX_CONCURRENT_RETRIES {
             let pre_open = prelock::prepare_open(root, releasing);
-            match Self::open_with_prelock(
-                root,
-                trace_release,
-                releasing,
-                true,
-                observed_phase,
-                pre_open,
-                true,
-                false,
-            )? {
+            match Self::open_with_prelock(root, options, pre_open)? {
                 prelock::LockedOutcome::Done(pool) => return Ok(pool),
                 prelock::LockedOutcome::Retry => {}
             }
         }
         // Exhausted retries: run one explicit under-lock fallback with no
         // pre-acquired holds in scope.
-        match Self::open_with_prelock(
-            root,
-            trace_release,
-            releasing,
-            true,
-            observed_phase,
-            None,
-            false,
-            true,
-        )? {
+        let fallback = OpenOptions {
+            reconcile: Reconcile::Fallback,
+            ..options
+        };
+        match Self::open_with_prelock(root, fallback, None)? {
             prelock::LockedOutcome::Done(pool) => Ok(pool),
             prelock::LockedOutcome::Retry => unreachable!("final fallback open never retries"),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    #[allow(
-        clippy::fn_params_excessive_bools,
-        reason = "Each argument controls a separate check during a staged open"
-    )]
     fn open_with_prelock(
         root: &Path,
-        trace_release: bool,
-        releasing: Option<&str>,
-        reconcile: bool,
-        observed_phase: Option<Phase>,
-        mut pre_open: Option<prelock::PreOpen>,
-        allow_retry: bool,
-        record_fallback: bool,
+        options: OpenOptions<'_>,
+        pre_open: Option<prelock::PreOpen>,
     ) -> Result<prelock::LockedOutcome<Self>, LeaseError> {
+        let OpenOptions {
+            trace_release,
+            releasing,
+            observed_phase,
+            reconcile: mode,
+        } = options;
+        let reconcile = !matches!(mode, Reconcile::Skip);
+        let allow_retry = matches!(mode, Reconcile::Prepared { allow_retry: true });
         let _timing = crate::timing::span(crate::timing::Phase::PoolOpen);
         let root = canonical_existing_dir(root, true)?;
         refuse_foreign_pool_entries(&root)?;
@@ -461,7 +464,7 @@ impl Pool {
             lock_pool_inner(&root, false, false)?
         };
         let lock = PoolLock::new(lock, &root, observed_phase);
-        if record_fallback {
+        if matches!(mode, Reconcile::Fallback) {
             admission_cost::counted_fallback();
         }
         let pending = if reconcile {
@@ -523,7 +526,7 @@ impl Pool {
                     pool.reconciliation_blocked = true;
                 }
             }
-            match pre_open.take() {
+            match pre_open {
                 Some(mut pre) if pre.config == pool.config => {
                     pool.storage = match pre.storage.take() {
                         Some(storage) => Some(storage),

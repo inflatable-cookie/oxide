@@ -212,7 +212,10 @@ impl Watchdog {
                 .volume_identity(mount)
                 .ok()
                 .flatten()
-                .filter(|observed| Some(observed.as_str()) == uuid.as_deref())
+                .filter(|observed| {
+                    uuid.as_deref()
+                        .is_some_and(|expected| observed.eq_ignore_ascii_case(expected))
+                })
                 .map(|_| u64::MAX),
             #[cfg(debug_assertions)]
             Source::Injected(path) => std::fs::read_to_string(path)

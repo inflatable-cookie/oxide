@@ -154,8 +154,7 @@ pub(in crate::outputs) fn adopt_at(
         }
         adopt_profile(context, receipt)
     })();
-    release_barrier(internal, guard)?;
-    let (receipt, selected, linked) = outcome?;
+    let (receipt, selected, linked) = release_barrier(internal, guard, outcome)?;
     if linked {
         println!(
             "outputs: {} now selects the owned {} root {} (generation {})",
@@ -631,8 +630,7 @@ pub(in crate::outputs) fn auto_adopt_fresh(
             adopt_profile_from(context, receipt, Start::MissingOnly, Some(&spec))?;
         Ok(Some(selected))
     })();
-    release_barrier(store, guard)?;
-    if let Some(selected) = outcome? {
+    if let Some(selected) = release_barrier(store, guard, outcome)? {
         eprintln!(
             "oxide: auto-adopted {} -> {} for permanent-drive outputs; no existing outputs moved",
             context.link().display(),
@@ -700,7 +698,7 @@ pub(in crate::outputs) fn detach_at(
             .cloned()
             .ok_or("the receipt selects no root; nothing to detach")?;
         let target = context.target()?;
-        if receipt.matching_live_root(&target, MEMBER).is_none() {
+        if !detach_link_matches(&target, selected.root()) {
             return Err(format!(
                 "outputs detach refused: {} is {}, not the owned link selecting {}; it is left untouched",
                 context.link().display(),
@@ -720,8 +718,7 @@ pub(in crate::outputs) fn detach_at(
         settle_detached(context, &detached)?;
         Ok((detached, true))
     })();
-    release_barrier(internal, guard)?;
-    let (receipt, detached) = outcome?;
+    let (receipt, detached) = release_barrier(internal, guard, outcome)?;
     if detached {
         println!(
             "outputs: {} is a real empty directory again; no output root was moved or deleted",
@@ -773,8 +770,11 @@ pub(in crate::outputs) fn detach_profile(
         let link = link_path(&context.workspace, placement.member());
         match link_state(&link, &context.workspace, &context.checkout_id)? {
             TargetState::Missing => {}
-            TargetState::OwnedLink(root)
-                if root == member_destination(selected.root(), placement.member()) => {}
+            state
+                if detach_link_matches(
+                    &state,
+                    &member_destination(selected.root(), placement.member()),
+                ) => {}
             state => {
                 return Err(format!(
                     "outputs detach refused: {} is {}, not this checkout's owned link to {}; it is left untouched",
@@ -800,6 +800,16 @@ pub(in crate::outputs) fn detach_profile(
     context.crash_point("detach-receipt")?;
     settle_detached(context, &detached)?;
     Ok((detached, true))
+}
+
+/// A dangling link can be removed without verifying its absent destination
+/// only when its text is exactly the path recorded for this member.
+fn detach_link_matches(state: &TargetState, destination: &Path) -> bool {
+    match state {
+        TargetState::OwnedLink(path) => path == destination,
+        TargetState::Dangling(path) => path.as_os_str() == destination.as_os_str(),
+        _ => false,
+    }
 }
 
 /// The receipt of a checkout that selects nothing: every placement is
@@ -892,11 +902,11 @@ fn settle_detached_entry(
             Ok(true)
         }
         TargetState::RealEmpty | TargetState::RealNonEmpty => Ok(false),
-        TargetState::OwnedLink(root)
-            if receipt
-                .roots
-                .iter()
-                .any(|known| member_destination(&known.root, member) == root) =>
+        state
+            if receipt.placement(member).is_some()
+                && receipt.roots.iter().any(|known| {
+                    detach_link_matches(&state, &member_destination(known.root(), member))
+                }) =>
         {
             replace_link_with_directory(&entry)?;
             Ok(true)

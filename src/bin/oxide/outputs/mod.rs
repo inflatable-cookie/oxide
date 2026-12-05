@@ -118,7 +118,7 @@ pub(in crate::outputs) enum TargetState {
     OwnedLink(PathBuf),
     /// A symlink whose target does not exist at all (the registered volume is
     /// away, or a fresh fallback root has not been created yet). Its text is
-    /// only acted on when it matches the receipt's committed selection.
+    /// only acted on when the receipt records that destination.
     Dangling(PathBuf),
     /// Any other symlink or non-directory.
     Foreign,
@@ -366,8 +366,14 @@ pub(in crate::outputs) fn barrier(
     }
 }
 
-/// End the barrier without dropping slot affinity: an output transition is
-/// not a clean.
-pub(in crate::outputs) fn release_barrier(store: &Store, guard: CleanGuard) -> Result<(), String> {
-    store.abandon_clean(guard)
+/// End the barrier, preserving slot affinity and any transition error.
+pub(in crate::outputs) fn release_barrier<T>(
+    store: &Store,
+    guard: CleanGuard,
+    outcome: Result<T, String>,
+) -> Result<T, String> {
+    let released = store.abandon_clean(guard);
+    let result = outcome?;
+    released?;
+    Ok(result)
 }

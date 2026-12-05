@@ -290,13 +290,9 @@ pub fn run(args: &[OsString]) -> Result<u8, String> {
                 return Err("no pool exists".to_owned());
             };
             let target = match registration(&internal)? {
-                Some(_) if !internal_holds(&internal, slot)? => Store::open_removable(
+                Some(registration) if !internal_holds(&internal, slot)? => Store::open_removable(
                     &internal.control().join(POOL_DIR),
-                    registration(&internal)?
-                        .map(|registration| {
-                            registration.mount_point.join(registration.payload_dir())
-                        })
-                        .ok_or("the registration disappeared")?,
+                    registration.mount_point.join(registration.payload_dir()),
                     internal.max_active(),
                 )?,
                 _ => internal,
@@ -504,7 +500,7 @@ pub fn disk_identity(
 ) -> Result<DiskIdentity, String> {
     let info = read(&["info", "-plist", path_str(mount)?])?;
     let field = |key: &str| info.get(key).and_then(serde_json::Value::as_str);
-    if field("VolumeUUID") != Some(uuid) {
+    if !field("VolumeUUID").is_some_and(|observed| observed.eq_ignore_ascii_case(uuid)) {
         return Err(format!(
             "diskutil reports volume {:?} at {}, not the kernel's {uuid}",
             field("VolumeUUID"),
@@ -538,9 +534,11 @@ pub fn disk_identity(
     let volume = entry["Volumes"]
         .as_array()
         .and_then(|volumes| {
-            volumes
-                .iter()
-                .find(|volume| volume["APFSVolumeUUID"] == uuid)
+            volumes.iter().find(|volume| {
+                volume["APFSVolumeUUID"]
+                    .as_str()
+                    .is_some_and(|observed| observed.eq_ignore_ascii_case(uuid))
+            })
         })
         .ok_or("diskutil does not list the volume in its container")?;
     let roles = volume["Roles"]
@@ -1181,15 +1179,13 @@ pub fn status(internal: &Store, measured: bool) -> Result<Option<RemovableStatus
         Store::open_recorded_removable(&internal.control().join(POOL_DIR), internal.max_active())
     };
     if measured && recorded.is_ok() {
-        let facts = volume::observe_path(&registration.mount_point).ok();
-        let now = facts.map_or_else(
+        let space = volume::observe_path(&registration.mount_point)
+            .ok()
+            .and_then(|facts| facts.available_bytes.zip(facts.capacity_bytes));
+        let now = space.map_or_else(
             || "unknown".to_owned(),
-            |facts| {
-                format!(
-                    "{} of {} MiB available",
-                    facts.available_bytes.unwrap_or(0) / MIB,
-                    facts.capacity_bytes.unwrap_or(0) / MIB
-                )
+            |(available, capacity)| {
+                format!("{} of {} MiB available", available / MIB, capacity / MIB)
             },
         );
         lines.push(format!("  volume now: {now}"));

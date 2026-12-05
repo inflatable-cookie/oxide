@@ -123,7 +123,7 @@ impl Notifications {
             tv_nsec: 0,
         };
         // SAFETY: there are no changes and event has space for one entry.
-        let result = unsafe {
+        retry_interrupted(|| unsafe {
             libc::kevent(
                 self.queue.as_raw_fd(),
                 std::ptr::null(),
@@ -132,8 +132,8 @@ impl Notifications {
                 1,
                 &raw const timeout,
             )
-        };
-        check_syscall(result).map(|count| count == 0)
+        })
+        .map(|count| count == 0)
     }
 }
 
@@ -178,8 +178,7 @@ impl Notifications {
             revents: 0,
         };
         // SAFETY: queue has one initialized entry and the timeout is zero.
-        let result = unsafe { libc::poll(&raw mut queue, 1, 0) };
-        check_syscall(result).map(|count| count == 0)
+        retry_interrupted(|| unsafe { libc::poll(&raw mut queue, 1, 0) }).map(|count| count == 0)
     }
 }
 
@@ -216,6 +215,16 @@ fn check_syscall(result: libc::c_int) -> io::Result<libc::c_int> {
         return Err(io::Error::last_os_error());
     }
     Ok(result)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn retry_interrupted(mut call: impl FnMut() -> libc::c_int) -> io::Result<libc::c_int> {
+    loop {
+        match check_syscall(call()) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
 }
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
