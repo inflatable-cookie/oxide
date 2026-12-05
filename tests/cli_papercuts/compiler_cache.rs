@@ -99,6 +99,7 @@ fn isolated_kache_is_applied() {
         "seed_new_targets = false",
         "local_only = true",
         "ignore_env = false",
+        "daemon_idle_timeout_secs = 1800",
     ] {
         assert!(config.contains(setting), "{setting}: {config}");
     }
@@ -142,29 +143,81 @@ fn isolated_kache_is_applied() {
 }
 
 #[test]
-fn debug_binary_keeps_tmp_fallback_with_only_task_scratch_configured() {
+fn one_store_shares_one_runtime_across_tmpdirs() {
     let scratch = Scratch::new("cli-papercuts");
     let root = scratch.path();
     fixture(root);
-    let long_tmp = root.join(format!("tmp-{}", "y".repeat(120)));
-    fs::create_dir_all(&long_tmp).unwrap();
-    let output = run(command(root)
-        .arg("status")
-        .env("TMPDIR", &long_tmp)
-        .env("OXIDE_TASK_SCRATCH_ROOT", root)
-        .env_remove("OXIDE_TEST_INTERNAL_ROOT")
-        .env_remove("OXIDE_TEST_KACHE_SCRATCH_RUNTIME"));
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("compiler cache: kache"), "{stdout}");
+    let record = |name: &str, tmp: &str| {
+        let record = root.join(name);
+        let tmp = root.join(tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        run(command(root)
+            .arg("check")
+            .env("TMPDIR", &tmp)
+            .env("RECORD", &record));
+        super::environment_file(&record)
+    };
+    // Two leased commands with different temporary directories use one store,
+    // so they must reach one runtime directory, config and socket: otherwise
+    // each one self-spawns a daemon that never exits (oxide#437).
+    let first = record("record-a", "tmp-a");
+    let second = record("record-b", "tmp-b");
+    assert_eq!(first["KACHE_CACHE_DIR"], second["KACHE_CACHE_DIR"]);
+    for name in ["KACHE_RUNTIME_DIR", "KACHE_CONFIG", "KACHE_SOCKET_PATH"] {
+        assert_eq!(first[name], second[name], "{name}");
+    }
+    assert_eq!(first["RUSTC_WRAPPER"], second["RUSTC_WRAPPER"]);
+    assert!(logged_path(root, &first["KACHE_RUNTIME_DIR"]).starts_with(root));
+}
 
-    let output = run(command(root)
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .arg("status")
-        .env("TMPDIR", &long_tmp)
-        .env("OXIDE_TASK_SCRATCH_ROOT", root)
-        .env_remove("OXIDE_TEST_KACHE_SCRATCH_RUNTIME"));
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("compiler cache: kache"), "{stdout}");
+#[test]
+fn distinct_stores_keep_separate_runtime_state() {
+    let scratch = Scratch::new("cli-papercuts");
+    let root = scratch.path();
+    fixture(root);
+    let record = |name: &str, pool: &Path| {
+        let record = root.join(name);
+        fs::create_dir_all(pool.parent().expect("pool parent")).unwrap();
+        run(command(root)
+            .arg("check")
+            .env("OXIDE_POOL", pool)
+            .env("RECORD", &record));
+        super::environment_file(&record)
+    };
+    // The store lives beside the pool, so distinct stores need distinct pool
+    // parents.
+    let first = record("record-a", &root.join("store-a/pool"));
+    let second = record("record-b", &root.join("store-b/pool"));
+    assert_ne!(first["KACHE_CACHE_DIR"], second["KACHE_CACHE_DIR"]);
+    assert_ne!(first["KACHE_RUNTIME_DIR"], second["KACHE_RUNTIME_DIR"]);
+    assert_ne!(first["KACHE_SOCKET_PATH"], second["KACHE_SOCKET_PATH"]);
+}
+
+#[test]
+fn unsafe_shared_runtime_falls_back_without_failing_the_build() {
+    let scratch = Scratch::new("cli-papercuts");
+    let root = scratch.path();
+    fixture(root);
+    run(command(root).arg("check"));
+    let log = super::environment_file(&root.join("record"));
+    let runtime = logged_path(root, &log["KACHE_RUNTIME_DIR"]);
+    // Someone else's directory at the shared runtime path must fail closed:
+    // never adopted, and the build still runs without Kache.
+    fs::remove_dir_all(&runtime).unwrap();
+    fs::create_dir(&runtime).unwrap();
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = run(command(root).arg("check").env("RUSTC_WRAPPER", "sccache"));
+    assert_eq!(
+        super::environment_file(&root.join("record"))["RUSTC_WRAPPER"],
+        ""
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("owner-only"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let status = run(command(root).arg("status"));
+    assert!(String::from_utf8_lossy(&status.stdout).contains("owner-only"));
 }
 
 #[test]
@@ -399,6 +452,10 @@ fn barge_kache_overrides_cargo_forced_settings_and_caps_the_store() {
         }
         let config = fs::read_to_string(logged_path(root, &env["KACHE_CONFIG"])).unwrap();
         assert!(config.contains("local_max_size = \"12GiB\""), "{config}");
+        assert!(
+            config.contains("daemon_idle_timeout_secs = 1800"),
+            "{config}"
+        );
         assert!(
             config.contains(&format!(
                 "local_store = {:?}",

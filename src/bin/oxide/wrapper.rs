@@ -62,6 +62,11 @@ pub fn apply(command: &mut Command) {
 }
 
 /// An isolated Kache instance for one selected pool.
+///
+/// The private runtime directory, config and socket are keyed by the store and
+/// the effective uid, never by `TMPDIR` or the working directory: every build
+/// that uses one store reaches the same daemon, so the daemon count stays
+/// bounded however many scratch directories the host runs builds in.
 #[derive(Clone, Debug)]
 pub struct Kache {
     pub program: PathBuf,
@@ -76,7 +81,16 @@ pub struct Kache {
 const BARGE_KACHE_MAX_SIZE: &str = "12GiB";
 /// Keep Unix-domain socket paths below the supported 100-byte limit.
 const KACHE_SOCKET_PATH_LIMIT: usize = 100;
-/// Test-only opt-in to keep the long-path fallback inside test scratch.
+/// Defence in depth: a shared daemon exits after this much idle time, so one
+/// left behind by a host that stops building does not live forever. Kache
+/// documents the setting (`[cache] daemon_idle_timeout_secs`, environment
+/// equivalent `KACHE_DAEMON_IDLE_TIMEOUT`) in `docs/daemon/lifecycle.mdx`
+/// under "Idle shutdown"; it is off by default. Every connection counts as
+/// activity and the next cache-enabled compiler invocation restarts the
+/// daemon, so a long gap between compiles costs only the restart.
+const DAEMON_IDLE_TIMEOUT_SECS: u64 = 1800;
+/// Test-only opt-in to keep the shared runtime directory inside assigned test
+/// scratch instead of the machine-wide root.
 #[cfg(debug_assertions)]
 const TEST_KACHE_SCRATCH_RUNTIME: &str = "OXIDE_TEST_KACHE_SCRATCH_RUNTIME";
 
@@ -106,7 +120,8 @@ pub fn kache_candidate(
     }
     let parent = pool.parent().ok_or("disabled (pool has no parent)")?;
     let cache = parent.join("oxide-kache-cache-v1");
-    let candidate = candidate_for(kache_program()?, cache, pool, None)?;
+    let root = kache_runtime_root()?;
+    let candidate = candidate_for(kache_program()?, cache, None, &root)?;
     candidate.check_inherited()?;
     Ok(candidate)
 }
@@ -133,15 +148,15 @@ pub fn kache_barge_candidate(mode: crate::config::CompilerCacheMode) -> Result<K
     }
     let shared = std::fs::canonicalize(&shared)
         .map_err(|error| format!("disabled (cannot resolve BARGE_SHARED_CACHE_DIR: {error})"))?;
-    let work = std::env::var_os("BARGE_WORK_DIR")
-        .filter(|value| !value.is_empty())
-        .ok_or("disabled (BARGE_WORK_DIR is not set)")?;
+    // The shared store, not the slot's work directory, keys the runtime: every
+    // in-slot command that uses this store shares one daemon too.
+    let root = kache_runtime_root()?;
     let program = kache_program()?;
     let candidate = candidate_for(
         program,
         shared.join("kache"),
-        Path::new(&work),
         Some(BARGE_KACHE_MAX_SIZE),
+        &root,
     )?;
     candidate.check_inherited()?;
     Ok(candidate)
@@ -167,44 +182,22 @@ fn kache_program() -> Result<PathBuf, String> {
 fn candidate_for(
     program: PathBuf,
     cache: PathBuf,
-    identity: &Path,
     max_size: Option<&'static str>,
+    root: &RuntimeRoot,
 ) -> Result<Kache, String> {
-    use sha2::{Digest, Sha256};
     use std::os::unix::ffi::OsStrExt;
-    let hash = Sha256::digest(identity.as_os_str().as_bytes());
-    let tag = oxide_storage::lower_hex(&hash[..8]);
-    let temp_dir = std::env::temp_dir();
-    let primary_runtime = temp_dir.join(format!("ok-{tag}"));
-    let primary_socket = primary_runtime.join("k.sock");
-    let (runtime, test_relative_runtime) =
-        if primary_socket.as_os_str().as_bytes().len() >= KACHE_SOCKET_PATH_LIMIT {
-            let uid = crate::process::effective_uid();
-            let (short_root, test_relative_runtime) = match kache_short_runtime_root() {
-                Ok(Some(root)) => (root, true),
-                Ok(None) => (
-                    PathBuf::from(if cfg!(target_os = "macos") {
-                        "/private/tmp"
-                    } else {
-                        "/tmp"
-                    }),
-                    false,
-                ),
-                Err(reason) => return Err(format!("disabled ({reason})")),
-            };
-            (
-                short_root.join(format!("ok-{uid}-{tag}")),
-                test_relative_runtime,
-            )
-        } else {
-            (primary_runtime, false)
-        };
+    let runtime = root.path.join(runtime_dir_name(
+        crate::process::effective_uid(),
+        &cache,
+        max_size,
+    ));
     let config = runtime.join("kache.toml");
     let socket = runtime.join("k.sock");
-    let program_hash = Sha256::digest(program.as_os_str().as_bytes());
-    let program_tag = oxide_storage::lower_hex(&program_hash[..8]);
-    let shim = runtime.join(format!("shim-{program_tag}"));
-    if (!runtime.is_absolute() && !test_relative_runtime)
+    let shim = runtime.join(format!(
+        "shim-{}",
+        short_tag(program.as_os_str().as_bytes())
+    ));
+    if (!runtime.is_absolute() && !root.relative)
         || socket.as_os_str().as_bytes().len() >= KACHE_SOCKET_PATH_LIMIT
     {
         return Err("disabled (private runtime socket path is too long)".into());
@@ -220,44 +213,88 @@ fn candidate_for(
     })
 }
 
-fn kache_short_runtime_root() -> Result<Option<PathBuf>, &'static str> {
-    // Integration tests opt into a cwd-relative directory inside assigned
-    // scratch. Ordinary debug and release binaries keep the /tmp fallback.
+/// The first 8 bytes of a SHA-256 digest as 16 lower-case hex digits.
+fn short_tag(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    oxide_storage::lower_hex(&Sha256::digest(bytes)[..8])
+}
+
+/// The name of the one runtime directory a store and effective uid own.
+fn runtime_dir_name(uid: u32, cache: &Path, max_size: Option<&str>) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    // The store is the sharing key. A different size cap is different private
+    // config, so it needs its own runtime rather than a conflicting one.
+    let mut identity = cache.as_os_str().as_bytes().to_vec();
+    identity.push(0);
+    identity.extend_from_slice(max_size.unwrap_or_default().as_bytes());
+    format!("ok-{uid}-{}", short_tag(&identity))
+}
+
+/// Where one host keeps every store's runtime directory.
+struct RuntimeRoot {
+    path: PathBuf,
+    /// Set only by the test hook, whose path is relative to a working
+    /// directory it proves is inside assigned scratch.
+    relative: bool,
+}
+
+/// A short, stable root outside `TMPDIR`. A leased command's temporary
+/// directory changes per task and per Effigy scratch, so `TMPDIR` cannot key
+/// shared state; `/private/tmp` on macOS also avoids the `/tmp` symlink.
+fn kache_runtime_root() -> Result<RuntimeRoot, String> {
     #[cfg(debug_assertions)]
-    {
-        if std::env::var_os(TEST_KACHE_SCRATCH_RUNTIME).as_deref() != Some(OsStr::new("1")) {
-            return Ok(None);
-        }
-        let internal_root = std::env::var_os("OXIDE_TEST_INTERNAL_ROOT");
-        let task_root = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT");
-        let (internal_root, task_root) = match (internal_root, task_root) {
-            (None, None) => return Ok(None),
-            (Some(internal_root), Some(task_root)) => {
-                (PathBuf::from(internal_root), PathBuf::from(task_root))
-            }
-            _ => return Err("test scratch roots are incomplete"),
-        };
-        if !internal_root.is_absolute() || !task_root.is_absolute() {
-            return Err("test scratch roots must be absolute");
-        }
-        let internal_root =
-            std::fs::canonicalize(internal_root).map_err(|_| "cannot verify test scratch root")?;
-        let task_root =
-            std::fs::canonicalize(task_root).map_err(|_| "cannot verify test scratch root")?;
-        let current_dir =
-            std::env::current_dir().map_err(|_| "cannot verify test working directory")?;
-        let current_dir = std::fs::canonicalize(current_dir)
-            .map_err(|_| "cannot verify test working directory")?;
-        if !task_root.starts_with(internal_root) {
-            return Err("assigned test scratch is outside the internal test root");
-        }
-        if !current_dir.starts_with(task_root) {
-            return Err("test working directory is outside assigned scratch");
-        }
-        Ok(Some(PathBuf::new()))
+    if std::env::var_os(TEST_KACHE_SCRATCH_RUNTIME).as_deref() == Some(OsStr::new("1")) {
+        return test_kache_runtime_root().map(|path| RuntimeRoot {
+            path,
+            relative: true,
+        });
     }
-    #[cfg(not(debug_assertions))]
-    Ok(None)
+    Ok(machine_runtime_root())
+}
+
+/// The every-day root for debug and release binaries. It selects a path and
+/// creates nothing.
+fn machine_runtime_root() -> RuntimeRoot {
+    RuntimeRoot {
+        path: PathBuf::from(if cfg!(target_os = "macos") {
+            "/private/tmp"
+        } else {
+            "/tmp"
+        }),
+        relative: false,
+    }
+}
+
+/// Integration tests opt into a cwd-relative directory inside assigned scratch;
+/// ordinary debug and release binaries keep the machine-wide short root.
+#[cfg(debug_assertions)]
+fn test_kache_runtime_root() -> Result<PathBuf, String> {
+    let internal_root = std::env::var_os("OXIDE_TEST_INTERNAL_ROOT");
+    let task_root = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT");
+    let (internal_root, task_root) = match (internal_root, task_root) {
+        (Some(internal_root), Some(task_root)) => {
+            (PathBuf::from(internal_root), PathBuf::from(task_root))
+        }
+        _ => return Err("disabled (test scratch roots are incomplete)".into()),
+    };
+    if !internal_root.is_absolute() || !task_root.is_absolute() {
+        return Err("disabled (test scratch roots must be absolute)".into());
+    }
+    let internal_root = std::fs::canonicalize(internal_root)
+        .map_err(|_| "disabled (cannot verify test scratch root)")?;
+    let task_root = std::fs::canonicalize(task_root)
+        .map_err(|_| "disabled (cannot verify test scratch root)")?;
+    let current_dir =
+        std::env::current_dir().map_err(|_| "disabled (cannot verify test working directory)")?;
+    let current_dir = std::fs::canonicalize(current_dir)
+        .map_err(|_| "disabled (cannot verify test working directory)")?;
+    if !task_root.starts_with(internal_root) {
+        return Err("disabled (assigned test scratch is outside the internal test root)".into());
+    }
+    if !current_dir.starts_with(task_root) {
+        return Err("disabled (test working directory is outside assigned scratch)".into());
+    }
+    Ok(PathBuf::new())
 }
 
 fn check_host_config(path: &Path) -> Result<(), String> {
@@ -279,7 +316,7 @@ impl Kache {
         let max_size = self
             .max_size
             .map_or_default(|size| format!("local_max_size = {size:?}\n"));
-        Ok(format!("[cache]\nlocal_store = {}\n{max_size}runtime_dir = {}\nlocal_only = true\nignore_env = false\nauto_clean_orphaned_targets = false\nauto_share_target_files = false\nauto_clean_unused_units_days = 0\nauto_clean_outdated_units = false\nauto_clean_idle_targets_days = 0\nauto_recover_targets = false\nseed_new_targets = false\n", path(&self.cache)?, path(&self.runtime)?))
+        Ok(format!("[cache]\nlocal_store = {}\n{max_size}runtime_dir = {}\nlocal_only = true\nignore_env = false\ndaemon_idle_timeout_secs = {DAEMON_IDLE_TIMEOUT_SECS}\nauto_clean_orphaned_targets = false\nauto_share_target_files = false\nauto_clean_unused_units_days = 0\nauto_clean_outdated_units = false\nauto_clean_idle_targets_days = 0\nauto_recover_targets = false\nseed_new_targets = false\n", path(&self.cache)?, path(&self.runtime)?))
     }
 
     fn shim_text(&self) -> Result<String, String> {
@@ -953,6 +990,74 @@ mod tests {
         }
         candidate.inspect().unwrap();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn runtime_state_is_shared_per_store_and_uid() {
+        // The production root, so this checks the paths an ordinary binary
+        // selects. `candidate_for` only derives paths: it creates nothing, which
+        // keeps machine-wide state out of tests.
+        let root = machine_runtime_root();
+        assert!(!root.relative);
+        let store = Path::new("/builds/oxide/oxide-kache-cache-v1");
+        let candidate = |store: &Path, max_size| {
+            candidate_for(
+                PathBuf::from("/opt/kache"),
+                store.to_path_buf(),
+                max_size,
+                &root,
+            )
+            .expect("candidate")
+        };
+        let one = candidate(store, None);
+        let two = candidate(store, None);
+        // Nothing about the invoking process's temporary or working directory
+        // reaches the runtime: one store means one runtime, config and socket,
+        // so concurrent builds reach one daemon.
+        assert_eq!(one.runtime, two.runtime);
+        assert_eq!(one.config, two.config);
+        assert_eq!(one.socket, two.socket);
+        assert_eq!(one.shim, two.shim);
+        assert!(one.runtime.is_absolute());
+        assert_eq!(one.runtime.parent(), Some(root.path.as_path()));
+        assert!(!one.runtime.exists(), "selecting a path creates no state");
+        assert!(!one.socket.exists(), "selecting a path creates no state");
+        assert!(
+            one.socket.as_os_str().as_bytes().len() < KACHE_SOCKET_PATH_LIMIT,
+            "socket path must stay short"
+        );
+        // Distinct stores or caps need distinct private state.
+        let other = candidate(Path::new("/builds/oxide/other-kache-cache-v1"), None);
+        assert_ne!(one.runtime, other.runtime);
+        assert_ne!(one.socket, other.socket);
+        let barge = candidate(store, Some(BARGE_KACHE_MAX_SIZE));
+        assert_ne!(one.runtime, barge.runtime);
+        assert_eq!(
+            one.runtime.file_name(),
+            Some(OsStr::new(&runtime_dir_name(
+                crate::process::effective_uid(),
+                store,
+                None
+            )))
+        );
+    }
+
+    #[test]
+    fn runtime_directory_names_separate_stores_and_uids() {
+        let store = Path::new("/builds/oxide/oxide-kache-cache-v1");
+        let name = runtime_dir_name(501, store, None);
+        assert_eq!(name, format!("ok-501-{}", &name[7..]));
+        assert_eq!(name.len(), 7 + 16);
+        assert_eq!(name, runtime_dir_name(501, store, None));
+        assert_ne!(name, runtime_dir_name(502, store, None));
+        assert_ne!(
+            name,
+            runtime_dir_name(501, Path::new("/builds/oxide/other-kache-cache-v1"), None)
+        );
+        assert_ne!(
+            name,
+            runtime_dir_name(501, store, Some(BARGE_KACHE_MAX_SIZE))
+        );
     }
 
     #[test]
