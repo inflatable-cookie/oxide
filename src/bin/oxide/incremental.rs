@@ -144,15 +144,16 @@ fn nextest_args(invocation: &cli::Invocation) -> Option<&[OsString]> {
 }
 
 /// The Cargo profile a modelable `nextest run` builds (oxide#439): the
-/// default is the `test` profile, so the run shares the `test` slot class,
-/// and an explicit `--cargo-profile` Oxide maps resolves the same way.
-/// Anything the run selects that Oxide cannot model keeps the
-/// unknown-setting slot.
+/// default is the `test` profile, so the run shares the `test` slot class;
+/// `-r`/`--release` selects the `release` profile, and an explicit
+/// `--cargo-profile` Oxide maps resolves the same way. Anything the run
+/// selects that Oxide cannot model keeps the unknown-setting slot.
 fn nextest_cargo_profile(
     args: &[OsString],
     variable: &impl Fn(&str) -> Option<OsString>,
 ) -> Result<&'static str, String> {
-    let mut selected = "test";
+    let mut cargo_profile = None;
+    let mut release = false;
     let mut rest = args.iter().skip(2);
     while let Some(argument) = rest.next() {
         let Some(text) = argument.to_str() else {
@@ -161,16 +162,22 @@ fn nextest_cargo_profile(
         if text == "--" {
             break;
         }
+        // Nextest's own release aliases select Cargo's release profile, the
+        // same way `--cargo-profile release` does (oxide#439).
+        if text == "-r" || text == "--release" {
+            release = true;
+            continue;
+        }
         if text == "--cargo-profile" {
             let value = rest
                 .next()
                 .and_then(|value| value.to_str())
                 .ok_or_else(|| "nextest --cargo-profile needs a value".to_owned())?;
-            selected = map_nextest_cargo_profile(value)?;
+            cargo_profile = Some(map_nextest_cargo_profile(value)?);
             continue;
         }
         if let Some(value) = text.strip_prefix("--cargo-profile=") {
-            selected = map_nextest_cargo_profile(value)?;
+            cargo_profile = Some(map_nextest_cargo_profile(value)?);
             continue;
         }
         // Nextest's own profile and config file may change the Cargo build
@@ -209,7 +216,15 @@ fn nextest_cargo_profile(
                 .into(),
         );
     }
-    Ok(selected)
+    match (cargo_profile, release) {
+        (Some(profile), false) => Ok(profile),
+        (None, true) => Ok("release"),
+        (None, false) => Ok("test"),
+        (Some(_), true) => Err(
+            "nextest --release conflicts with --cargo-profile; Oxide cannot model the combination"
+                .into(),
+        ),
+    }
 }
 
 /// The `--cargo-profile` values Oxide maps onto its own incremental layers.
@@ -463,6 +478,14 @@ mod tests {
         assert!(profile(&["nextest", "run", "--cargo-profile=custom"]).is_err());
         assert!(profile(&["nextest", "run", "--cargo-profile", "debug"]).is_err());
         assert!(profile(&["nextest", "run", "--cargo-profile"]).is_err());
+        // Nextest's own release aliases select the release profile, and a
+        // release alias combined with `--cargo-profile` keeps the unknown
+        // slot. A `-r` after `--` belongs to the test binary.
+        assert_eq!(profile(&["nextest", "run", "--release"]), Ok("release"));
+        assert_eq!(profile(&["nextest", "run", "-r"]), Ok("release"));
+        assert!(profile(&["nextest", "run", "--release", "--cargo-profile", "dev"]).is_err());
+        assert!(profile(&["nextest", "run", "-r", "--cargo-profile=release"]).is_err());
+        assert_eq!(profile(&["nextest", "run", "--", "-r"]), Ok("test"));
         for trigger in [
             nextest_os(&["nextest", "run", "--profile", "ci"]),
             nextest_os(&["nextest", "run", "--profile=ci"]),
@@ -498,7 +521,8 @@ mod tests {
 
     /// oxide#439: plain `nextest run` and `exec -- cargo nextest run` share
     /// the `test` slot component; a custom `--cargo-profile` keeps
-    /// `unknown`; `CARGO_INCREMENTAL` still wins. The fixture runs in a
+    /// `unknown`; `--release` records its own known release component;
+    /// `CARGO_INCREMENTAL` still wins. The fixture runs in a
     /// subprocess with a clean environment, like the precedence test above.
     #[test]
     fn nextest_run_shares_the_test_slot_class() {
@@ -542,6 +566,13 @@ mod tests {
                 let run = cli::parse_leased("nextest", &nextest_os(&["run"])).unwrap();
                 assert!(!resolve(&root, &run).unwrap());
                 assert_eq!(key_component(&root, &run), "false");
+            } else if case == "release" {
+                // Nextest's release alias resolves from the release layers,
+                // not the test default, so it records its own known component.
+                let run = cli::parse_leased("nextest", &nextest_os(&["run", "--release"])).unwrap();
+                assert!(!resolve(&root, &run).unwrap());
+                assert_ne!(key_component(&root, &run), expected);
+                assert_eq!(key_component(&root, &run), "false");
             } else {
                 panic!("unknown slot case: {case:?}");
             }
@@ -562,7 +593,7 @@ mod tests {
             "[profile.dev]\nincremental = true\n",
         )
         .unwrap();
-        for case in ["plain", "exec", "custom", "env"] {
+        for case in ["plain", "exec", "custom", "env", "release"] {
             let mut child = Command::new(std::env::current_exe().unwrap());
             child
                 .args([
