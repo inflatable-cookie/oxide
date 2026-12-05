@@ -36,7 +36,7 @@ Tom's 2026-11-17 lean reset ([vision](docs/knowledge/vision.md#validation-policy
 
 ## Quality gate (Hill-climb standing standard)
 
-Verified floor (2026-11-20, commit `73120917`): **8/10** across all 9 code, test, script, and doc parts plus `Integration` (`Lease core` 8, `Seeding` 8, `outputs/` 8, `store/` 8, `Storage boundary` 8, `Front door` 8, `Config & support` 8, `Tests & scripts` 8, `Docs` 8, `Integration` 8).
+Verified floor (2026-11-20, commit `73120917`): **8/10** across all 8 code, test, script, and doc parts plus `Integration` (`Lease core` 8, `outputs/` 8, `store/` 8, `Storage boundary` 8, `Front door` 8, `Config & support` 8, `Tests & scripts` 8, `Docs` 8, `Integration` 8).
 
 Rubric (1–10 per part): correctness & safety, clarity, structure, error handling, tests, idiom & simplicity (docs: correctness, clarity, structure, freshness; integration: seams, duplication, contract alignment). Anchors: 8 solid, 7 good with improvements due, 5–6 real debt, below 5 risky.
 
