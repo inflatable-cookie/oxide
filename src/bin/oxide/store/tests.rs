@@ -4693,6 +4693,248 @@ fn orphan_checkout_observation_is_conservative() {
     fs::remove_dir_all(root).unwrap();
 }
 
+fn trusted_content_origin(checkout: &Path) -> Built {
+    let mut content = crate::freshness::Content::default();
+    content.tree = "deadbeef".to_owned();
+    Built::Content(crate::freshness::Origin {
+        checkout: checkout.to_path_buf(),
+        content,
+        content_version: crate::freshness::CONTENT_VERSION,
+        anchor_ns: 1,
+        uncertain: std::collections::BTreeSet::new(),
+    })
+}
+
+/// Regression (oxide#438): at `PROJECT_SLOT_CAP`, a checkout without its own
+/// slot reuses another checkout's idle compatible slot warm instead of evicting
+/// and rebuilding cold. Per-checkout affinity is preserved when a checkout has
+/// its own slot; among other checkouts, orphaned compatible slots come first,
+/// then the least-recently-used live compatible slot; excluding a freshness-
+/// refused candidate tries the next compatible idle slot without evicting.
+#[test]
+fn at_cap_reuses_compatible_idle_slot_preferring_orphan_then_lru_without_eviction() {
+    let (root, store, key) = lease_fixture("at-cap-reuse");
+    let mut checkouts = Vec::new();
+    let mut leases = Vec::new();
+    for index in 0..PROJECT_SLOT_CAP {
+        let dir = root.join(format!("wt-{index}"));
+        fs::create_dir(&dir).unwrap();
+        let wt_key = SlotKey {
+            checkout: dir.clone(),
+            identity: key.identity.clone(),
+            compatibility: key.compatibility.clone(),
+        };
+        leases.push(lease_as(&store, &wt_key, false).expect("fill project cap"));
+        checkouts.push(dir);
+    }
+    let mut slot_ids = Vec::new();
+    for (lease, dir) in leases.into_iter().zip(&checkouts) {
+        slot_ids.push(lease.slot_id.clone());
+        store
+            .release(lease, Some(trusted_content_origin(dir)))
+            .unwrap();
+    }
+    let evictions_file = store.pool.join("oxide-managed/idle-evictions.json");
+    assert!(!evictions_file.exists());
+
+    // 1. Per-checkout affinity: wt-5 keeps its own slot.
+    let wt5_key = SlotKey {
+        checkout: checkouts[5].clone(),
+        identity: key.identity.clone(),
+        compatibility: key.compatibility.clone(),
+    };
+    let own = lease_as(&store, &wt5_key, true).expect("own slot affinity");
+    assert_eq!(own.slot_id, slot_ids[5]);
+    assert!(own.reused);
+    assert_eq!(own.shared_from, None);
+    store
+        .release(own, Some(trusted_content_origin(&checkouts[5])))
+        .unwrap();
+
+    // 2. At cap with all checkouts live: wt-12 reuses the LRU live compatible
+    //    slot (wt-0) warm, with no eviction and slot count unchanged.
+    let wt12 = root.join("wt-12");
+    fs::create_dir(&wt12).unwrap();
+    let wt12_key = SlotKey {
+        checkout: wt12.clone(),
+        identity: key.identity.clone(),
+        compatibility: key.compatibility.clone(),
+    };
+    let taken_lru = lease_as(&store, &wt12_key, true).expect("reuse LRU at cap");
+    assert_eq!(taken_lru.slot_id, slot_ids[0]);
+    assert!(taken_lru.reused);
+    assert_eq!(
+        taken_lru.shared_from.as_deref(),
+        Some(checkouts[0].as_path())
+    );
+    assert_eq!(store.ledger().unwrap().slots.len(), PROJECT_SLOT_CAP);
+    assert!(!evictions_file.exists(), "reuse at cap must not evict");
+    store
+        .release(taken_lru, Some(trusted_content_origin(&wt12)))
+        .unwrap();
+
+    // 3. Orphaned checkout preference: remove newer wt-8; wt-13 prefers wt-8's
+    //    orphaned compatible slot over older live wt-1.
+    fs::remove_dir_all(&checkouts[8]).unwrap();
+    let wt13 = root.join("wt-13");
+    fs::create_dir(&wt13).unwrap();
+    let wt13_key = SlotKey {
+        checkout: wt13.clone(),
+        identity: key.identity.clone(),
+        compatibility: key.compatibility.clone(),
+    };
+    let taken_orphan = lease_as(&store, &wt13_key, true).expect("reuse orphan at cap");
+    assert_eq!(taken_orphan.slot_id, slot_ids[8]);
+    assert!(taken_orphan.reused);
+    assert_eq!(
+        taken_orphan.shared_from.as_deref(),
+        Some(checkouts[8].as_path())
+    );
+    assert_eq!(store.ledger().unwrap().slots.len(), PROJECT_SLOT_CAP);
+    assert!(!evictions_file.exists());
+    store
+        .release(taken_orphan, Some(trusted_content_origin(&wt13)))
+        .unwrap();
+
+    // 4. Excluding the top candidate (freshness refusal) falls through to the
+    //    next compatible idle slot at the cap (wt-2) instead of evicting.
+    let wt1_record = store
+        .load()
+        .unwrap()
+        .records
+        .iter()
+        .find(|record| record.checkout.as_deref() == Some(checkouts[1].as_path()))
+        .expect("wt-1 record")
+        .id;
+    let wt14 = root.join("wt-14");
+    fs::create_dir(&wt14).unwrap();
+    let wt14_key = SlotKey {
+        checkout: wt14.clone(),
+        identity: key.identity.clone(),
+        compatibility: key.compatibility.clone(),
+    };
+    let mut excluded = std::collections::BTreeSet::new();
+    excluded.insert(wt1_record);
+    let (ticket, _lock) = store.register_ticket().unwrap();
+    let taken_next = store
+        .attempt_excluding(
+            ticket,
+            &wt14_key,
+            Profile::Quick,
+            Some(16),
+            true,
+            &excluded,
+            None,
+        )
+        .unwrap()
+        .expect("reuse next compatible slot when first is excluded");
+    store.remove_ticket(ticket).unwrap();
+    assert_eq!(taken_next.slot_id, slot_ids[2]);
+    assert!(taken_next.reused);
+    assert_eq!(
+        taken_next.shared_from.as_deref(),
+        Some(checkouts[2].as_path())
+    );
+    assert_eq!(store.ledger().unwrap().slots.len(), PROJECT_SLOT_CAP);
+    assert!(!evictions_file.exists());
+    store
+        .release(taken_next, Some(trusted_content_origin(&wt14)))
+        .unwrap();
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Regression (oxide#438): at `PROJECT_SLOT_CAP`, cross-checkout reuse never
+/// takes over held, Barge-held, untrusted (`None` / `Built::Affine`), or
+/// incompatible slots.
+#[test]
+fn at_cap_never_takes_over_held_barge_held_untrusted_or_incompatible_slots() {
+    let (root, store, key) = lease_fixture("at-cap-safety");
+    let mk_key = |name: &str, compat: &str| {
+        let dir = root.join(name);
+        fs::create_dir(&dir).unwrap();
+        SlotKey {
+            checkout: dir,
+            identity: key.identity.clone(),
+            compatibility: compat.to_owned(),
+        }
+    };
+
+    // 1. Held compatible slot.
+    let held_key = mk_key("held", &key.compatibility);
+    let held_lease = lease_as(&store, &held_key, false).unwrap();
+    let held_slot = held_lease.slot_id.clone();
+
+    // 2. Barge-held ledger-idle compatible slot with trusted content origin.
+    let barge_key = mk_key("barge-held", &key.compatibility);
+    let barge_lease = lease_as(&store, &barge_key, false).unwrap();
+    let barge_slot = barge_lease.slot_id.clone();
+    store
+        .release(
+            barge_lease,
+            Some(trusted_content_origin(&barge_key.checkout)),
+        )
+        .unwrap();
+    let external_hold = hold_slot_barge_externally(&store, &barge_slot);
+
+    // 3. Untrusted (no origin) idle compatible slot.
+    let untrusted_key = mk_key("untrusted", &key.compatibility);
+    let untrusted_lease = lease_as(&store, &untrusted_key, false).unwrap();
+    let untrusted_slot = untrusted_lease.slot_id.clone();
+    store.release(untrusted_lease, None).unwrap();
+
+    // 4. Affine (unshared) idle compatible slot.
+    let affine_key = mk_key("affine", &key.compatibility);
+    let affine_lease = lease_as(&store, &affine_key, false).unwrap();
+    let affine_slot = affine_lease.slot_id.clone();
+    store
+        .release(
+            affine_lease,
+            Some(Built::Affine(affine_key.checkout.clone())),
+        )
+        .unwrap();
+
+    // 5. Fill remaining slots up to PROJECT_SLOT_CAP with incompatible idle slots
+    //    carrying trusted content origins.
+    let mut incompat_slots = Vec::new();
+    let mut incompat_leases = Vec::new();
+    for index in 4..PROJECT_SLOT_CAP {
+        let incompat_key = mk_key(&format!("incompat-{index}"), "release-key");
+        let lease = lease_as(&store, &incompat_key, false).unwrap();
+        incompat_slots.push(lease.slot_id.clone());
+        incompat_leases.push((lease, incompat_key.checkout));
+    }
+    for (lease, checkout) in incompat_leases {
+        store
+            .release(lease, Some(trusted_content_origin(&checkout)))
+            .unwrap();
+    }
+
+    // Request a slot for a new checkout with `share = true`: none of the held,
+    // Barge-held, untrusted, affine, or incompatible slots may be taken over
+    // via sharing; it must allocate a fresh slot by replacing an unheld idle slot.
+    let caller_key = mk_key("caller", &key.compatibility);
+    let fresh = lease_as(&store, &caller_key, true).expect("allocates fresh via cap replacement");
+    assert!(!fresh.reused, "must not take over any ineligible slot");
+    assert_eq!(fresh.shared_from, None);
+    assert_ne!(fresh.slot_id, held_slot);
+    assert_ne!(fresh.slot_id, barge_slot);
+    assert_ne!(fresh.slot_id, untrusted_slot);
+    assert_ne!(fresh.slot_id, affine_slot);
+    assert!(!incompat_slots.contains(&fresh.slot_id));
+
+    // Held and Barge-held slots remain intact in the ledger.
+    let view = store.ledger().unwrap();
+    assert_eq!(view.slots.len(), PROJECT_SLOT_CAP);
+    assert!(view.slots.iter().any(|slot| slot.slot_id == held_slot));
+    assert!(view.slots.iter().any(|slot| slot.slot_id == barge_slot));
+
+    store.release(fresh, None).unwrap();
+    store.release(held_lease, None).unwrap();
+    drop(external_hold);
+    fs::remove_dir_all(root).unwrap();
+}
+
 pub(crate) fn record_running_checkout(store: &Store, checkout: &Path) {
     store
         .save(&state_with(vec![custody_record(

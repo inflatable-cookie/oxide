@@ -118,6 +118,19 @@ pub fn settle_pending_evictions(pool: &Path) -> Result<Vec<String>, LeaseError> 
     super::pending::settle(pool)
 }
 
+/// Fast, lock-free check for whether `pool` has pending idle-eviction records
+/// or remaining Barge `.trash/` entries to settle.
+#[must_use]
+pub fn has_pending_evictions_or_trash(pool: &Path) -> bool {
+    super::pending::has_pending_work(pool)
+}
+
+/// Take the non-blocking per-pool lock that serializes detached trash-settle
+/// workers. Returns `Ok(None)` when another detached worker is already active.
+pub fn try_lock_trash_worker(pool: &Path) -> Result<Option<std::fs::File>, LeaseError> {
+    super::pending::try_lock_worker(pool)
+}
+
 /// A capability issued only by exclusive creation of the scratch leaf.
 pub struct ScratchLeaf {
     path: std::path::PathBuf,

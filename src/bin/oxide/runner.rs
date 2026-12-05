@@ -1918,14 +1918,16 @@ enum Stop {
 
 /// Lease a slot and run the freshness gate. Cargo never runs on a slot the
 /// gate cannot vouch for: a slot holding another checkout's content goes back
-/// to that checkout unchanged; this checkout's own untrusted or unreadable
-/// slot is evicted. Either way the command leases again without sharing and
-/// builds cold. A `--locked` or `--frozen` lock refusal is the command's own
-/// failure: the slot goes back unchanged and the command ends as plain Cargo
-/// would.
+/// to that checkout unchanged and is excluded from further sharing attempts by
+/// this command; this checkout's own untrusted or unreadable slot is evicted.
+/// If no remaining compatible idle slot passes the gate (or Cargo itself is
+/// unverified), the command builds cold. A `--locked` or `--frozen` lock
+/// refusal is the command's own failure: the slot goes back unchanged and the
+/// command ends as plain Cargo would.
 struct LeaseGrants {
     remaining: u8,
     share: bool,
+    excluded_shared: std::collections::BTreeSet<u64>,
     reserved: Option<Arc<store::HostPermit>>,
 }
 
@@ -1937,6 +1939,7 @@ impl LeaseGrants {
             remaining: u8::try_from(store::PROJECT_SLOT_CAP + 1)
                 .expect("project slot cap fits in u8"),
             share: true,
+            excluded_shared: std::collections::BTreeSet::new(),
             reserved: None,
         }
     }
@@ -1951,8 +1954,9 @@ fn lease_with_gate(
     waits: &mut store::WaitAccounting,
     grants: &mut LeaseGrants,
 ) -> Result<Result<(store::Lease, Gate), Stop>, String> {
-    // A refusal leaves this checkout without a record, so the next lease is
-    // a new or evicted slot. At most one grant per project slot plus one cold
+    // A refusal leaves this checkout without a record, so the next lease tries
+    // another compatible idle slot (excluding refused records) or allocates a
+    // new or evicted slot. At most one grant per project slot plus one cold
     // fallback (oxide#118, oxide#177).
     while grants.remaining > 0 {
         let reserved = grants.reserved.take();
@@ -1961,10 +1965,11 @@ fn lease_with_gate(
             (Some(joined), None) => Admission::Joined(joined),
             (None, None) => Admission::Independent,
         };
-        let acquired = request.store.acquire(
+        let acquired = request.store.acquire_excluding(
             request.key,
             request.profile,
             grants.share,
+            &grants.excluded_shared,
             request.label,
             waits,
             admission,
@@ -2016,16 +2021,25 @@ fn lease_with_gate(
                 return Ok(Err(Stop::Cargo(code)));
             }
         };
-        grants.share = false;
         if held.shared_from.is_some() || foreign.is_some() {
+            grants.excluded_shared.insert(held.record_id());
+            if freshness::verified_cargo().is_err() {
+                grants.share = false;
+            }
+            let next_step = if grants.share {
+                "trying another slot"
+            } else {
+                "building cold"
+            };
             eprintln!(
-                "oxide: freshness gate refused another checkout's slot ({reason}); building cold"
+                "oxide: freshness gate refused another checkout's slot ({reason}); {next_step}"
             );
             if held.shared_from.is_none() {
                 held.shared_from = foreign;
             }
             request.store.unshare(held)?;
         } else {
+            grants.share = false;
             eprintln!(
                 "oxide: freshness gate cannot vouch for slot {} ({reason}); evicting it and building cold",
                 held.slot_id
@@ -2255,172 +2269,217 @@ pub(crate) fn leased_size(measured: Option<&ReuseMeasurement>, warm: bool) -> St
     }
 }
 
-/// How long a command waits at exit for the post-rename trash deletion of an
-/// idle slot it evicted. The deletion itself runs beside the writer and is
-/// resumed by a later command; this bound only keeps one exit from hanging on a
-/// huge tree.
-const TRASH_SETTLE_WAIT: Duration = Duration::from_secs(60);
-/// How often the bounded exit wait reports its progress.
-const TRASH_SETTLE_REPORT: Duration = Duration::from_secs(2);
+/// The hidden detached trash-settle worker, dispatched before any other work in
+/// `main`.
+pub const SETTLE_TRASH: &str = "__oxide-settle-trash";
 
-/// Deletes the Barge trash of idle slots this command evicted, and of any an
-/// earlier command left, with the pool and admission locks released
-/// (oxide#324).
+/// Run the detached idle-eviction trash settler when invoked as
+/// `oxide __oxide-settle-trash <pool>`.
+///
+/// Serialized per pool by a non-blocking exclusive lock on
+/// `oxide-managed/trash-settle.lock`. Never holds the pool lock, admission
+/// lock, any slot lock, or any Barge root hold while deleting trash.
+pub fn hidden_trash_settle() -> Option<u8> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next()? != SETTLE_TRASH {
+        return None;
+    }
+    let Some(pool) = args.next().map(PathBuf::from) else {
+        return Some(2);
+    };
+    if args.next().is_some() || !pool.is_absolute() {
+        return Some(2);
+    }
+    let Ok(Some(_worker_lock)) = oxide_storage::lease::managed::try_lock_trash_worker(&pool) else {
+        return Some(0);
+    };
+    #[cfg(debug_assertions)]
+    record_trash_worker_pid_for_tests();
+    #[cfg(debug_assertions)]
+    hold_trash_for_tests();
+    for pass in 0..2 {
+        if oxide_storage::lease::managed::settle_pending_evictions(&pool).is_err() {
+            break;
+        }
+        if pass == 0 && !oxide_storage::lease::managed::has_pending_evictions_or_trash(&pool) {
+            break;
+        }
+    }
+    Some(0)
+}
+
+/// Hands off the Barge trash of idle slots this command evicted, and of any an
+/// earlier command left, to a detached worker process with the pool, admission,
+/// slot, and permit locks released (oxide#324, oxide#390, oxide#438).
 ///
 /// The admission commits the decision (the root leaves the ledger) under its
-/// pool lock and records it durably; Barge's eviction, which rechecks the
-/// marker, the hold and the pin and renames into `.trash/`, then runs here,
-/// beside the writer. A command that exits mid-deletion leaves the durable
-/// record and the trash, and the next command resumes it.
-///
-/// A command waits for the worker only once it has released its slot, and a
-/// nested one returns any borrowed host permit as that wait starts: the trash
-/// belongs to another root, so no other build waits for it (oxide#390).
+/// pool lock and records it durably in `oxide-managed/idle-evictions.json`.
+/// Barge's eviction (rechecking the marker, hold, and pin and renaming into
+/// `.trash/`) runs in a detached `__oxide-settle-trash` worker without ever
+/// extending this command's exit wall time. If the worker crashes or a signal
+/// interrupts this command, the durable record and Barge `.trash/` stay on disk
+/// and the next command resumes them.
 struct TrashSettler<'a> {
-    worker: Option<std::thread::JoinHandle<()>>,
-    kick: Option<std::sync::mpsc::Sender<()>>,
+    pool: PathBuf,
+    child: Option<std::process::Child>,
     /// The outer session this command joined, whose borrowed permit goes back
-    /// before the wait.
+    /// at closeout.
     joined: Option<&'a JoinedSession>,
 }
 
 impl<'a> TrashSettler<'a> {
-    /// Start the settle worker for this command's pool. It settles at once and
-    /// again after every [`Self::kick`].
+    /// Resume any pending evictions or Barge trash left by an earlier command
+    /// without blocking this command.
     fn start(pool: PathBuf, joined: Option<&'a JoinedSession>) -> Self {
-        let (kick, waits) = std::sync::mpsc::channel();
-        let worker = std::thread::Builder::new()
-            .name("oxide-trash".to_owned())
-            .spawn(move || {
-                report_trash_settle(&pool);
-                while waits.recv().is_ok() {
-                    report_trash_settle(&pool);
-                }
-            })
-            .ok();
-        Self {
-            worker,
-            kick: Some(kick),
+        let mut settler = Self {
+            pool,
+            child: None,
             joined,
-        }
+        };
+        settler.spawn_if_pending();
+        settler
     }
 
-    /// Ask for another pass: this command's admission has committed more
-    /// evictions since the worker's last one.
-    fn kick(&self) {
-        if let Some(kick) = self.kick.as_ref() {
-            let _ = kick.send(());
-        }
+    /// Hand off any evictions committed by this command's admission to a
+    /// detached worker while Cargo runs.
+    fn kick(&mut self) {
+        self.spawn_if_pending();
     }
 
-    /// Wait for the worker with a bounded wait, printing its progress. A
-    /// worker still running at the bound is detached: its durable record stays,
-    /// and the next command resumes it.
+    fn spawn_if_pending(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            if child.try_wait().ok().flatten().is_some() {
+                self.child = None;
+            } else {
+                return;
+            }
+        }
+        if !oxide_storage::lease::managed::has_pending_evictions_or_trash(&self.pool) {
+            return;
+        }
+        self.child = spawn_detached_trash_worker(&self.pool);
+    }
+
+    /// Non-blocking closeout: return any borrowed permit, reap a worker that
+    /// already finished, hand off any remaining pending evictions when not
+    /// interrupted, and detach without waiting.
     fn finish(&mut self) {
         self.finish_while(|| process::received_signal().is_some() || budget::origin().is_some());
     }
 
-    /// [`Self::finish`] giving up as soon as `interrupted` reports that this
-    /// command is already ending. A signal or a latched budget stop has asked
-    /// it to stop, so it never waits out the settle bound: the deletion's
-    /// durable record stays and the next command resumes it.
+    /// [`Self::finish`] skipping any new spawn when `interrupted` reports that
+    /// this command is already ending (signal or latched budget stop).
     fn finish_while(&mut self, interrupted: impl Fn() -> bool) {
-        // Ending the channel lets the worker leave its loop after the pass it
-        // is running.
-        self.kick.take();
         if let Some(joined) = self.joined {
             joined.return_permit();
         }
-        if self.worker.is_none() {
-            return;
-        }
         let _timing = timing::span(Phase::Trash);
-        let started = Instant::now();
-        let bound = settle_bound(
-            budget::clamp(TRASH_SETTLE_WAIT),
-            budget::execution_remaining(),
-            budget::origin().is_some(),
-        );
-        let mut next_report = TRASH_SETTLE_REPORT;
-        loop {
-            let finished = self
-                .worker
-                .as_ref()
-                .is_some_and(std::thread::JoinHandle::is_finished);
-            if finished {
-                if let Some(worker) = self.worker.take() {
-                    let _ = worker.join();
-                }
-                return;
+        if let Some(child) = self.child.as_mut() {
+            if child.try_wait().ok().flatten().is_some() {
+                self.child = None;
             }
-            if interrupted() {
-                self.worker = None;
-                eprintln!("{}", trash_interrupted_message(started.elapsed()));
-                return;
-            }
-            let elapsed = started.elapsed();
-            if elapsed >= bound {
-                self.worker = None;
-                eprintln!("{}", trash_wait_message(elapsed.as_secs()));
-                return;
-            }
-            if elapsed >= next_report {
-                eprintln!("{}", trash_progress_message(elapsed.as_secs()));
-                next_report += TRASH_SETTLE_REPORT;
-            }
-            std::thread::sleep(Duration::from_millis(50));
         }
+        if !interrupted() && self.child.is_none() {
+            self.spawn_if_pending();
+        }
+        // Detach without waiting: dropping `std::process::Child` leaves the
+        // detached worker running to completion in its own session.
+        self.child = None;
     }
 }
 
 impl Drop for TrashSettler<'_> {
-    /// Every return path of a command joins its own deletion, never only the
-    /// happy one. Earlier returns released the slot before they got here, or
-    /// keep it held because writer closure is unconfirmed.
+    /// Every return path of a command runs non-blocking closeout so a borrowed
+    /// permit is returned and any pending eviction is handed off.
     fn drop(&mut self) {
         self.finish();
     }
 }
 
-/// The longest an exiting command waits for its settle worker. A latched budget
-/// stop leaves no wait at all: the command is already over its window, and the
-/// durable record carries the deletion to the next command.
-fn settle_bound(
-    bound: Duration,
-    execution_left: Option<Duration>,
-    budget_stopped: bool,
-) -> Duration {
-    if budget_stopped {
-        return Duration::ZERO;
+/// Collect open file descriptors above stderr that lack `FD_CLOEXEC`, so the
+/// detached trash worker never inherits Barge holds, budget-event pipes, or
+/// parent harness descriptors.
+#[allow(unsafe_code, reason = "Calls libc fcntl(F_GETFD)")]
+fn inheritable_fds_above_stderr() -> Vec<libc::c_int> {
+    let mut fds = Vec::new();
+    let fd_dir = if cfg!(target_os = "macos") {
+        "/dev/fd"
+    } else {
+        "/proc/self/fd"
+    };
+    let check_fd = |fd: libc::c_int, out: &mut Vec<libc::c_int>| {
+        if fd <= 2 {
+            return;
+        }
+        // SAFETY: `F_GETFD` only queries descriptor flags and never mutates state.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags != -1 && (flags & libc::FD_CLOEXEC) == 0 {
+            out.push(fd);
+        }
+    };
+    if let Ok(entries) = std::fs::read_dir(fd_dir) {
+        for entry in entries.flatten() {
+            if let Some(fd) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<libc::c_int>().ok())
+            {
+                check_fd(fd, &mut fds);
+            }
+        }
+    } else {
+        for fd in 3..1024 {
+            check_fd(fd, &mut fds);
+        }
     }
-    match execution_left {
-        Some(left) => bound.min(left),
-        None => bound,
+    fds
+}
+
+/// Spawn a detached `oxide __oxide-settle-trash <pool>` worker with null stdio,
+/// its own session (`setsid`), and all inheritable fds > 2 closed.
+#[allow(
+    unsafe_code,
+    reason = "Uses pre_exec with async-signal-safe setsid/close"
+)]
+fn spawn_detached_trash_worker(pool: &Path) -> Option<std::process::Child> {
+    use std::os::unix::process::CommandExt;
+
+    let exe = std::env::current_exe().ok()?;
+    let close_fds = inheritable_fds_above_stderr();
+    let mut command = Command::new(exe);
+    command
+        .arg(SETTLE_TRASH)
+        .arg(pool)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: `setsid` and `close` are async-signal-safe POSIX calls, and
+    // `close_fds` is a pre-allocated slice of descriptor numbers captured before
+    // `fork`.
+    unsafe {
+        command.pre_exec(move || {
+            libc::setsid();
+            for &fd in &close_fds {
+                libc::close(fd);
+            }
+            Ok(())
+        });
     }
+    command.spawn().ok()
 }
 
-/// The bounded exit wait ran out while an evicted idle slot's trash was still
-/// being deleted.
-fn trash_wait_message(seconds: u64) -> String {
-    format!(
-        "oxide: an evicted idle slot's trash is still being deleted after {seconds}s; its durable record stays, and the next oxide command resumes it"
-    )
-}
-
-/// A signal ended this command while an evicted idle slot's trash was still
-/// being deleted: the same durable record resumes it.
-fn trash_interrupted_message(elapsed: Duration) -> String {
-    format!(
-        "oxide: an evicted idle slot's trash is still being deleted ({}s); the signal ends this command, its durable record stays, and the next oxide command resumes it",
-        elapsed.as_secs()
-    )
-}
-
-/// One progress line while the trash of an evicted idle slot is deleted.
-fn trash_progress_message(seconds: u64) -> String {
-    format!(
-        "oxide: still deleting an evicted idle slot's Barge trash outside the pool lock ({seconds}s; only this command is waiting for it)"
-    )
+/// Debug builds only: when `OXIDE_TEST_TRASH_WORKER_PID` is set, record the
+/// detached worker's PID after it takes the per-pool worker lock so a test can
+/// observe or SIGKILL it mid-handoff.
+#[cfg(debug_assertions)]
+fn record_trash_worker_pid_for_tests() {
+    let Some(path) = std::env::var_os("OXIDE_TEST_TRASH_WORKER_PID").map(PathBuf::from) else {
+        return;
+    };
+    let tmp = path.with_extension("pid.tmp");
+    if std::fs::write(&tmp, format!("{}\n", std::process::id())).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
 }
 
 /// Debug builds only: while the file `OXIDE_TEST_TRASH_HOLD` names exists, the
@@ -2433,25 +2492,6 @@ fn hold_trash_for_tests() {
     };
     while hold.exists() {
         std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-/// One settle pass: Barge evicts each root a command decided to retire and
-/// deletes its trash. A failure is reported; the record stays for a later pass.
-fn report_trash_settle(pool: &Path) {
-    #[cfg(debug_assertions)]
-    hold_trash_for_tests();
-    match oxide_storage::lease::managed::settle_pending_evictions(pool) {
-        Ok(messages) => {
-            for message in messages {
-                eprintln!("oxide: {message}");
-            }
-        }
-        // A deletion that cannot continue is reported, never fatal: the root's
-        // durable record stays and a later command asks Barge again.
-        Err(error) => {
-            eprintln!("oxide: an evicted idle slot's trash could not be settled: {error}");
-        }
     }
 }
 
@@ -2937,75 +2977,43 @@ mod tests {
         assert_eq!(release.get("CARGO_PROFILE_DEV_DEBUG"), None);
     }
 
-    /// A signal that already ends this command never waits out the settle
-    /// bound for an evicted slot's deletion: the worker is detached and its
-    /// durable record resumes on the next command. Counterfactual: the wait
-    /// polled only the worker and the bound.
+    /// Closing out a `TrashSettler` never waits on a running worker, whether
+    /// interrupted by a signal, a latched budget stop, or on normal exit.
     #[test]
-    fn a_signal_stops_waiting_for_an_evicted_slots_deletion() {
-        let mut settler = TrashSettler {
-            worker: Some(
-                std::thread::Builder::new()
-                    .name("oxide-test-trash".to_owned())
-                    .spawn(|| std::thread::sleep(Duration::from_secs(3)))
-                    .expect("a worker"),
-            ),
-            kick: None,
-            joined: None,
-        };
-        let started = Instant::now();
-        settler.finish_while(|| true);
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "the settle wait did not stop for the ending command"
-        );
-        assert!(
-            settler.worker.is_none(),
-            "the still-running worker stays detached"
-        );
-    }
-
-    /// Regression: an exit after a latched budget stop (an expired window)
-    /// waited out the whole settle bound for the deletion. It now detaches at
-    /// once, and the bound itself is zero while the stop is latched.
-    #[test]
-    fn a_latched_budget_stop_does_not_wait_out_the_settle_bound() {
-        assert_eq!(settle_bound(TRASH_SETTLE_WAIT, None, true), Duration::ZERO);
-        assert_eq!(
-            settle_bound(TRASH_SETTLE_WAIT, None, false),
-            TRASH_SETTLE_WAIT
-        );
-        // An execution window that is nearly spent cuts the wait to what is left.
-        assert_eq!(
-            settle_bound(TRASH_SETTLE_WAIT, Some(Duration::from_millis(200)), false),
-            Duration::from_millis(200)
-        );
-        budget::clear();
-        budget::install(budget::Options {
-            admission: None,
-            execution: Some(Duration::from_secs(60)),
-            events: None,
-        })
-        .expect("a budget");
-        budget::latch(budget::Origin::Execution);
-        let mut settler = TrashSettler {
-            worker: Some(
-                std::thread::Builder::new()
-                    .name("oxide-test-trash-latched".to_owned())
-                    .spawn(|| std::thread::sleep(Duration::from_secs(3)))
-                    .expect("a worker"),
-            ),
-            kick: None,
-            joined: None,
-        };
-        let started = Instant::now();
-        settler.finish_while(|| budget::origin().is_some());
-        budget::clear();
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "the settle wait ran out the bound after a budget stop"
-        );
-        assert!(settler.worker.is_none());
+    fn finish_detaches_without_waiting_on_signal_or_budget_stop() {
+        for interrupted in [false, true] {
+            let child = Command::new("/bin/sleep")
+                .arg("3")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("a sleep child");
+            let pid = i32::try_from(child.id()).expect("pid");
+            let mut settler = TrashSettler {
+                pool: PathBuf::from("/nonexistent-oxide-test-pool"),
+                child: Some(child),
+                joined: None,
+            };
+            let started = Instant::now();
+            settler.finish_while(|| interrupted);
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "finish_while(interrupted={interrupted}) blocked on the worker"
+            );
+            assert!(
+                settler.child.is_none(),
+                "the still-running worker stays detached"
+            );
+            // Clean up the test sleep child so it doesn't linger.
+            // SAFETY: `pid` is the child we just spawned.
+            #[allow(unsafe_code, reason = "Clean up test sleep child")]
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+                let mut status = 0;
+                libc::waitpid(pid, &raw mut status, 0);
+            }
+        }
     }
 
     fn budget_invocation() -> Invocation {
@@ -3074,8 +3082,8 @@ mod tests {
     /// A settler with no outstanding deletion.
     fn idle_settler() -> TrashSettler<'static> {
         TrashSettler {
-            worker: None,
-            kick: None,
+            pool: PathBuf::from("/nonexistent-oxide-test-pool"),
+            child: None,
             joined: None,
         }
     }

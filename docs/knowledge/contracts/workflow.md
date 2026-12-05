@@ -207,7 +207,7 @@ digest and the receipt digest are reported under separate labels.
 
 ## Slots and admission
 
-At the project slot cap, Oxide prefers idle slots whose recorded checkout is positively absent, then other idle slots, using least-recently-used order within each tier. It checks a bounded candidate set outside admission; missing checkout records and errors other than not-found remain in the latter tier.
+At the project slot cap, Oxide first prefers taking over an idle compatible slot (same repository identity and compatibility key, trusted compile origin, free record lock and free Barge hold) from another checkout instead of evicting and rebuilding cold (oxide#438). When no eligible compatible idle slot can be reused and eviction is needed, Oxide prefers idle slots whose recorded checkout is positively absent, then other idle slots, using least-recently-used order within each tier. It checks a bounded candidate set outside admission; missing checkout records and errors other than not-found remain in the latter tier.
 
 ### Identity and compatibility key
 
@@ -239,9 +239,16 @@ At the project slot cap, Oxide prefers idle slots whose recorded checkout is pos
 
 ### Choosing a slot and waiting
 
-1. This checkout's last slot, if idle and compatible.
-2. Another idle compatible slot, after the [freshness gate](#cross-checkout-freshness)
-   reconciles it.
+1. This checkout's last slot, if idle and compatible (preserving per-checkout affinity).
+2. Another checkout's idle compatible slot with a trusted compile origin, free
+   record lock and free Barge hold, after the [freshness gate](#cross-checkout-freshness)
+   reconciles it. Positively orphaned checkouts are preferred first (most
+   recently used among orphans); among live checkouts, at the project cap Oxide
+   prefers the least-recently-used compatible slot (reusing the coldest slot
+   instead of evicting it and rebuilding cold while preserving active checkouts'
+   affinity), and below the cap prefers the most-recently-used slot. A per-slot
+   freshness refusal unshares that slot and tries remaining compatible idle
+   slots before falling back to a new slot or cap replacement.
 3. A new slot, within the caps and the soft budget.
 4. Otherwise wait in FIFO order among unblocked commands (commands blocked on a
    per-checkout or per-slot wait step aside so unrelated checkouts do not
@@ -253,9 +260,11 @@ At the project slot cap, Oxide prefers idle slots whose recorded checkout is pos
   reused, released, evicted or relabelled. The command takes another idle
   compatible slot or a new one. Two slots of one checkout share
   `<workspace>/target`, and the latest final artifact wins.
-- **Caps:** a project holds at most 12 slots (`PROJECT_SLOT_CAP`). At the cap, an
-  idle unheld slot of that project is evicted whole. The pool holds at most 256
-  slots (`MAX_SLOTS`).
+- **Caps:** a project holds at most 12 slots (`PROJECT_SLOT_CAP`). At the cap,
+  Oxide first reuses an eligible idle compatible slot from another checkout
+  (preferring orphaned checkouts, then LRU live checkouts); only when no
+  compatible idle slot can be reused is an idle unheld slot of that project
+  evicted whole. The pool holds at most 256 slots (`MAX_SLOTS`).
 - **Host-wide active builds:** `OXIDE_MAX_ACTIVE`, or `[pool] max_active` in the
   config file, sets an integer from 1 to 32. Without either, macOS uses
   `min(4, max(2, floor(physical_cores / 4)))` from `hw.physicalcpu`. Other
@@ -379,7 +388,7 @@ other threads counts only while the command waits for it.
 | `spawn`, `child`, `group_closure` | Starting the child, until its leader exits, and until its group is empty. |
 | `program` | A `run` program that keeps the lease. |
 | `prune` | [Stale-unit pruning](#stale-unit-pruning-layout-v2). |
-| `trash` | Barge eviction and reserve pruning, and waiting for the trash sweep once the slot is released. |
+| `trash` | Barge reserve pruning and non-blocking hand-off of evicted-slot trash to the detached settle worker. |
 | `flush` | The removable volume flush. |
 | `release` | Releasing the slot. |
 | `closeout` | Other work after the child, such as the summary. |
@@ -426,11 +435,12 @@ other threads counts only while the command waits for it.
    Reuse never skips tests.
 6. When the group is empty, record the compile origin, run bounded stale-unit
    pruning on warm layout-v2 slots after a clean build while still holding the
-   slot's exclusive Barge hold and release the lease. Only then wait, within a
-   bound, for any [evicted slot's trash](local-lease.md#deferred-eviction-oxide324),
-   so the slot and host permit are not held for it, and print
-   one summary line: profile, strategy, slot, warm or cold, elapsed time, the
-   pool's soft budget and backend. The strategy is `build+execute` for Cargo
+   slot's exclusive Barge hold and release the lease. Any [evicted slot's
+   trash](local-lease.md#deferred-eviction-oxide324) is handed off to a detached
+   worker without delaying exit, so neither this command nor any other build
+   waits for deletion. Print one summary line: profile, strategy, slot, warm or
+   cold, elapsed time, the pool's soft budget and backend. The strategy is
+   `build+execute` for Cargo
    `run`, `test` and `bench`, `exec`, `nextest run`/`r`, `llvm-cov`'s default,
    `test`, `run` and `nextest`, and `miri run`/`test`. It is `build` for known
    compilation commands and reporting commands such as `nextest list` and

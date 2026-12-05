@@ -119,18 +119,20 @@ A sweep failure is reported and does not prevent settlement of other recorded
 roots. A record whose root is still present stays for a later pass; recovery
 never deletes it directly.
 
-A command's settle pass runs beside its writer, with the pool and admission
-locks released. The command waits for it only after releasing its own slot
-(oxide#390). Its host permit is back by then, and a nested command returns its
-borrowed permit as the wait starts, so no other build waits for a deletion. A
-slot kept held for unconfirmed writer closure stays held.
+A command hands off pending evictions and any remaining Barge `.trash/` entries
+to a detached `__oxide-settle-trash` worker (oxide#438), serialized per pool by
+a non-blocking exclusive lock on `oxide-managed/trash-settle.lock`. The worker
+runs with null stdio, its own session, and all inheritable descriptors above
+stderr closed, with the pool, admission, slot, and host-permit locks released.
+Deleting an evicted slot's trash never extends the command's exit wall time.
 
-The wait is bounded and reports progress as it runs. It ends before the summary,
-and before a `run` replaces itself with the program. A `run` that keeps its slot
-through the program prints its summary first and waits after the program's
-release. A worker still deleting when the bound is reached, or when a signal has
-already ended the command, is detached: the durable record and the trash stay,
-and the next command resumes them. A signal never waits out the bound.
+At closeout, a command returns its slot and any borrowed host permit (oxide#390),
+reaps a worker that already finished without waiting, and detaches any worker
+still running. On a signal or latched budget stop it exits immediately without
+spawning a new worker. If the detached worker crashes mid-deletion or a command
+exits before hand-off, the kernel releases `trash-settle.lock`, the durable
+record and Barge `.trash/` stay on disk, and the next command resumes them. A
+slot kept held for unconfirmed writer closure stays held.
 
 A held eviction checks the writer generation and exact lease under the pool lock.
 It first writes a private, versioned intent bound to the pool, lease, Barge root

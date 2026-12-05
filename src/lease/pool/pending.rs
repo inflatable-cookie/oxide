@@ -21,6 +21,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const RECORDS_NAME: &str = "idle-evictions.json";
+const WORKER_LOCK_NAME: &str = "trash-settle.lock";
 const RECORDS_VERSION: u32 = 1;
 const RECORDS_MAX_BYTES: u64 = 128 * 1024;
 /// One pool's bounded hand-off list. A full list makes the admission fall back
@@ -67,6 +68,80 @@ struct Records {
 
 fn records_path(pool: &Path) -> PathBuf {
     pool.join(MANAGED_NAME).join(RECORDS_NAME)
+}
+
+/// Fast, lock-free check for whether this pool has pending idle-eviction
+/// records or remaining Barge `.trash/` entries to settle.
+pub fn has_pending_work(pool: &Path) -> bool {
+    if fs::symlink_metadata(records_path(pool)).is_ok() {
+        return true;
+    }
+    fs::read_dir(pool.join(super::SLOTS_NAME).join(".trash"))
+        .ok()
+        .and_then(|mut entries| entries.next())
+        .is_some()
+}
+
+/// Take the non-blocking per-pool lock that serializes detached trash-settle
+/// workers. Returns `Ok(None)` when another detached worker is already active
+/// for this pool.
+///
+/// Validates the pool read-only before opening the lock file so a symlinked,
+/// foreign, or retired pool is refused untouched.
+#[allow(unsafe_code, reason = "Calls libc flock for detached trash worker")]
+pub fn try_lock_worker(pool: &Path) -> Result<Option<fs::File>, LeaseError> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    crate::lease::canonical_existing_dir(pool, true)?;
+    super::refuse_foreign_pool_entries(pool)?;
+    super::refuse_retired_image_pool(pool)?;
+    let _config = read_config(pool)?;
+    let managed = pool.join(MANAGED_NAME);
+    crate::lease::canonical_existing_dir(&managed, true)?;
+    let path = managed.join(WORKER_LOCK_NAME);
+    let existing = match fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(LeaseError::UnsafePath(
+                    "trash settle lock file must be a regular file",
+                ));
+            }
+            Some(metadata)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(io_error(error)),
+    };
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(io_error)?;
+    let metadata = file.metadata().map_err(io_error)?;
+    if !metadata.is_file()
+        || metadata.permissions().mode() & 0o077 != 0
+        || metadata.uid() != crate::lease::current_uid()
+        || existing
+            .is_some_and(|before| before.dev() != metadata.dev() || before.ino() != metadata.ino())
+    {
+        return Err(LeaseError::UnsafePath(
+            "trash settle lock file must be private",
+        ));
+    }
+    // SAFETY: `file` is a valid open descriptor owned by this function.
+    let status = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if status == 0 {
+        return Ok(Some(file));
+    }
+    let error = std::io::Error::last_os_error();
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        Ok(None)
+    } else {
+        Err(io_error(error))
+    }
 }
 
 /// Read this pool's hand-off list. A missing file is an empty list.
