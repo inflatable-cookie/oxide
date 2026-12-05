@@ -9,6 +9,10 @@ pub(in crate::lease) fn prune_injected(pool: &Path) -> Result<(), LeaseError> {
 
 #[cfg(test)]
 thread_local! {
+    /// Use removable recovery policy with directory-backed test storage.
+    pub(super) static DEFER_ABANDONED_HOLDS: std::cell::Cell<bool> = const {
+        std::cell::Cell::new(false)
+    };
     pub(super) static PASSIVE_OPEN_DELAY: std::cell::Cell<std::time::Duration> = const {
         std::cell::Cell::new(std::time::Duration::ZERO)
     };
@@ -106,4 +110,43 @@ pub(in crate::lease) fn with_passive_open_delay<T>(
     }
     let _restore = Restore(PASSIVE_OPEN_DELAY.with(|slot| slot.replace(delay)));
     body()
+}
+
+#[test]
+fn removable_pool_opens_leave_an_abandoned_slot_held() {
+    use super::super::tests::{request, Fixture};
+
+    let fixture = Fixture::new("removable-abandoned");
+    let pool = fixture.pool();
+    let project = fixture.dir("project");
+    let workspace = fixture.dir("workspace");
+    let leased = managed::lease_measured(request(&pool, &project, &workspace, "crashed")).unwrap();
+    let lease_id = leased.grant.lease_id.clone();
+    drop(leased);
+
+    // Exercise real Barge holds and both pool-open routes on scratch storage.
+    DEFER_ABANDONED_HOLDS.set(true);
+    let prepared = prelock::prepare_open(&pool, None).unwrap();
+    assert!(prepared.recovered.is_empty());
+    assert!(matches!(
+        prepared.planned_ledger.slots[0].state,
+        SlotPersistState::Held
+    ));
+    let view = managed::ledger_view(&pool).unwrap();
+    assert_eq!(view.slots[0].state, SlotOccupancy::Held);
+    assert_eq!(view.slots[0].lease_id.as_deref(), Some(lease_id.as_str()));
+    let fallback = Pool::open_observed_fallback(&pool, Phase::Accounting).unwrap();
+    assert_eq!(fallback.ledger_view().slots[0].state, SlotOccupancy::Held);
+    drop(fallback);
+    assert!(matches!(
+        managed::lease_measured(request(&pool, &project, &workspace, "next")),
+        Err(LeaseError::Busy)
+    ));
+
+    // The same abandoned hold is immediately eligible on a directory pool.
+    DEFER_ABANDONED_HOLDS.set(false);
+    assert_eq!(
+        managed::ledger_view(&pool).unwrap().slots[0].state,
+        SlotOccupancy::Idle
+    );
 }

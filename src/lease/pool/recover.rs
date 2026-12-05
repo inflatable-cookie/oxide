@@ -94,6 +94,10 @@ impl Pool {
         checked_held: &std::collections::BTreeSet<(u64, u64, Option<String>, Option<String>)>,
         allow_retry: bool,
     ) -> Result<prelock::LockedOutcome<()>, LeaseError> {
+        if !self.config.reconciles_abandoned_holds() {
+            debug_assert!(recovered.is_empty());
+            return Ok(prelock::LockedOutcome::Done(()));
+        }
         let mut changed = false;
         for rec in recovered {
             if let Some(slot) = self.ledger.slots.iter_mut().find(|slot| {
@@ -187,12 +191,15 @@ impl Pool {
     /// idle so the next compatible command reuses it. A row something still
     /// holds, and a root whose lock cannot be tested, are kept as they are.
     ///
-    /// This is the whole crash-recovery rule for a Barge-owned slot: the flock
-    /// is the authority, not a process or descriptor census.
+    /// Directory pools can use the flock alone. Removable pools leave this
+    /// transition to front-door recovery, which also flushes the volume.
     pub(super) fn recover_abandoned_holds(
         &mut self,
         releasing: Option<&str>,
     ) -> Result<(), LeaseError> {
+        if !self.config.reconciles_abandoned_holds() {
+            return Ok(());
+        }
         let Some(storage) = self.storage.clone() else {
             return Ok(());
         };

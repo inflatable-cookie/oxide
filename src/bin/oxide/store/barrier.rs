@@ -304,7 +304,7 @@ impl Store {
                 let mut state = self.load()?;
                 let tickets_dropped = self.drop_dead_tickets(&mut state)?;
                 let (records_changed, flush_deferred) =
-                    self.recover_settled_or_defer(&mut state)?;
+                    self.recover_settled_or_defer(&mut state, checkout)?;
                 if flush_deferred {
                     return Ok(CleanAttempt::RecoverFirst);
                 }
