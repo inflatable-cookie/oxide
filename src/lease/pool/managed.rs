@@ -324,8 +324,8 @@ pub struct PreparedGrant<'a> {
 
 impl PreparedGrant<'_> {
     /// A changed protection check asks the caller to roll back the control
-    /// claim and prepare again. Only bounded retries precede the library's
-    /// existing fallback, which still runs with admission released.
+    /// claim and prepare again. The pool releases any stale warm hold
+    /// outside its lock before the caller retries within its admission budget.
     pub fn commit(self, retries: usize) -> Result<Option<Leased>, LeaseError> {
         let allow_retry = retries < super::prelock::MAX_CONCURRENT_RETRIES;
         match self

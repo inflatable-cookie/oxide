@@ -260,10 +260,9 @@ impl Pool {
                         return Ok(prelock::LockedOutcome::Retry);
                     }
                     self.deferred_hold_drops.push(hold);
-                    let mut leased = self.lease_inner(request)?;
-                    leased.hold = self.pending_hold.take();
-                    self.attach_eviction_notes(&mut leased);
-                    return Ok(prelock::LockedOutcome::Done(leased));
+                    // Unwind the claim before probing again. Pool::drop
+                    // releases this stale hold after releasing the pool lock.
+                    return Ok(prelock::LockedOutcome::Retry);
                 }
                 if self
                     .storage

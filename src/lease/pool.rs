@@ -463,7 +463,7 @@ impl Drop for Pool {
 }
 
 #[cfg(test)]
-pub(super) fn lease_with_mismatched_warm_and_no_retry(request: &LeaseRequest) -> Leased {
+pub(super) fn reject_mismatched_warm_after_retries(request: &LeaseRequest) {
     use prelock::{prepare_lease, prepare_open, LockedOutcome, PreLease};
     let pre_open = prepare_open(&request.pool, None).unwrap();
     let mut prepared = prepare_lease(request, &pre_open, false).unwrap();
@@ -477,11 +477,10 @@ pub(super) fn lease_with_mismatched_warm_and_no_retry(request: &LeaseRequest) ->
     else {
         panic!("pool changed")
     };
-    let LockedOutcome::Done(leased) = pool
-        .lease_with_prelock(request, &mut prepared, false)
-        .unwrap()
-    else {
-        panic!("unexpected retry")
-    };
-    leased
+    assert!(matches!(
+        pool.lease_with_prelock(request, &mut prepared, false)
+            .unwrap(),
+        LockedOutcome::Retry
+    ));
+    assert!(matches!(prepared, PreLease::None));
 }

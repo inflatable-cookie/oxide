@@ -2632,17 +2632,23 @@ fn budget_eviction_prefers_orphans_and_preserves_lru_within_each_tier() {
 }
 
 #[test]
-fn no_retry_warm_mismatch_releases_its_hold_before_fallback() {
+fn a_warm_mismatch_after_retries_releases_its_hold_before_readmission() {
     let fixture = Fixture::new("warm-mismatch-no-retry");
     let pool = fixture.pool();
     let project = fixture.dir("project");
     let workspace = fixture.dir("workspace");
     let first = managed::lease(request(&pool, &project, &workspace, "first")).unwrap();
+    let slot_id = first.grant.slot_id.clone();
     managed::release(&pool, &first.grant.lease_id).unwrap();
     drop(first);
-    let leased = super::pool::lease_with_mismatched_warm_and_no_retry(&request(
-        &pool, &project, &workspace, "second",
-    ));
+
+    let next = request(&pool, &project, &workspace, "second");
+    let _ = super::pool::take_deferred_hold_drops_unlocked();
+    super::pool::reject_mismatched_warm_after_retries(&next);
+    assert_eq!(super::pool::take_deferred_hold_drops_unlocked(), 1);
+
+    let leased = managed::lease(next).unwrap();
     assert!(leased.grant.reused_slot);
+    assert_eq!(leased.grant.slot_id, slot_id);
     managed::release(&pool, &leased.grant.lease_id).unwrap();
 }
