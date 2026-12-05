@@ -8,16 +8,19 @@
 use super::control_io::{idle_slot_evicted_message, lease_error, probe_lock, Probe};
 use super::{Backend, Flush, Lease, Lost, Phase, Record, Recovery, State, Store};
 use crate::process;
-use oxide_storage::lease::managed::{evict_idle_slot, flush_volume, recover};
-use oxide_storage::lease::{LeaseError, LedgerSlot, LedgerView, SlotOccupancy};
+use oxide_storage::lease::managed::{
+    describe_volume, evict_held_slot, evict_idle_slot, flush_volume, hold_for_recovery, recover,
+    snapshot,
+};
+use oxide_storage::lease::{LeaseError, LedgerSlot, SlotOccupancy};
 use oxide_storage::volume::Binding;
+use std::path::Path;
 
 /// What a command may do with a non-idle record whose lock it could take,
 /// so no Oxide process holds it.
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum Settle {
-    /// Its slot is not held (never leased, or released before the record
-    /// was updated): mark the record idle.
+    /// Its slot is not held: settle the record without releasing a lease.
     Reset,
     /// Recover its held lease: Cargo never started, or its recorded process
     /// group is empty.
@@ -195,7 +198,46 @@ fn recovery_event(record: &Record, slot: &LedgerSlot) -> Result<Recovery, String
     })
 }
 
+fn recovery_flush_slot<'a>(record: &'a Record, slot: Option<&'a LedgerSlot>) -> Option<&'a str> {
+    // A claim can die before it has a slot. With neither a row nor a
+    // recovery event, there is no slot to return.
+    slot.map(|slot| slot.slot_id.as_str()).or_else(|| {
+        record
+            .pending_recovery
+            .as_ref()
+            .map(|event| event.slot_id.as_str())
+    })
+}
+
 impl Store {
+    fn recovery_action(&self, record: &Record, slot: Option<&LedgerSlot>) -> Settle {
+        let held = slot.filter(|slot| slot.state == SlotOccupancy::Held);
+        // An older pool open could have marked the slot idle before the
+        // recorded group closed. Keep that affinity fenced in this case.
+        if self.backend == Backend::ApfsVolume
+            && slot.is_some()
+            && held.is_none()
+            && record
+                .process_group
+                .is_some_and(|group| !process::group_empty(group))
+        {
+            return Settle::Keep;
+        }
+        settle(record, held, process::group_empty)
+    }
+
+    fn recovery_slots(&self) -> Result<Vec<LedgerSlot>, String> {
+        if self.backend == Backend::ApfsVolume {
+            // Read the durable rows even if the removable volume has gone.
+            // The backing and root are verified before any transition.
+            snapshot(&self.pool)
+                .map(|snapshot| snapshot.slots)
+                .map_err(|error| lease_error("cannot read the recovery ledger", &error))
+        } else {
+            self.ledger().map(|view| view.slots)
+        }
+    }
+
     /// The removable-volume flush a slot takes before it can go idle, run
     /// without admission. The caller holds the slot's record lock, which keeps
     /// the slot fenced and its writers closed. `None` means the backend needs
@@ -323,12 +365,11 @@ impl Store {
         self.save(&state)
     }
 
-    /// Whether the removable pool's mount root still opens as a mount root.
-    /// A failed flush with the mount gone is a surprise removal.
+    /// Whether the recorded removable volume still opens at its mount root.
     pub(super) fn volume_present(&self) -> bool {
-        self.payload
-            .parent()
-            .is_some_and(|mount| Binding::open(mount, None).is_ok())
+        describe_volume(&self.pool).is_ok_and(|volume| {
+            Binding::open(&volume.mount_point, Some(&volume.volume_uuid)).is_ok()
+        })
     }
 
     /// Delete a slot lost with the volume only after writer closure and while
@@ -336,7 +377,7 @@ impl Store {
     fn discard_lost_owned(
         &self,
         record: &Record,
-        view: &LedgerView,
+        slots: &[LedgerSlot],
         boot: Option<u64>,
     ) -> Result<bool, String> {
         // A group recorded in an earlier boot session cannot still be
@@ -368,18 +409,27 @@ impl Store {
                 },
             )
         };
-        if let Some(slot) = view.slots.iter().find(|slot| slot.project == project) {
+        if let Some(slot) = slots.iter().find(|slot| slot.project == project) {
+            if record
+                .lost
+                .as_ref()
+                .is_none_or(|lost| lost.slot_id != slot.slot_id)
+            {
+                return Err("the lost record no longer names its ledger slot".to_owned());
+            }
             if slot.state == SlotOccupancy::Held {
                 let lease_id = slot
                     .lease_id
                     .as_deref()
                     .ok_or("held slot has no lease ID")?;
-                recover(&self.pool, lease_id)
-                    .map_err(|error| lease_error("cannot release a lost slot", &error))?;
+                evict_held_slot(&self.pool, &slot.slot_id, lease_id)
+                    .map_err(|error| format!("cannot delete a lost slot: {error}"))?;
+                eprintln!("oxide: evicted held slot {}; {reported}", slot.slot_id);
+            } else {
+                evict_idle_slot(&self.pool, &slot.slot_id)
+                    .map_err(|error| lease_error("cannot delete a lost slot", &error))?;
+                eprintln!("{}", idle_slot_evicted_message(&slot.slot_id, &reported));
             }
-            evict_idle_slot(&self.pool, &slot.slot_id)
-                .map_err(|error| lease_error("cannot delete a lost slot", &error))?;
-            eprintln!("{}", idle_slot_evicted_message(&slot.slot_id, &reported));
         }
         Ok(true)
     }
@@ -433,9 +483,9 @@ impl Store {
             }
             // The record could have become unlocked after an earlier
             // ledger read. Inspect its lease only after taking custody.
-            let view = self.ledger()?;
+            let slots = self.recovery_slots()?;
             if lost {
-                if self.discard_lost_owned(record, &view, boot)? {
+                if self.discard_lost_owned(record, &slots, boot)? {
                     let mut detached = record.clone();
                     detached.checkout = None;
                     self.update_slot_state(|state| {
@@ -453,60 +503,78 @@ impl Store {
                 }
                 continue;
             }
-            let held = self
-                .record_slot(record, &view)
-                .filter(|slot| slot.state == SlotOccupancy::Held);
-            match settle(record, held, process::group_empty) {
-                Settle::Keep => {}
-                Settle::Reset => {
-                    self.settle_recovered(record, record.pending_recovery.as_ref())?;
-                    changed = true;
-                }
-                Settle::Recover => {
-                    let slot = held.ok_or("a recovered record has no held slot")?;
-                    let recovery = recovery_event(record, slot)?;
-                    self.update_slot_state(|state| {
-                        let index = recovery_index(state, record)?;
-                        state.records[index].pending_recovery = Some(recovery.clone());
-                        Ok(())
-                    })?;
-                    let mut journaled = record.clone();
-                    journaled.pending_recovery = Some(recovery.clone());
-                    if self.backend == Backend::ApfsVolume {
-                        // Outside admission: the record lock fences the slot, and
-                        // only the receipt below takes admission.
-                        let flush = flush(self);
-                        let flushed = self.update_slot_state(|state| {
-                            recovery_index(state, &journaled)?;
-                            Ok(self.record_return_flush(
-                                state,
-                                &recovery.slot_id,
-                                record.id,
-                                &flush,
-                            ))
-                        })?;
-                        if !flushed {
-                            changed = true;
-                            continue;
-                        }
+            let project = self.affinity_dir(record.id);
+            let slot = slots.iter().find(|slot| slot.project == project);
+            let recovery = match self.recovery_action(record, slot) {
+                Settle::Keep => continue,
+                Settle::Recover => Some(recovery_event(
+                    record,
+                    slot.ok_or("a recovered record has no held slot")?,
+                )?),
+                Settle::Reset => None,
+            };
+            let (_root_hold, hold_error) = match slot {
+                Some(slot) if self.backend == Backend::ApfsVolume => {
+                    match hold_for_recovery(&self.pool, slot) {
+                        Ok(hold) => (hold, None),
+                        Err(LeaseError::Busy) => continue,
+                        Err(error) => (None, Some(error)),
                     }
-                    recover(&self.pool, &recovery.lease_id)
-                        .map_err(|error| lease_error("cannot recover a settled slot", &error))?;
-                    eprintln!(
-                        "oxide: recovered slot {} after oxide pid {} died ({})",
-                        recovery.slot_id,
-                        recovery.holder_pid,
-                        recovery.process_group.map_or_else(
-                            || "Cargo never started".to_owned(),
-                            |group| format!("Cargo group {group} empty")
-                        ),
-                    );
-                    self.settle_recovered(&journaled, Some(&recovery))?;
+                }
+                _ => (None, None),
+            };
+            let mut journaled = None;
+            if let Some(recovery) = &recovery {
+                self.update_slot_state(|state| {
+                    let index = recovery_index(state, record)?;
+                    state.records[index].pending_recovery = Some(recovery.clone());
+                    Ok(())
+                })?;
+                let mut entry = record.clone();
+                entry.pending_recovery = Some(recovery.clone());
+                journaled = Some(entry);
+            }
+            let current = journaled.as_ref().unwrap_or(record);
+            if let Some(slot_id) =
+                recovery_flush_slot(current, slot).filter(|_| self.backend == Backend::ApfsVolume)
+            {
+                // The active record fences even an already-idle row. Keep
+                // its lock across the flush and take admission for the receipt.
+                let outcome = hold_error.map_or_else(|| flush(self), Err);
+                if !self.flush_recovery(current, slot_id, &outcome)? {
                     changed = true;
+                    continue;
                 }
             }
+            if let Some(recovery) = &recovery {
+                recover(&self.pool, &recovery.lease_id)
+                    .map_err(|error| lease_error("cannot recover a settled slot", &error))?;
+                eprintln!(
+                    "oxide: recovered slot {} after oxide pid {} died ({})",
+                    recovery.slot_id,
+                    recovery.holder_pid,
+                    recovery.process_group.map_or_else(
+                        || "Cargo never started".to_owned(),
+                        |group| format!("Cargo group {group} empty")
+                    ),
+                );
+            }
+            self.settle_recovered(current, current.pending_recovery.as_ref())?;
+            changed = true;
         }
         Ok(changed)
+    }
+
+    fn flush_recovery(
+        &self,
+        record: &Record,
+        slot_id: &str,
+        outcome: &Result<std::time::Duration, LeaseError>,
+    ) -> Result<bool, String> {
+        self.update_slot_state(|state| {
+            recovery_index(state, record)?;
+            Ok(self.record_return_flush(state, slot_id, record.id, outcome))
+        })
     }
 
     fn settle_recovered(&self, record: &Record, recovery: Option<&Recovery>) -> Result<(), String> {
@@ -528,9 +596,13 @@ impl Store {
     pub(super) fn recover_settled_or_defer(
         &self,
         state: &mut State,
+        checkout: &Path,
     ) -> Result<(bool, bool), String> {
         let deferred = std::cell::Cell::new(false);
-        let changed = self.recover_settled_with(state, |_store, _slot, _record| {
+        // A busy removable root can still have an inherited Barge hold.
+        // Only this checkout's deferred recoveries need to delay its clean.
+        let scope = (self.backend == Backend::ApfsVolume).then_some(checkout);
+        let changed = self.recover_settled_with(state, scope, |_store, _slot, _record| {
             if self.backend != Backend::ApfsVolume {
                 return Ok(true);
             }
@@ -542,21 +614,25 @@ impl Store {
         Ok((changed, deferred.get()))
     }
 
-    /// [`Store::recover_settled`] with the removable-volume flush supplied, so a
+    /// [`Store::recover_settled_or_defer`] with the settlement decision supplied, so a
     /// test can make the flush reload a state that moved or dropped records.
     /// Candidates are named by record ID, never by position: the flush reloads
     /// `state`, so any index taken before it can be stale.
     pub(super) fn recover_settled_with(
         &self,
         state: &mut State,
+        checkout: Option<&Path>,
         flush: impl Fn(&Store, &str, u64) -> Result<bool, String>,
     ) -> Result<bool, String> {
         let mut needs_save = false;
-        let mut view: Option<LedgerView> = None;
+        let mut view: Option<Vec<LedgerSlot>> = None;
         let candidates: Vec<u64> = state
             .records
             .iter()
-            .filter(|record| record.active())
+            .filter(|record| {
+                record.active()
+                    && checkout.is_none_or(|checkout| record.checkout.as_deref() == Some(checkout))
+            })
             .map(|record| record.id)
             .collect();
         for id in candidates {
@@ -571,17 +647,27 @@ impl Store {
                 continue;
             };
             if view.is_none() {
-                view = Some(self.ledger()?);
+                view = Some(self.recovery_slots()?);
             }
             let project = self.affinity_dir(record.id);
-            let held = view.as_ref().and_then(|view| {
-                view.slots
-                    .iter()
-                    .find(|slot| slot.project == project && slot.state == SlotOccupancy::Held)
+            let slots = view.as_deref().unwrap_or_default();
+            let held = slots
+                .iter()
+                .find(|slot| slot.project == project && slot.state == SlotOccupancy::Held);
+            let slot = held.or_else(|| {
+                (self.backend == Backend::ApfsVolume)
+                    .then(|| slots.iter().find(|slot| slot.project == project))
+                    .flatten()
             });
-            match settle(record, held, process::group_empty) {
+            match self.recovery_action(record, slot) {
                 Settle::Keep => continue,
                 Settle::Reset => {
+                    if self.backend == Backend::ApfsVolume {
+                        if let Some(slot_id) = recovery_flush_slot(record, slot) {
+                            flush(self, slot_id, id)?;
+                            continue;
+                        }
+                    }
                     // A crash after the ledger recovery but before the log
                     // update left the event pending; the slot is no longer
                     // held, so the recovery took effect.
@@ -657,9 +743,8 @@ impl Store {
     ) -> Result<(), String> {
         let admission = self.admission()?;
         let mut state = self.load()?;
-        let view = self.ledger()?;
-        let slot = view
-            .slots
+        let slots = self.recovery_slots()?;
+        let slot = slots
             .iter()
             .find(|slot| slot.slot_id == slot_id && slot.state == SlotOccupancy::Held)
             .ok_or_else(|| format!("slot {slot_id} is not held in {}", self.pool.display()))?;
@@ -704,7 +789,16 @@ impl Store {
         let record_id = state.records[index].id;
         // The record lock (`_owner`) fences the slot across the flush.
         drop(admission);
-        let outcome = self.flush_outside_admission(flush);
+        let root_hold = if self.backend == Backend::ApfsVolume {
+            hold_for_recovery(&self.pool, slot)
+        } else {
+            Ok(None)
+        };
+        let (_root_hold, outcome) = match root_hold {
+            Ok(hold) => (hold, self.flush_outside_admission(flush)),
+            Err(LeaseError::Busy) => return Err(format!("slot {slot_id}'s Barge root is busy")),
+            Err(error) => (None, Some(Err(error))),
+        };
         let _admission = self.admission()?;
         if !self.record_flush(&recovery.slot_id, record_id, outcome)? {
             return Err(format!(

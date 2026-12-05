@@ -194,7 +194,12 @@ pub(super) fn prepare_open(root: &Path, releasing: Option<&str>) -> Option<PreOp
 
     let mut recovered = Vec::new();
     let mut checked_held = BTreeSet::new();
-    for slot in &ledger.slots {
+    let held_candidates = if config.reconciles_abandoned_holds() {
+        ledger.slots.as_slice()
+    } else {
+        &[]
+    };
+    for slot in held_candidates {
         if slot.state != SlotPersistState::Held
             || releasing == slot.lease_id.as_deref()
             || !slot.owned

@@ -16,8 +16,8 @@ The library supports `directory-budget-v1` and `apfs-volume-v1` pools. Older ima
 formats refuse before any write. The `oxide` front door supplies Cargo identity,
 profile, checkout, budget and registered-volume policy.
 
-Recovery scans first use Barge's single-attempt held listing, then take a
-retried hold only for a potentially abandoned root. Compatible-slot selection
+Directory-pool recovery probes Barge's hold and then takes a retried hold
+only for a potentially abandoned root. Compatible-slot selection
 retries its first contested candidate, then skips roots observed held in a
 listing; a listing refusal keeps recovery conservative and selection uses one
 hold attempt per later candidate after the first bounded retry. A transiently held snapshot may skip a free later candidate
@@ -66,9 +66,17 @@ can retain legacy `oxide-managed/seeds/` sidecars. Oxide ignores them.
 - **Release measurement** records a bounded measurement of the closing slot and updates the
   Rust lease state before the caller drops its hold. That one walk is bounded well
   below the pool-lock wait, so no other command waits behind it.
-- **Recovery** uses cooperative hold availability. Normal process-group exit
-  handling is product handling, not a certificate that no arbitrary writer
-  remains.
+- **Recovery** on directory pools can mark an abandoned owned slot idle once
+  its Barge hold is available. On removable pools, pool opens leave abandoned
+  slots held. Oxide checks writer closure under the command record lock, takes
+  the Barge root hold for an owned slot, and journals held-lease recovery.
+  It flushes outside admission and the pool lock before settling the exact
+  lease. An active record whose slot is already idle also needs a fresh flush
+  before Oxide makes its affinity available. A claim that never acquired a
+  slot can reset immediately. A failed or unconfirmed flush retires the
+  record. When the registered volume is gone, Oxide records the
+  loss and, after proving writer closure, evicts a lost held slot directly.
+  The hold and process-group checks cover cooperative writers.
 - **Children** inherit the actual root hold on Oxide's launch route. A child that
   closes inherited descriptors, or an unrelated unheld writer, is outside the
   guarantee.
@@ -180,8 +188,8 @@ records scanned or encoded, control lock probes, and permit notification checks.
 release and uses atomic replacement without a disk flush.
 
 Inventory-scaling admission work runs outside the pool lock (oxide#405):
-abandoned-hold probing and acquisition, idle-root existence scans, warm-reuse
-and fresh-root Barge hold acquisition, ceiling victim selection, and ceiling
+directory-pool abandoned-hold probing and acquisition, idle-root existence
+scans, warm-reuse and fresh-root Barge hold acquisition, ceiling victim selection, and ceiling
 refusal diagnosis are prepared before taking the pool lock. Under the pool lock,
 Oxide re-validates only the affected slot identities, ledger rows, and O(1)
 single-slot hold/pin/marker checks; any concurrent change (including a config

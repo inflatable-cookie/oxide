@@ -2,10 +2,10 @@
 
 use super::super::backing::BackingPaths;
 use super::super::{
-    canonical_existing_dir, ensure_private_dir, io_error, LeaseError, Leased, LedgerView,
-    MeasuredPool, PassiveSnapshot, PoolInfo, PoolStatus, ReleaseReceipt, VolumeDescription,
-    ACCOUNTING_MAX_ELAPSED_MS, BUDGET_BACKEND_DIRECTORY_V1, CONFIG_NAME, LEASE_VERSION,
-    LEDGER_NAME, LEDGER_VERSION, MANAGED_NAME, MAX_SLOTS, PAYLOAD_NAME, SLOTS_NAME,
+    canonical_existing_dir, ensure_private_dir, io_error, LeaseError, Leased, LedgerSlot,
+    LedgerView, MeasuredPool, PassiveSnapshot, PoolInfo, PoolStatus, ReleaseReceipt,
+    VolumeDescription, ACCOUNTING_MAX_ELAPSED_MS, BUDGET_BACKEND_DIRECTORY_V1, CONFIG_NAME,
+    LEASE_VERSION, LEDGER_NAME, LEDGER_VERSION, MANAGED_NAME, MAX_SLOTS, PAYLOAD_NAME, SLOTS_NAME,
     VOLUME_BACKEND_APFS_V1,
 };
 use super::LeaseRequest;
@@ -444,13 +444,60 @@ pub fn with_current_lease<P, T>(
     outcome
 }
 
+/// Return an exact lease after its writers have closed. The managed caller
+/// must have flushed a removable volume after closure and kept the record
+/// lock through the return.
 pub fn release(pool: &Path, lease_id: &str) -> Result<ReleaseReceipt, LeaseError> {
     crate::release_trace::phase("pool open", || Pool::open_for_release(pool, Some(lease_id)))?
         .release_or_recover(lease_id)
 }
 
+/// Recover an exact lease with the same closure, flush and fencing
+/// preconditions as [`release`].
 pub fn recover(pool: &Path, lease_id: &str) -> Result<ReleaseReceipt, LeaseError> {
     Pool::open_for_release(pool, Some(lease_id))?.release_or_recover(lease_id)
+}
+
+/// Fence a recovery candidate's Barge root before flushing. The caller keeps
+/// the command record locked from the candidate read through settlement.
+/// A contested hold or changed ledger row is busy. Only a legacy row that
+/// has never had a Barge root can return without a hold.
+pub fn hold_for_recovery(
+    pool: &Path,
+    candidate: &LedgerSlot,
+) -> Result<Option<barge::Hold>, LeaseError> {
+    let opened = Pool::open_passive(
+        pool,
+        std::time::Instant::now() + Duration::from_millis(ACCOUNTING_MAX_ELAPSED_MS),
+    )?;
+    let slot = opened
+        .slot(candidate.slot_id.parse().map_err(|_| LeaseError::Busy)?)
+        .filter(|slot| super::ledger_slot(slot) == *candidate)
+        .ok_or(LeaseError::Busy)?;
+    let Some(root) = slot.root.as_deref() else {
+        return if slot.owned {
+            Err(LeaseError::UnknownAccounting)
+        } else {
+            Ok(None)
+        };
+    };
+    if !slot.owned {
+        return Err(LeaseError::UnknownAccounting);
+    }
+    let storage = crate::storage::Storage::open(&opened.root.join(MANAGED_NAME))
+        .map_err(LeaseError::Barge)?;
+    let area = super::pool_backing(&opened.root, &opened.config)?
+        .existing_pool_area(&storage, slot.area_folder())
+        .map_err(LeaseError::Barge)?;
+    let hold = area
+        .try_hold_once(root, barge::Mode::Exclusive)
+        .map_err(|error| LeaseError::Barge(error.to_string()))?
+        .ok_or(LeaseError::Busy)?;
+    let path = opened.slot_path(slot.id)?;
+    if crate::storage::slot_root_identity(&path, slot.area_folder(), root).is_none() {
+        return Err(LeaseError::UnknownAccounting);
+    }
+    Ok(Some(hold))
 }
 
 pub fn status(pool: &Path) -> Result<PoolStatus, LeaseError> {

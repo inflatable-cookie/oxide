@@ -977,14 +977,14 @@ fn output_initialization_accepts_a_lost_slot_from_an_earlier_boot() {
 }
 
 /// A quarantined lost slot whose holder started before this boot session
-/// is released and deleted whole through the existing path. A group
+/// is deleted whole through held eviction. A group
 /// number that is live now does not keep it: it belongs to no writer of an
 /// earlier session. The same record with a current-session holder is kept
 /// (the counterfactual).
 #[cfg(target_os = "macos")]
 #[test]
 #[allow(unsafe_code, reason = "Calls libc getpgrp")]
-fn a_lost_slot_from_an_earlier_boot_is_released_and_deleted_whole() {
+fn a_lost_slot_from_an_earlier_boot_is_deleted_whole() {
     let base =
         std::env::var_os("OXIDE_TASK_SCRATCH_ROOT").map_or_else(std::env::temp_dir, PathBuf::from);
     let root = base.join(format!(
@@ -1058,9 +1058,6 @@ fn a_lost_slot_from_an_earlier_boot_is_released_and_deleted_whole() {
     quarantine(1);
     let (state, stamp) = store.stamped_writer_state().unwrap();
     store.recover_for_slot(&state, stamp.as_ref()).unwrap();
-    // The decision is committed under the pool lock; Barge's eviction and
-    // deletion are the settle's work, with that lock released.
-    oxide_storage::lease::managed::settle_pending_evictions(&store.pool).unwrap();
     assert!(!slot_dir.exists(), "the boot-closed slot was not deleted");
     assert!(
         store.load().unwrap().records.is_empty(),
@@ -2303,7 +2300,7 @@ fn recover_settled_survives_a_reload_that_drops_a_record() {
     let flushes = std::cell::Cell::new(0);
     let mut state = store.load().unwrap();
     store
-        .recover_settled_with(&mut state, |store, _slot, _record| {
+        .recover_settled_with(&mut state, None, |store, _slot, _record| {
             flushes.set(flushes.get() + 1);
             // The flush retires the record, and the reload that follows
             // no longer holds it.
@@ -2330,7 +2327,7 @@ fn recover_settled_finds_its_record_after_a_reload_reorders_them() {
         crashed_record_beside_a_live_one("recover-reorders");
     let mut state = store.load().unwrap();
     store
-        .recover_settled_with(&mut state, |store, _slot, _record| {
+        .recover_settled_with(&mut state, None, |store, _slot, _record| {
             let mut reloaded = store.load()?;
             reloaded.records.reverse();
             store.save(&reloaded)?;
@@ -2358,6 +2355,18 @@ fn admission_is_free(control: &Path) -> bool {
         .unwrap()
         .expect("the admission lock file exists");
     try_admission(control, file).unwrap().is_some()
+}
+
+fn assert_recovery_locks(store: &Store, record_id: u64) {
+    assert!(admission_is_free(&store.control));
+    assert!(File::open(store.pool.join("lock"))
+        .unwrap()
+        .try_lock()
+        .is_ok());
+    assert!(matches!(
+        probe_lock(&store.lock_path(record_id), true).unwrap(),
+        Probe::Held
+    ));
 }
 
 /// Regression (oxide#440): a removable return flushes the volume before it
@@ -2463,9 +2472,6 @@ fn a_crash_after_the_return_flush_recovers_through_a_fresh_flush() {
     // Cargo's group was recorded and is now empty.
     let flushed = store.flush_outside_admission(|_| Ok(Duration::from_millis(1)));
     assert!(matches!(flushed, Some(Ok(_))), "the flush succeeded");
-    // The slot's Barge root hold stays with the ledger. Dropping it lets the
-    // pool's own reconciliation (`recover_abandoned_holds`) mark the row idle
-    // before Oxide's recovery runs, which this test does not model.
     let root_hold = leased.root_hold.take();
     drop(leased);
     let mut group = std::process::Command::new("true")
@@ -2484,24 +2490,26 @@ fn a_crash_after_the_return_flush_recovers_through_a_fresh_flush() {
     record.process_group = Some(group_id);
     store.save(&state).unwrap();
 
-    // Recovery is the production path: the record is settled outside admission
-    // and its flush runs with admission free.
-    let recovery_flushes = std::cell::Cell::new(0);
-    let admitted_during_flush = std::cell::Cell::new(None);
-    let control = store.control.clone();
     let (snapshot, stamp) = store.stamped_writer_state().unwrap();
+    assert!(!store
+        .recover_for_slot_with(&snapshot, stamp.as_ref(), |_| panic!(
+            "root hold still alive"
+        ))
+        .unwrap());
+    drop(root_hold);
+
+    let recovery_flushes = std::cell::Cell::new(0);
     store
-        .recover_for_slot_with(&snapshot, stamp.as_ref(), |_| {
-            admitted_during_flush.set(Some(admission_is_free(&control)));
+        .recover_for_slot_with(&snapshot, stamp.as_ref(), |store| {
+            assert_recovery_locks(store, record_id);
+            let ledger = oxide_storage::lease::managed::snapshot(&store.pool).unwrap();
+            assert_eq!(ledger.slots[0].state, SlotOccupancy::Held);
+            let state = store.load().unwrap();
+            assert!(state.records[0].pending_recovery.is_some());
             recovery_flushes.set(recovery_flushes.get() + 1);
             Ok(Duration::from_millis(1))
         })
         .expect("recovery settles the crashed slot");
-    assert_eq!(
-        admitted_during_flush.get(),
-        Some(true),
-        "the recovery flush ran with the admission lock free"
-    );
     assert_eq!(
         recovery_flushes.get(),
         1,
@@ -2527,8 +2535,85 @@ fn a_crash_after_the_return_flush_recovers_through_a_fresh_flush() {
             .all(|slot| slot.slot_id != slot_id || slot.state != SlotOccupancy::Held),
         "the recovered slot is no longer held"
     );
-    drop(root_hold);
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_failed_crash_recovery_flush_keeps_the_slot_held() {
+    let (root, mut store, key) = lease_fixture("recovery-flush-fails");
+    let leased = lease(&store, &key, None).unwrap();
+    let (record_id, slot_id) = (leased.record_id(), leased.slot_id.clone());
+    drop(leased);
+    store.backend = Backend::ApfsVolume;
+
+    let (state, stamp) = store.stamped_writer_state().unwrap();
+    assert!(store
+        .recover_for_slot_with(&state, stamp.as_ref(), |store| {
+            assert_recovery_locks(store, record_id);
+            Err(LeaseError::Io("injected flush failure".to_owned()))
+        })
+        .unwrap());
+    let state = store.load().unwrap();
+    assert_eq!(state.records[0].phase, Phase::Retired);
+    assert_eq!(state.records[0].lost.as_ref().unwrap().slot_id, slot_id);
+    assert!(state.flushes[0].error.is_some());
+    assert_eq!(state.recoveries, []);
+    let ledger = oxide_storage::lease::managed::snapshot(&store.pool).unwrap();
+    assert_eq!(ledger.slots[0].state, SlotOccupancy::Held);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn reset_flushes_an_idle_removable_slot_before_settling_its_record() {
+    for (label, backend, fails) in [
+        ("directory", Backend::DirectoryBudget, false),
+        ("removable", Backend::ApfsVolume, false),
+        ("failed", Backend::ApfsVolume, true),
+    ] {
+        let (root, mut store, key) = lease_fixture(label);
+        let leased = lease(&store, &key, None).unwrap();
+        let (record_id, slot_id) = (leased.record_id(), leased.slot_id.clone());
+        // The ledger is idle and the control record is still active.
+        oxide_storage::lease::managed::release(&store.pool, &leased.lease_id).unwrap();
+        drop(leased);
+        store.backend = backend;
+        if backend == Backend::ApfsVolume {
+            let _admission = store.admission().unwrap();
+            let mut state = store.load().unwrap();
+            assert_eq!(
+                store
+                    .recover_settled_or_defer(&mut state, &key.checkout)
+                    .unwrap(),
+                (false, true)
+            );
+            assert!(state.records[0].active());
+        }
+
+        let (state, stamp) = store.stamped_writer_state().unwrap();
+        let flushes = std::cell::Cell::new(0);
+        assert!(store
+            .recover_for_slot_with(&state, stamp.as_ref(), |store| {
+                assert_recovery_locks(store, record_id);
+                assert!(store.load().unwrap().records[0].active());
+                flushes.set(flushes.get() + 1);
+                if fails {
+                    Err(LeaseError::Io("injected flush failure".to_owned()))
+                } else {
+                    Ok(Duration::from_millis(1))
+                }
+            })
+            .unwrap());
+        let state = store.load().unwrap();
+        assert_eq!(flushes.get(), usize::from(backend == Backend::ApfsVolume));
+        assert_eq!(state.flushes.len(), flushes.get());
+        if fails {
+            assert_eq!(state.records[0].phase, Phase::Retired);
+            assert_eq!(state.records[0].lost.as_ref().unwrap().slot_id, slot_id);
+        } else {
+            assert_eq!(state.records[0].phase, Phase::Idle);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 }
 
 /// Regression (oxide#440): an explicit recovery of an interrupted slot flushes
@@ -2536,7 +2621,7 @@ fn a_crash_after_the_return_flush_recovers_through_a_fresh_flush() {
 /// settlement.
 #[test]
 fn recover_interrupted_flushes_outside_admission() {
-    let (root, mut store, crashed, _live, _root_hold) =
+    let (root, mut store, crashed, _live, root_hold) =
         crashed_record_beside_a_live_one("recover-interrupted-outside-admission");
     store.backend = Backend::ApfsVolume;
     // Cargo's group was never recorded, so only an explicit recovery settles
@@ -2561,8 +2646,10 @@ fn recover_interrupted_flushes_outside_admission() {
         .clone();
     let control = store.control.clone();
     let admitted_during_flush = std::cell::Cell::new(None);
+    drop(root_hold);
     store
         .recover_interrupted_with(&slot_id, |_| {
+            assert_recovery_locks(&store, crashed);
             admitted_during_flush.set(Some(admission_is_free(&control)));
             Ok(Duration::from_millis(1))
         })
@@ -2595,8 +2682,14 @@ fn the_clean_sweep_defers_a_removable_recovery_flush() {
         crashed_record_beside_a_live_one("sweep-defers-flush");
     store.backend = Backend::ApfsVolume;
     let mut state = store.load().unwrap();
+    let checkout = state
+        .records
+        .iter()
+        .find(|record| record.id == crashed)
+        .and_then(|record| record.checkout.clone())
+        .unwrap();
     let (_changed, deferred) = store
-        .recover_settled_or_defer(&mut state)
+        .recover_settled_or_defer(&mut state, &checkout)
         .expect("the sweep runs");
     assert!(deferred, "the removable recovery is deferred");
     let persisted = store.load().unwrap();

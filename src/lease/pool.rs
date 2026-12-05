@@ -243,6 +243,18 @@ struct PoolConfig {
     volume: Option<VolumeConfig>,
 }
 
+impl PoolConfig {
+    /// Removable holds stay fenced until the front door can prove closure
+    /// and flush under the command record lock.
+    fn reconciles_abandoned_holds(&self) -> bool {
+        #[cfg(test)]
+        if injected::DEFER_ABANDONED_HOLDS.get() {
+            return false;
+        }
+        self.backend == BUDGET_BACKEND_DIRECTORY_V1
+    }
+}
+
 /// Where an `apfs-volume-v1` pool keeps its payload: `payload_dir` directly
 /// under the mount root of the volume with this UUID. Config, ledger and
 /// lock stay in the internal pool directory.
