@@ -66,6 +66,22 @@ impl SlotKey {
             &destination,
             incremental,
         );
+        if std::env::var_os("OXIDE_SLOT_KEY_DEBUG").is_some_and(|value| value == "1") {
+            eprintln!(
+                "oxide: slot key {}",
+                serde_json::json!({
+                    "checkout": checkout,
+                    "identity": identity,
+                    "recipe": recipe,
+                    "rustc_vv": rustc,
+                    "target": target,
+                    "backend": BACKEND,
+                    "destination": destination.strip_prefix('\n').unwrap_or(&destination),
+                    "incremental": incremental,
+                    "compatibility": compatibility,
+                })
+            );
+        }
         Ok(Self {
             checkout,
             identity,
@@ -848,6 +864,60 @@ mod tests {
             ))
         );
         fs::remove_dir_all(&dir).expect("remove scratch");
+    }
+
+    #[test]
+    fn worktrees_share_a_key_only_when_all_key_inputs_match() {
+        let dir = scratch("worktree-key");
+        let repo = dir.join("repo");
+        let other = dir.join("other");
+        fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "root",
+        ]);
+        git(&["worktree", "add", "--detach", "-q", other.to_str().unwrap()]);
+        let first = SlotKey::resolve_in(&repo, "quick", Some("target"), "", "").unwrap();
+        let second = SlotKey::resolve_in(&other, "quick", Some("target"), "", "").unwrap();
+        assert_eq!(first.identity, second.identity);
+        assert_eq!(first.compatibility, second.compatibility);
+        let key = |identity, recipe, rustc, target, destination, incremental| {
+            compatibility_key(identity, recipe, rustc, target, destination, incremental)
+        };
+        let baseline = key("repo", "quick", "compiler", "target", "", "");
+        for different in [
+            key("other", "quick", "compiler", "target", "", ""),
+            key("repo", "debug", "compiler", "target", "", ""),
+            key("repo", "quick", "other", "target", "", ""),
+            key("repo", "quick", "compiler", "other", "", ""),
+            key(
+                "repo",
+                "quick",
+                "compiler",
+                "target",
+                "\noutputs-3 root debug",
+                "",
+            ),
+            key("repo", "quick", "compiler", "target", "", "false"),
+        ] {
+            assert_ne!(baseline, different);
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

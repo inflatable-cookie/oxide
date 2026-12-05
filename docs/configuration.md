@@ -79,6 +79,7 @@ For local leases, Oxide keeps its private Kache store beside the selected pool's
 | `OXIDE_COMPILER_CACHE` | `auto` (default) or `off`; overrides `[compiler_cache] mode`. |
 | `OXIDE_ALLOW_RUSTC_WRAPPER=1` | Keep an inherited `rustc` wrapper such as sccache. Leased builds bypass it by default. When you keep it, Oxide's interruption and toolchain-identity guarantees no longer cover the build. |
 | `OXIDE_RUN_RESULT` | File to write result JSON for direct `oxide check`, `clippy`, `test` or `nextest run`. `--run-result` wins. |
+| `OXIDE_SLOT_KEY_DEBUG` | `1` prints the slot key inputs to stderr, including checkout and output paths. |
 | `OXIDE_TIMING` | `1` prints per-command phase timing; `trace` also records admission-lock intervals. |
 | `OXIDE_TRACE_RELEASE=1` | Print phase lines to stderr for command closeout diagnosis. |
 

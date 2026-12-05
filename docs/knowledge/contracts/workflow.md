@@ -229,14 +229,32 @@ At the project slot cap, Oxide first prefers taking over an idle compatible slot
   the repository. Worktrees, clones and forks of one repository match. A shallow
   clone without its root commit falls back to the normalised `origin` URL.
   Outside Git, the canonical workspace root is used, with no cross-checkout reuse.
-- **Slot key:** repository identity, the recipe key (`quick:dev-recipe-2`,
-  `debug:dev-recipe-2` or `release`), the resolved toolchain (`rustc -vV` of
-  `RUSTC` or `rustc`, run in the command's working directory), the target triple,
-  the codegen backend, and the effective incremental setting (`CARGO_INCREMENTAL`,
-  then `build.incremental`, then the profile; a modelable `nextest run` resolves
-  like `test`, while any other external tool keeps the unknown-setting slot). A checkout that writes outputs into
-  a root also keys its destination. A different key never shares intermediates.
-  Oxide does not select or pin a toolchain. `rustup` does.
+- **Slot key:** the repository identity digest; recipe (`quick:dev-recipe-2`,
+  `debug:dev-recipe-2`, `release`, or `quick:dev-recipe-2:no-dep-debug`);
+  digest of `rustc -vV` from `RUSTC` or `rustc` in the caller's working
+  directory; explicit target, else `CARGO_BUILD_TARGET`, else the compiler's
+  host; the `default` codegen backend; output destination facts; and the
+  effective incremental discriminator. Oxide does not select or pin a
+  toolchain. `rustup` does.
+- **Incremental:** `CARGO_INCREMENTAL`, then Cargo's build and profile
+  configuration, determines the setting. The recipe default has an empty
+  discriminator; the opposite setting and an unknown setting have separate
+  discriminators. A modelable `nextest run` resolves like `test`, so it agrees
+  with check and clippy when the effective test and dev settings agree. A
+  genuine difference or an unmodelled external tool stays separate.
+- **Destination:** an unconverted or detached checkout adds no destination.
+  An owned whole-target root keys its nonce, kind, path, volume and generation;
+  a profile layout keys those facts and each declared member, or `real` plus
+  the member for a local directory. Permanent mode auto-adopts eligible fresh
+  checkouts before keying, giving each checkout its own owned root, nonce and
+  generation. Thus these checkouts do not share keys. For a default profile
+  layout, check and clippy declare `debug`, while an `exec` without explicit
+  outputs derives all receipt members, typically `debug` and `release`; their
+  keys differ even in the same checkout. This preserves the binding between a
+  slot and its output root. A different key never shares intermediates.
+- **Diagnosis:** `OXIDE_SLOT_KEY_DEBUG=1` prints one JSON breakdown to stderr
+  when a leased command computes its key. It includes checkout and destination
+  paths and the exact `rustc -vV` output. It does not alter the key.
 
 ### Slots and layout
 
