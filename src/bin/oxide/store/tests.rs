@@ -4310,13 +4310,14 @@ fn a_refused_count_replacement_never_adds_a_thirteenth_project_slot() {
 /// hold descriptor after its parent `oxide` process released/exited).
 fn hold_slot_barge_externally(store: &Store, slot_id: &str) -> barge::Hold {
     use oxide_storage::storage::{PoolBacking, PoolStorage};
+    let slot_id = slot_id.parse::<u64>().expect("numeric slot ID");
     let ledger: serde_json::Value =
         serde_json::from_slice(&fs::read(store.pool.join("ledger.json")).unwrap()).unwrap();
     let slot = ledger["slots"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|entry| entry["id"] == slot_id)
+        .find(|entry| entry["id"].as_u64() == Some(slot_id))
         .expect("slot in ledger");
     let root_id = slot["root"].as_str().expect("owned Barge root id");
     let area_folder = slot["dir"]
