@@ -77,9 +77,11 @@ with `$BARGE_SHARED_CACHE_DIR/kache` as the shared local store, capped at
 `12GiB`. `off` disables it. Activation also requires an existing shared
 directory, an executable `kache` on `PATH`, no inherited `KACHE_CONFIG`,
 `KACHE_HOST_CONFIG`, `KACHE_SOCKET_PATH`, `KACHE_RUNTIME_DIR` or
-`KACHE_CACHE_DIR`, and no `/etc/kache/config.toml`. If any requirement or
-directory check fails, Oxide sets `RUSTC_WRAPPER` to the empty string and
-continues the build. Kache's target-directory maintenance and seeding
+`KACHE_CACHE_DIR`, and no `/etc/kache/config.toml`. Its runtime and socket are
+keyed by the shared store the same way, so every in-slot command that uses one
+store shares one daemon instead of one per slot work directory. If any
+requirement or directory check fails, Oxide sets `RUSTC_WRAPPER` to the empty
+string and continues the build. Kache's target-directory maintenance and seeding
 mutators remain disabled.
 
 ### `oxide exec`: Cargo-wrapping tools
@@ -913,7 +915,7 @@ explicit recovery.
 
 ## Inherited rustc wrapper
 
-**Rustc wrapper.** For local leased commands, Oxide uses Kache found on `PATH` when `[compiler_cache] mode` (or `OXIDE_COMPILER_CACHE`) is `auto` and private setup succeeds. It creates a private same-volume store and a private local-only config, runtime and socket. A private wrapper restores those settings after Cargo applies its environment configuration and disables target-directory maintenance. Ambient Kache settings or a host config cause a fail-closed bypass, as does unverified private state. Nested Oxide commands recognize the complete, verified Oxide-managed environment; foreign settings still bypass Kache. Concurrent first setup publishes complete private files and serializes directory ownership marking. Status reports the decision. [Barge in-slot commands](#barge-in-slot-execution) use their shared cache directory.
+**Rustc wrapper.** For local leased commands, Oxide uses Kache found on `PATH` when `[compiler_cache] mode` (or `OXIDE_COMPILER_CACHE`) is `auto` and private setup succeeds. It creates a private same-volume store and a private local-only config, runtime and socket. The runtime directory, config and socket live under one machine-wide short root — `/private/tmp` on macOS, `/tmp` elsewhere — in an owner-only `ok-<uid>-<store-hash>` directory keyed by the store, its size cap and the effective uid, never by `TMPDIR`, the checkout or the working directory. Every build on the host that uses one store therefore reaches one runtime and one `kache-engine daemon`, so the daemon count stays bounded however many scratch or temporary directories run builds, and no daemon writes into per-run scratch. A runtime directory with a foreign owner, a mode other than `0700`, or a non-directory entry is refused like the other private state. The daemon also exits after 30 minutes idle (`[cache] daemon_idle_timeout_secs`, [Kache's idle shutdown](https://github.com/kunobi-ninja/kache/blob/main/docs/daemon/lifecycle.mdx#idle-shutdown)); the next build restarts it. A private wrapper restores those settings after Cargo applies its environment configuration and disables target-directory maintenance. Ambient Kache settings or a host config cause a fail-closed bypass, as does unverified private state. Nested Oxide commands recognize the complete, verified Oxide-managed environment; foreign settings still bypass Kache. Concurrent first setup publishes complete private files and serializes directory ownership marking. Status reports the decision. [Barge in-slot commands](#barge-in-slot-execution) use their shared cache directory.
 
 Otherwise Oxide sets `RUSTC_WRAPPER=""`, bypassing inherited wrappers such as sccache. The override beats Cargo config and child Cargo calls inherit it. Plain Cargo is untouched. `RUSTC_WORKSPACE_WRAPPER` and the clippy driver are untouched. `OXIDE_ALLOW_RUSTC_WRAPPER=1` keeps the inherited wrapper instead; interruption and toolchain identity for that path remain unqualified.
 
