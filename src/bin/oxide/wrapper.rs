@@ -835,7 +835,67 @@ pub fn status_line(policy: Policy, inherited: &Inherited) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::time::{Duration, Instant};
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new(label: &str) -> Self {
+            let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
+                .map_or_else(std::env::temp_dir, PathBuf::from);
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos());
+            let root = base.join(format!(
+                "oxide-wrapper-{label}-{}-{nonce}",
+                std::process::id()
+            ));
+            std::fs::create_dir(&root).expect("fixture directory");
+            Self(root)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[allow(unsafe_code, reason = "Calls libc mkfifo")]
+    fn create_fifo(path: &Path) {
+        let name = CString::new(path.as_os_str().as_bytes()).expect("FIFO path has no NUL");
+        // SAFETY: `name` is NUL-terminated and points inside the test fixture.
+        let result = unsafe { libc::mkfifo(name.as_ptr(), 0o600) };
+        assert_eq!(
+            result,
+            0,
+            "cannot create FIFO: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+
+    fn wait_child_with_timeout(child: &mut Child, timeout: Duration) -> ExitStatus {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = child.try_wait().expect("wait for FIFO test child") {
+                return status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("FIFO lock test child exceeded {timeout:?}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     #[allow(
         clippy::unnecessary_wraps,
@@ -893,6 +953,72 @@ mod tests {
         }
         candidate.inspect().unwrap();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn kache_setup_lock_refuses_a_symlink_without_touching_its_target() {
+        let root = Fixture::new("lock-symlink");
+        let cache = root.path().join("cache");
+        let target = root.path().join("lock-target");
+        let lock = root.path().join(".cache.oxide-lock");
+        std::fs::write(&target, b"keep this target").expect("lock target");
+        symlink(&target, &lock).expect("symlink lock entry");
+
+        let error = private_cache_dir(&cache).expect_err("symlink lock is refused");
+        assert!(
+            error.starts_with("cannot open Kache setup lock:"),
+            "symlink must be rejected by open: {error}"
+        );
+        assert!(!cache.exists(), "setup must not create the cache directory");
+        assert_eq!(
+            std::fs::read(&target).expect("read lock target"),
+            b"keep this target"
+        );
+        assert_eq!(std::fs::read_link(&lock).expect("read symlink"), target);
+    }
+
+    #[test]
+    fn kache_setup_lock_refuses_a_fifo_without_blocking() {
+        const CHILD_CACHE_ENV: &str = "OXIDE_TEST_KACHE_FIFO_CACHE";
+        const CHILD_MARKER: &str = "fifo-child-entered";
+
+        if let Some(cache) = std::env::var_os(CHILD_CACHE_ENV) {
+            let cache = PathBuf::from(cache);
+            std::fs::write(
+                cache.parent().expect("cache parent").join(CHILD_MARKER),
+                b"entered",
+            )
+            .expect("mark FIFO test child entry");
+            let error = private_cache_dir(&cache).expect_err("FIFO lock is refused");
+            assert!(
+                error.starts_with("cannot open Kache setup lock:"),
+                "FIFO must be rejected by open: {error}"
+            );
+            return;
+        }
+
+        let root = Fixture::new("lock-fifo");
+        let cache = root.path().join("cache");
+        let lock = root.path().join(".cache.oxide-lock");
+        create_fifo(&lock);
+
+        let mut child = Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "wrapper::tests::kache_setup_lock_refuses_a_fifo_without_blocking",
+                "--nocapture",
+            ])
+            .env(CHILD_CACHE_ENV, &cache)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn bounded FIFO test child");
+        let status = wait_child_with_timeout(&mut child, Duration::from_secs(5));
+        assert!(status.success(), "FIFO test child failed: {status}");
+        assert_eq!(
+            std::fs::read(root.path().join(CHILD_MARKER)).expect("child ran the FIFO case"),
+            b"entered"
+        );
     }
 
     #[test]
