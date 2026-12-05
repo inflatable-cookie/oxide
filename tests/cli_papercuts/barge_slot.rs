@@ -23,6 +23,17 @@ const KACHE_MUTATORS: [&str; 7] = [
     "KACHE_SEED_NEW_TARGETS",
 ];
 
+/// The debug test hook keeps the shared runtime relative to the child's working
+/// directory, so a recorded Kache path resolves against it.
+fn child_path(root: &Path, value: &str) -> PathBuf {
+    let path = PathBuf::from(value);
+    if path.is_absolute() {
+        path
+    } else {
+        root.join(path)
+    }
+}
+
 #[test]
 fn in_slot_wires_cargo_and_exec_without_local_custody() {
     let scratch = Scratch::new("cli-papercuts");
@@ -133,7 +144,7 @@ fn in_slot_kache_is_shared_capped_and_used_by_cargo_and_exec() {
             !env["RUSTC_WRAPPER"].is_empty(),
             "Kache was not selected: {env:#?}"
         );
-        let shim = std::path::PathBuf::from(&env["RUSTC_WRAPPER"]);
+        let shim = child_path(root, &env["RUSTC_WRAPPER"]);
         assert_ne!(shim, kache);
         assert_eq!(
             fs::metadata(&shim).unwrap().permissions().mode() & 0o777,
@@ -146,7 +157,7 @@ fn in_slot_kache_is_shared_capped_and_used_by_cargo_and_exec() {
         assert_eq!(env["KACHE_MAX_SIZE"], "12GiB");
         assert_eq!(env["KACHE_LOCAL_ONLY"], "1");
         assert_eq!(env["KACHE_HOST_CONFIG"], "");
-        let runtime = std::path::PathBuf::from(&env["KACHE_RUNTIME_DIR"]);
+        let runtime = child_path(root, &env["KACHE_RUNTIME_DIR"]);
         assert_eq!(
             fs::metadata(runtime).unwrap().permissions().mode() & 0o777,
             0o700
@@ -155,7 +166,7 @@ fn in_slot_kache_is_shared_capped_and_used_by_cargo_and_exec() {
         for name in KACHE_MUTATORS {
             assert_eq!(env[name], "0", "{name}");
         }
-        let config = fs::read_to_string(&env["KACHE_CONFIG"]).unwrap();
+        let config = fs::read_to_string(child_path(root, &env["KACHE_CONFIG"])).unwrap();
         assert!(
             config.contains(&format!(
                 "local_store = {:?}",
@@ -177,6 +188,10 @@ fn in_slot_kache_is_shared_capped_and_used_by_cargo_and_exec() {
         }
         assert!(config.contains("local_only = true"), "{config}");
         assert!(config.contains("ignore_env = false"), "{config}");
+        assert!(
+            config.contains("daemon_idle_timeout_secs = 1800"),
+            "{config}"
+        );
     }
     assert!(!pool.exists());
 }
