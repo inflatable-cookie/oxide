@@ -249,14 +249,20 @@ fn kache_runtime_root() -> Result<RuntimeRoot, String> {
             relative: true,
         });
     }
-    Ok(RuntimeRoot {
+    Ok(machine_runtime_root())
+}
+
+/// The every-day root for debug and release binaries. It selects a path and
+/// creates nothing.
+fn machine_runtime_root() -> RuntimeRoot {
+    RuntimeRoot {
         path: PathBuf::from(if cfg!(target_os = "macos") {
             "/private/tmp"
         } else {
             "/tmp"
         }),
         relative: false,
-    })
+    }
 }
 
 /// Integration tests opt into a cwd-relative directory inside assigned scratch;
@@ -988,12 +994,11 @@ mod tests {
 
     #[test]
     fn runtime_state_is_shared_per_store_and_uid() {
-        // A short synthetic root: the test only inspects the derived paths, so
-        // nothing is created and the socket stays under its length limit.
-        let root = RuntimeRoot {
-            path: PathBuf::from("/tmp/oxide-kache-runtime-test"),
-            relative: false,
-        };
+        // The production root, so this checks the paths an ordinary binary
+        // selects. `candidate_for` only derives paths: it creates nothing, which
+        // keeps machine-wide state out of tests.
+        let root = machine_runtime_root();
+        assert!(!root.relative);
         let store = Path::new("/builds/oxide/oxide-kache-cache-v1");
         let candidate = |store: &Path, max_size| {
             candidate_for(
@@ -1013,7 +1018,10 @@ mod tests {
         assert_eq!(one.config, two.config);
         assert_eq!(one.socket, two.socket);
         assert_eq!(one.shim, two.shim);
+        assert!(one.runtime.is_absolute());
         assert_eq!(one.runtime.parent(), Some(root.path.as_path()));
+        assert!(!one.runtime.exists(), "selecting a path creates no state");
+        assert!(!one.socket.exists(), "selecting a path creates no state");
         assert!(
             one.socket.as_os_str().as_bytes().len() < KACHE_SOCKET_PATH_LIMIT,
             "socket path must stay short"

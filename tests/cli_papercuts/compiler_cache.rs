@@ -220,54 +220,6 @@ fn unsafe_shared_runtime_falls_back_without_failing_the_build() {
     assert!(String::from_utf8_lossy(&status.stdout).contains("owner-only"));
 }
 
-/// A machine-wide runtime directory the test creates outside assigned scratch
-/// is removed again, with the setup lock Oxide keeps beside it.
-struct RemoveRuntimeOnDrop(std::path::PathBuf);
-
-impl Drop for RemoveRuntimeOnDrop {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-        if let (Some(name), Some(parent)) = (self.0.file_name(), self.0.parent()) {
-            let _ = fs::remove_file(parent.join(format!(".{}.oxide-lock", name.to_string_lossy())));
-        }
-    }
-}
-
-#[test]
-fn debug_binary_without_the_test_hook_uses_the_shared_root() {
-    let scratch = Scratch::new("cli-papercuts");
-    let root = scratch.path();
-    fixture(root);
-    let long_tmp = root.join(format!("tmp-{}", "y".repeat(120)));
-    fs::create_dir_all(&long_tmp).unwrap();
-    let output = run(command(root)
-        .arg("check")
-        .env("TMPDIR", &long_tmp)
-        .env("OXIDE_TASK_SCRATCH_ROOT", root)
-        .env_remove("OXIDE_TEST_INTERNAL_ROOT")
-        .env_remove("OXIDE_TEST_KACHE_SCRATCH_RUNTIME"));
-    let log = super::environment_file(&root.join("record"));
-    let runtime = std::path::PathBuf::from(&log["KACHE_RUNTIME_DIR"]);
-    let _cleanup = RemoveRuntimeOnDrop(runtime.clone());
-    assert!(runtime.is_absolute(), "{}", runtime.display());
-    // The runtime no longer follows the command's temporary directory, however
-    // long or unusual that directory is.
-    assert!(!runtime.starts_with(&long_tmp), "{}", runtime.display());
-    assert!(!runtime.starts_with(root), "{}", runtime.display());
-    assert!(log["KACHE_SOCKET_PATH"].len() < 100, "{log:#?}");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("compiler cache: kache"), "{stderr}");
-
-    let output = run(command(root)
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .arg("status")
-        .env("TMPDIR", &long_tmp)
-        .env("OXIDE_TASK_SCRATCH_ROOT", root)
-        .env_remove("OXIDE_TEST_KACHE_SCRATCH_RUNTIME"));
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("compiler cache: kache"), "{stdout}");
-}
-
 #[test]
 fn config_precedence_and_inherited_kache_settings_fail_closed() {
     let scratch = Scratch::new("cli-papercuts");
