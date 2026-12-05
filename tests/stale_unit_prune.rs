@@ -96,8 +96,18 @@ fn run_oxide(scratch: &Path, checkout: &Path, pool: &Path, args: &[&str]) -> Out
         .env("TMPDIR", scratch)
         .env("TMP", scratch)
         .env("TEMP", scratch)
+        // Keep Kache's shared runtime directory inside this fixture: the debug
+        // hook refuses anything outside assigned scratch, and the compiler
+        // cache is only incidental to a pruning test.
+        .env("OXIDE_TEST_KACHE_SCRATCH_RUNTIME", "1")
+        .env("OXIDE_TASK_SCRATCH_ROOT", scratch)
         .args(args);
-    for name in ["RUSTUP_HOME", "CARGO_HOME", "LANG"] {
+    for name in [
+        "RUSTUP_HOME",
+        "CARGO_HOME",
+        "LANG",
+        "OXIDE_TEST_INTERNAL_ROOT",
+    ] {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
         }
