@@ -158,7 +158,7 @@ pub(crate) fn choose(
     inherited: Option<OsString>,
     pool: &std::path::Path,
     slot: &std::path::Path,
-    identity: Identity,
+    identity: &Identity,
 ) -> Result<Chosen, String> {
     choose_with(inherited, pool, slot, identity, MAX_SCRATCH_PATH_BYTES)
 }
@@ -170,7 +170,7 @@ pub(crate) fn choose_with(
     inherited: Option<OsString>,
     pool: &std::path::Path,
     slot: &std::path::Path,
-    identity: Identity,
+    identity: &Identity,
     bound: usize,
 ) -> Result<Chosen, String> {
     let pool_dev = fs::metadata(pool)
@@ -181,7 +181,7 @@ pub(crate) fn choose_with(
             return Ok(Chosen::Inherited(canonical));
         }
     }
-    prepare(slot, pool_dev, &identity, bound).map(Chosen::Oxide)
+    prepare(slot, pool_dev, identity, bound).map(Chosen::Oxide)
 }
 
 /// The inherited directory to keep, resolved canonically, when it is an
@@ -197,6 +197,7 @@ pub(crate) fn inheritable(value: &OsStr, pool_dev: u64) -> Option<PathBuf> {
     let meta = fs::metadata(&canonical).ok()?;
     (meta.is_dir() && meta.dev() == pool_dev && writable(&canonical)).then_some(canonical)
 }
+#[allow(unsafe_code, reason = "Calls libc faccessat")]
 fn writable(path: &std::path::Path) -> bool {
     let Ok(text) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
         return false;
@@ -320,6 +321,7 @@ const DIR_FLAGS: libc::c_int =
 impl Dir {
     /// Open `path` as a directory. Components above the last are resolved as
     /// any path is; the last one may not be a link.
+    #[allow(unsafe_code, reason = "Calls libc open")]
     pub(crate) fn open(path: &std::path::Path) -> std::io::Result<Self> {
         let name = c_string(path.as_os_str())?;
         // SAFETY: `name` is a valid NUL-terminated path that lives for the call.
@@ -331,15 +333,20 @@ impl Dir {
     }
 
     /// The device and inode of this directory.
+    #[allow(unsafe_code, reason = "Calls libc fstat")]
     pub(crate) fn identity(&self) -> std::io::Result<(u64, u64)> {
         let stat = stat_of(|stat| {
             // SAFETY: the descriptor is open for the call and `stat` is a valid out-pointer.
             unsafe { libc::fstat(self.0.as_raw_fd(), stat) }
         })?;
-        Ok((stat.st_dev as u64, stat.st_ino as u64))
+        Ok((
+            oxide_storage::volume::metadata_device_number(stat.st_dev),
+            stat.st_ino,
+        ))
     }
 
     /// One entry of this directory, read without following a link.
+    #[allow(unsafe_code, reason = "Calls libc fstatat")]
     pub(crate) fn entry(&self, name: &OsStr) -> std::io::Result<Entry> {
         let name = c_string(name)?;
         let stat = stat_of(|stat| {
@@ -354,14 +361,15 @@ impl Dir {
             }
         })?;
         Ok(Entry {
-            dev: stat.st_dev as u64,
-            ino: stat.st_ino as u64,
+            dev: oxide_storage::volume::metadata_device_number(stat.st_dev),
+            ino: stat.st_ino,
             uid: stat.st_uid,
             dir: stat.st_mode & libc::S_IFMT == libc::S_IFDIR,
         })
     }
 
     /// A child directory of this one, refused when the name is a link.
+    #[allow(unsafe_code, reason = "Calls libc openat")]
     pub(crate) fn open_dir(&self, name: &OsStr) -> std::io::Result<Self> {
         let name = c_string(name)?;
         // SAFETY: the descriptor is open and `name` is a valid NUL-terminated path.
@@ -369,6 +377,7 @@ impl Dir {
     }
 
     /// A regular child file, opened without following a link.
+    #[allow(unsafe_code, reason = "Calls libc openat")]
     pub(crate) fn open_file(&self, name: &OsStr) -> std::io::Result<std::fs::File> {
         let name = c_string(name)?;
         // SAFETY: the descriptor is open and `name` is a valid NUL-terminated path.
@@ -384,6 +393,7 @@ impl Dir {
 
     /// Unlink one entry of this directory; `dir` selects the directory form.
     /// A link is unlinked itself, never followed.
+    #[allow(unsafe_code, reason = "Calls libc unlinkat")]
     pub(crate) fn remove(&self, name: &OsStr, dir: bool) -> std::io::Result<()> {
         let name = c_string(name)?;
         let flags = if dir { libc::AT_REMOVEDIR } else { 0 };
@@ -416,6 +426,10 @@ fn c_string(name: &OsStr) -> std::io::Result<std::ffi::CString> {
     })
 }
 
+#[allow(
+    unsafe_code,
+    reason = "Takes ownership of a descriptor returned by libc"
+)]
 fn owned(fd: libc::c_int) -> std::io::Result<OwnedFd> {
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
@@ -424,10 +438,11 @@ fn owned(fd: libc::c_int) -> std::io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+#[allow(unsafe_code, reason = "Initializes the libc stat output buffer")]
 fn stat_of(call: impl FnOnce(*mut libc::stat) -> libc::c_int) -> std::io::Result<libc::stat> {
     // SAFETY: an all-zero `stat` is a valid buffer for the kernel to fill.
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-    if call(&mut stat) == 0 {
+    if call(&raw mut stat) == 0 {
         Ok(stat)
     } else {
         Err(std::io::Error::last_os_error())
@@ -683,6 +698,7 @@ fn remove_contents(dir: &Dir, dev: u64, label: &std::path::Path) -> Result<(), S
     }
 }
 
+#[allow(unsafe_code, reason = "Calls libc geteuid")]
 fn effective_uid() -> u32 {
     // SAFETY: geteuid has no preconditions and cannot fail.
     unsafe { libc::geteuid() }
@@ -731,7 +747,7 @@ mod tests {
             pool
         }
 
-        fn slot(&self, pool: &std::path::Path) -> PathBuf {
+        fn slot(pool: &std::path::Path) -> PathBuf {
             let slot = pool.join("slots").join("oxide").join("quick-1");
             fs::create_dir_all(slot.join("build")).expect("slot");
             slot
@@ -751,7 +767,7 @@ mod tests {
         inherited: Option<OsString>,
         pool: &std::path::Path,
         slot: &std::path::Path,
-        identity: Identity,
+        identity: &Identity,
     ) -> Result<Chosen, String> {
         choose_with(inherited, pool, slot, identity, 4096)
     }
@@ -760,7 +776,7 @@ mod tests {
         inherited: Option<OsString>,
         pool: &std::path::Path,
         slot: &std::path::Path,
-        identity: Identity,
+        identity: &Identity,
     ) -> Chosen {
         try_pick(inherited, pool, slot, identity).expect("the plan under test")
     }
@@ -770,7 +786,7 @@ mod tests {
         inherited: Option<OsString>,
         pool: &std::path::Path,
         slot: &std::path::Path,
-        identity: Identity,
+        identity: &Identity,
     ) -> Result<Chosen, String> {
         choose_with(inherited, pool, slot, identity, MAX_SCRATCH_PATH_BYTES)
     }
@@ -805,8 +821,8 @@ mod tests {
     fn an_unset_tmpdir_gets_one_owned_directory_and_overrides_the_aliases() {
         let fixture = Fixture::new("owned");
         let pool = fixture.pool();
-        let slot = fixture.slot(&pool);
-        let chosen = pick(None, &pool, &slot, identity("1", "lease-a"));
+        let slot = Fixture::slot(&pool);
+        let chosen = pick(None, &pool, &slot, &identity("1", "lease-a"));
         let owned = chosen.owned().expect("owned directory");
         assert_eq!(owned.path(), slot.join("scratch"));
         assert!(owned.path().is_dir());
@@ -841,7 +857,7 @@ mod tests {
     fn an_inherited_directory_on_the_pool_device_is_kept_canonically() {
         let fixture = Fixture::new("inherited");
         let pool = fixture.pool();
-        let slot = fixture.slot(&pool);
+        let slot = Fixture::slot(&pool);
         let inherited = pool.join("effigy-run");
         fs::create_dir_all(&inherited).expect("inherited");
         fs::write(inherited.join("evidence"), b"retained").expect("evidence");
@@ -849,13 +865,13 @@ mod tests {
             Some(inherited.clone().into_os_string()),
             &pool,
             &slot,
-            identity("1", "lease-a"),
+            &identity("1", "lease-a"),
         );
         match &chosen {
             Chosen::Inherited(path) => {
-                assert_eq!(path, &fs::canonicalize(&inherited).expect("canonical"))
+                assert_eq!(path, &fs::canonicalize(&inherited).expect("canonical"));
             }
-            other => panic!("expected the inherited directory, got {other:?}"),
+            other @ Chosen::Oxide(_) => panic!("expected the inherited directory, got {other:?}"),
         }
         assert!(chosen.owned().is_none());
         assert!(!slot.join(SCRATCH_NAME).exists());
@@ -888,7 +904,7 @@ mod tests {
         // canonical directory this decision qualified.
         let fixture = Fixture::new("canonical");
         let pool = fixture.pool();
-        let slot = fixture.slot(&pool);
+        let slot = Fixture::slot(&pool);
         let real = pool.join("real-tmp");
         fs::create_dir_all(&real).expect("real");
         let link = fixture.0.join("link");
@@ -901,14 +917,14 @@ mod tests {
             Some(link.clone().into_os_string()),
             &pool,
             &slot,
-            identity("1", "lease-a"),
+            &identity("1", "lease-a"),
         );
         match &chosen {
             Chosen::Inherited(path) => {
                 assert_eq!(path, &fs::canonicalize(&real).expect("canonical"));
                 assert_ne!(path, &link, "the raw link text reached the child");
             }
-            other => panic!("expected the inherited directory, got {other:?}"),
+            other @ Chosen::Oxide(_) => panic!("expected the inherited directory, got {other:?}"),
         }
     }
 
@@ -916,7 +932,7 @@ mod tests {
     fn a_rejected_inherited_value_is_replaced_by_the_owned_directory() {
         let fixture = Fixture::new("replaced");
         let pool = fixture.pool();
-        let slot = fixture.slot(&pool);
+        let slot = Fixture::slot(&pool);
         let other = std::env::temp_dir();
         assert_eq!(inheritable(OsStr::new(""), device(&pool)), None);
         assert_eq!(
@@ -945,7 +961,7 @@ mod tests {
             file.clone().into_os_string(),
             escaped.into_os_string(),
         ] {
-            let chosen = pick(Some(value), &pool, &slot, identity("1", "lease-a"));
+            let chosen = pick(Some(value), &pool, &slot, &identity("1", "lease-a"));
             assert!(chosen.owned().is_some(), "not replaced: {chosen:?}");
         }
         if device(&other) != device(&pool) {
@@ -957,11 +973,11 @@ mod tests {
     fn an_unpreparable_owned_directory_refuses_instead_of_leaving_the_default() {
         let fixture = Fixture::new("refuse");
         let pool = fixture.pool();
-        let slot = fixture.slot(&pool);
+        let slot = Fixture::slot(&pool);
         // A path over the socket bound.
         let long = pool.join("slots").join("x".repeat(40)).join("quick-1");
         fs::create_dir_all(long.join("build")).expect("slot");
-        match pick_bounded(None, &pool, &long, identity("1", "lease-a")) {
+        match pick_bounded(None, &pool, &long, &identity("1", "lease-a")) {
             Err(reason) => {
                 assert!(reason.contains("Unix-socket bound"), "{reason}");
                 assert!(reason.contains("bytes"), "{reason}");
@@ -973,7 +989,7 @@ mod tests {
         let scratch = slot.join(SCRATCH_NAME);
         fs::create_dir_all(&scratch).expect("scratch");
         fs::write(scratch.join("not-ours"), b"keep").expect("foreign");
-        match try_pick(None, &pool, &slot, identity("1", "lease-a")) {
+        match try_pick(None, &pool, &slot, &identity("1", "lease-a")) {
             Err(reason) => assert!(reason.contains("marker"), "{reason}"),
             Ok(other) => panic!("expected a refusal, got {other:?}"),
         }
@@ -985,7 +1001,7 @@ mod tests {
         let keep = elsewhere.join("keep");
         fs::write(&keep, b"keep").expect("keep");
         std::os::unix::fs::symlink(&elsewhere, &scratch).expect("symlink");
-        match try_pick(None, &pool, &slot, identity("1", "lease-a")) {
+        match try_pick(None, &pool, &slot, &identity("1", "lease-a")) {
             Err(reason) => assert!(reason.contains("real directory"), "{reason}"),
             Ok(other) => panic!("expected a refusal, got {other:?}"),
         }
@@ -996,8 +1012,8 @@ mod tests {
     fn the_owner_marker_binds_pool_slot_and_incarnation() {
         let fixture = Fixture::new("marker");
         let pool = fixture.pool();
-        let slot = fixture.slot(&pool);
-        let chosen = pick(None, &pool, &slot, identity("7", "lease-a"));
+        let slot = Fixture::slot(&pool);
+        let chosen = pick(None, &pool, &slot, &identity("7", "lease-a"));
         let owned = chosen.owned().expect("owned");
         let text = fs::read_to_string(owned.path().join(OWNER_NAME)).expect("marker");
         let parsed = parse_owner(&text).expect("parse");
@@ -1019,8 +1035,8 @@ mod tests {
     fn a_same_incarnation_leftover_is_reconciled_and_another_incarnation_is_kept() {
         let fixture = Fixture::new("reconcile");
         let pool = fixture.pool();
-        let slot = fixture.slot(&pool);
-        let owned = pick(None, &pool, &slot, identity("1", "lease-a"))
+        let slot = Fixture::slot(&pool);
+        let owned = pick(None, &pool, &slot, &identity("1", "lease-a"))
             .owned()
             .expect("owned");
         fs::write(owned.path().join("leftover"), b"x").expect("leftover");
@@ -1028,7 +1044,7 @@ mod tests {
         assert!(remove(owned.path(), owned.dev, &identity("1", "lease-b")).is_ok());
         assert!(!owned.path().exists());
 
-        let owned = pick(None, &pool, &slot, identity("1", "lease-b"))
+        let owned = pick(None, &pool, &slot, &identity("1", "lease-b"))
             .owned()
             .expect("owned");
         fs::write(owned.path().join("leftover"), b"x").expect("leftover");
@@ -1044,14 +1060,14 @@ mod tests {
             owner_text(&identity("2", "lease-c")).as_bytes(),
         )
         .expect("marker");
-        match try_pick(None, &pool, &slot, identity("3", "lease-d")) {
+        match try_pick(None, &pool, &slot, &identity("3", "lease-d")) {
             Err(reason) => assert!(reason.contains("another slot incarnation"), "{reason}"),
             Ok(other) => panic!("expected a refusal, got {other:?}"),
         }
         assert_eq!(fs::read(scratch.join("leftover")).expect("read"), b"keep");
 
         // The incarnation that owns it reconciles it as its own.
-        let owned = match try_pick(None, &pool, &slot, identity("2", "lease-e")) {
+        let owned = match try_pick(None, &pool, &slot, &identity("2", "lease-e")) {
             Ok(Chosen::Oxide(owned)) => owned,
             other => panic!("expected reconciliation by the owning incarnation, got {other:?}"),
         };
@@ -1064,8 +1080,8 @@ mod tests {
     fn removal_refuses_a_device_or_incarnation_that_does_not_match() {
         let fixture = Fixture::new("device");
         let pool = fixture.pool();
-        let slot = fixture.slot(&pool);
-        let owned = pick(None, &pool, &slot, identity("1", "lease-a"))
+        let slot = Fixture::slot(&pool);
+        let owned = pick(None, &pool, &slot, &identity("1", "lease-a"))
             .owned()
             .expect("owned");
         let wrong_device = owned.dev.wrapping_add(1);
@@ -1084,8 +1100,8 @@ mod tests {
     fn a_hard_linked_pair_is_removed_once_and_a_link_is_never_followed() {
         let fixture = Fixture::new("hardlink");
         let pool = fixture.pool();
-        let slot = fixture.slot(&pool);
-        let owned = pick(None, &pool, &slot, identity("1", "lease-a"))
+        let slot = Fixture::slot(&pool);
+        let owned = pick(None, &pool, &slot, &identity("1", "lease-a"))
             .owned()
             .expect("owned");
         let first = owned.path().join("a");
@@ -1105,17 +1121,17 @@ mod tests {
     fn a_slot_that_is_a_link_or_on_another_device_is_refused() {
         let fixture = Fixture::new("slot");
         let pool = fixture.pool();
-        let slot = fixture.slot(&pool);
+        let slot = Fixture::slot(&pool);
         let link = fixture.0.join("slot-link");
         std::os::unix::fs::symlink(&slot, &link).expect("symlink");
-        match try_pick(None, &pool, &link, identity("1", "lease-a")) {
+        match try_pick(None, &pool, &link, &identity("1", "lease-a")) {
             Err(reason) => assert!(reason.contains("not a real directory"), "{reason}"),
             Ok(other) => panic!("expected a refusal, got {other:?}"),
         }
         let elsewhere = pool.parent().expect("parent").join("other-slot");
         fs::create_dir_all(&elsewhere).expect("other slot");
         if device(&elsewhere) != device(&pool) {
-            assert!(try_pick(None, &pool, &elsewhere, identity("1", "lease-a")).is_err());
+            assert!(try_pick(None, &pool, &elsewhere, &identity("1", "lease-a")).is_err());
         }
     }
 
@@ -1212,6 +1228,8 @@ mod tests {
     #[test]
     fn the_socket_bound_is_below_the_platform_path() {
         // macOS `sun_path` is 104 bytes including the NUL; Linux is 108.
-        assert!(MAX_SCRATCH_PATH_BYTES + 1 + 11 + 1 <= 104);
+        const {
+            assert!(MAX_SCRATCH_PATH_BYTES + 1 + 11 < 104);
+        }
     }
 }

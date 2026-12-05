@@ -13,10 +13,11 @@ const NAME: &str =
 
 #[test]
 fn the_real_launch_keeps_the_lease_hold_until_the_child_exits() {
+    use std::io::Write as _;
+
     if std::env::var_os("OXIDE_LAUNCH_HOLD_CHILD").is_none() {
         let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+            .map_or_else(std::env::temp_dir, PathBuf::from);
         let root = base.join(format!("oxide-launch-hold-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -98,7 +99,6 @@ fn the_real_launch_keeps_the_lease_hold_until_the_child_exits() {
         area.evict_any(&pinned.id).is_err(),
         "the pin keeps the root"
     );
-    use std::io::Write as _;
     group
         .child
         .stdin

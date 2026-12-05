@@ -384,11 +384,10 @@ fn names_a_server(origin: &str) -> bool {
 fn digest(path: &Path) -> Result<String, String> {
     let bytes =
         std::fs::read(path).map_err(|error| format!("cannot read the source patch: {error}"))?;
-    let mut digest = String::from("sha256:");
-    for byte in Sha256::digest(&bytes) {
-        digest.push_str(&format!("{byte:02x}"));
-    }
-    Ok(digest)
+    Ok(format!(
+        "sha256:{}",
+        oxide_storage::lower_hex(&Sha256::digest(&bytes))
+    ))
 }
 
 fn command(directory: &Path, index: Option<&Path>) -> Command {

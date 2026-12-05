@@ -116,9 +116,8 @@ fn a_failed_attempt_leaves_no_dead_wait_ticket() {
         &mut waits,
         Admission::Independent,
     );
-    let error = match refused {
-        Err(error) => error,
-        Ok(_) => panic!("the paired control has no admission lock to take"),
+    let Err(error) = refused else {
+        panic!("the paired control has no admission lock to take")
     };
     assert!(
         error.contains("paired-control"),
@@ -145,9 +144,8 @@ fn a_failed_attempt_leaves_no_dead_wait_ticket() {
 /// exists (oxide#337).
 #[test]
 fn pool_creation_does_not_swallow_an_unexpected_failure() {
-    let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+    let base =
+        std::env::var_os("OXIDE_TASK_SCRATCH_ROOT").map_or_else(std::env::temp_dir, PathBuf::from);
     let root = base.join(format!("oxide-create-pool-{}", std::process::id()));
     if root.exists() {
         fs::remove_dir_all(&root).unwrap();
@@ -186,6 +184,7 @@ fn a_writer_update_refusal_is_reported_once() {
 }
 
 #[test]
+#[allow(unsafe_code, reason = "Calls libc flock")]
 fn release_admission_notice_and_budget_are_bounded_and_truthful() {
     let (root, _store, _key) = lease_fixture("release-admission-notice");
     let path = root.join("notice-lock");
@@ -525,9 +524,8 @@ fn wait_ticket_age_requires_private_regular_nonsymlink_metadata() {
 }
 
 fn paired_controls(label: &str) -> (PathBuf, Store, Store) {
-    let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+    let base =
+        std::env::var_os("OXIDE_TASK_SCRATCH_ROOT").map_or_else(std::env::temp_dir, PathBuf::from);
     let root = base.join(format!(
         "oxide-{label}-{}-{}",
         std::process::id(),
@@ -635,7 +633,7 @@ fn checkout_custody_separates_writers_unknown_and_retired_storage() {
     internal.save(&State::default()).unwrap();
     match internal.checkout_custody(checkout, 0).unwrap() {
         CheckoutCustody::Unknown(reason) => {
-            assert!(reason.contains("never confirmed closed"), "{reason}")
+            assert!(reason.contains("never confirmed closed"), "{reason}");
         }
         other => panic!("expected unknown custody, got {other:?}"),
     }
@@ -702,7 +700,7 @@ fn checkout_custody_exempts_own_id_only_in_its_own_pool() {
         .unwrap();
     match removable.checkout_custody(checkout, 7).unwrap() {
         CheckoutCustody::Unknown(reason) => {
-            assert!(reason.contains("the other pool"), "{reason}")
+            assert!(reason.contains("the other pool"), "{reason}");
         }
         other => panic!("expected unknown custody, got {other:?}"),
     }
@@ -984,10 +982,10 @@ fn output_initialization_accepts_a_lost_slot_from_an_earlier_boot() {
 /// (the counterfactual).
 #[cfg(target_os = "macos")]
 #[test]
+#[allow(unsafe_code, reason = "Calls libc getpgrp")]
 fn a_lost_slot_from_an_earlier_boot_is_released_and_deleted_whole() {
-    let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+    let base =
+        std::env::var_os("OXIDE_TASK_SCRATCH_ROOT").map_or_else(std::env::temp_dir, PathBuf::from);
     let root = base.join(format!(
         "oxide-lost-boot-{}-{}",
         std::process::id(),
@@ -1309,6 +1307,7 @@ fn the_paired_ready_upgrade_refuses_an_open_writer() {
 /// clear: the document looks absent through it, so the verdict must
 /// refuse instead of reading that as no records.
 #[test]
+#[allow(unsafe_code, reason = "Calls libc geteuid")]
 fn checkout_custody_refuses_an_unreadable_sibling_state() {
     // SAFETY: geteuid has no preconditions; root reads through mode 000.
     if unsafe { libc::geteuid() } == 0 {
@@ -1386,9 +1385,10 @@ fn active_records_omit_barriers_but_keep_commands() {
         active_holders(&internal.control, checkout).unwrap(),
         vec!["oxide clean barrier".to_owned()]
     );
-    assert!(holders(&internal.control, checkout, false)
-        .unwrap()
-        .is_empty());
+    assert_eq!(
+        holders(&internal.control, checkout, false).unwrap(),
+        [] as [std::string::String; 0]
+    );
     let mut running = record(Phase::Running, Some(i32::MAX), Some("v1.a.1.1.1"));
     running.checkout = Some(checkout.to_path_buf());
     state.records.push(running);
@@ -1459,6 +1459,7 @@ fn clean_barrier_spans_both_pools() {
 }
 
 #[test]
+#[allow(unsafe_code, reason = "Calls libc getpgrp")]
 fn host_limit_counts_internal_and_removable_activity_in_both_routes() {
     let (root, internal, removable) = paired_controls("host-limit");
     let key = SlotKey {
@@ -1468,11 +1469,13 @@ fn host_limit_counts_internal_and_removable_activity_in_both_routes() {
     };
     // SAFETY: getpgrp has no preconditions.
     let group = unsafe { libc::getpgrp() };
-    let mut active = State::default();
-    active.records = vec![
-        record(Phase::Running, Some(group), Some("v1.a.1.1.1")),
-        record(Phase::Running, Some(group), Some("v1.a.2.1.2")),
-    ];
+    let active = State {
+        records: vec![
+            record(Phase::Running, Some(group), Some("v1.a.1.1.1")),
+            record(Phase::Running, Some(group), Some("v1.a.2.1.2")),
+        ],
+        ..State::default()
+    };
 
     // A removable admission sees two active internal records.
     internal.save(&active).unwrap();
@@ -1499,6 +1502,7 @@ fn host_limit_counts_internal_and_removable_activity_in_both_routes() {
 /// leaves the control document in place: a replacement holds admission through
 /// two full disk flushes, and every other command waits for it (oxide#390).
 #[test]
+#[allow(unsafe_code, reason = "Calls libc getpgrp")]
 fn a_blocked_poll_takes_admission_once_and_writes_only_when_state_changes() {
     use oxide_storage::timing;
     use std::os::unix::fs::MetadataExt;
@@ -1510,11 +1514,13 @@ fn a_blocked_poll_takes_admission_once_and_writes_only_when_state_changes() {
     };
     // SAFETY: getpgrp has no preconditions.
     let group = unsafe { libc::getpgrp() };
-    let mut active = State::default();
-    active.records = vec![
-        record(Phase::Running, Some(group), Some("v1.a.1.1.1")),
-        record(Phase::Running, Some(group), Some("v1.a.2.1.2")),
-    ];
+    let active = State {
+        records: vec![
+            record(Phase::Running, Some(group), Some("v1.a.1.1.1")),
+            record(Phase::Running, Some(group), Some("v1.a.2.1.2")),
+        ],
+        ..State::default()
+    };
     removable.save(&active).unwrap();
     let (first, _first) = internal.register_ticket().unwrap();
     let (second, second_lock) = internal.register_ticket().unwrap();
@@ -1557,6 +1563,10 @@ fn a_blocked_poll_takes_admission_once_and_writes_only_when_state_changes() {
 }
 
 #[test]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Fixture timing is printed only as a rounded diagnostic"
+)]
 fn a_full_host_herd_keeps_fifo_without_hammering_admission() {
     use oxide_storage::timing;
     use serde_json::Value;
@@ -1681,6 +1691,7 @@ fn a_full_host_herd_keeps_fifo_without_hammering_admission() {
 }
 
 #[test]
+#[allow(unsafe_code, reason = "Calls libc flock")]
 fn a_pending_slot_return_goes_before_a_full_host_herd() {
     use std::os::unix::process::CommandExt;
 
@@ -1728,7 +1739,7 @@ fn a_pending_slot_return_goes_before_a_full_host_herd() {
         }
         let key = &key;
         let first = tickets[0].0;
-        let head = scope.spawn(move || store.poll_host(first, key));
+        let first_waiter = scope.spawn(move || store.poll_host(first, key));
         let followers: Vec<_> = tickets[1..]
             .iter()
             .map(|(id, _)| scope.spawn(move || store.poll_host(*id, key)))
@@ -1743,7 +1754,8 @@ fn a_pending_slot_return_goes_before_a_full_host_herd() {
             releasing.join().unwrap().unwrap(),
             ReleaseDisposition::Released
         );
-        head.join()
+        first_waiter
+            .join()
             .unwrap()
             .unwrap()
             .expect("the head sees the host permit released")
@@ -1781,6 +1793,7 @@ pub(crate) fn acquire_fixture_lease(store: &Store, key: &SlotKey) -> Lease {
     lease(store, key, None).expect("fixture lease")
 }
 
+#[allow(unsafe_code, reason = "Calls libc mkdtemp")]
 pub(crate) fn private_lease_fixture() -> (PathBuf, Store, SlotKey) {
     use std::ffi::{CStr, CString, OsStr};
     use std::os::unix::ffi::OsStrExt;
@@ -1802,10 +1815,10 @@ pub(crate) fn private_lease_fixture() -> (PathBuf, Store, SlotKey) {
 /// evictable idle slot under the project cap, a command waits only for a
 /// specific held compatible slot.
 #[test]
+#[allow(unsafe_code, reason = "Calls libc getpgrp")]
 fn a_busy_slot_sends_a_further_command_elsewhere() {
-    let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+    let base =
+        std::env::var_os("OXIDE_TASK_SCRATCH_ROOT").map_or_else(std::env::temp_dir, PathBuf::from);
     let root = base.join(format!(
         "oxide-second-slot-{}-{}",
         std::process::id(),
@@ -1893,10 +1906,10 @@ fn a_busy_slot_sends_a_further_command_elsewhere() {
 /// the live directory, and only the holder's own release — which the
 /// product performs after positive group closure — removes it.
 #[test]
+#[allow(unsafe_code, reason = "Calls libc getpgrp")]
 fn a_live_program_keeps_its_owned_temporary_directory_from_a_competing_lease() {
-    let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+    let base =
+        std::env::var_os("OXIDE_TASK_SCRATCH_ROOT").map_or_else(std::env::temp_dir, PathBuf::from);
     let root = base.join(format!(
         "oxide-live-scratch-{}-{}",
         std::process::id(),
@@ -1930,7 +1943,7 @@ fn a_live_program_keeps_its_owned_temporary_directory_from_a_competing_lease() {
         None,
         &store.payload,
         &slot_dir,
-        crate::child_temp::Identity {
+        &crate::child_temp::Identity {
             store_id,
             slot_id: live.slot_id.clone(),
             incarnation: live.incarnation.clone(),
@@ -2248,7 +2261,7 @@ fn crashed_record_beside_a_live_one(
     // slot's Barge root hold stays with the ledger, which otherwise reads a
     // held slot whose holder has gone as idle.
     let mut leased = leased;
-    let root_hold = leased._root_hold.take();
+    let root_hold = leased.root_hold.take();
     drop(leased);
     let mut state = store.load().unwrap();
     let record = state
@@ -2606,7 +2619,7 @@ fn worst_valid_control_state_fits_its_object_and_byte_caps() {
     let object = serde_json::to_vec(&worst_record(1)).expect("record");
     assert!(object.len() <= MAX_RECORD_OBJECT_BYTES);
     assert!(
-        object.len() * MAX_RECORDS <= MAX_STATE_BYTES as usize,
+        object.len() * MAX_RECORDS <= usize::try_from(MAX_STATE_BYTES).unwrap(),
         "a full record set exceeds the state bound"
     );
 }
@@ -2753,7 +2766,7 @@ fn legacy_control_reads_keep_the_legacy_byte_limit() {
         ..State::default()
     };
     legacy.records.push(Record {
-        retired: Some("r".repeat(LEGACY_MAX_STATE_BYTES as usize)),
+        retired: Some("r".repeat(usize::try_from(LEGACY_MAX_STATE_BYTES).unwrap())),
         ..worst_record(1)
     });
     let bytes = serde_json::to_vec(&legacy).expect("legacy state");
@@ -2849,9 +2862,8 @@ fn an_incomplete_admission_walk_reads_as_not_measured() {
 /// generation replaces it (oxide#186).
 #[test]
 fn recording_an_incomplete_walk_says_not_measured_until_a_complete_walk() {
-    let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+    let base =
+        std::env::var_os("OXIDE_TASK_SCRATCH_ROOT").map_or_else(std::env::temp_dir, PathBuf::from);
     let root = base.join(format!(
         "oxide-incomplete-walk-{}-{}",
         std::process::id(),
@@ -3006,7 +3018,9 @@ fn observation_retention_keeps_the_newest_deterministically() {
         .collect();
     retain_newest(&mut again);
     assert_eq!(observations, again, "retention is order independent");
-    assert!(MAX_OBSERVATIONS >= oxide_storage::lease::MAX_SLOTS);
+    const {
+        assert!(MAX_OBSERVATIONS >= oxide_storage::lease::MAX_SLOTS);
+    }
 }
 
 /// The sidecar is read strictly: unknown schema, a foreign or unreadable
@@ -3014,9 +3028,8 @@ fn observation_retention_keeps_the_newest_deterministically() {
 /// as not measured instead of scanning.
 #[test]
 fn observations_read_strictly_and_never_scan_as_fallback() {
-    let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+    let base =
+        std::env::var_os("OXIDE_TASK_SCRATCH_ROOT").map_or_else(std::env::temp_dir, PathBuf::from);
     let root = base.join(format!(
         "oxide-observations-{}-{}",
         std::process::id(),
@@ -3082,9 +3095,8 @@ fn observations_read_strictly_and_never_scan_as_fallback() {
 /// bounded set, and never rewrites a document it cannot read.
 #[test]
 fn recording_observations_is_bounded_and_never_repairs_a_foreign_file() {
-    let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+    let base =
+        std::env::var_os("OXIDE_TASK_SCRATCH_ROOT").map_or_else(std::env::temp_dir, PathBuf::from);
     let root = base.join(format!(
         "oxide-observation-write-{}-{}",
         std::process::id(),
@@ -3141,7 +3153,7 @@ fn recording_observations_is_bounded_and_never_repairs_a_foreign_file() {
     for index in 0..MAX_OBSERVATIONS {
         document.observations.push(Observation {
             store_id: "a".repeat(64),
-            slot_id: format!("{:0>160}", index),
+            slot_id: format!("{index:0>160}"),
             incarnation: "1".repeat(64),
             dir: Some("d".repeat(200)),
             measured_at_ms: 9_999_999_999_999,
@@ -3181,9 +3193,8 @@ pub(super) fn lease_fixture(label: &str) -> (PathBuf, Store, SlotKey) {
 }
 
 fn lease_fixture_with_budget(label: &str, budget: u64) -> (PathBuf, Store, SlotKey) {
-    let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+    let base =
+        std::env::var_os("OXIDE_TASK_SCRATCH_ROOT").map_or_else(std::env::temp_dir, PathBuf::from);
     let root = base.join(format!(
         "oxide-lease-{label}-{}-{}",
         std::process::id(),
@@ -3400,7 +3411,10 @@ fn a_slot_plan_rechecks_fifo_when_an_earlier_waiter_unblocks() {
 
     let result = store.attempt(ticket, &key, Profile::Quick, Some(16), false, None);
     assert!(matches!(result, Ok(Err(Wait::Queue(2)))));
-    assert!(snapshot(&store.pool).unwrap().slots.is_empty());
+    assert_eq!(
+        snapshot(&store.pool).unwrap().slots,
+        [] as [oxide_storage::lease::LedgerSlot; 0]
+    );
     store.remove_ticket(earlier).unwrap();
     store.remove_ticket(ticket).unwrap();
     fs::remove_dir_all(root).unwrap();
@@ -3421,7 +3435,10 @@ fn a_slot_plan_retries_when_the_paired_pool_admits() {
 
     let result = store.attempt(ticket, &key, Profile::Quick, Some(1), false, None);
     assert!(matches!(result, Ok(Err(Wait::HostLimit(1)))));
-    assert!(snapshot(&store.pool).unwrap().slots.is_empty());
+    assert_eq!(
+        snapshot(&store.pool).unwrap().slots,
+        [] as [oxide_storage::lease::LedgerSlot; 0]
+    );
     store.remove_ticket(ticket).unwrap();
     other.release(active.take().unwrap(), None).unwrap();
     fs::remove_dir_all(root).unwrap();
@@ -3429,6 +3446,7 @@ fn a_slot_plan_retries_when_the_paired_pool_admits() {
 }
 
 #[test]
+#[allow(unsafe_code, reason = "Calls libc flock")]
 fn a_read_only_marker_probe_does_not_exempt_a_record_from_the_host_limit() {
     let (root, store, key) = lease_fixture("shared-marker-probes");
     let active = lease(&store, &key, None).unwrap();
@@ -3557,6 +3575,10 @@ fn a_slot_plan_retries_when_its_ledger_slot_disappears() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Fixture timing is printed only as a rounded diagnostic"
+)]
 fn assert_admission_without_inventory(store: &Store, prior_samples: usize) -> usize {
     use oxide_storage::lease::admission_cost::front;
 
@@ -4006,10 +4028,13 @@ fn a_failed_fence_write_leaves_the_ledger_and_journals_byte_identical() {
 /// version by the same rule (oxide#122, oxide#175, oxide#177).
 #[test]
 fn a_version_eight_control_is_newer_than_a_predecessor_knows() {
-    assert!(
-        STATE_VERSION > EVICTION_ACCOUNTING_STATE_VERSION && STATE_VERSION > ONE_USE_STATE_VERSION,
-        "a predecessor that knows version 7 or 6 must see the current version as newer"
-    );
+    const {
+        assert!(
+            STATE_VERSION > EVICTION_ACCOUNTING_STATE_VERSION
+                && STATE_VERSION > ONE_USE_STATE_VERSION,
+            "a predecessor that knows version 7 or 6 must see the current version as newer"
+        );
+    }
     let (root, store, _key) = lease_fixture("v7-predecessor");
     store.admission().unwrap();
     let bytes = fs::read(store.control.join("state.json")).unwrap();
@@ -4046,7 +4071,7 @@ fn predecessor_accepts_control(bytes: &[u8]) -> Result<(), String> {
         .map_err(|error| format!("unparseable control state: {error}"))?;
     let version = document
         .get("version")
-        .and_then(|version| version.as_u64())
+        .and_then(serde_json::Value::as_u64)
         .ok_or("the control state has no numeric version")?;
     if version > u64::from(EVICTION_ACCOUNTING_STATE_VERSION) {
         return Err("Oxide state has an unsupported version".to_owned());
@@ -4133,11 +4158,12 @@ fn the_fence_parser_and_store_load_agree_on_control_documents() {
 /// does, so an older binary hands off before it reads a holding row.
 #[test]
 fn the_raised_slot_ceiling_fence_and_version_are_equivalent() {
-    let mut state = State::default();
-    state.recorded_accounting = Some(RECORDED_ACCOUNTING_FENCE.to_owned());
-    state.eviction_accounting = Some(EVICTION_ACCOUNTING_FENCE.to_owned());
-
-    state.version = HOLDING_STATE_VERSION;
+    let mut state = State {
+        version: HOLDING_STATE_VERSION,
+        recorded_accounting: Some(RECORDED_ACCOUNTING_FENCE.to_owned()),
+        eviction_accounting: Some(EVICTION_ACCOUNTING_FENCE.to_owned()),
+        ..State::default()
+    };
     assert!(
         validate_state(&state, false).is_err(),
         "the current version without the raised fence was accepted"
@@ -4259,9 +4285,8 @@ fn a_refused_count_replacement_never_adds_a_thirteenth_project_slot() {
     let (ticket, _file) = store.register_ticket().unwrap();
     let outcome = store.attempt(ticket, &key, Profile::Quick, Some(16), false, None);
     store.remove_ticket(ticket).unwrap();
-    let error = match outcome {
-        Err(error) => error,
-        Ok(_) => panic!("a refused replacement admitted or waited instead"),
+    let Err(error) = outcome else {
+        panic!("a refused replacement admitted or waited instead")
     };
     assert!(
         error.contains("cannot lease a slot"),
@@ -4285,13 +4310,14 @@ fn a_refused_count_replacement_never_adds_a_thirteenth_project_slot() {
 /// hold descriptor after its parent `oxide` process released/exited).
 fn hold_slot_barge_externally(store: &Store, slot_id: &str) -> barge::Hold {
     use oxide_storage::storage::{PoolBacking, PoolStorage};
+    let slot_id = slot_id.parse::<u64>().expect("numeric slot ID");
     let ledger: serde_json::Value =
         serde_json::from_slice(&fs::read(store.pool.join("ledger.json")).unwrap()).unwrap();
     let slot = ledger["slots"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|entry| entry["id"].to_string() == slot_id)
+        .find(|entry| entry["id"].as_u64() == Some(slot_id))
         .expect("slot in ledger");
     let root_id = slot["root"].as_str().expect("owned Barge root id");
     let area_folder = slot["dir"]
@@ -4362,7 +4388,6 @@ fn per_checkout_blocked_waiter_does_not_hol_block_unrelated_checkouts_while_fifo
     let lease_b = store
         .attempt(ticket_b, &key_b, Profile::Quick, Some(2), false, None)
         .unwrap()
-        .ok()
         .expect("unrelated checkout B acquired immediately past blocked checkout A");
     store.remove_ticket(ticket_b).unwrap();
 
@@ -4410,7 +4435,6 @@ fn per_checkout_blocked_waiter_does_not_hol_block_unrelated_checkouts_while_fifo
     let lease_c = store
         .attempt(ticket_c, &key_c, Profile::Quick, Some(2), false, None)
         .unwrap()
-        .ok()
         .expect("ticket_c acquires in FIFO order");
     store.remove_ticket(ticket_c).unwrap();
     let wait_b3_limit = store
@@ -4429,7 +4453,6 @@ fn per_checkout_blocked_waiter_does_not_hol_block_unrelated_checkouts_while_fifo
     let lease_a = store
         .attempt(ticket_a, &key_a, Profile::Quick, Some(2), false, None)
         .unwrap()
-        .ok()
         .expect("ticket_a acquires once its clean barrier clears");
     store.remove_ticket(ticket_a).unwrap();
     assert!(!store.is_ticket_blocked(ticket_a).unwrap());

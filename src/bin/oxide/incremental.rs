@@ -6,12 +6,12 @@ use std::path::Path;
 
 /// An empty discriminator preserves the pre-change recipe-default key.
 /// Unknown settings share their own key, separate from either known value.
-pub fn key_component(checkout: &Path, invocation: &cli::Invocation) -> Result<String, String> {
+pub fn key_component(checkout: &Path, invocation: &cli::Invocation) -> String {
     let setting = resolve(checkout, invocation);
     if let Err(reason) = &setting {
         eprintln!("oxide: incremental setting unknown ({reason}); using an unknown-setting slot");
     }
-    Ok(component(invocation.profile, setting.as_ref().ok().copied()).to_owned())
+    component(invocation.profile, setting.ok()).to_owned()
 }
 
 fn component(profile: cli::Profile, setting: Option<bool>) -> &'static str {
@@ -197,8 +197,7 @@ mod tests {
         }
 
         let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+            .map_or_else(std::env::temp_dir, std::path::PathBuf::from);
         let root = base.join(format!(
             "incremental-{}",
             crate::prune::fresh_nonce().unwrap()

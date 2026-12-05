@@ -20,6 +20,7 @@ use crate::identity;
 use crate::process;
 use crate::removable::{self, DriveMode};
 use crate::store::{CheckoutCustody, Store, WaitAccounting};
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -50,7 +51,7 @@ impl Outcome {
 pub struct OutputBinding {
     pub outcome: Outcome,
     _lock: Option<File>,
-    pub(in crate::outputs) _holds: Vec<barge::Hold>,
+    pub(in crate::outputs) holds: Vec<barge::Hold>,
     ephemeral: bool,
 }
 
@@ -59,7 +60,7 @@ impl OutputBinding {
         Self {
             outcome,
             _lock: None,
-            _holds: Vec::new(),
+            holds: Vec::new(),
             ephemeral: false,
         }
     }
@@ -112,7 +113,7 @@ pub fn bind_for_command(
     // never from a second read that a peer transition could have replaced.
     if let Some(receipt) = receipt {
         let id = identity::digest(&checkout.to_string_lossy());
-        binding._holds = crate::prune::hold_outputs(store.owner_control(), &receipt, |member| {
+        binding.holds = crate::prune::hold_outputs(store.owner_control(), &receipt, |member| {
             // Keep the receipt's durable pin. A member that the command can
             // only reach locally needs no running hold on its former root.
             !binding.ephemeral
@@ -155,7 +156,7 @@ fn bind_for_command_inner(
             OutputBinding {
                 outcome,
                 _lock: Some(lock),
-                _holds: Vec::new(),
+                holds: Vec::new(),
                 ephemeral: mode == Some(DriveMode::Ephemeral),
             },
             Some(receipt),
@@ -184,30 +185,26 @@ fn bind_for_command_inner(
                 OutputBinding {
                     outcome: unconverted_outcome(),
                     _lock: Some(lock),
-                    _holds: Vec::new(),
+                    holds: Vec::new(),
                     ephemeral: false,
                 },
                 None,
             ));
         };
         keyed_state_matches(Some(&receipt), expected)?;
-        let receipt = match gated_replay(&context, store, own_record, receipt)? {
-            Some(receipt) => receipt,
-            None => {
-                drop(lock);
-                if !announced {
-                    eprintln!("{WAITING_NOTICE}");
-                    announced = true;
-                }
-                std::thread::sleep(crate::budget::admission_deadline().map_or(
-                    BINDING_POLL,
-                    |deadline| {
-                        BINDING_POLL
-                            .min(deadline.saturating_duration_since(std::time::Instant::now()))
-                    },
-                ));
-                continue;
+        let Some(receipt) = gated_replay(&context, store, own_record, receipt)? else {
+            drop(lock);
+            if !announced {
+                eprintln!("{WAITING_NOTICE}");
+                announced = true;
             }
+            std::thread::sleep(crate::budget::admission_deadline().map_or(
+                BINDING_POLL,
+                |deadline| {
+                    BINDING_POLL.min(deadline.saturating_duration_since(std::time::Instant::now()))
+                },
+            ));
+            continue;
         };
         match bind_under_binding(
             &context,
@@ -222,7 +219,7 @@ fn bind_for_command_inner(
                     OutputBinding {
                         outcome,
                         _lock: Some(lock),
-                        _holds: Vec::new(),
+                        holds: Vec::new(),
                         ephemeral: false,
                     },
                     Some(receipt),
@@ -557,6 +554,10 @@ fn profile_directory_exists(path: &Path) -> Result<bool, String> {
 }
 
 /// The result of one binding attempt under the mutex.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Binding immediately consumes the updated receipt without a heap indirection"
+)]
 pub(in crate::outputs) enum Bind {
     /// The command is bound. The receipt is the one this decision was taken
     /// on (after any transition it committed), so the caller takes its holds
@@ -912,12 +913,11 @@ pub(in crate::outputs) fn bind_profile(
                 let fallback = context
                     .pool_fallback
                     .as_deref()
-                    .map(|reason| {
+                    .map_or_default(|reason| {
                         format!(
                             "; this command's intermediate slot fell back to the internal pool ({reason})"
                         )
-                    })
-                    .unwrap_or_default();
+                    });
                 return Bind::refused(format!(
                     "outputs: {} keeps the external member root {} from this checkout's committed receipt, but this command would place it at {now}{fallback}; Oxide never moves an owned external output to another pool automatically, so nothing was built. Restore the drive, or run `oxide outputs adopt` to recheck this checkout's owned outputs",
                     link.display(),
@@ -988,8 +988,7 @@ pub(in crate::outputs) fn bind_profile(
                 let fallback = context
                     .pool_fallback
                     .as_deref()
-                    .map(|reason| format!("; this command's intermediate slot fell back to the internal pool ({reason})"))
-                    .unwrap_or_default();
+                    .map_or_default(|reason| format!("; this command's intermediate slot fell back to the internal pool ({reason})"));
                 return Bind::refused(format!(
                     "outputs: {} selects the member root {} which is not available now{fallback}; nothing was built. Run `oxide outputs adopt` to recheck this checkout's owned outputs",
                     link.display(),
@@ -1134,8 +1133,10 @@ pub(in crate::outputs) fn bind_profile(
             }
         }
     }
-    let mut outcome = Outcome::default();
-    outcome.root = owned_root;
+    let mut outcome = Outcome {
+        root: owned_root,
+        ..Outcome::default()
+    };
     if let Some(root) = outcome.root.clone() {
         let linked = plan
             .members
@@ -1158,7 +1159,7 @@ pub(in crate::outputs) fn bind_profile(
         if outcome.note.is_none() {
             outcome.note = Some(format!("real profile directories kept ({list})"));
         } else if let Some(note) = outcome.note.as_mut() {
-            note.push_str(&format!("; real directories kept for {list}"));
+            let _ = write!(note, "; real directories kept for {list}");
         }
     }
     Bind::Bound {
@@ -1268,9 +1269,7 @@ pub(in crate::outputs) fn check_root(
         Ok(_) => {}
     }
     if fs::symlink_metadata(root.join(MARKER)).is_err() {
-        let empty = fs::read_dir(root)
-            .map(|mut entries| entries.next().is_none())
-            .unwrap_or(false);
+        let empty = fs::read_dir(root).is_ok_and(|mut entries| entries.next().is_none());
         return if empty {
             RootCheck::Missing
         } else {
@@ -1514,10 +1513,10 @@ pub(in crate::outputs) fn cancel_at(
         let Some(reserved) = receipt.reserved().cloned() else {
             return Ok(None);
         };
-        cancel_reservation(&internal, &control, &context, &mut receipt)?;
+        cancel_reservation(internal, &control, context, &mut receipt)?;
         Ok(Some(reserved))
     })();
-    release_barrier(&internal, guard)?;
+    release_barrier(internal, guard)?;
     match outcome? {
         Some(reserved) => println!(
             "outputs: cancelled the unused reservation {} for {}; its nonce is never reused",

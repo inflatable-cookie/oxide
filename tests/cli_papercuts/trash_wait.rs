@@ -232,11 +232,12 @@ fn the_next_command_never_waits_for_an_evicted_slots_trash() {
 
     fs::remove_file(&fixture.hold).unwrap();
     assert!(evictor.wait().success(), "{}", evictor.log());
-    assert!(fixture.pending_evictions().is_empty());
+    assert_eq!(fixture.pending_evictions(), [] as [std::path::PathBuf; 0]);
     assert!(!pending[0].exists());
 }
 
 #[test]
+#[allow(unsafe_code, reason = "Calls libc kill")]
 fn a_signal_or_crash_during_the_trash_wait_leaves_the_record_for_the_next_command() {
     for signal in [libc::SIGTERM, libc::SIGKILL] {
         let fixture = Fixture::new();
@@ -340,5 +341,5 @@ OXIDE_TEST_TRASH_HOLD="$HOLD" "$OXIDE" check 2> "$LOG""#,
         "the nested build ran: {}",
         session.log()
     );
-    assert!(fixture.pending_evictions().is_empty());
+    assert_eq!(fixture.pending_evictions(), [] as [std::path::PathBuf; 0]);
 }

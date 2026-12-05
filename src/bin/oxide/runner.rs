@@ -158,7 +158,7 @@ fn run_barge_slot(mut invocation: Invocation, cache: &Path) -> Result<u8, String
     let kache_candidate = crate::config::compiler_cache_mode_from_env(
         std::env::var_os("OXIDE_COMPILER_CACHE").as_deref(),
     )
-    .map(|mode| mode.unwrap_or_default())
+    .map(std::option::Option::unwrap_or_default)
     .and_then(wrapper::kache_barge_candidate);
     match kache_candidate {
         Ok(kache) => match kache.prepare() {
@@ -377,6 +377,7 @@ struct PrimaryExecution<'session> {
     target_entries_before: Option<Vec<String>>,
 }
 
+#[derive(Clone, Copy)]
 struct OwnedProgram<'a> {
     program: &'a Path,
     manifest: &'a Path,
@@ -536,9 +537,12 @@ fn run_invocation_inner(
         child_temp: &primary.chosen_temp,
         prune_session: primary.prune_session,
     };
-    if let Some((program, report_pre_launch_stop)) =
-        resolve_run_program(&prepared, &execution, &output_root, &primary.chosen_temp)
-    {
+    if let Some((program, report_pre_launch_stop)) = resolve_run_program(
+        &prepared,
+        &execution,
+        output_root.as_deref(),
+        &primary.chosen_temp,
+    ) {
         print_summary(&summary);
         if report_pre_launch_stop {
             if let Some(origin) = budget::origin() {
@@ -701,7 +705,7 @@ fn prepare_invocation(
     let destination = outputs::destination_facts(planned.as_ref());
     drop(outputs_span);
     let _timing = timing::span(Phase::Workspace);
-    let incremental_key = prep!({ incremental::key_component(&checkout, invocation) });
+    let incremental_key = incremental::key_component(&checkout, invocation);
     let key = prep!(SlotKey::resolve_in(
         &checkout,
         invocation.recipe_key(),
@@ -892,7 +896,7 @@ fn prepare_primary_command(
             std::env::var_os("TMPDIR"),
             &prepared.store.payload,
             slot_dir,
-            child_temp::Identity {
+            &child_temp::Identity {
                 store_id: held.store_id.clone(),
                 slot_id: held.slot_id.clone(),
                 incarnation: held.incarnation.clone(),
@@ -1046,9 +1050,9 @@ fn execute_primary_group<'session>(
                     lease: None,
                 },
             );
-            let also_failed = released
-                .map(|released| format!("; releasing slot {slot} also failed: {released}"))
-                .unwrap_or_default();
+            let also_failed = released.map_or_default(|released| {
+                format!("; releasing slot {slot} also failed: {released}")
+            });
             return match error {
                 Unstarted::Record(error) => Err(format!("{error}{also_failed}")),
                 Unstarted::Spawn(error) if prepared.exec => {
@@ -1067,9 +1071,10 @@ fn execute_primary_group<'session>(
     // The execution window arms once here, at the observed start. A start
     // after the admission deadline is recorded truthfully and stopped at
     // once: it never receives a fresh usable interval.
-    let execution_started = Some(Instant::now());
+    let started = Instant::now();
+    let execution_started = Some(started);
     budget::arm_execution(
-        execution_started.unwrap(),
+        started,
         if prepared.exec {
             budget::Phase::ExecTool
         } else {
@@ -1221,7 +1226,7 @@ fn compose_summary_note(
 fn resolve_run_program(
     prepared: &PreparedInvocation,
     execution: &PrimaryExecution<'_>,
-    output_root: &Option<PathBuf>,
+    output_root: Option<&Path>,
     chosen_temp: &child_temp::Chosen,
 ) -> Option<(RunProgram, bool)> {
     let stopped = execution
@@ -1293,6 +1298,10 @@ fn resolve_run_program(
     None
 }
 
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Summary timing is displayed in rounded milliseconds"
+)]
 fn finish_released_invocation(
     custody: ProgramCustody<'_>,
     summary: &SummaryContext<'_>,
@@ -1530,6 +1539,7 @@ fn exec_label(tool: &[OsString]) -> Option<String> {
 /// The tool's standard input: a terminal stays with Oxide, because the
 /// tool's own process group is in the background and a terminal read would
 /// stop it. Anything else (a pipe, a file, nothing) passes through.
+#[allow(unsafe_code, reason = "Calls libc isatty")]
 fn exec_stdin() -> Stdio {
     // SAFETY: isatty only inspects descriptor 0.
     if unsafe { libc::isatty(0) } == 1 {
@@ -1550,6 +1560,7 @@ fn release_lease_state(disposition: store::ReleaseDisposition) -> budget::Lease 
 }
 
 /// What one terminal budget record reports besides the lease state.
+#[derive(Clone, Copy)]
 struct Terminal {
     outcome: budget::Outcome,
     child: Option<ExitStatus>,
@@ -1921,7 +1932,8 @@ impl LeaseGrants {
         Self {
             // The twelve project slots a refused command can try plus one
             // cold fallback (oxide#118, oxide#177).
-            remaining: (store::PROJECT_SLOT_CAP + 1) as u8,
+            remaining: u8::try_from(store::PROJECT_SLOT_CAP + 1)
+                .expect("project slot cap fits in u8"),
             share: true,
             reserved: None,
         }
@@ -2150,7 +2162,7 @@ fn run_artifact(line: &str, selection: Option<&str>) -> Option<(String, PathBuf,
 /// library's reuse walk of that exact slot generation, never a walk after
 /// release, when another command may hold the slot.
 fn print_summary(ctx: &SummaryContext<'_>) {
-    let strategy = summary_strategy(&ctx.invocation);
+    let strategy = summary_strategy(ctx.invocation);
     let size = leased_size(ctx.measured, ctx.warm);
     let pool = format!(
         "{size}, {} MiB budget, pool total: see oxide status",
@@ -2164,7 +2176,7 @@ fn print_summary(ctx: &SummaryContext<'_>) {
             ctx.store.payload.display()
         ),
     };
-    let note = ctx.note.map(|note| format!(", {note}")).unwrap_or_default();
+    let note = ctx.note.map_or_default(|note| format!(", {note}"));
     let wait = ctx.waits.summary_suffix().unwrap_or_default();
     let admission = oxide_storage::lease::admission_cost::take_summary()
         .map_or_else(String::new, |summary| format!(", {summary}"));
@@ -2332,7 +2344,7 @@ impl<'a> TrashSettler<'a> {
             let finished = self
                 .worker
                 .as_ref()
-                .is_some_and(|worker| worker.is_finished());
+                .is_some_and(std::thread::JoinHandle::is_finished);
             if finished {
                 if let Some(worker) = self.worker.take() {
                     let _ = worker.join();
@@ -2567,6 +2579,7 @@ mod tests {
         assert!(!grants.share);
     }
 
+    #[allow(unsafe_code, reason = "Uses POSIX pipe or terminal descriptors")]
     fn event_pipe() -> (std::fs::File, std::fs::File) {
         use std::os::fd::FromRawFd;
         let mut fds = [0_i32; 2];
@@ -2609,6 +2622,7 @@ mod tests {
     /// terminal event at all. The event is emitted first, the release error is
     /// preserved, and the lease is reported held.
     #[test]
+    #[allow(unsafe_code, reason = "Calls libc getuid")]
     fn a_failed_release_still_emits_the_terminal_budget_event() {
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::PermissionsExt;
@@ -2696,7 +2710,7 @@ mod tests {
             None,
             &store.payload,
             &slot_dir,
-            child_temp::Identity {
+            &child_temp::Identity {
                 store_id: held.store_id.clone(),
                 slot_id: held.slot_id.clone(),
                 incarnation: held.incarnation.clone(),
@@ -2798,7 +2812,7 @@ mod tests {
             None,
             &store.payload,
             &slot_dir,
-            child_temp::Identity {
+            &child_temp::Identity {
                 store_id: held.store_id.clone(),
                 slot_id: held.slot_id.clone(),
                 incarnation: held.incarnation.clone(),
@@ -2843,6 +2857,7 @@ mod tests {
     /// internal error whose record says the slot stays held; the stop is not
     /// reported as if the slot had gone back.
     #[test]
+    #[allow(unsafe_code, reason = "Calls libc getuid")]
     fn a_failed_release_at_an_admission_stop_is_an_internal_error() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -3070,7 +3085,7 @@ mod tests {
             None,
             &store.payload,
             &slot_dir,
-            child_temp::Identity {
+            &child_temp::Identity {
                 store_id: held.store_id.clone(),
                 slot_id: held.slot_id.clone(),
                 incarnation: held.incarnation.clone(),

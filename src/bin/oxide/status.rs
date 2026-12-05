@@ -63,7 +63,7 @@ pub(crate) fn run(args: &[OsString]) -> Result<u8, String> {
     print_settings(&settings, &scratch_status);
     let recorded = scratch_status
         .as_ref()
-        .map_err(|e| e.clone())
+        .map_err(std::clone::Clone::clone)
         .and_then(|_| Store::open_recorded(&settings));
     let removable = recorded
         .as_ref()
@@ -76,8 +76,7 @@ pub(crate) fn run(args: &[OsString]) -> Result<u8, String> {
         .and_then(Option::as_ref)
         .filter(|status| status.present)
         .and_then(|status| status.recorded.as_ref().ok())
-        .map(|store| store.payload.clone())
-        .unwrap_or_else(|| settings.pool.clone());
+        .map_or_else(|| settings.pool.clone(), |store| store.payload.clone());
     let policy = wrapper::Policy::from_env();
     if policy != wrapper::Policy::Keep {
         match wrapper::kache_candidate(settings.compiler_cache, &pool) {
@@ -107,7 +106,9 @@ pub(crate) fn run(args: &[OsString]) -> Result<u8, String> {
                 &store,
                 mode,
                 &mut budget,
-                removable.expect("opened store has removable status")?,
+                removable
+                    .expect("opened store has removable status")?
+                    .as_ref(),
             )?;
         }
         Err(error) => println!("  cannot open: {error}"),
@@ -153,10 +154,10 @@ fn print_pools(
     internal: &Store,
     mode: StatusMode,
     budget: &mut MeasureBudget,
-    removable: Option<removable::RemovableStatus>,
+    removable: Option<&removable::RemovableStatus>,
 ) -> Result<(), String> {
     let measured = mode == StatusMode::Measure;
-    let removable_report = match removable.as_ref().map(|status| &status.recorded) {
+    let removable_report = match removable.map(|status| &status.recorded) {
         Some(Ok(store)) => Some(store.report(mode.accounting(), budget.remaining_ms())?),
         _ => None,
     };
@@ -165,8 +166,8 @@ fn print_pools(
         .as_ref()
         .and_then(|status| status.recorded.as_ref().err())
         .map(String::as_str);
-    println!("{}", selection_line(removable.as_ref(), reason, measured));
-    let removable_use = match (&removable, &removable_report) {
+    println!("{}", selection_line(removable, reason, measured));
+    let removable_use = match (removable, &removable_report) {
         (None, _) => None,
         (Some(_), Some(report)) => Some(Ok(report.last_use.clone())),
         (Some(status), None) => Some(store::recorded_last_use(&status.control)),
@@ -176,33 +177,30 @@ fn print_pools(
         uses.push(("removable", removable_use));
     }
     println!("{}", recent_use_line(&uses, process::now_ms()));
-    println!(
-        "{}",
-        temp_line(internal, removable.as_ref(), reason, measured)
-    );
+    println!("{}", temp_line(internal, removable, reason, measured));
 
-    for section in sections(removable.as_ref(), reason, measured) {
+    for section in sections(removable, reason, measured) {
         match section {
             Section::Internal(note) => {
                 let header = format!("internal pool: {}{note}", internal.pool.display());
-                print_pool(internal, &header, &[], &internal_report, mode)?;
+                print_pool(internal, &header, &[], &internal_report, mode);
                 for line in prune::status_lines(internal.control()) {
                     println!("  {line}");
                 }
             }
             Section::NoRemovable => println!("removable pool: none registered"),
             Section::Removable => {
-                let (Some(status), Some(report)) = (&removable, &removable_report) else {
+                let (Some(status), Some(report)) = (removable, &removable_report) else {
                     return Err("the removable pool was not opened".to_owned());
                 };
                 let Ok(store) = &status.recorded else {
                     return Err("the removable pool was not opened".to_owned());
                 };
                 let header = format!("removable pool: {}", status.lines[0]);
-                print_pool(store, &header, &status.lines[1..], report, mode)?;
+                print_pool(store, &header, &status.lines[1..], report, mode);
             }
             Section::RemovableUnread(reason) => {
-                let Some(status) = &removable else {
+                let Some(status) = removable else {
                     return Err("the removable pool is not registered".to_owned());
                 };
                 println!("removable pool: {}", status.lines[0]);
@@ -408,6 +406,10 @@ fn recent_use_line(uses: &[(&str, Result<Option<store::LastUse>, String>)], now_
 /// The block size a filesystem's capacity figures are expressed in. macOS
 /// reports it as `f_bsize`; elsewhere the fundamental fragment size is the
 /// authoritative unit, matching `watchdog::available_bytes`.
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "Linux may report an invalid block size"
+)]
 fn filesystem_block_size(sample: &libc::statfs) -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
@@ -423,13 +425,17 @@ fn filesystem_block_size(sample: &libc::statfs) -> Option<u64> {
 
 /// Backend, use, slots and recoveries of one recorded or measured pool,
 /// under `header`.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Status displays rounded milliseconds"
+)]
 fn print_pool(
     store: &Store,
     header: &str,
     details: &[String],
     report: &store::Report,
     mode: StatusMode,
-) -> Result<(), String> {
+) {
     let measured = mode == StatusMode::Measure;
     println!("{header}");
     match oxide_storage::lease::admission_cost::recorded(&store.pool) {
@@ -519,38 +525,35 @@ fn print_pool(
             }
         }
     }
-    match &report.measured {
-        Some(pool) => {
-            println!("  slot accounting walk: {}", pool.payload_accounting);
-            if pool.coverage != pool.payload_accounting.coverage {
-                println!(
-                    "  pool coverage: {:?} (a recorded deletion is pending reconciliation or a slot walk was incomplete)",
-                    pool.coverage
-                );
+    if let Some(pool) = &report.measured {
+        println!("  slot accounting walk: {}", pool.payload_accounting);
+        if pool.coverage != pool.payload_accounting.coverage {
+            println!(
+                "  pool coverage: {:?} (a recorded deletion is pending reconciliation or a slot walk was incomplete)",
+                pool.coverage
+            );
+        }
+    } else {
+        println!(
+            "  recorded slot sizes (ledger): {}",
+            match report.recorded_total {
+                Some(bytes) => format!(
+                    "{} logical across {} of {} slots{}; used for admission",
+                    cargo_home::size(bytes),
+                    report.recorded_slots,
+                    report.recorded_slots + report.unrecorded_slots,
+                    if report.unrecorded_slots > 0 {
+                        format!(" ({} unrecorded: a lower bound)", report.unrecorded_slots)
+                    } else {
+                        String::new()
+                    }
+                ),
+                None => "none recorded yet".to_owned(),
             }
-        }
-        None => {
-            println!(
-                "  recorded slot sizes (ledger): {}",
-                match report.recorded_total {
-                    Some(bytes) => format!(
-                        "{} logical across {} of {} slots{}; used for admission",
-                        cargo_home::size(bytes),
-                        report.recorded_slots,
-                        report.recorded_slots + report.unrecorded_slots,
-                        if report.unrecorded_slots > 0 {
-                            format!(" ({} unrecorded: a lower bound)", report.unrecorded_slots)
-                        } else {
-                            String::new()
-                        }
-                    ),
-                    None => "none recorded yet".to_owned(),
-                }
-            );
-            println!(
-                "  slot sizes: recorded observations; use `oxide status --measure` for a fresh walk"
-            );
-        }
+        );
+        println!(
+            "  slot sizes: recorded observations; use `oxide status --measure` for a fresh walk"
+        );
     }
     if !report.pending_reconciliation.is_empty() {
         let pending: Vec<String> = report
@@ -616,14 +619,14 @@ fn print_pool(
             .map(|pooled| &pooled.accounting)
             .filter(|scan| scan.coverage != AccountingCoverage::Complete || scan.vanished > 0);
         if let Some(scan) = diagnostic_scan {
-            if scan.coverage != AccountingCoverage::Complete {
+            if scan.coverage == AccountingCoverage::Complete {
                 println!(
-                    "    slot {} accounting walk: {scan}; it is not reused while incomplete",
+                    "    slot {} accounting walk: {scan}; this best-effort observation does not infer freed allocation",
                     slot.slot_id
                 );
             } else {
                 println!(
-                    "    slot {} accounting walk: {scan}; this best-effort observation does not infer freed allocation",
+                    "    slot {} accounting walk: {scan}; it is not reused while incomplete",
                     slot.slot_id
                 );
             }
@@ -646,7 +649,6 @@ fn print_pool(
             recovery.holder_pid
         );
     }
-    Ok(())
 }
 
 /// Render the slot's occupancy phrase for `oxide status`, surfacing a
@@ -1186,6 +1188,7 @@ mod tests {
     /// fragment size off macOS. A synthetic sample proves the platform unit is
     /// used, not only the macOS one.
     #[test]
+    #[allow(unsafe_code, reason = "Initializes the libc statfs fixture")]
     fn filesystem_capacity_uses_the_platform_block_unit() {
         // SAFETY: a plain struct of integers; every field is then set below.
         let mut sample: libc::statfs = unsafe { std::mem::zeroed() };
@@ -1197,13 +1200,10 @@ mod tests {
             sample.f_frsize = 8192;
         }
         #[cfg(target_os = "macos")]
-        let expected = Some((10 * 4096, 4 * 4096));
+        let expected = (10 * 4096, 4 * 4096);
         #[cfg(not(target_os = "macos"))]
-        let expected = Some((10 * 8192, 4 * 8192));
+        let expected = (10 * 8192, 4 * 8192);
         let block = filesystem_block_size(&sample).expect("a block size");
-        assert_eq!(
-            (sample.f_blocks * block, sample.f_bavail * block),
-            expected.unwrap()
-        );
+        assert_eq!((sample.f_blocks * block, sample.f_bavail * block), expected);
     }
 }

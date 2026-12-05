@@ -50,11 +50,10 @@ fn environment(values: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
 }
 
 fn digest(bytes: &[u8]) -> String {
-    let mut digest = String::from("sha256:");
-    for byte in Sha256::digest(bytes) {
-        digest.push_str(&format!("{byte:02x}"));
-    }
-    digest
+    format!(
+        "sha256:{}",
+        oxide_storage::lower_hex(&Sha256::digest(bytes))
+    )
 }
 
 fn host_platform() -> String {
@@ -110,7 +109,7 @@ impl Fixture {
         std::fs::write(path, contents).unwrap();
     }
 
-    fn git_in(&self, directory: &Path, args: &[&str]) -> String {
+    fn git_in(directory: &Path, args: &[&str]) -> String {
         let mut command = Command::new("git");
         crate::guidance::remove_git_environment(&mut command);
         let output = command
@@ -137,7 +136,7 @@ impl Fixture {
     }
 
     fn git(&self, args: &[&str]) -> String {
-        self.git_in(&self.repo, args)
+        Self::git_in(&self.repo, args)
     }
 
     fn commit(&self) {
@@ -145,7 +144,7 @@ impl Fixture {
         self.git(&["commit", "--quiet", "-m", "fixture"]);
     }
 
-    fn targets(&self, document: serde_json::Value) {
+    fn targets(&self, document: &serde_json::Value) {
         std::fs::write(
             self.barge.state_dir().join("run-targets.json"),
             document.to_string(),
@@ -155,7 +154,7 @@ impl Fixture {
 
     /// One remote machine with one slot.
     fn machine(&self, platform: &str) {
-        self.targets(serde_json::json!({
+        self.targets(&serde_json::json!({
             "remote": [{"machine": "fake", "platform": platform, "max": 1}]
         }));
     }
@@ -179,7 +178,7 @@ impl Fixture {
             },
             command: Vec::new(),
             cwd: None,
-            env: Default::default(),
+            env: BTreeMap::new(),
             budget: Duration::from_secs(1),
             fallback: Fallback::RemoteOnly,
             container_project: None,
@@ -823,7 +822,7 @@ fn deadline_and_signal_release_placement_state() {
 #[test]
 fn a_live_state_denial_keeps_the_filter_detail() {
     let fixture = Fixture::new();
-    fixture.targets(serde_json::json!({
+    fixture.targets(&serde_json::json!({
         "remote": [{"machine": "fake", "platform": FOREIGN, "max": 1, "min_available_gib": 8}]
     }));
     let fake = Fake::exits(0);
@@ -1760,15 +1759,15 @@ fn any_path_only_this_host_has_is_refused() {
 fn reproduces(fixture: &Fixture, snapshot: &source::Snapshot) {
     let copy = fixture.root.join("machine");
     let _ = std::fs::remove_dir_all(&copy);
-    fixture.git_in(
+    Fixture::git_in(
         &fixture.root,
         &["clone", "--quiet", "--no-checkout", "repo", "machine"],
     );
-    fixture.git_in(&copy, &["checkout", "--quiet", "--detach", &snapshot.base]);
+    Fixture::git_in(&copy, &["checkout", "--quiet", "--detach", &snapshot.base]);
     if let Some(patch) = &snapshot.patch {
-        fixture.git_in(&copy, &["apply", "--index", patch.path.to_str().unwrap()]);
+        Fixture::git_in(&copy, &["apply", "--index", patch.path.to_str().unwrap()]);
     }
-    assert_eq!(fixture.git_in(&copy, &["write-tree"]), snapshot.tree);
+    assert_eq!(Fixture::git_in(&copy, &["write-tree"]), snapshot.tree);
 }
 
 #[test]
@@ -1827,21 +1826,25 @@ fn working_changes_travel_without_touching_the_index() {
             "staged.txt"
         ]
     );
-    for (path, expected) in [
+    for (patch_path, expected) in [
         ("hidden.txt", "edited behind the index"),
         ("staged.txt", "staged then edited"),
     ] {
         assert_eq!(
-            fixture.git(&["cat-file", "blob", &format!("{}:{path}", snapshot.tree)]),
+            fixture.git(&[
+                "cat-file",
+                "blob",
+                &format!("{}:{patch_path}", snapshot.tree)
+            ]),
             expected
         );
     }
     let patch = snapshot.patch.as_ref().unwrap();
     assert_eq!(patch.digest, digest(&std::fs::read(&patch.path).unwrap()));
     reproduces(&fixture, &snapshot);
-    let path = patch.path.clone();
+    let patch_path = patch.path.clone();
     drop(snapshot);
-    assert!(!path.exists(), "the patch outlived its snapshot");
+    assert!(!patch_path.exists(), "the patch outlived its snapshot");
 }
 
 #[test]
@@ -1889,7 +1892,7 @@ fn submodules_and_lfs_are_refused_before_barge() {
         fixture.write(
             "pointer.dat",
             "version https://git-lfs.github.com/spec/v1\noid sha256:00\nsize 1\n",
-        )
+        );
     });
     assert!(
         pointer.starts_with(&format!("refused --platform {FOREIGN}:")),
@@ -1915,11 +1918,11 @@ fn submodules_and_lfs_are_refused_before_barge() {
 fn add_submodule(fixture: &Fixture, repo: &Path, name: &str) -> PathBuf {
     let source = fixture.root.join(format!("{name}-source"));
     std::fs::create_dir_all(&source).unwrap();
-    fixture.git_in(&source, &["init", "--quiet", "--initial-branch=main"]);
+    Fixture::git_in(&source, &["init", "--quiet", "--initial-branch=main"]);
     std::fs::write(source.join("lib.rs"), format!("pub fn {name}() {{}}\n")).unwrap();
-    fixture.git_in(&source, &["add", "-A"]);
-    fixture.git_in(&source, &["commit", "--quiet", "-m", "submodule"]);
-    fixture.git_in(
+    Fixture::git_in(&source, &["add", "-A"]);
+    Fixture::git_in(&source, &["commit", "--quiet", "-m", "submodule"]);
+    Fixture::git_in(
         repo,
         &[
             "-c",
@@ -1931,7 +1934,7 @@ fn add_submodule(fixture: &Fixture, repo: &Path, name: &str) -> PathBuf {
             name,
         ],
     );
-    fixture.git_in(repo, &["commit", "--quiet", "-m", "add submodule"]);
+    Fixture::git_in(repo, &["commit", "--quiet", "-m", "add submodule"]);
     repo.join(name)
 }
 
@@ -2004,7 +2007,7 @@ fn a_submodule_unfit_to_travel_refuses_before_barge() {
     let moved = submodule_refusal(&|fixture| {
         let vendor = add_submodule(fixture, &fixture.repo, "vendor");
         std::fs::write(vendor.join("lib.rs"), "pub fn moved() {}\n").unwrap();
-        fixture.git_in(&vendor, &["commit", "--quiet", "-am", "moved"]);
+        Fixture::git_in(&vendor, &["commit", "--quiet", "-am", "moved"]);
     });
     assert!(
         moved.contains("submodule vendor is not at its recorded commit"),
@@ -2048,10 +2051,10 @@ fn a_clean_nested_submodule_at_its_recorded_commit_travels() {
 fn embedded_repository(fixture: &Fixture, name: &str) -> PathBuf {
     let path = fixture.repo.join(name);
     std::fs::create_dir_all(&path).unwrap();
-    fixture.git_in(&path, &["init", "--quiet", "--initial-branch=main"]);
+    Fixture::git_in(&path, &["init", "--quiet", "--initial-branch=main"]);
     std::fs::write(path.join("lib.rs"), "pub fn vendored() {}\n").unwrap();
-    fixture.git_in(&path, &["add", "-A"]);
-    fixture.git_in(&path, &["commit", "--quiet", "-m", "vendored"]);
+    Fixture::git_in(&path, &["add", "-A"]);
+    Fixture::git_in(&path, &["commit", "--quiet", "-m", "vendored"]);
     path
 }
 
@@ -2104,7 +2107,7 @@ fn a_clean_embedded_repository_outside_gitmodules_refuses() {
 fn a_free_remote_display_target_wins_and_the_host_is_the_fallback() {
     // A free remote display target beats an unlocked host display.
     let fixture = Fixture::new();
-    fixture.targets(serde_json::json!({
+    fixture.targets(&serde_json::json!({
         "host": {"display": true},
         "remote": [{"machine": "fake", "platform": host_platform(), "max": 1, "capabilities": {"display": true}}]
     }));
@@ -2121,7 +2124,7 @@ fn a_free_remote_display_target_wins_and_the_host_is_the_fallback() {
 
     // With no remote display target, the unlocked host display takes it.
     let fixture = Fixture::new();
-    fixture.targets(serde_json::json!({
+    fixture.targets(&serde_json::json!({
         "host": {"display": true},
         "remote": [{"machine": "fake", "platform": host_platform(), "max": 1}]
     }));
@@ -2145,7 +2148,7 @@ fn a_free_remote_display_target_wins_and_the_host_is_the_fallback() {
 #[test]
 fn remote_only_needs_never_resolve_to_this_host() {
     let fixture = Fixture::new();
-    fixture.targets(serde_json::json!({"host": {"display": true, "gpu": true}}));
+    fixture.targets(&serde_json::json!({"host": {"display": true, "gpu": true}}));
     let fake = Fake::exits(0);
     for platform in ["any+display+remote", "any+remote"] {
         let mut setup = Setup::new(&fake);
@@ -2164,7 +2167,7 @@ fn remote_only_needs_never_resolve_to_this_host() {
 #[test]
 fn a_gpu_need_resolves_to_a_host_that_declares_a_gpu() {
     let fixture = Fixture::new();
-    fixture.targets(serde_json::json!({"host": {"display": true, "gpu": true}}));
+    fixture.targets(&serde_json::json!({"host": {"display": true, "gpu": true}}));
     let fake = Fake::exits(0);
     let mut setup = Setup::new(&fake);
     setup.display_lock = Some(&FixedDisplayLock(LockState::Unlocked));
@@ -2181,7 +2184,7 @@ fn a_gpu_need_resolves_to_a_host_that_declares_a_gpu() {
     local.display.take().unwrap().give_back();
 
     // Without `gpu: true` the host does not meet the need.
-    fixture.targets(serde_json::json!({"host": {"display": true}}));
+    fixture.targets(&serde_json::json!({"host": {"display": true}}));
     let fake = Fake::exits(0);
     let mut setup = Setup::new(&fake);
     setup.display_lock = Some(&FixedDisplayLock(LockState::Unlocked));
@@ -2196,7 +2199,7 @@ fn a_gpu_need_resolves_to_a_host_that_declares_a_gpu() {
 #[test]
 fn a_host_entry_with_an_unknown_key_still_places_without_display() {
     let fixture = Fixture::new();
-    fixture.targets(serde_json::json!({"host": {"display": true, "future_key": true}}));
+    fixture.targets(&serde_json::json!({"host": {"display": true, "future_key": true}}));
     let fake = Fake::exits(0);
     let ran = Setup::new(&fake).run(&fixture, &invocation("check", &["--platform", "any"]));
     assert!(
@@ -2400,6 +2403,8 @@ fn ignored_nested_checkout_settings_fall_back_only_when_the_host_matches() {
 
 #[test]
 fn an_admission_deadline_during_source_snapshot_stops_as_admission() {
+    use std::os::unix::fs::PermissionsExt;
+
     struct RestoreBudget;
 
     impl Drop for RestoreBudget {
@@ -2448,7 +2453,6 @@ fn an_admission_deadline_during_source_snapshot_stops_as_admission() {
     )
     .unwrap();
     let mut permissions = std::fs::metadata(&script).unwrap().permissions();
-    use std::os::unix::fs::PermissionsExt;
     permissions.set_mode(0o700);
     std::fs::set_permissions(&script, permissions).unwrap();
     let _restore = RestoreEnvironment {
@@ -3816,7 +3820,12 @@ fn a_full_machine_is_waited_for_within_admission() {
     let mut setup = Setup::new(&fake);
     setup.interrupted = &interrupted;
     let ran = setup.run(&fixture, &check);
-    assert_eq!(ran.code(), 128 + libc::SIGTERM as u8, "{}", ran.stderr);
+    assert_eq!(
+        ran.code(),
+        128 + u8::try_from(libc::SIGTERM).unwrap(),
+        "{}",
+        ran.stderr
+    );
     assert_eq!(fixture.leases(), 1, "only the other run's lease remains");
 
     // Free the slot after polling placement, even when Git setup is slow.
@@ -3891,7 +3900,7 @@ fn containers_and_denials_are_refused_and_matching_hosts_run_locally() {
     assert!(denied.contains("no matching platform"), "{denied}");
     assert!(denied.contains("run-targets.json"), "{denied}");
 
-    fixture.targets(serde_json::json!({
+    fixture.targets(&serde_json::json!({
         "local_container": [{"profile": "linux-box", "platforms": [FOREIGN]}]
     }));
     std::fs::write(
@@ -3904,7 +3913,10 @@ fn containers_and_denials_are_refused_and_matching_hosts_run_locally() {
         container.contains("local container profile linux-box"),
         "{container}"
     );
-    assert!(fixture.barge.container_status().unwrap().is_empty());
+    assert_eq!(
+        fixture.barge.container_status().unwrap(),
+        [] as [barge::container::ContainerLeaseStatus; 0]
+    );
     assert!(fake.requests.borrow().is_empty());
 }
 
@@ -4026,7 +4038,7 @@ fn need_suffixes_parse_reach_requests_and_record_requested_platform() {
     // `--platform any+display` reaches RunRequest, avoids non-display remotes,
     // and records the full suffixed string in the summary and `--run-result`.
     let fixture = Fixture::new();
-    fixture.targets(serde_json::json!({
+    fixture.targets(&serde_json::json!({
         "remote": [
             {"machine": "plain", "platform": FOREIGN, "max": 1},
             {"machine": "display-vm", "platform": FOREIGN, "max": 1, "display_only": true, "capabilities": {"display": true}}
@@ -4071,7 +4083,7 @@ fn need_suffixes_parse_reach_requests_and_record_requested_platform() {
 
     // An explicit exec flag forwards the label requirement into placement.
     let linux_fixture = Fixture::new();
-    linux_fixture.targets(serde_json::json!({
+    linux_fixture.targets(&serde_json::json!({
         "remote": [
             {"machine": "labeled", "platform": "linux-x86_64", "max": 1}
         ]
@@ -4116,7 +4128,7 @@ fn need_suffixes_parse_reach_requests_and_record_requested_platform() {
 #[test]
 fn host_display_placement_holds_display_lease_and_records_suffixed_platform() {
     let fixture = Fixture::new();
-    fixture.targets(serde_json::json!({
+    fixture.targets(&serde_json::json!({
         "host": {"display": true}
     }));
     let path = fixture.root.join("host-display.json");
@@ -4182,7 +4194,7 @@ fn host_display_placement_holds_display_lease_and_records_suffixed_platform() {
 #[test]
 fn display_only_target_with_unknown_field_is_skipped_and_named_in_placement_why() {
     let fixture = Fixture::new();
-    fixture.targets(serde_json::json!({
+    fixture.targets(&serde_json::json!({
         "future_top_level": {"enabled": true},
         "remote": [
             {
@@ -4214,7 +4226,7 @@ fn display_only_target_with_unknown_field_is_skipped_and_named_in_placement_why(
 
     // When only the unreadable display-only target exists, `any` resolves to host
     // and still names the skipped entry once on `oxide: placement:`.
-    fixture.targets(serde_json::json!({
+    fixture.targets(&serde_json::json!({
         "remote": [
             {
                 "machine": "display-vm",
@@ -4298,7 +4310,7 @@ fn machines_json_with_unknown_fields_loads_and_preserves_them_on_rewrite() {
 fn prestart_failure_refuses_local_fallback_when_needs_are_unmet() {
     let fixture = Fixture::new();
     let platform = host_platform();
-    fixture.targets(serde_json::json!({
+    fixture.targets(&serde_json::json!({
         "remote": [
             {
                 "machine": "gpu-box",
@@ -4404,7 +4416,7 @@ fn prestart_failure_refuses_local_fallback_when_needs_are_unmet() {
 fn prestart_failure_with_display_acquires_and_holds_host_display_lease() {
     let fixture = Fixture::new();
     let platform = host_platform();
-    fixture.targets(serde_json::json!({
+    fixture.targets(&serde_json::json!({
         "host": {"display": true},
         "remote": [
             {

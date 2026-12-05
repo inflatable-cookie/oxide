@@ -10,6 +10,7 @@ use super::transition::desired_selection;
 use super::{Context, TargetState, MEMBER};
 use crate::identity;
 use crate::removable::DriveMode;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -587,7 +588,7 @@ pub fn tool_directories_note(checkout: &Path, before: Option<&[String]>) -> Opti
     let shown = created.len().min(TOOL_DIRECTORY_CAP);
     let mut list = created[..shown].join(", ");
     if created.len() > shown {
-        list.push_str(&format!(" and {} more", created.len() - shown));
+        let _ = write!(list, " and {} more", created.len() - shown);
     }
     Some(format!(
         "tool directories kept local ({list}): a directory that is not a profile member stays a real directory of this checkout and is never placed"
@@ -626,7 +627,7 @@ pub fn refuse_unknown_layout(
 /// `target/<member>/<rest>` maps to `root/<member>/<rest>`. A real
 /// (unlinked) member keeps Cargo's own path.
 pub fn program_target(checkout: &Path, root: &Path, program: &Path) -> Option<PathBuf> {
-    let relative = program.strip_prefix(&checkout.join("target")).ok()?;
+    let relative = program.strip_prefix(checkout.join("target")).ok()?;
     if !relative
         .components()
         .all(|part| matches!(part, Component::Normal(_)))

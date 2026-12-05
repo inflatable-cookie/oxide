@@ -110,7 +110,7 @@ impl Hold {
                 changed: started,
                 phase: Phase::Control,
                 sample: Sample::default(),
-            })
+            });
         });
         Some(Self {
             control: control.to_owned(),
@@ -220,6 +220,10 @@ pub fn count(action: impl Fn(&mut Sample)) {
     });
 }
 
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Diagnostic timings are rounded to one decimal place"
+)]
 pub fn recorded(pool: &Path) -> Result<Option<String>, String> {
     let history = samples(pool)?;
     let Some(slowest) = history.iter().max_by_key(|sample| sample.micros) else {

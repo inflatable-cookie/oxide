@@ -118,7 +118,7 @@ impl std::fmt::Debug for Binding {
             .field("mount_point", &self.mount_point)
             .field("uuid", &self.uuid)
             .field("device", &self.device)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -134,6 +134,10 @@ impl Binding {
     /// [`Binding::open`] under another parent, without the parent rule.
     /// Tests use it to bind a plain directory standing in for a stale mount
     /// point.
+    #[allow(
+        clippy::useless_conversion,
+        reason = "The raw stat device field is already u64 on Linux"
+    )]
     pub fn open_in(parent: &Path, name: &str, expected_uuid: Option<&str>) -> Result<Self, String> {
         let mount_point = parent.join(name);
         let parent_fd = open_dir(None, parent)?;
@@ -158,18 +162,22 @@ impl Binding {
         Ok(binding)
     }
 
+    #[must_use]
     pub fn mount_point(&self) -> &Path {
         &self.mount_point
     }
 
+    #[must_use]
     pub fn uuid(&self) -> &str {
         &self.uuid
     }
 
+    #[must_use]
     pub fn device(&self) -> &str {
         &self.device
     }
 
+    #[must_use]
     pub fn fd(&self) -> BorrowedFd<'_> {
         self.fd.as_fd()
     }
@@ -296,7 +304,9 @@ pub fn relative_components(rel: &str) -> Result<Vec<&str>, String> {
 /// directory) must be owner-only (`0700`). The caller validates `rel` first.
 pub fn walk_dir_path(dir: BorrowedFd<'_>, rel: &str, create: bool) -> Result<OwnedFd, String> {
     let parts = relative_components(rel)?;
-    let (leaf, parents) = parts.split_last().expect("a relative path has a leaf");
+    let Some((leaf, parents)) = parts.split_last() else {
+        return Err(format!("{rel:?} has no directory components"));
+    };
     let mut current: Option<OwnedFd> = None;
     for part in parents {
         current = Some(match &current {
@@ -321,17 +331,30 @@ pub fn walk_parent_dir_path(
     create: bool,
 ) -> Result<OwnedFd, String> {
     let parts = relative_components(rel)?;
-    let mut current: Option<OwnedFd> = None;
-    for part in &parts {
-        current = Some(match &current {
-            None => parent_dir_at(dir, part, create)?,
-            Some(fd) => parent_dir_at(fd.as_fd(), part, create)?,
-        });
+    let Some((first, rest)) = parts.split_first() else {
+        return Err(format!("{rel:?} has no directory components"));
+    };
+    let mut current = parent_dir_at(dir, first, create)?;
+    for part in rest {
+        current = parent_dir_at(current.as_fd(), part, create)?;
     }
-    Ok(current.expect("a relative path has a component"))
+    Ok(current)
+}
+
+/// Convert a raw stat device identifier as `MetadataExt::dev` does.
+#[doc(hidden)]
+#[must_use]
+#[allow(
+    clippy::cast_sign_loss,
+    clippy::unnecessary_cast,
+    reason = "Darwin sign-extends dev_t, while Linux already uses u64"
+)]
+pub fn metadata_device_number(device: libc::dev_t) -> u64 {
+    device as u64
 }
 
 /// Whether the effective user may write `path`, ACLs included.
+#[allow(unsafe_code, reason = "Calls libc faccessat")]
 pub fn writable(path: &Path) -> Result<bool, String> {
     let text = c_path(path)?;
     // SAFETY: the path is NUL-terminated; faccessat reads it only.
@@ -392,6 +415,11 @@ pub fn parent_dir_at(dir: BorrowedFd<'_>, name: &str, create: bool) -> Result<Ow
     )
 }
 
+#[allow(unsafe_code, reason = "Uses libc fsync, getuid, mkdirat")]
+#[allow(
+    clippy::useless_conversion,
+    reason = "Darwin's mode_t is narrower than Linux's mode_t"
+)]
 fn open_checked(
     dir: BorrowedFd<'_>,
     name: &str,
@@ -434,6 +462,7 @@ fn c_path(path: &Path) -> Result<std::ffi::CString, String> {
         .map_err(|_| format!("{} contains NUL", path.display()))
 }
 
+#[allow(unsafe_code, reason = "Calls libc openat")]
 fn open_dir(dir: Option<BorrowedFd<'_>>, path: &Path) -> Result<OwnedFd, String> {
     let text = c_path(path)?;
     let at = dir.map_or(libc::AT_FDCWD, |dir| dir.as_raw_fd());
@@ -457,10 +486,11 @@ fn open_dir(dir: Option<BorrowedFd<'_>>, path: &Path) -> Result<OwnedFd, String>
     Ok(unsafe { OwnedFd::from_raw_fd(raw) })
 }
 
+#[allow(unsafe_code, reason = "Calls libc fstat")]
 fn fstat(fd: BorrowedFd<'_>) -> Result<libc::stat, String> {
     // SAFETY: zeroed stat is valid output storage; the descriptor is open.
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(fd.as_raw_fd(), &mut stat) } != 0 {
+    if unsafe { libc::fstat(fd.as_raw_fd(), &raw mut stat) } != 0 {
         return Err(format!("fstat failed: {}", std::io::Error::last_os_error()));
     }
     Ok(stat)
@@ -471,16 +501,17 @@ fn c_text(field: &[libc::c_char]) -> String {
     let bytes: Vec<u8> = field
         .iter()
         .take_while(|byte| **byte != 0)
-        .map(|byte| *byte as u8)
+        .map(|byte| byte.cast_unsigned())
         .collect();
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code, reason = "Calls libc fstatfs")]
 fn observe(fd: BorrowedFd<'_>) -> Result<Facts, String> {
     // SAFETY: zeroed statfs is valid output storage; the descriptor is open.
     let mut sample: libc::statfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstatfs(fd.as_raw_fd(), &mut sample) } != 0 {
+    if unsafe { libc::fstatfs(fd.as_raw_fd(), &raw mut sample) } != 0 {
         return Err(format!(
             "fstatfs failed: {}",
             std::io::Error::last_os_error()
@@ -504,6 +535,7 @@ fn observe(fd: BorrowedFd<'_>) -> Result<Facts, String> {
 /// `ATTR_VOL_UUID` of the volume holding `fd`'s directory, if reported. Not
 /// a mount-root proof: see the module notes.
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code, reason = "Calls libc fgetattrlist")]
 fn volume_uuid(fd: BorrowedFd<'_>) -> Option<String> {
     #[repr(C, align(4))]
     struct Reply {
@@ -537,11 +569,7 @@ fn volume_uuid(fd: BorrowedFd<'_>) -> Option<String> {
     {
         return None;
     }
-    let hex: String = reply
-        .uuid
-        .iter()
-        .map(|byte| format!("{byte:02X}"))
-        .collect();
+    let hex = format!("{:032X}", u128::from_be_bytes(reply.uuid));
     Some(format!(
         "{}-{}-{}-{}-{}",
         &hex[0..8],
@@ -553,6 +581,7 @@ fn volume_uuid(fd: BorrowedFd<'_>) -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code, reason = "Flushes a macOS volume through fsync_volume_np")]
 fn flush_volume(fd: &OwnedFd) -> Result<(), String> {
     // unistd.h: SYNC_VOLUME_FULLSYNC 0x01, SYNC_VOLUME_WAIT 0x02.
     const SYNC_VOLUME_FULLSYNC: libc::c_int = 0x01;
@@ -678,8 +707,7 @@ mod tests {
 
     fn scratch(label: &str) -> PathBuf {
         let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+            .map_or_else(std::env::temp_dir, PathBuf::from);
         let path = base.join(format!(
             "oxide-volume-{label}-{}-{}",
             std::process::id(),
@@ -734,7 +762,7 @@ mod tests {
         assert!(moved.join("slots").is_dir());
         assert!(!bound.join("slots").exists());
         assert_eq!(
-            u64::try_from(inner.st_ino).unwrap(),
+            inner.st_ino,
             std::fs::metadata(moved.join("slots")).unwrap().ino()
         );
         std::fs::remove_dir_all(parent).unwrap();

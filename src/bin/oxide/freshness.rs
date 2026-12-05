@@ -338,7 +338,7 @@ pub fn prepare(checkout: &Path, prior: &Prior, request: &Resolution) -> Result<G
         Prior::Known(Built::Content(origin)) => {
             let mut git = Git::new();
             let current = snapshot_with(checkout, &mut git)?;
-            compatible(&origin, &current.content)?;
+            compatible(origin, &current.content)?;
             let changed = differing(&mut git, &current.top, &origin.content, &current.content)?;
             let cross = origin.checkout != checkout;
             // Refreshing relies on Cargo's rules; an unchanged repeat does not.
@@ -400,12 +400,13 @@ fn compatible(origin: &Origin, current: &Content) -> Result<(), Refusal> {
     if !matches!(origin.content_version, 0 | CONTENT_VERSION) {
         return Err("the slot's content record has an unknown version".into());
     }
-    if !current.submodules.is_empty()
-        && !(origin.content_version == CONTENT_VERSION && origin.content.has_submodules)
+    if current.submodules.is_empty()
+        || (origin.content_version == CONTENT_VERSION && origin.content.has_submodules)
     {
-        return Err("the slot's origin lacks submodule state".into());
+        Ok(())
+    } else {
+        Err("the slot's origin lacks submodule state".into())
     }
-    Ok(())
 }
 
 /// `cargo -V` in the inherited working directory, where the guarded Cargo
@@ -646,8 +647,7 @@ fn run_bounded(
         .map_err(|error| format!("cannot read git output: {error}"))?;
     let stderr = err
         .map_err(|_| format!("git {name} did not close its errors in time"))?
-        .map(|(bytes, _)| bytes)
-        .unwrap_or_default();
+        .map_or_default(|(bytes, _)| bytes);
     let written = match written {
         None => Ok(()),
         Some(result) => {
@@ -1133,11 +1133,7 @@ fn raw_digest(paths: &[String], digests: &[String]) -> String {
         hasher.update((digest.len() as u64).to_be_bytes());
         hasher.update(digest.as_bytes());
     }
-    hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    oxide_storage::lower_hex(&hasher.finalize())
 }
 
 /// Paths from `git status --porcelain=v1 -z --no-renames` entries.
@@ -1285,6 +1281,7 @@ fn mtime_ns(metadata: &fs::Metadata) -> u64 {
 }
 
 /// mtime to now, access time unchanged, contents untouched.
+#[allow(unsafe_code, reason = "Calls libc utimensat")]
 fn touch(path: &Path) -> Result<(), String> {
     let name = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| format!("{} contains a NUL byte", path.display()))?;
@@ -1636,7 +1633,7 @@ fn run_cargo_bounded(
         }
     };
     let stderr = match err {
-        Ok(read) => read.map(|(bytes, _)| bytes).unwrap_or_default(),
+        Ok(read) => read.map_or_default(|(bytes, _)| bytes),
         Err(error) => {
             stop(&mut child);
             return Err(error);
@@ -1970,8 +1967,7 @@ mod tests {
     #[test]
     fn parse_check_asks_cargo_without_effects() {
         let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+            .map_or_else(std::env::temp_dir, PathBuf::from);
         let dir = base.join(format!("parse-check-{:x}", std::process::id()));
         fs::create_dir(&dir).expect("scratch dir");
         let accepts = |values: &[&str], colour: bool| -> Option<bool> {
@@ -2475,8 +2471,7 @@ mod tests {
     #[test]
     fn module_store_refuses_a_redirected_modules_root() {
         let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+            .map_or_else(std::env::temp_dir, PathBuf::from);
         let dir = base.join(format!("modules-{:x}", std::process::id()));
         let real = dir.join("real");
         let redirected = dir.join("redirected");
@@ -2496,8 +2491,7 @@ mod tests {
     #[test]
     fn refresh_skips_only_declared_gitlink_directories() {
         let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+            .map_or_else(std::env::temp_dir, PathBuf::from);
         let dir = base.join(format!("refresh-{:x}", std::process::id()));
         fs::create_dir(&dir).expect("scratch dir");
         let declared = dir.join("sub");
@@ -2702,6 +2696,7 @@ mod tests {
         (dir, pidfile)
     }
 
+    #[allow(unsafe_code, reason = "Calls libc kill")]
     fn assert_gone(pid: i32) {
         let deadline = Instant::now() + Duration::from_secs(5);
         // SAFETY: signal 0 only probes the PID this test started.

@@ -464,16 +464,16 @@ fn protect_pool(target: &Path, pool: &Path) -> Result<Protected, String> {
         ))
     };
     if pool.starts_with(target) {
-        return inside(&pool);
+        return inside(pool);
     }
-    match std::fs::metadata(&pool) {
+    match std::fs::metadata(pool) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(format!(
             "clean refused: cannot resolve the Oxide pool {}: {error}",
             pool.display()
         )),
         Ok(metadata) => {
-            let real = std::fs::canonicalize(&pool).map_err(|error| {
+            let real = std::fs::canonicalize(pool).map_err(|error| {
                 format!(
                     "clean refused: cannot resolve the Oxide pool {}: {error}",
                     pool.display()
@@ -482,7 +482,7 @@ fn protect_pool(target: &Path, pool: &Path) -> Result<Protected, String> {
             let real_target =
                 std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
             if real.starts_with(&real_target) {
-                return inside(&pool);
+                return inside(pool);
             }
             Ok(Some((metadata.dev(), metadata.ino())))
         }
@@ -607,7 +607,8 @@ fn run_whole(
     // In the profile layout `target` is real and every owned member link is
     // kept while its root's payload is cleaned instead. One derivation, used
     // before the barrier and again under it.
-    let targets = WholeTargets::from_placement(workspace, &outputs::clean_placement(workspace)?);
+    let targets =
+        WholeTargets::from_placement(workspace, outputs::clean_placement(workspace)?.as_ref());
     // Refusal precedes waiting, deletion and any affinity change.
     let planned = targets.plans(include_foreign, settings)?;
     if dry_run {
@@ -634,8 +635,7 @@ fn run_whole(
         let kept = targets
             .note
             .as_deref()
-            .map(|kept| format!("; {kept}"))
-            .unwrap_or_default();
+            .map_or_default(|kept| format!("; {kept}"));
         eprintln!(
             "oxide: dry run: a clean would remove the {entries} paths listed ({}{foreign}){kept}; nothing was removed. A clean also drops this checkout's slot affinity; slots stay",
             planned
@@ -659,10 +659,10 @@ fn run_whole(
     // Plan again under the clean barrier: what is removed is what this plan
     // lists, from the roots the receipt selects now. The targets the plan used
     // are the ones the closing message reports.
-    let outcome = refuse_unknown_custody_opt(&store, workspace)
+    let outcome = refuse_unknown_custody_opt(store.as_ref(), workspace)
         .and_then(|()| outputs::clean_placement(workspace))
         .and_then(|placement| {
-            let targets = WholeTargets::from_placement(workspace, &placement);
+            let targets = WholeTargets::from_placement(workspace, placement.as_ref());
             let planned = targets.plans(include_foreign, settings)?;
             let mut removed = Vec::new();
             for (root, plan) in planned {
@@ -692,8 +692,7 @@ fn run_whole(
     let kept = targets
         .note
         .as_deref()
-        .map(|kept| format!("; {kept}"))
-        .unwrap_or_default();
+        .map_or_default(|kept| format!("; {kept}"));
     if planned.is_empty() {
         eprintln!(
             "oxide: {} does not exist; nothing removed{wait}{kept}",
@@ -734,32 +733,22 @@ struct WholeTargets {
 }
 
 impl WholeTargets {
-    fn from_placement(workspace: &Path, placement: &Option<outputs::CleanPlacement>) -> Self {
+    fn from_placement(workspace: &Path, placement: Option<&outputs::CleanPlacement>) -> Self {
         Self {
-            target: placement.as_ref().map_or_else(
+            target: placement.map_or_else(
                 || workspace.join("target"),
                 |place| place.target().to_path_buf(),
             ),
-            keep_root: placement
-                .as_ref()
-                .is_some_and(outputs::CleanPlacement::keep_root),
-            preserve: placement
-                .as_ref()
-                .map(outputs::CleanPlacement::preserved)
-                .unwrap_or_default(),
-            member_roots: placement
-                .as_ref()
-                .map(|place| {
-                    place
-                        .members()
-                        .iter()
-                        .map(|(_, root)| root.clone())
-                        .collect()
-                })
-                .unwrap_or_default(),
-            note: placement
-                .as_ref()
-                .and_then(outputs::CleanPlacement::preserved_note),
+            keep_root: placement.is_some_and(outputs::CleanPlacement::keep_root),
+            preserve: placement.map_or_default(outputs::CleanPlacement::preserved),
+            member_roots: placement.map_or_default(|place| {
+                place
+                    .members()
+                    .iter()
+                    .map(|(_, root)| root.clone())
+                    .collect()
+            }),
+            note: placement.and_then(outputs::CleanPlacement::preserved_note),
         }
     }
 
@@ -829,7 +818,7 @@ fn run_selected(args: &[OsString], workspace: &Path, settings: &Settings) -> Res
     // the barrier is held: an output transition may have failed or left a
     // preparation while this clean waited, and Cargo must not clean through a
     // link the protocol would refuse.
-    let rechecked = refuse_unknown_custody_opt(&store, workspace)
+    let rechecked = refuse_unknown_custody_opt(store.as_ref(), workspace)
         .and_then(|()| outputs::clean_placement(workspace).map(|_| ()));
     if let Err(reason) = rechecked {
         if let (Some(store), Some(guard)) = (&store, guard.take()) {
@@ -839,7 +828,7 @@ fn run_selected(args: &[OsString], workspace: &Path, settings: &Settings) -> Res
     }
     let scratch = match private_scratch() {
         Ok(scratch) => scratch,
-        Err(reason) => return Err(abandon_clean_after(&store, guard.take(), reason)),
+        Err(reason) => return Err(abandon_clean_after(store.as_ref(), guard.take(), reason)),
     };
     let mut cargo = Command::new(CARGO);
     cargo.arg("clean").args(args);
@@ -859,7 +848,7 @@ fn run_selected(args: &[OsString], workspace: &Path, settings: &Settings) -> Res
     {
         let _ = std::fs::remove_dir(scratch.join("build"));
         let _ = std::fs::remove_dir(&scratch);
-        return Err(abandon_clean_after(&store, guard.take(), reason));
+        return Err(abandon_clean_after(store.as_ref(), guard.take(), reason));
     }
     // Set only once Cargo's group exists: until then no clean ran, so the
     // checkout keeps its slot affinity.
@@ -883,14 +872,11 @@ fn run_selected(args: &[OsString], workspace: &Path, settings: &Settings) -> Res
             Some(watchdog) => process::wait_leader_watched(&mut group, watchdog, &mut budget_stop),
             None => process::wait_leader(&mut group).map(Some),
         };
-        let closed = match watchdog.as_mut() {
-            Some(watchdog) => {
-                process::wait_group_empty_watched(group.id, watchdog, &mut budget_stop)
-            }
-            None => {
-                process::wait_group_empty(group.id);
-                Some(std::time::Instant::now())
-            }
+        let closed = if let Some(watchdog) = watchdog.as_mut() {
+            process::wait_group_empty_watched(group.id, watchdog, &mut budget_stop)
+        } else {
+            process::wait_group_empty(group.id);
+            Some(std::time::Instant::now())
         };
         if let Some(watchdog) = watchdog.as_ref().filter(|watchdog| watchdog.stopped()) {
             crate::report_stop(
@@ -899,7 +885,7 @@ fn run_selected(args: &[OsString], workspace: &Path, settings: &Settings) -> Res
                 closed,
                 &store
                     .as_ref()
-                    .map_or_else(|| std::path::PathBuf::new(), |store| store.payload.clone()),
+                    .map_or_else(std::path::PathBuf::new, |store| store.payload.clone()),
             );
         }
         if closed.is_none() {
@@ -944,7 +930,7 @@ fn run_selected(args: &[OsString], workspace: &Path, settings: &Settings) -> Res
 /// original reason is returned; a failed release is appended to it, so the
 /// caller never loses the first failure.
 fn abandon_clean_after(
-    store: &Option<Store>,
+    store: Option<&Store>,
     guard: Option<store::CleanGuard>,
     reason: String,
 ) -> String {
@@ -961,7 +947,7 @@ fn abandon_clean_after(
 /// lost slot whose writers were never positively closed may still write
 /// through the output front door. Runs under the clean barrier, so nothing can
 /// start or finish in between.
-fn refuse_unknown_custody_opt(store: &Option<Store>, workspace: &Path) -> Result<(), String> {
+fn refuse_unknown_custody_opt(store: Option<&Store>, workspace: &Path) -> Result<(), String> {
     match store {
         Some(store) => refuse_unknown_custody(store, workspace),
         None => Ok(()),
@@ -983,7 +969,7 @@ fn private_scratch() -> Result<PathBuf, String> {
         let path = root.join(format!("oxide-clean-{}-{attempt}", std::process::id()));
         match std::fs::DirBuilder::new().mode(0o700).create(&path) {
             Ok(()) => return Ok(path),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(format!("cannot create a private clean directory: {error}")),
         }
     }
@@ -999,7 +985,7 @@ mod tests {
         args.iter().map(OsString::from).collect()
     }
 
-    /// Regression: the plan accepted MAX_ENTRIES + 1 entries before refusing,
+    /// Regression: the plan accepted `MAX_ENTRIES` + 1 entries before refusing,
     /// because the check used `>` and ran before the entry was recorded.
     #[test]
     fn the_entry_bound_refuses_the_entry_that_would_exceed_it() {
@@ -1334,9 +1320,9 @@ mod tests {
         std::fs::create_dir_all(target.join("aarch64-apple-darwin/tmp")).unwrap();
         std::fs::create_dir_all(target.join("tmp")).unwrap();
         std::fs::write(target.join("CACHEDIR.TAG"), "Signature").unwrap();
-        symlink(&owned.join("debug"), target.join("debug")).unwrap();
+        symlink(owned.join("debug"), target.join("debug")).unwrap();
         symlink(
-            &owned.join("debug"),
+            owned.join("debug"),
             target.join("aarch64-apple-darwin/debug"),
         )
         .unwrap();
@@ -1396,7 +1382,7 @@ mod tests {
         profile_payload(&owned.join("debug"));
         let triple = target.join("aarch64-apple-darwin");
         std::fs::create_dir_all(triple.join("tmp")).unwrap();
-        symlink(&owned.join("debug"), triple.join("debug")).unwrap();
+        symlink(owned.join("debug"), triple.join("debug")).unwrap();
         let preserve = vec![target.clone(), triple.clone(), triple.join("debug")];
         // Only the retained link and real Cargo payload: nothing foreign.
         let clean = plan(&target, None, false, &preserve, false)

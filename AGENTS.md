@@ -51,7 +51,10 @@ tasks` lists the live set.
 
 - `rust:compile`: `oxide check --workspace --all-targets --locked`.
 - `rust:compile-release`: release compile of the binaries with `RUSTFLAGS='-D warnings'`.
+- `rust:clippy` runs Clippy across all workspace targets and features with warnings denied.
 - `rust:format` / `rust:format-write`: check / apply formatting.
+- `rust:machete` checks for unused Cargo dependencies.
+- `rust:deny` checks Cargo dependency advisories, licences, bans and sources.
 - `rust:barge-adoption-linux`: compile all targets for that target; no link or run.
 - `rust:tree-duplicates`: duplicate packages in the normal dependency closure.
 - `rust:barge-adoption`: the covering ordinary workspace unit and integration suite.

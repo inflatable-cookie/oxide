@@ -222,6 +222,7 @@ impl Watchdog {
     }
 }
 
+#[allow(unsafe_code, reason = "Calls libc kill")]
 fn signal_group(group: i32, signal: libc::c_int) {
     if group > 1 {
         // SAFETY: a negative PID addresses the process group this command
@@ -252,8 +253,7 @@ mod tests {
 
     fn scratch(label: &str) -> PathBuf {
         let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+            .map_or_else(std::env::temp_dir, PathBuf::from);
         let path = base.join(format!("watchdog-{label}-{}", std::process::id()));
         std::fs::create_dir_all(&path).expect("watchdog scratch");
         path

@@ -1,5 +1,6 @@
 //! Pool-lock wait tests: bounds, deadlines and the release-walk limit.
 
+use super::lock::{lock_pool_until, pool_lock_deadline, POOL_LOCK_BOUND_SECONDS};
 use super::*;
 use crate::lease::tests::Fixture;
 
@@ -37,10 +38,12 @@ fn a_pool_lock_wait_ends_at_its_bound_and_names_what_it_waited_on() {
 
 #[test]
 fn the_release_walk_bound_stays_well_below_a_pool_lock_wait() {
-    assert!(
-        RELEASE_WALK_MAX_ELAPSED_MS * 10 <= POOL_LOCK_BOUND_SECONDS * 1000,
-        "a release's one walk must not be able to approach the lock-wait bound"
-    );
+    const {
+        assert!(
+            RELEASE_WALK_MAX_ELAPSED_MS * 10 <= POOL_LOCK_BOUND_SECONDS * 1000,
+            "a release's one walk must not be able to approach the lock-wait bound"
+        );
+    }
 }
 
 #[test]
@@ -55,7 +58,9 @@ fn the_admission_window_bounds_a_pool_lock_wait_when_it_is_nearer() {
     assert!(deadline > Instant::now() + Duration::from_secs(100));
     // A window that has already closed (a release after a long build)
     // does not refuse the wait: it gets the default bound.
-    crate::lease::set_admission_deadline(Some(Instant::now() - Duration::from_secs(1)));
+    crate::lease::set_admission_deadline(Some(
+        Instant::now().checked_sub(Duration::from_secs(1)).unwrap(),
+    ));
     let (deadline, bound) = pool_lock_deadline(Instant::now());
     assert_eq!(bound, "the pool-lock bound was reached");
     assert!(deadline > Instant::now() + Duration::from_secs(100));

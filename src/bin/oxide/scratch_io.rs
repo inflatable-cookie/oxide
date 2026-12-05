@@ -23,6 +23,7 @@ impl ReadDocument {
         }
     }
 }
+#[allow(unsafe_code, reason = "Calls libc getuid")]
 fn read_document(path: &Path, limit: u64) -> ReadDocument {
     // A non-blocking open and close-on-exec keep this read-only probe from
     // blocking on a FIFO's writer or leaking the descriptor into a child.
@@ -55,7 +56,7 @@ fn read_document(path: &Path, limit: u64) -> ReadDocument {
 
 fn record_path(pool: &Path) -> Result<PathBuf, String> {
     let hash = Sha256::digest(pool.as_os_str().as_bytes());
-    let name = hash.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let name = oxide_storage::lower_hex(&hash);
     Ok(config::Facts::from_env()
         .state_dir()?
         .join("scratch-pools")
@@ -78,6 +79,7 @@ fn mount_for(path: &Path) -> Option<PathBuf> {
     }
     Some(Path::new("/Volumes").join(parts.next()?.as_os_str()))
 }
+#[allow(unsafe_code, reason = "Calls libc getuid")]
 fn safe_root(root: &Path, mount: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(root) else {
         return false;
@@ -166,10 +168,7 @@ pub(crate) fn evaluate(settings: &Settings, status: bool) -> Result<Option<Strin
         .zip(fs::metadata("/Volumes").ok())
         .is_some_and(|(a, b)| a.dev() != b.dev());
     let verified = Binding::open(&mount, None).ok();
-    let uuid = verified
-        .as_ref()
-        .map(|v| v.uuid().to_owned())
-        .unwrap_or_default();
+    let uuid = verified.as_ref().map_or_default(|v| v.uuid().to_owned());
     let exists = fs::symlink_metadata(pool).is_ok();
     let binding = if exists && present {
         read_document(&pool.join("oxide-managed/scratch.json"), 16384)
@@ -178,7 +177,7 @@ pub(crate) fn evaluate(settings: &Settings, status: bool) -> Result<Option<Strin
     };
     let ancestor = match &ordinary {
         Err(PathRefusal::ExternalVolume { canonical, .. }) => canonical.clone(),
-        _ => nearest(pool).map(|(_, p)| p).unwrap_or_default(),
+        _ => nearest(pool).map_or_default(|(_, p)| p),
     };
     let git = config::judge_git_work_tree(pool, &ancestor);
     let decision = admission::decide(admission::Facts {
@@ -191,7 +190,7 @@ pub(crate) fn evaluate(settings: &Settings, status: bool) -> Result<Option<Strin
         pool: pool.clone(),
         root_safe: root.as_ref().is_some_and(|r| safe_root(r, &mount))
             && target.as_ref().is_some_and(|p| p == pool),
-        parent_exists: pool.parent().is_some_and(|p| p.is_dir()),
+        parent_exists: pool.parent().is_some_and(std::path::Path::is_dir),
         volume_present: present,
         volume_verified: verified.is_some(),
         volume_uuid: uuid.clone(),
@@ -218,6 +217,7 @@ fn incomplete_pool(pool: &Path, exists: bool) -> bool {
 }
 
 /// Publish a bounded private identity document without exposing partial bytes.
+#[allow(unsafe_code, reason = "Calls libc getuid")]
 fn write_document(path: &Path, bytes: &[u8], limit: usize, exclusive: bool) -> Result<(), String> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     if bytes.len() > limit {
@@ -392,12 +392,31 @@ fn publish_record_or_compensate(
     Err("scratch-record-unwritable".into())
 }
 
+fn non_boot_device(pool: &Path) -> bool {
+    #[cfg(test)]
+    if config::internal_fixture() {
+        return false;
+    }
+    let dev = nearest(pool)
+        .and_then(|(_, p)| fs::metadata(p).ok())
+        .map(|m| m.dev());
+    let boot = fs::metadata(if cfg!(target_os = "macos") {
+        "/private/tmp"
+    } else {
+        "/"
+    })
+    .ok()
+    .map(|m| m.dev());
+    dev.is_none() || boot.is_none() || dev != boot
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::ffi::{CStr, CString, OsStr};
     use std::os::unix::fs::symlink;
 
+    #[allow(unsafe_code, reason = "Calls libc mkdtemp")]
     fn fixture() -> PathBuf {
         let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT").expect("supervised scratch root");
         let mut name = CString::new(
@@ -415,9 +434,10 @@ mod tests {
     }
 
     fn prepared(path: &Path, binding: &[u8]) -> oxide_storage::lease::managed::ScratchLeaf {
+        use std::os::unix::fs::PermissionsExt;
+
         let leaf = oxide_storage::lease::managed::create_scratch_leaf(path).unwrap();
         fs::create_dir(path.join("oxide-managed")).unwrap();
-        use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(
             path.join("oxide-managed"),
             fs::Permissions::from_mode(0o700),
@@ -437,6 +457,7 @@ mod tests {
     /// the read-only probe used only `O_NOFOLLOW`. A non-blocking open makes it
     /// an invalid document at once.
     #[test]
+    #[allow(unsafe_code, reason = "Calls libc mkfifo")]
     fn a_fifo_document_path_is_refused_without_blocking() {
         let root = fixture();
         let fifo = root.join("pool.json");
@@ -588,22 +609,4 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"first");
         fs::remove_dir_all(root).unwrap();
     }
-}
-
-fn non_boot_device(pool: &Path) -> bool {
-    #[cfg(test)]
-    if config::internal_fixture() {
-        return false;
-    }
-    let dev = nearest(pool)
-        .and_then(|(_, p)| fs::metadata(p).ok())
-        .map(|m| m.dev());
-    let boot = fs::metadata(if cfg!(target_os = "macos") {
-        "/private/tmp"
-    } else {
-        "/"
-    })
-    .ok()
-    .map(|m| m.dev());
-    dev.is_none() || boot.is_none() || dev != boot
 }

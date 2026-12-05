@@ -248,9 +248,10 @@ fn a_local_placement_runs_here_and_records_the_result() {
     git(&app, &["init", "--quiet"]);
     git(&app, &["add", "-A"]);
     git(&app, &["commit", "--quiet", "-m", "fixture"]);
-    let rustup_home = std::env::var_os("RUSTUP_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap()).join(".rustup"));
+    let rustup_home = std::env::var_os("RUSTUP_HOME").map_or_else(
+        || PathBuf::from(std::env::var_os("HOME").unwrap()).join(".rustup"),
+        PathBuf::from,
+    );
     let record = root.join("result.json");
     let invoke = |args: &[&str], variables: &[(&str, &str)]| -> Output {
         let mut command = private_env(root, &root.join("bin"), &pool);

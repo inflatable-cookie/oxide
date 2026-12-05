@@ -34,6 +34,10 @@ pub(crate) struct Record {
 }
 
 #[derive(Debug)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "Each field is an independent observation used by the admission policy"
+)]
 pub(crate) struct Facts<'a> {
     pub ordinary: Result<(), PathRefusal>,
     pub declared_non_boot_mount: bool,
@@ -47,7 +51,7 @@ pub(crate) struct Facts<'a> {
     pub root_safe: bool,
     pub parent_exists: bool,
     pub volume_present: bool,
-    /// Includes Binding::open and verify, mount identity and /Volumes parent rules.
+    /// Includes `Binding::open` and verify, mount identity and /Volumes parent rules.
     pub volume_verified: bool,
     pub volume_uuid: String,
     pub mount_point: PathBuf,
@@ -298,6 +302,7 @@ mod tests {
         assert_eq!(decide(f), Decision::Refuse(Refusal::Path(external())));
     }
     #[test]
+    #[allow(unsafe_code, reason = "Calls libc mkdtemp")]
     fn injected_bound_pool_and_missing_record_are_admitted() {
         use std::ffi::{CStr, CString, OsStr};
         use std::os::unix::ffi::OsStrExt;
@@ -531,6 +536,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    #[allow(unsafe_code, reason = "Calls libc mkdtemp")]
     fn stale_volume_directory_refuses_without_creation() {
         use std::ffi::{CStr, CString, OsStr};
         use std::os::unix::ffi::OsStrExt;

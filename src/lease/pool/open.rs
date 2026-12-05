@@ -1,6 +1,19 @@
 //! Opening a pool: mutating and passive opens, payload binding and consistent snapshots.
 
-use super::*;
+use super::{
+    admission_cost, canonical_existing_dir, current_uid, fs, held_eviction, io_error,
+    is_finder_metadata, is_tolerated_metadata_file, ledger_slot, lock_pool, lock_pool_inner,
+    occupancy, prelock, read_config, read_ledger, refuse_foreign_pool_entries,
+    refuse_foreign_pool_entries_before, refuse_retired_image_pool, unexpected_entry,
+    AccountingCoverage, BackingPaths, Binding, LeaseError, Ledger, MeasuredPool, MetadataExt,
+    PassiveSnapshot, Path, PathBuf, Payload, PermissionsExt, Phase, Pool, PoolConfig, PoolLock,
+    RecordedVolume, SlotPersistState, SlotRecord, ACCOUNTING_MAX_ELAPSED_MS,
+    BUDGET_BACKEND_DIRECTORY_V1, HOLDING_NAME, LEASE_VERSION, MANAGED_NAME, MAX_SLOTS,
+    PAYLOAD_PLACE, SLOTS_NAME, VOLUME_BACKEND_APFS_V1,
+};
+
+#[cfg(test)]
+use super::injected::{run_before_lock_hook, PASSIVE_OPEN_DELAY};
 
 /// Read the config and ledger a passive observer reports, validating their
 /// pair. Each file is replaced atomically, so one read may straddle a
@@ -110,7 +123,7 @@ pub(super) fn measure_within(pool: &Path, max_elapsed_ms: u64) -> Result<Measure
         + std::time::Duration::from_millis(max_elapsed_ms.min(ACCOUNTING_MAX_ELAPSED_MS));
     let opened = Pool::open_passive(pool, deadline)?;
     let snapshot = opened.recorded();
-    let mut status = opened.accounted(true)?;
+    let mut status = opened.accounted(true);
     let stable = match read_consistent_pair_before(&opened.root, Some(deadline)) {
         Ok((config, ledger)) => same_generations(&snapshot, &config, &ledger),
         Err(_) => false,
@@ -397,7 +410,7 @@ impl Pool {
                 false,
             )? {
                 prelock::LockedOutcome::Done(pool) => return Ok(pool),
-                prelock::LockedOutcome::Retry => continue,
+                prelock::LockedOutcome::Retry => {}
             }
         }
         // Exhausted retries: run one explicit under-lock fallback with no
@@ -418,6 +431,10 @@ impl Pool {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::fn_params_excessive_bools,
+        reason = "Each argument controls a separate check during a staged open"
+    )]
     fn open_with_prelock(
         root: &Path,
         trace_release: bool,
@@ -473,7 +490,7 @@ impl Pool {
             return Err(LeaseError::BackingMismatch);
         }
         let mut pool = Self {
-            _lock: Some(lock),
+            lock: Some(lock),
             deferred_hold_drops: Vec::new(),
             root,
             config,
@@ -486,7 +503,7 @@ impl Pool {
             admission_note: None,
             eviction_notes: Vec::new(),
             reconciliation_blocked: false,
-            orphaned_checkouts: Default::default(),
+            orphaned_checkouts: std::collections::BTreeSet::new(),
         };
         if reconcile {
             if let Some(intent) = pending {
@@ -588,7 +605,7 @@ impl Pool {
         };
         measurement_remaining(deadline)?;
         Ok(Self {
-            _lock: None,
+            lock: None,
             deferred_hold_drops: Vec::new(),
             deadline: Some(deadline),
             root,
@@ -601,7 +618,7 @@ impl Pool {
             admission_note: None,
             eviction_notes: Vec::new(),
             reconciliation_blocked: false,
-            orphaned_checkouts: Default::default(),
+            orphaned_checkouts: std::collections::BTreeSet::new(),
         })
     }
 }

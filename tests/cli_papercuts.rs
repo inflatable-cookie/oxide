@@ -71,9 +71,8 @@ fn private_env(scratch: &Path, bin: &Path, pool: &Path) -> Command {
 
 fn private_env_for(executable: &Path, scratch: &Path, bin: &Path, pool: &Path) -> Command {
     let home = scratch.join("home");
-    let test_internal_root = std::env::var_os("OXIDE_TEST_INTERNAL_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+    let test_internal_root =
+        std::env::var_os("OXIDE_TEST_INTERNAL_ROOT").map_or_else(std::env::temp_dir, PathBuf::from);
     fs::create_dir_all(&home).unwrap();
     let mut command = Command::new(executable);
     command
@@ -130,7 +129,7 @@ fn help_is_cargos_help_without_a_slot_or_pool() {
     for spelling in ["--help", "-h"] {
         let _ = fs::remove_file(&log);
         let output = private_env(scratch.path(), &bin, &pool)
-            .current_dir(&manifest.parent().unwrap())
+            .current_dir(manifest.parent().unwrap())
             .args(["build", spelling])
             .output()
             .unwrap();
@@ -181,7 +180,7 @@ fn help_is_cargos_help_without_a_slot_or_pool() {
     // no pool either.
     let _ = fs::remove_file(&log);
     let output = private_env(scratch.path(), &bin, &pool)
-        .current_dir(&manifest.parent().unwrap())
+        .current_dir(manifest.parent().unwrap())
         .args(["help", "build"])
         .output()
         .unwrap();
@@ -199,7 +198,7 @@ fn help_is_cargos_help_without_a_slot_or_pool() {
     // and clean would have refused `--help`.
     let _ = fs::remove_file(&log);
     let output = private_env(scratch.path(), &bin, &pool)
-        .current_dir(&manifest.parent().unwrap())
+        .current_dir(manifest.parent().unwrap())
         .args(["clean", "--help"])
         .output()
         .unwrap();
@@ -216,7 +215,7 @@ fn help_is_cargos_help_without_a_slot_or_pool() {
     // this absent explicit pool before any program starts.
     let _ = fs::remove_file(&log);
     let output = private_env(scratch.path(), &bin, &pool)
-        .current_dir(&manifest.parent().unwrap())
+        .current_dir(manifest.parent().unwrap())
         .args(["build", "--", "--help"])
         .output()
         .unwrap();
@@ -524,8 +523,7 @@ fn assert_run_environment_with_delay(args: &[&str], delay: Option<&str>) {
         };
         let search: Vec<&str> = environment
             .get(variable)
-            .map(|value| value.split(':').collect())
-            .unwrap_or_default();
+            .map_or_default(|value| value.split(':').collect());
         assert_eq!(
             search.first().copied(),
             program.parent().unwrap().to_str(),
@@ -543,6 +541,7 @@ fn assert_run_environment_with_delay(args: &[&str], delay: Option<&str>) {
 /// and the program still runs. Counterfactual: `println!` panicked on the
 /// closed pipe, the command unwound and the program never started.
 #[test]
+#[allow(unsafe_code, reason = "Uses POSIX pipe or terminal descriptors")]
 fn run_keeps_draining_after_a_closed_stdout() {
     use std::os::unix::io::FromRawFd;
     let scratch = Scratch::new("cli-papercuts");
@@ -573,6 +572,7 @@ fn run_keeps_draining_after_a_closed_stdout() {
 /// `oxide status | head` must close cleanly without changing SIGPIPE for
 /// socket writes handled by the session broker.
 #[test]
+#[allow(unsafe_code, reason = "Uses POSIX pipe or terminal descriptors")]
 fn status_exits_cleanly_after_stdout_closes() {
     use std::os::unix::io::FromRawFd;
 
@@ -652,6 +652,7 @@ fn a_signal_after_cargo_never_launches_the_program() {
 
 /// A signal during post-build metadata must stop the release-then-exec path.
 #[test]
+#[allow(unsafe_code, reason = "Calls libc kill")]
 fn a_signal_during_run_metadata_never_launches_the_program() {
     use std::time::{Duration, Instant};
 
@@ -679,7 +680,10 @@ fn a_signal_during_run_metadata_never_launches_the_program() {
         );
     }
     // SAFETY: child.id() is this test's own live Oxide process.
-    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+    assert_eq!(
+        unsafe { libc::kill(libc::pid_t::try_from(child.id()).unwrap(), libc::SIGINT) },
+        0
+    );
     let output = child.wait_with_output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(130), "{stderr}");
@@ -704,7 +708,7 @@ fn an_explicit_pool_outside_the_task_scratch_root_refuses() {
     let (bin, log) = fake_cargo(scratch.path(), &manifest);
     let pool = scratch.path().join("outside-pool");
     let output = private_env(scratch.path(), &bin, &pool)
-        .current_dir(&manifest.parent().unwrap())
+        .current_dir(manifest.parent().unwrap())
         .arg("check")
         .output()
         .unwrap();
@@ -724,7 +728,7 @@ fn an_explicit_pool_outside_the_task_scratch_root_refuses() {
     // The pasted `oxide status` annotation is not part of a path.
     let pasted = scratch.path().join("pasted-pool (from OXIDE_POOL)");
     let output = private_env(scratch.path(), &bin, &pasted)
-        .current_dir(&manifest.parent().unwrap())
+        .current_dir(manifest.parent().unwrap())
         .arg("check")
         .output()
         .unwrap();
@@ -741,7 +745,7 @@ fn an_explicit_pool_outside_the_task_scratch_root_refuses() {
     fs::create_dir_all(&annotated).unwrap();
     fs::write(annotated.join("keep.txt"), "keep").unwrap();
     let output = private_env(scratch.path(), &bin, &annotated)
-        .current_dir(&manifest.parent().unwrap())
+        .current_dir(manifest.parent().unwrap())
         .arg("check")
         .output()
         .unwrap();
@@ -764,7 +768,7 @@ fn an_explicit_pool_outside_the_task_scratch_root_refuses() {
     fs::create_dir_all(&empty).unwrap();
     fs::write(empty.join("unrelated.txt"), "keep").unwrap();
     let output = private_env(scratch.path(), &bin, &empty)
-        .current_dir(&manifest.parent().unwrap())
+        .current_dir(manifest.parent().unwrap())
         .arg("check")
         .output()
         .unwrap();
@@ -793,7 +797,7 @@ fn a_pool_inside_the_task_scratch_root_is_still_created() {
     let (bin, log) = fake_cargo(scratch.path(), &manifest);
     let pool = scratch.path().join("fixture-pool");
     let output = private_env(scratch.path(), &bin, &pool)
-        .current_dir(&manifest.parent().unwrap())
+        .current_dir(manifest.parent().unwrap())
         // The same directory the fixture writes in is its task scratch root.
         .env("OXIDE_TASK_SCRATCH_ROOT", scratch.path())
         .arg("check")
@@ -822,7 +826,7 @@ fn a_pool_inside_the_task_scratch_root_is_still_created() {
 /// Create one real `directory-budget` pool through the product itself. The
 /// caller must already have written its fake Cargo and manifest, and the pool
 /// path must be inside this fixture's task scratch root (the item-4 rule).
-fn created_pool(scratch: &Scratch, bin: &Path, manifest: &Path, pool: &Path) -> () {
+fn created_pool(scratch: &Scratch, bin: &Path, manifest: &Path, pool: &Path) {
     let output = private_env(scratch.path(), bin, pool)
         .current_dir(manifest.parent().unwrap())
         .env("OXIDE_TASK_SCRATCH_ROOT", scratch.path())
@@ -888,7 +892,7 @@ fn existing_pool_ignores_legacy_seed_sidecars() {
 /// The product's checkout identity: `sha256(canonical checkout path text)`.
 fn checkout_id(checkout: &Path) -> String {
     let digest = sha2::Sha256::digest(checkout.to_string_lossy().as_bytes());
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    oxide_storage::lower_hex(&digest)
 }
 
 fn registration_at(control: &Path, mount: &Path) {
@@ -1137,7 +1141,7 @@ fn tree_snapshot(root: &Path) -> Vec<(String, Option<Vec<u8>>)> {
             .unwrap()
             .map(|entry| entry.unwrap())
             .collect();
-        entries.sort_by_key(|entry| entry.file_name());
+        entries.sort_by_key(std::fs::DirEntry::file_name);
         for entry in entries {
             let child = entry.path();
             let relative = child
@@ -1162,6 +1166,7 @@ fn tree_snapshot(root: &Path) -> Vec<(String, Option<Vec<u8>>)> {
 }
 
 #[test]
+#[allow(unsafe_code, reason = "Calls libc flock")]
 fn the_first_writer_waits_for_admission_before_upgrading_v9() {
     use oxide_storage::lease::control::{
         HOLDING_STATE_VERSION, WRITER_GENERATION, WRITER_STATE_VERSION,
@@ -1463,10 +1468,8 @@ fn output_prune_dry_run_preserves_pool_trash_and_partial_output_accounts() {
     write_private(&state_path, &serde_json::to_vec(&state).unwrap());
 
     let parent = scratch.path().join("outputs");
-    let location: String = sha2::Sha256::digest(parent.as_os_str().as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let location: String =
+        oxide_storage::lower_hex(&sha2::Sha256::digest(parent.as_os_str().as_bytes()));
     let output_storage = Storage::open(&control.join("output-storage").join(location)).unwrap();
     let area = output_storage
         .declare(

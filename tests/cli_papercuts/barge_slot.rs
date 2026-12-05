@@ -182,6 +182,7 @@ fn in_slot_kache_is_shared_capped_and_used_by_cargo_and_exec() {
 }
 
 #[test]
+#[allow(unsafe_code, reason = "Calls libc geteuid")]
 fn in_slot_kache_uses_short_socket_path_without_host_pool_notice() {
     let scratch = Scratch::new("cli-papercuts");
     let root = scratch.path();
@@ -500,6 +501,7 @@ fn partial_slot_environment_keeps_host_placement_and_tool_flags_survive_in_slot(
 }
 
 #[test]
+#[allow(unsafe_code, reason = "Calls libc fcntl")]
 fn in_slot_budget_reports_stop_and_spawn_failure() {
     use std::io::Read;
     use std::os::fd::AsRawFd;
@@ -559,6 +561,7 @@ fn in_slot_budget_reports_stop_and_spawn_failure() {
 }
 
 #[test]
+#[allow(unsafe_code, reason = "Calls libc openpty")]
 fn in_slot_exec_detaches_terminal_input_and_times_child() {
     use std::os::fd::FromRawFd;
     use std::process::Stdio;
@@ -574,8 +577,8 @@ fn in_slot_exec_detaches_terminal_input_and_times_child() {
     assert_eq!(
         unsafe {
             libc::openpty(
-                &mut master,
-                &mut slave,
+                &raw mut master,
+                &raw mut slave,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),

@@ -5,7 +5,10 @@
 //! across both pools is checked before anything is published, and a crash
 //! resumes only the recorded transaction.
 
-use super::*;
+use super::{
+    bounded_text, predecessor_owned_outputs_fence, OutputsInit, State, Store,
+    MAX_INIT_TRANSACTION_BYTES, OWNED_OUTPUTS_FENCE,
+};
 use crate::process;
 use std::path::Path;
 

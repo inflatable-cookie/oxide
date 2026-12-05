@@ -117,17 +117,19 @@ fn timing_is_opt_in_and_partitions_the_wall_time_of_a_waiting_command() {
         "post-child release adds to the whole-command holds only"
     );
     // `waited` is exactly the wait phases, to its printed tenth of a second.
-    let waited: f64 = text
+    let reported_seconds: f64 = text
         .lines()
         .find_map(|line| line.strip_prefix("oxide: waited "))
         .and_then(|line| line.split_once("s "))
-        .map(|(seconds, _)| seconds.parse().unwrap())
-        .unwrap_or_else(|| panic!("no waited line: {text}"));
+        .map_or_else(
+            || panic!("no waited line: {text}"),
+            |(seconds, _)| seconds.parse().unwrap(),
+        );
     let wait_phases = (ms("queue") + ms("host_limit") + ms("other_wait")) / 1000.0;
     assert!(ms("host_limit") > 0.0, "{text}");
     assert!(
-        (wait_phases - waited).abs() < 0.2,
-        "{wait_phases} vs {waited}: {text}"
+        (wait_phases - reported_seconds).abs() < 0.2,
+        "{wait_phases} vs {reported_seconds}: {text}"
     );
 }
 

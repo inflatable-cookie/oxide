@@ -119,15 +119,15 @@ pub(in crate::outputs) fn adopt_at(
     let mut waits = WaitAccounting::default();
     let guard = barrier(internal, &context.workspace, &mut waits)?;
     let outcome = (|| {
-        refuse_unknown_custody(&internal, &context.workspace, "relink")?;
+        refuse_unknown_custody(internal, &context.workspace, "relink")?;
         // Fence a pre-feature Oxide out of both pools before any link, receipt
         // or registry row can be published: an existing receipt may need a
         // replay write, and every conversion arm that publishes a transition
         // needs the registry `transition_at` requires (oxide#217). The
         // decision is made from effect-free facts here because initialization
         // takes the same admission lock the publication guard below holds.
-        if adoption_publishes_a_transition(&context, &control)? {
-            crate::prune::ensure_ready(&internal, &context.workspace)?;
+        if adoption_publishes_a_transition(context, &control)? {
+            crate::prune::ensure_ready(internal, &context.workspace)?;
         }
         let _admission = store::publication_guard(&control)?;
         let stored = read_receipt_for_prune(&control, &context.workspace, &context.checkout_id)?;
@@ -137,7 +137,7 @@ pub(in crate::outputs) fn adopt_at(
                 &context.checkout_id,
                 LayoutKind::Profile,
             ),
-            Some(receipt) => replay(&context, receipt)?,
+            Some(receipt) => replay(context, receipt)?,
         };
         if receipt.layout() == LayoutKind::WholeTarget {
             if !receipt.selects_nothing() {
@@ -147,14 +147,14 @@ pub(in crate::outputs) fn adopt_at(
                 );
             }
             let mut profile = receipt;
-            profile.version = PROFILE_RECEIPT_VERSION.to_owned();
+            PROFILE_RECEIPT_VERSION.clone_into(&mut profile.version);
             profile.layout = LayoutKind::Profile;
             profile.links = Vec::new();
-            return adopt_profile(&context, profile);
+            return adopt_profile(context, profile);
         }
-        adopt_profile(&context, receipt)
+        adopt_profile(context, receipt)
     })();
-    release_barrier(&internal, guard)?;
+    release_barrier(internal, guard)?;
     let (receipt, selected, linked) = outcome?;
     if linked {
         println!(
@@ -263,6 +263,10 @@ pub(in crate::outputs) fn adopt_profile(
 /// drive (oxide#160, S4b). `start` is the only difference: explicit adoption
 /// may convert an empty real directory (and relink a stale one), while the
 /// automatic conversion creates its members only where nothing exists.
+#[allow(
+    clippy::match_same_arms,
+    reason = "Only explicit adoption may proceed with an empty real target"
+)]
 pub(in crate::outputs) fn adopt_profile_from(
     context: &Context,
     receipt: Receipt,
@@ -355,16 +359,15 @@ pub(in crate::outputs) fn adopt_profile_from(
             )
         }
         (_, _) => {
-            let desired = match &desired {
-                Some(desired) => desired.clone(),
-                None => {
-                    let usable = external_choice(context)?;
-                    let spec = match &usable {
-                        Ok(registration) => external_spec(registration, &context.workspace),
-                        Err(_) => local_spec(&context.workspace),
-                    };
-                    spec.selected(receipt.generation.saturating_add(1))
-                }
+            let desired = if let Some(desired) = &desired {
+                desired.clone()
+            } else {
+                let usable = external_choice(context)?;
+                let spec = match &usable {
+                    Ok(registration) => external_spec(registration, &context.workspace),
+                    Err(_) => local_spec(&context.workspace),
+                };
+                spec.selected(receipt.generation.saturating_add(1))
             };
             spec_for(&desired)
         }
@@ -421,7 +424,7 @@ pub(in crate::outputs) fn adopt_profile_from(
             }
         }
         committed = transition_at(
-            &context,
+            context,
             &committed,
             member.name(),
             &spec,
@@ -430,9 +433,8 @@ pub(in crate::outputs) fn adopt_profile_from(
         )?;
         converted = true;
     }
-    let selected = match committed.selected().cloned().or(desired) {
-        Some(selected) => selected,
-        None => return Err("the adoption committed no root".to_owned()),
+    let Some(selected) = committed.selected().cloned().or(desired) else {
+        return Err("the adoption committed no root".to_owned());
     };
     if converted {
         ensure_root(context, &spec, committed.generation)?;
@@ -466,6 +468,10 @@ pub(in crate::outputs) fn refuse_existing_target_at(target: &TargetState, link: 
 /// The facts the automatic first conversion decides on. Every field must hold;
 /// any other state keeps today's behaviour.
 #[derive(Debug, Eq, PartialEq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "Each field is an independent observation used by the adoption policy"
+)]
 pub(in crate::outputs) struct AutoFacts {
     /// This command's intermediate slot came from the removable pool under a
     /// registration in permanent mode, as selected at its start.
@@ -661,33 +667,33 @@ pub(in crate::outputs) fn detach_at(
     let mut waits = WaitAccounting::default();
     let guard = barrier(internal, &context.workspace, &mut waits)?;
     let outcome = (|| {
-        refuse_unknown_custody(&internal, &context.workspace, "detach")?;
+        refuse_unknown_custody(internal, &context.workspace, "detach")?;
         // One pre-lock read decides both questions below.
         let recorded = read_receipt_for_prune(&control, &context.workspace, &context.checkout_id)?;
         // A pool adopted before the shared output format upgrades behind
         // the forward fence before its first receipt write (a no-op once
         // ready); a missing receipt changes nothing.
         if recorded.is_some() {
-            crate::prune::ensure_ready(&internal, &context.workspace)?;
+            crate::prune::ensure_ready(internal, &context.workspace)?;
         }
         // Detach selects nothing, so an unused reservation is cancelled
         // through its journal first, before the admission lock.
         if let Some(mut reserved) = recorded.filter(|receipt| receipt.reserved().is_some()) {
             let _binding = internal.lock_binding(&context.workspace)?;
-            cancel_reservation(&internal, &control, &context, &mut reserved)?;
+            cancel_reservation(internal, &control, context, &mut reserved)?;
         }
         let _admission = store::publication_guard(&control)?;
         let receipt = read_receipt_for_prune(&control, &context.workspace, &context.checkout_id)?
             .ok_or("this checkout has no owned-output receipt; nothing to detach")?;
-        let receipt = replay(&context, receipt)?;
+        let receipt = replay(context, receipt)?;
         if receipt.state == ReceiptState::Detached {
             // The opt-out is already durable. Finish any effect the crash
             // between that receipt and its real directories may have skipped.
-            let changed = settle_detached(&context, &receipt)?;
+            let changed = settle_detached(context, &receipt)?;
             return Ok((receipt, changed));
         }
         if receipt.layout() == LayoutKind::Profile {
-            return detach_profile(&context, &control, receipt);
+            return detach_profile(context, &control, &receipt);
         }
         let selected = receipt
             .selected()
@@ -711,10 +717,10 @@ pub(in crate::outputs) fn detach_at(
         context.crash_point("detach-receipt")?;
         // The same effects the crash-window recovery applies: one function
         // describes what a `Detached` receipt means on disk.
-        settle_detached(&context, &detached)?;
+        settle_detached(context, &detached)?;
         Ok((detached, true))
     })();
-    release_barrier(&internal, guard)?;
+    release_barrier(internal, guard)?;
     let (receipt, detached) = outcome?;
     if detached {
         println!(
@@ -750,7 +756,7 @@ pub(in crate::outputs) fn detach_at(
 pub(in crate::outputs) fn detach_profile(
     context: &Context,
     control: &Path,
-    receipt: Receipt,
+    receipt: &Receipt,
 ) -> Result<(Receipt, bool), String> {
     if receipt.state != ReceiptState::Committed {
         return Err(
@@ -789,7 +795,7 @@ pub(in crate::outputs) fn detach_profile(
             ))
         }
     }
-    let detached = detached_receipt(&receipt);
+    let detached = detached_receipt(receipt);
     write_receipt(control, &detached)?;
     context.crash_point("detach-receipt")?;
     settle_detached(context, &detached)?;

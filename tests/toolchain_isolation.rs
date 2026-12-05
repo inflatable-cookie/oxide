@@ -13,8 +13,10 @@ fn private_home_uses_the_invoking_rustup_home() {
     let invoking_home = std::env::var_os("HOME").expect("invoking HOME");
     let rustup_home = std::env::var_os("RUSTUP_HOME")
         .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(invoking_home).join(".rustup"));
+        .map_or_else(
+            || PathBuf::from(invoking_home).join(".rustup"),
+            PathBuf::from,
+        );
     let rustup_home = fs::canonicalize(rustup_home).expect("installed RUSTUP_HOME");
     let scratch = Scratch::new("toolchain-isolation");
     let home = scratch.0.join("home");

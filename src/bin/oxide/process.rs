@@ -48,6 +48,7 @@ pub fn started_ms() -> u64 {
 /// stays unknown. Later clock adjustments move the kernel's boot time with
 /// the clock, so it is never a stale instant from boot.
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code, reason = "Calls libc sysctlbyname")]
 pub fn boot_ms() -> Option<u64> {
     let name = b"kern.boottime\0";
     let mut value: libc::timeval = unsafe { std::mem::zeroed() };
@@ -57,8 +58,8 @@ pub fn boot_ms() -> Option<u64> {
     let result = unsafe {
         libc::sysctlbyname(
             name.as_ptr().cast(),
-            (&mut value as *mut libc::timeval).cast(),
-            &mut length,
+            (&raw mut value).cast(),
+            &raw mut length,
             std::ptr::null_mut(),
             0,
         )
@@ -89,12 +90,13 @@ extern "C" fn record_signal(signal: libc::c_int) {
 }
 
 /// Catch SIGINT/SIGTERM/SIGHUP/SIGQUIT so Oxide can forward them and release.
+#[allow(unsafe_code, reason = "Uses POSIX process, signal or terminal control")]
 pub fn install_signal_handlers() -> Result<(), String> {
     for signal in FORWARDED {
         // SAFETY: zero initializes the output struct for sigaction.
         let mut previous: libc::sigaction = unsafe { std::mem::zeroed() };
         // SAFETY: previous points to writable storage and the signal is valid.
-        if unsafe { libc::sigaction(signal, std::ptr::null(), &mut previous) } != 0 {
+        if unsafe { libc::sigaction(signal, std::ptr::null(), &raw mut previous) } != 0 {
             return Err(format!(
                 "could not inspect a signal handler: {}",
                 std::io::Error::last_os_error()
@@ -107,9 +109,9 @@ pub fn install_signal_handlers() -> Result<(), String> {
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
         action.sa_sigaction = record_signal as *const () as libc::sighandler_t;
         // SAFETY: action has a writable mask, and the handler is an async-signal-safe function.
-        unsafe { libc::sigemptyset(&mut action.sa_mask) };
+        unsafe { libc::sigemptyset(&raw mut action.sa_mask) };
         // SAFETY: action is initialized and signal is valid.
-        if unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) } != 0 {
+        if unsafe { libc::sigaction(signal, &raw const action, std::ptr::null_mut()) } != 0 {
             return Err(format!(
                 "could not install a signal handler: {}",
                 std::io::Error::last_os_error()
@@ -134,6 +136,7 @@ pub fn signal_exit_code(signal: i32) -> u8 {
 
 /// Signal one process group. Nothing is sent to a group id that could name
 /// this process (`<= 1`).
+#[allow(unsafe_code, reason = "Calls libc kill")]
 pub(crate) fn signal_group(group: i32, signal: libc::c_int) {
     if group > 1 {
         // SAFETY: a negative PID addresses the group this command created.
@@ -255,6 +258,7 @@ fn detaches_stdin(owns_terminal: bool, stdin_is_terminal: bool) -> bool {
     !owns_terminal && stdin_is_terminal
 }
 
+#[allow(unsafe_code, reason = "Calls libc isatty")]
 fn stdin_is_terminal() -> bool {
     // SAFETY: isatty only inspects descriptor 0.
     unsafe { libc::isatty(0) == 1 }
@@ -284,6 +288,7 @@ enum Harvest {
 /// A background group is harvested with `try_wait`: its stops are its own
 /// business. A group that owns the terminal is harvested with `WUNTRACED`, so a
 /// Ctrl-Z is observed instead of looking like a child that never exits.
+#[allow(unsafe_code, reason = "Calls libc waitpid")]
 fn harvest(group: &mut Group) -> Result<Harvest, String> {
     if let Some(status) = group.reaped {
         return Ok(Harvest::Exited(status));
@@ -298,7 +303,8 @@ fn harvest(group: &mut Group) -> Result<Harvest, String> {
     let mut status = 0;
     // SAFETY: `status` is writable and `group.id` is the child this command
     // started, which nothing else in this process waits on.
-    let waited = unsafe { libc::waitpid(group.id, &mut status, libc::WNOHANG | libc::WUNTRACED) };
+    let waited =
+        unsafe { libc::waitpid(group.id, &raw mut status, libc::WNOHANG | libc::WUNTRACED) };
     match waited {
         0 => Ok(Harvest::Running),
         -1 => Err(format!(
@@ -316,6 +322,7 @@ fn harvest(group: &mut Group) -> Result<Harvest, String> {
 }
 
 /// Hand the terminal's foreground to `group`.
+#[allow(unsafe_code, reason = "Uses POSIX process, signal or terminal control")]
 fn hand_terminal_to(group: i32) {
     // SAFETY: SIGTTOU is ignored only around tcsetpgrp on descriptor 0, then
     // the previous disposition is restored.
@@ -331,6 +338,7 @@ fn hand_terminal_to(group: i32) {
 /// the job the terminal again and continue it. Without this the caller's shell
 /// never learns the job stopped and the terminal stays owned by a group that
 /// cannot use it.
+#[allow(unsafe_code, reason = "Uses POSIX process, signal or terminal control")]
 fn suspend_with_stopped_group(group: i32) {
     // SAFETY: getpgrp has no preconditions.
     hand_terminal_to(unsafe { libc::getpgrp() });
@@ -491,6 +499,7 @@ pub fn stop_unrecorded(group: &mut Group) -> bool {
 }
 
 /// True only when the kernel reports no process in the group.
+#[allow(unsafe_code, reason = "Calls libc kill")]
 pub fn group_empty(group: i32) -> bool {
     if group <= 1 {
         return false;
@@ -505,6 +514,7 @@ pub fn group_empty(group: i32) -> bool {
 /// reads the terminal and gets Ctrl-C itself. Without a terminal in the
 /// foreground this is [`start_group`]. Drop the returned guard after the group
 /// closes to take the foreground back.
+#[allow(unsafe_code, reason = "Uses POSIX process, signal or terminal control")]
 pub fn start_foreground_group(
     command: &mut Command,
 ) -> std::io::Result<(Group, Option<Foreground>)> {
@@ -531,7 +541,7 @@ pub fn start_foreground_group(
     let guard = Foreground { previous };
     // The parent hands the foreground over too, so whichever runs first wins
     // the race and the program never reads the terminal from the background.
-    guard.give(group.id);
+    hand_terminal_to(group.id);
     Ok((group, Some(guard)))
 }
 
@@ -540,15 +550,9 @@ pub struct Foreground {
     previous: i32,
 }
 
-impl Foreground {
-    fn give(&self, group: i32) {
-        hand_terminal_to(group);
-    }
-}
-
 impl Drop for Foreground {
     fn drop(&mut self) {
-        self.give(self.previous);
+        hand_terminal_to(self.previous);
     }
 }
 
@@ -700,8 +704,7 @@ mod tests {
 
     fn scratch(label: &str) -> std::path::PathBuf {
         let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+            .map_or_else(std::env::temp_dir, std::path::PathBuf::from);
         let dir = base.join(format!("process-{label}-{:x}", std::process::id()));
         std::fs::create_dir(&dir).expect("scratch dir");
         dir
@@ -833,7 +836,7 @@ mod tests {
     }
 
     /// Regression: an unrecorded group that ignores TERM was waited on without
-    /// bound. It must be KILLed after the grace and confirmed closed.
+    /// bound. It must be `KILLed` after the grace and confirmed closed.
     #[test]
     fn an_unrecorded_group_that_ignores_term_is_killed_and_confirmed_closed() {
         let mut group = OwnedGroup::spawn(

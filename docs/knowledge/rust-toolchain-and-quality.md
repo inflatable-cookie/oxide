@@ -3,8 +3,8 @@
 The repository pins the already-installed Rust 1.100.0 toolchain in
 [`rust-toolchain.toml`](../../rust-toolchain.toml). The selected compiler is
 `rustc 1.100.0` and its matching Cargo is `cargo 1.100.0`; this is the local
-development and validation toolchain. The pin also declares the `rustfmt`
-component, which `rust:format` uses; rustup installs it with the channel.
+development and validation toolchain. The pin also declares the `clippy` and
+`rustfmt` components used by the local lint and formatting checks.
 
 Tom's ruling, 2026-11-19, supersedes the 2026-10-09 initial minimum: Oxide's own
 toolchain and minimum supported Rust version are **1.100.0**. Package manifests
@@ -49,6 +49,11 @@ correctness is qualified only to the limits in
 [storage boundaries](architecture.md).
 
 Repository validation selectors are listed in [`AGENTS.md`](../../AGENTS.md).
+[`Cargo.toml`](../../Cargo.toml) enables Clippy's `all` and `pedantic` groups,
+flags `dbg!` and `todo!`, and warns on unsafe code outside documented FFI
+exceptions. [`deny.toml`](../../deny.toml) checks RustSec advisories, licence
+identifiers, duplicate versions, wildcard requirements and dependency sources.
+Git dependencies must come from named repositories and use a tag or revision.
 The release profile carries no diagnostic allowance: `effigy
 rust:compile-release` compiles the binaries with `RUSTFLAGS='-D warnings'`, so
 an unused import, an unneeded `mut` or an item only a debug build reaches fails

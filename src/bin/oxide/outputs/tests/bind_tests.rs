@@ -57,7 +57,7 @@ fn a_dangling_member_link_never_transitions_automatically() {
     let fallback = Context::new(Some(fixture.control.clone()), fixture.checkout.clone())
         .with_pool_fallback(Some("container mismatch"));
     let refused = match bind_profile(&fallback, &store, 0, &receipt, Some(&plan), false) {
-        Bind::Refuse(reason) => reason.to_string(),
+        Bind::Refuse(reason) => reason.clone(),
         Bind::Bound { .. } => panic!("a dangling member link was bound"),
         Bind::Wait => panic!("a dangling refusal waited"),
     };
@@ -66,7 +66,7 @@ fn a_dangling_member_link_never_transitions_automatically() {
     assert!(refused.contains("oxide outputs adopt"), "{refused}");
     // Without a fallback it still refuses rather than auto-transitioning.
     let refused = match bind_profile(&context, &store, 0, &receipt, Some(&plan), false) {
-        Bind::Refuse(reason) => reason.to_string(),
+        Bind::Refuse(reason) => reason.clone(),
         Bind::Bound { .. } => panic!("a dangling member link was bound without a fallback"),
         Bind::Wait => panic!("a dangling refusal waited"),
     };
@@ -128,11 +128,11 @@ fn a_profile_fallback_slot_refuses_a_live_external_member_before_cargo() {
     let store = pool_store(&fixture.root.join("pool"));
     match bind_profile(&context, &store, 0, &receipt, Some(&plan), false) {
         Bind::Refuse(reason) => {
-            let reason = reason.to_string();
+            let reason = reason.clone();
             assert!(
                 reason.contains("fell back to the internal pool"),
                 "{reason}"
-            )
+            );
         }
         Bind::Bound { .. } => {
             panic!("an external member link was bound on an internal fallback")
@@ -188,7 +188,7 @@ fn a_local_plan_never_relinks_a_committed_external_member() {
     let store = pool_store(&fixture.root.join("pool"));
     match bind_profile(&context, &store, 0, &receipt, Some(&plan), false) {
         Bind::Refuse(reason) => {
-            let reason = reason.to_string();
+            let reason = reason.clone();
             assert!(
                 reason
                     .contains("never moves an owned external output to another pool automatically"),
@@ -228,7 +228,7 @@ fn a_local_plan_never_relinks_a_committed_external_member() {
         .with_pool_fallback(Some("the volume is absent"));
     match bind_profile(&fallback, &store, 0, &receipt, Some(&plan), false) {
         Bind::Refuse(reason) => {
-            let reason = reason.to_string();
+            let reason = reason.clone();
             assert!(
                 reason.contains("fell back to the internal pool (the volume is absent)"),
                 "{reason}"
@@ -529,7 +529,7 @@ fn a_file_or_foreign_link_at_the_target_refuses_a_profile_binding() {
             fs::write(&target, b"file").unwrap();
         }
         let refused = match bind_profile(&context, &store, 0, &committed, Some(&plan), false) {
-            Bind::Refuse(reason) => reason.to_string(),
+            Bind::Refuse(reason) => reason.clone(),
             Bind::Bound { .. } => panic!("a target that is not a real directory was bound"),
             Bind::Wait => panic!("a target that is not a real directory waited"),
         };
@@ -606,7 +606,7 @@ fn a_concurrent_creator_is_kept_and_whole_target_is_unchanged() {
     let plan = whole_target_plan(Some(wanted));
     match bind_under_binding(&context, &store, 0, &receipt, Some(&plan), false) {
         Bind::Bound { outcome, .. } => {
-            assert_eq!(outcome.root.as_deref(), Some(whole.local().root()))
+            assert_eq!(outcome.root.as_deref(), Some(whole.local().root()));
         }
         Bind::Refuse(reason) => panic!("a deleted whole-target link refused: {reason}"),
         Bind::Wait => panic!("a deleted whole-target link waited"),
@@ -615,12 +615,13 @@ fn a_concurrent_creator_is_kept_and_whole_target_is_unchanged() {
 
     // Scope: a never-converted checkout keeps no target, no receipt and no
     // owned root — the recreate is never reached.
-    let plain = Fixture::in_tree("", "/target\n/.oxide-outputs/\n");
-    let plain_store = pool_store(&plain.root.join("pool"));
-    let binding = bind_for_command(&plain_store, &plain.checkout, 0, None, None, false).unwrap();
+    let unconfigured = Fixture::in_tree("", "/target\n/.oxide-outputs/\n");
+    let plain_store = pool_store(&unconfigured.root.join("pool"));
+    let binding =
+        bind_for_command(&plain_store, &unconfigured.checkout, 0, None, None, false).unwrap();
     assert_eq!(binding.outcome.root, None);
-    assert!(!plain.checkout.join("target").exists());
-    assert!(!receipt_path(plain_store.control(), &context_id(&plain)).exists());
+    assert!(!unconfigured.checkout.join("target").exists());
+    assert!(!receipt_path(plain_store.control(), &context_id(&unconfigured)).exists());
 }
 
 /// P4, ROOT check: the same refusal through the PRODUCTION planning path.
@@ -690,7 +691,7 @@ fn a_planner_derived_local_plan_refuses_a_committed_external_member() {
     let store = pool_store(&fixture.root.join("pool"));
     match bind_profile(&context, &store, 0, &receipt, Some(&plan), false) {
         Bind::Refuse(reason) => {
-            let reason = reason.to_string();
+            let reason = reason.clone();
             assert!(
                 reason
                     .contains("never moves an owned external output to another pool automatically"),
@@ -794,7 +795,7 @@ fn a_refusal_after_the_volume_is_away_reserves_nothing() {
     // The command still refuses for the exact P4 reason with no effect.
     match bind_profile(&context, &store, 0, &receipt, Some(&plan), false) {
         Bind::Refuse(reason) => {
-            let reason = reason.to_string();
+            let reason = reason.clone();
             assert!(
                 reason
                     .contains("never moves an owned external output to another pool automatically"),
@@ -1085,9 +1086,8 @@ fn ephemeral_mode_binds_a_converted_profile_checkout_without_relinking() {
     let debug = fixture.checkout.join("target/debug");
     fs::remove_file(&debug).unwrap();
     symlink("/tmp", &debug).unwrap();
-    let refused = match bind_profile_sealed(&context, &receipt, Some(&plan)) {
-        Ok(_) => panic!("a foreign member link was bound"),
-        Err(reason) => reason,
+    let Err(refused) = bind_profile_sealed(&context, &receipt, Some(&plan)) else {
+        panic!("a foreign member link was bound")
     };
     assert!(refused.contains("ephemeral"), "{refused}");
     assert_eq!(
@@ -1137,7 +1137,7 @@ fn ephemeral_mode_uses_a_missing_converted_member_locally() {
         |keyed: &Plan| bind_for_command(&store, &fixture.checkout, 0, Some(keyed), None, false);
     let binding = bind(&keyed).unwrap();
     assert_eq!(
-        binding._holds.len(),
+        binding.holds.len(),
         1,
         "the surviving release link still holds its root"
     );
@@ -1188,7 +1188,7 @@ fn ephemeral_mode_uses_a_missing_converted_member_locally() {
     let debug_only = declared(&["debug"]);
     reserve(&store, Some(control), &fixture.checkout, &debug_only, None).unwrap();
     let binding = bind(&plan(&debug_only)).unwrap();
-    assert!(binding._holds.is_empty());
+    assert!(binding.holds.is_empty());
     assert_eq!(context.receipt().unwrap(), Some(receipt));
 }
 
@@ -1248,8 +1248,8 @@ fn a_link_restored_to_an_older_owned_root_is_refused() {
     let plan = whole_target_plan(Some(expected.clone()));
     match bind_under_binding(&context, &store, 0, &receipt, Some(&plan), false) {
         Bind::Refuse(reason) => {
-            let reason = reason.to_string();
-            assert!(reason.contains("committed receipt selects"), "{reason}")
+            let reason = reason.clone();
+            assert!(reason.contains("committed receipt selects"), "{reason}");
         }
         Bind::Bound { .. } => panic!("a link contradicting the committed receipt was bound"),
         Bind::Wait => panic!("a contradictory link waited instead of refusing"),
@@ -1263,9 +1263,10 @@ fn a_link_restored_to_an_older_owned_root_is_refused() {
     );
 }
 
-/// A prepared receipt whose link names another checkout's target is
-/// refused when read, and replay never renames over that target.
-
+/// In permanent mode a checkout with no receipt never hands Cargo a
+/// link: a foreign link and a marked link whose receipt is missing both
+/// refuse with nothing written through them, while a real or missing
+/// target keeps the unconverted behaviour.
 #[test]
 fn a_receiptless_link_is_never_followed_in_permanent_mode() {
     let fixture = Fixture::new();
@@ -1408,10 +1409,11 @@ fn a_converted_ephemeral_command_holds_the_binding_mutex() {
     assert!(acquired.load(Ordering::SeqCst));
 }
 
-/// A receipt write publishes through the registry authority: a committed
-/// transition has one selected row, and a prepared transition keeps that
-/// committed root selected while the proposed root is pending.
-
+/// A keyed future-root slot binds only the exact uncancelled reservation it
+/// was keyed with (oxide#152). The positive arm: the surviving reservation's
+/// nonce creates the root and the owned link, and the commit consumes it.
+/// No Cargo process exists below this seam, so the whole authority surface a
+/// lease would expose is the root, the receipt and the registry.
 #[test]
 fn a_keyed_future_root_binds_exactly_its_surviving_reservation() {
     let fixture = Fixture::new();
@@ -1575,9 +1577,13 @@ fn an_absent_or_replaced_keyed_reservation_refuses_before_any_authority_effect()
     assert!(bound.reserved().is_none());
 }
 
-/// A committed profile checkout whose owned local root and both member
-/// destinations exist, so every member link resolves (`OwnedLink`).
-
+/// oxide#152 publication seam: a requested member whose owned link dangles
+/// is a destination binding refuses, so the pre-lease reservation publishes
+/// NOTHING — every control byte, the receipt bytes and the registry revision
+/// stay identical, no root appears and no Cargo runs. The explicit
+/// `oxide outputs adopt` the refusal names then recovers with a FRESH nonce
+/// (superseding the old committed row through the ordinary rules) and the
+/// next ordinary build binds the recovered root.
 #[test]
 fn a_dangling_requested_member_reserves_nothing_and_adopt_recovers() {
     let fixture = Fixture::in_tree("", "/target/\n/.oxide-outputs/\n");
@@ -1648,7 +1654,7 @@ fn a_dangling_requested_member_reserves_nothing_and_adopt_recovers() {
     .unwrap();
     match bind_profile(&context, &store, 0, &receipt, Some(&plan), false) {
         Bind::Refuse(reason) => {
-            assert!(reason.contains("not available now"), "{reason}")
+            assert!(reason.contains("not available now"), "{reason}");
         }
         _ => panic!("a dangling member bound"),
     }
@@ -1699,7 +1705,7 @@ fn a_dangling_requested_member_reserves_nothing_and_adopt_recovers() {
     .unwrap();
     match bind_profile(&context, &store, 0, &committed, Some(&plan), false) {
         Bind::Bound { outcome, .. } => {
-            assert_eq!(outcome.root.as_deref(), Some(recovered.root()))
+            assert_eq!(outcome.root.as_deref(), Some(recovered.root()));
         }
         Bind::Refuse(reason) => panic!("the recovered root did not bind: {reason}"),
         Bind::Wait => panic!("the recovered root waited"),
@@ -1813,9 +1819,8 @@ fn custody_wait_stops_at_admission_deadline() {
     let started = std::time::Instant::now();
     let result = bind_for_command(&store, &fixture.checkout, 0, Some(&plan), None, false);
     crate::budget::clear();
-    let error = match result {
-        Ok(_) => panic!("waiting custody bound"),
-        Err(error) => error,
+    let Err(error) = result else {
+        panic!("waiting custody bound")
     };
     assert!(error.contains("admission deadline"), "{error}");
     assert!(started.elapsed() < Duration::from_secs(3));

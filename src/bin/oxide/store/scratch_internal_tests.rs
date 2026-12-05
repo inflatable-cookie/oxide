@@ -6,6 +6,11 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::process::Command;
 
+#[allow(unsafe_code, reason = "Uses libc getuid, mkdtemp")]
+#[allow(
+    clippy::verbose_bit_mask,
+    reason = "Octal file-mode bits describe exactly which permissions are forbidden"
+)]
 fn fixture() -> PathBuf {
     let named =
         std::env::var_os("OXIDE_TEST_INTERNAL_ROOT").expect("OXIDE_TEST_INTERNAL_ROOT is required");
@@ -33,8 +38,9 @@ fn fixture() -> PathBuf {
     ))
 }
 
-fn isolated(test: &str, root: &Path) {
-    let status = Command::new(std::env::current_exe().unwrap())
+fn isolated(test: &str, root: &Path, pool: &Path, declare_scratch: bool) -> String {
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child
         .args(["--exact", test, "--nocapture"])
         .env_clear()
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
@@ -46,53 +52,63 @@ fn isolated(test: &str, root: &Path) {
         .env("HOME", root.join("home"))
         .env("OXIDE_TEST_HOME_FROM_ENV", "1")
         .env("OXIDE_CONFIG", root.join("config.toml"))
-        .env("OXIDE_POOL", root.join("pool"))
+        .env("OXIDE_POOL", pool)
         .env("OXIDE_POOL_CAP", "64MiB")
         .env("OXIDE_POOL_CREATE", "1")
-        .env("OXIDE_SCRATCH_ROOT", root)
         .env("OXIDE_S3_ROOT", root)
         .env("TMPDIR", root)
         .env("TMP", root)
-        .env("TEMP", root)
-        .status()
-        .expect("unit child");
-    assert!(status.success(), "isolated unit child failed");
+        .env("TEMP", root);
+    if declare_scratch {
+        child.env("OXIDE_SCRATCH_ROOT", root);
+    }
+    let output = child.output().expect("unit child");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        output.status.success(),
+        "isolated unit child failed: {stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    stdout
 }
 
 #[test]
 fn scratch_declaration_is_inert_on_boot_volume() {
-    if std::env::var_os("OXIDE_S3_UNIT_CHILD").is_none() {
-        let root = fixture();
-        isolated(
-            "store::scratch_internal_tests::scratch_declaration_is_inert_on_boot_volume",
-            &root,
-        );
-        fs::remove_dir_all(root).unwrap();
+    fn entries(root: &Path, path: &Path, id: &str, result: &mut Vec<String>) {
+        for entry in fs::read_dir(path).unwrap() {
+            let entry = entry.unwrap();
+            let relative = entry
+                .path()
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace(id, "<store-id>");
+            result.push(relative);
+            if entry.file_type().unwrap().is_dir() {
+                entries(root, &entry.path(), id, result);
+            }
+        }
+    }
+    const TEST: &str = "store::scratch_internal_tests::scratch_declaration_is_inert_on_boot_volume";
+    if std::env::var_os("OXIDE_S3_UNIT_CHILD").is_some() {
+        let _internal = crate::config::internal_fixture_scope();
+        let root = PathBuf::from(std::env::var_os("OXIDE_S3_ROOT").unwrap());
+        let pool = PathBuf::from(std::env::var_os("OXIDE_POOL").unwrap());
+        assert!(!pool.exists());
+        let store = Store::open_or_create().expect("internal pool");
+        assert_eq!(store.pool, pool);
+        assert!(!pool.join("oxide-managed/scratch.json").exists());
+        assert!(!root
+            .join("home/Library/Application Support/oxide/state/scratch-pools")
+            .exists());
         return;
     }
-    let _internal = crate::config::internal_fixture_scope();
-    let root = PathBuf::from(std::env::var_os("OXIDE_S3_ROOT").unwrap());
+    let root = fixture();
     fs::create_dir(root.join("home")).unwrap();
     let declared = root.join("pool");
     let control = root.join("control-pool");
-    assert!(!declared.exists() && !control.exists());
-    let first = Store::open_or_create().expect("declared internal pool");
-    assert_eq!(first.pool, declared);
-    assert!(!declared.join("oxide-managed/scratch.json").exists());
-    assert!(!root
-        .join("home/Library/Application Support/oxide/state/scratch-pools")
-        .exists());
-    // This child process is isolated from the unit runner's environment.
-    unsafe {
-        std::env::remove_var("OXIDE_SCRATCH_ROOT");
-        std::env::set_var("OXIDE_POOL", &control);
-    }
-    let second = Store::open_or_create().expect("ordinary internal pool");
-    assert_eq!(second.pool, control);
-    assert!(!control.join("oxide-managed/scratch.json").exists());
-    assert!(!root
-        .join("home/Library/Application Support/oxide/state/scratch-pools")
-        .exists());
+    isolated(TEST, &root, &declared, true);
+    isolated(TEST, &root, &control, false);
     let mut first_config: serde_json::Value =
         serde_json::from_slice(&fs::read(declared.join("config.json")).unwrap()).unwrap();
     let mut second_config: serde_json::Value =
@@ -139,21 +155,6 @@ fn scratch_declaration_is_inert_on_boot_volume() {
     }
     assert_ne!(left_id, right_id);
     assert_eq!(left, right);
-    fn entries(root: &Path, path: &Path, id: &str, result: &mut Vec<String>) {
-        for entry in fs::read_dir(path).unwrap() {
-            let entry = entry.unwrap();
-            let relative = entry
-                .path()
-                .strip_prefix(root)
-                .unwrap()
-                .to_string_lossy()
-                .replace(id, "<store-id>");
-            result.push(relative);
-            if entry.file_type().unwrap().is_dir() {
-                entries(root, &entry.path(), id, result);
-            }
-        }
-    }
     let mut left_entries = Vec::new();
     let mut right_entries = Vec::new();
     entries(&declared, &declared, &left_id, &mut left_entries);
@@ -161,24 +162,36 @@ fn scratch_declaration_is_inert_on_boot_volume() {
     left_entries.sort();
     right_entries.sort();
     assert_eq!(left_entries, right_entries);
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn internal_git_refusal_is_unchanged_by_scratch_declaration() {
-    if std::env::var_os("OXIDE_S3_UNIT_CHILD").is_none() {
-        let root = fixture();
-        isolated("store::scratch_internal_tests::internal_git_refusal_is_unchanged_by_scratch_declaration", &root);
-        fs::remove_dir_all(root).unwrap();
+    const REFUSAL: &str = "scratch refusal: ";
+    const TEST: &str =
+        "store::scratch_internal_tests::internal_git_refusal_is_unchanged_by_scratch_declaration";
+    if std::env::var_os("OXIDE_S3_UNIT_CHILD").is_some() {
+        let _internal = crate::config::internal_fixture_scope();
+        let settings = super::settings().unwrap();
+        let reason = crate::scratch_io::evaluate(&settings, false).unwrap_err();
+        assert!(reason.contains("Git work tree"));
+        assert!(!settings.pool.exists());
+        println!("{REFUSAL}{reason}");
         return;
     }
-    let _internal = crate::config::internal_fixture_scope();
-    let root = PathBuf::from(std::env::var_os("OXIDE_S3_ROOT").unwrap());
+    let root = fixture();
     fs::create_dir(root.join(".git")).unwrap();
-    let settings = super::settings().unwrap();
-    let with = crate::scratch_io::evaluate(&settings, false).unwrap_err();
-    unsafe { std::env::remove_var("OXIDE_SCRATCH_ROOT") };
-    let without = crate::scratch_io::evaluate(&settings, false).unwrap_err();
-    assert_eq!(with, without);
-    assert!(with.contains("Git work tree"));
-    assert!(!settings.pool.exists());
+    let pool = root.join("pool");
+    let declared = isolated(TEST, &root, &pool, true);
+    let control = isolated(TEST, &root, &pool, false);
+    let declared = declared
+        .lines()
+        .find(|line| line.starts_with(REFUSAL))
+        .unwrap();
+    let control = control
+        .lines()
+        .find(|line| line.starts_with(REFUSAL))
+        .unwrap();
+    assert_eq!(declared, control);
+    fs::remove_dir_all(root).unwrap();
 }

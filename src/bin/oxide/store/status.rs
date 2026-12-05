@@ -5,7 +5,7 @@
 //! one never reads as zero. Recorded mode takes no pool lock, reconciles
 //! nothing and writes nothing.
 
-use super::*;
+use super::{read_state, Flush, PoolStatus, Recovery, Return, State, Store};
 use crate::process;
 use oxide_storage::lease::managed::{measure_within, snapshot};
 use oxide_storage::lease::{AccountingScan, LedgerSlot, SlotOccupancy, UnmeasuredSlot};
@@ -556,6 +556,7 @@ pub(crate) fn read_observations_for_tests(
 }
 
 /// Approximate age from the existing ticket file's metadata only.
+#[allow(unsafe_code, reason = "Calls libc getuid")]
 pub(super) fn ticket_age(path: &Path, now: SystemTime) -> Option<WaitAge> {
     let metadata = fs::symlink_metadata(path).ok()?;
     // SAFETY: getuid has no preconditions.
@@ -629,10 +630,7 @@ impl Store {
         let lock = private_file(&self.control.join("observations.lock"), true)?
             .ok_or("could not open the recorded observations lock")?;
         crate::budget::lock_with("recorded slot observations", || flock_nonblocking(&lock))?;
-        let mut document = match read_observations(&self.control)? {
-            Some(document) => document,
-            None => Observations::default(),
-        };
+        let mut document = read_observations(&self.control)?.unwrap_or_default();
         document.observations.retain(|existing| {
             !(existing.store_id == observation.store_id
                 && existing.slot_id == observation.slot_id

@@ -54,14 +54,21 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use allocate::*;
-#[cfg(test)]
-use injected::*;
-use layout::*;
-use ledger::*;
-use lock::*;
-use open::*;
-use recover::*;
+use allocate::{describe_pins, observed_size, occupancy};
+use layout::{
+    prepare_new_pool, refuse_foreign_pool_entries, refuse_foreign_pool_entries_before,
+    refuse_retired_image_pool, verify_scratch_initializer,
+};
+use ledger::{
+    ledger_slot, read_config, read_ledger, require_holder, validate_lease_id, write_config,
+    write_ledger,
+};
+use lock::{lock_pool, lock_pool_inner, RELEASE_WALK_MAX_ELAPSED_MS};
+use open::{
+    measure_within, measurement_remaining, open_budget_payload, pool_backing, pool_storage,
+    read_consistent_pair, recorded_volume, snapshot_of,
+};
+use recover::{legacy_writer_absent, require_deleted};
 
 // Items the lease module and its tests reach through `pool::`.
 #[cfg(test)]
@@ -146,10 +153,7 @@ fn valid_slot_name(name: &str) -> bool {
 fn legacy_root_id(folder: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(folder.as_bytes());
-    digest[..8]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::lower_hex(&digest[..8])
 }
 
 /// Longest Barge root label that keeps `<slots>/<label>-<16 hex>/scratch`
@@ -166,10 +170,7 @@ pub(super) fn max_barge_label_bytes(slots_dir: &Path) -> usize {
         .saturating_add(1)
         .saturating_add(17)
         .saturating_add(8);
-    MAX_SCRATCH_PATH_BYTES
-        .saturating_sub(overhead)
-        .min(32)
-        .max(1)
+    MAX_SCRATCH_PATH_BYTES.saturating_sub(overhead).clamp(1, 32)
 }
 
 /// The Barge label for a new slot root: the project folder and profile
@@ -179,10 +180,8 @@ pub(super) fn max_barge_label_bytes(slots_dir: &Path) -> usize {
 /// values above 32 still cap at Barge's own limit, and a zero budget falls
 /// back to one byte so the label stays valid.
 fn barge_label(layout: Option<&SlotLayout>, max_bytes: usize) -> String {
-    let max_bytes = max_bytes.max(1).min(32);
-    let profile = layout
-        .map(|layout| layout.profile.as_str())
-        .unwrap_or("slot");
+    let max_bytes = max_bytes.clamp(1, 32);
+    let profile = layout.map_or("slot", |layout| layout.profile.as_str());
     let folder = layout
         .and_then(|layout| layout.folders.first())
         .map(String::as_str);
@@ -352,10 +351,18 @@ impl SlotRecord {
     }
 }
 
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "Serde skip_serializing_if takes a reference"
+)]
 fn is_false(value: &bool) -> bool {
     !*value
 }
 
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "Serde skip_serializing_if takes a reference"
+)]
 fn is_zero_rank(rank: &u64) -> bool {
     *rank == 0
 }
@@ -405,9 +412,9 @@ pub(super) struct Pool {
     /// passive measurement holds none. Declared before `deferred_hold_drops`
     /// so Rust drops the pool lock first and runs `barge::Hold::drop` outside
     /// the lock.
-    _lock: Option<PoolLock>,
+    lock: Option<PoolLock>,
     /// Reconciliation and measurement holds whose `Drop` walks the root
-    /// tree and must run after `_lock` is released.
+    /// tree and must run after the pool lock is released.
     deferred_hold_drops: Vec<barge::Hold>,
     root: PathBuf,
     config: PoolConfig,
@@ -440,7 +447,7 @@ impl Drop for Pool {
     fn drop(&mut self) {
         // Release the pool lock before dropping any deferred Barge holds, and
         // assert the lock is actually released before `barge::Hold::drop` runs.
-        drop(self._lock.take());
+        drop(self.lock.take());
         let _phase = admission_cost::front::span(admission_cost::front::Phase::HoldDrop);
         #[cfg(test)]
         if !self.deferred_hold_drops.is_empty() {

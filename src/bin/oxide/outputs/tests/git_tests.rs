@@ -478,14 +478,10 @@ fn the_local_root_ignore_check_fails_closed() {
     )
     .unwrap());
     // `rev-parse` refusing outside a repository is that same answer.
-    assert!(!git_would_track_with(
-        |args| match args.first() {
-            Some(&"check-ignore") => Ok(probe_answer(Some(128), b"")),
-            _ => Ok(probe_answer(Some(128), b"")),
-        },
-        ".oxide-outputs/local",
-    )
-    .unwrap());
+    assert!(
+        !git_would_track_with(|_| Ok(probe_answer(Some(128), b"")), ".oxide-outputs/local",)
+            .unwrap()
+    );
 
     // The probe is asked with the exact literal separator, and the two
     // real answers map to tracked/not tracked.

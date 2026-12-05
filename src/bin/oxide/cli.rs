@@ -505,7 +505,12 @@ pub fn parse_leased(command: &str, args: &[OsString]) -> Result<Invocation, Stri
         // The external subcommand still owns the remaining arguments.
         let mut cargo_args = vec![OsString::from(command)];
         cargo_args.extend_from_slice(args);
-        refuse_artifact_commands(command, &cargo_args, &platform, &run_result)?;
+        refuse_artifact_commands(
+            command,
+            &cargo_args,
+            platform.is_some(),
+            run_result.is_some(),
+        )?;
         return Ok(Invocation {
             command: command.to_owned(),
             profile: Profile::Quick,
@@ -526,7 +531,12 @@ pub fn parse_leased(command: &str, args: &[OsString]) -> Result<Invocation, Stri
         });
     }
 
-    refuse_artifact_commands(command, &[OsString::from(command)], &platform, &run_result)?;
+    refuse_artifact_commands(
+        command,
+        &[OsString::from(command)],
+        platform.is_some(),
+        run_result.is_some(),
+    )?;
     let run = command == "run";
     let mut selected = None;
     let mut release = false;
@@ -652,16 +662,13 @@ pub fn parse_leased(command: &str, args: &[OsString]) -> Result<Invocation, Stri
 fn refuse_artifact_commands(
     command: &str,
     cargo_args: &[OsString],
-    platform: &Option<String>,
-    run_result: &Option<PathBuf>,
+    platform_given: bool,
+    run_result_given: bool,
 ) -> Result<(), String> {
     if verifies(command, cargo_args) {
         return Ok(());
     }
-    for (flag, given) in [
-        (PLATFORM, platform.is_some()),
-        (RUN_RESULT, run_result.is_some()),
-    ] {
+    for (flag, given) in [(PLATFORM, platform_given), (RUN_RESULT, run_result_given)] {
         if given {
             if flag == PLATFORM && crate::runner::in_barge_slot_env() {
                 continue;
@@ -1085,7 +1092,7 @@ mod tests {
                 ("CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG", Some("full")),
             ]
         );
-        assert!(Profile::Release.dev_recipe().is_empty());
+        assert_eq!(Profile::Release.dev_recipe(), []);
         let keys = [Profile::Quick, Profile::Debug, Profile::Release].map(Profile::recipe_key);
         assert_eq!(
             keys,
@@ -1445,11 +1452,11 @@ mod tests {
         assert!(resolution(&help.cargo_args).help);
         let short = parse_leased("build", &args(&["-h"])).unwrap();
         assert!(resolution(&short.cargo_args).help);
-        let passed = parse_leased("test", &args(&["--", "--help"])).unwrap();
-        assert!(!resolution(&passed.cargo_args).help);
+        let forwarded = parse_leased("test", &args(&["--", "--help"])).unwrap();
+        assert!(!resolution(&forwarded.cargo_args).help);
         // The parse check goes before `--`, so it never reaches a test binary.
         assert_eq!(
-            resolution(&passed.cargo_args).parse_check,
+            resolution(&forwarded.cargo_args).parse_check,
             Some(args(&["test", "-Z", PARSE_CHECK, "--", "--help"]))
         );
         // External subcommands are scanned after their name too, and have no

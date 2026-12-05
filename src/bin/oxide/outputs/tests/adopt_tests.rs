@@ -4,6 +4,9 @@ use std::fs;
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+/// oxide#152: prune reads a valid version-1 whole-target receipt as the
+/// current in-memory whole-target form, every other reader keeps refusing
+/// it, and a read never rewrites a byte.
 #[test]
 fn a_version_one_receipt_reads_for_prune_only_and_is_never_rewritten() {
     let fixture = Fixture::new();
@@ -103,9 +106,9 @@ fn legacy_whole_target_receipts_switch_via_detach_then_adopt() {
             let refused = read_receipt(&control, &fixture.checkout, &id).unwrap_err();
             assert!(refused.contains("unsupported version"), "{refused}");
             assert!(refused.contains("oxide outputs detach"), "{refused}");
-            let bind = match bind_for_command(&store, &fixture.checkout, 0, None, None, false) {
-                Err(reason) => reason,
-                Ok(_) => panic!("binding accepted a version-1 receipt"),
+            let Err(bind) = bind_for_command(&store, &fixture.checkout, 0, None, None, false)
+            else {
+                panic!("binding accepted a version-1 receipt")
             };
             assert!(bind.contains("oxide outputs detach"), "{bind}");
         }
@@ -345,8 +348,11 @@ fn first_profile_plan_agrees_with_adopt_for_member_classes() {
     }
 }
 
-/// A committed whole-target receipt for this fixture's checkout.
-
+/// oxide#217: on a fresh pool the outputs registry does not exist yet, and
+/// the first explicit adoption of a real nonempty target whose profile
+/// members are both absent used to reach `transition_at` with no registry
+/// and refuse. Every conversion path that can publish a transition has it
+/// ready first, so the documented first adoption succeeds.
 #[test]
 fn a_fresh_pool_initializes_the_registry_before_its_first_profile_adoption() {
     let fixture = Fixture::in_tree("", "/target\n/.oxide-outputs/\n");
@@ -488,7 +494,7 @@ fn a_refused_target_initializes_no_registry() {
     assert!(refused.contains("Oxide never replaces it"), "{refused}");
     assert!(!registry_document(&store).exists());
     assert!(!store.control().join("outputs").exists());
-    assert!(fs::symlink_metadata(&elsewhere.join("debug"))
+    assert!(fs::symlink_metadata(elsewhere.join("debug"))
         .unwrap()
         .file_type()
         .is_dir());
@@ -680,7 +686,7 @@ fn adoption_selects_the_profile_layout_and_keeps_real_members() {
     assert!(!converted);
     assert_eq!(again.generation, committed.generation);
     // Detach restores a real empty member directory and keeps the root.
-    let (detached, changed) = detach_profile(&context, &fixture.control, committed).unwrap();
+    let (detached, changed) = detach_profile(&context, &fixture.control, &committed).unwrap();
     assert!(changed);
     assert_eq!(detached.state, ReceiptState::Detached);
     let debug = fs::symlink_metadata(context.link().join("debug")).unwrap();
@@ -933,7 +939,7 @@ fn detach_recognizes_host_triple_member_links_and_preserves_every_root_byte() {
     )
     .unwrap();
     let root_metadata = fs::symlink_metadata(&root).unwrap();
-    let (detached, changed) = detach_profile(&context, &fixture.control, receipt).unwrap();
+    let (detached, changed) = detach_profile(&context, &fixture.control, &receipt).unwrap();
     assert!(changed);
     assert_eq!(detached.state, ReceiptState::Detached);
     for member in ["debug", "release", "aarch64-apple-darwin/debug"] {
@@ -993,7 +999,7 @@ fn detach_refuses_unowned_host_triple_links_without_mutating_anything() {
     let triple_link = fixture.checkout.join("target/aarch64-apple-darwin/debug");
     let receipt_before = fs::read(receipt_path(&fixture.control, &context.checkout_id)).unwrap();
     let check_untouched = |label: &str, link: &Path, text: &Path| {
-        let error = detach_profile(&context, &fixture.control, receipt.clone())
+        let error = detach_profile(&context, &fixture.control, &receipt)
             .expect_err(&format!("{label}: detach accepted an unowned member"));
         assert!(
             error.contains("target/aarch64-apple-darwin/debug"),
@@ -1135,9 +1141,9 @@ fn the_command_path_answers_with_the_shipped_texts() {
     let receipt_path = receipt_path(&fixture.control(), &fixture.checkout_id());
     let receipt_bytes = fs::read(&receipt_path).unwrap();
     let prepared_digest = durable_digest(&fixture);
-    let refused = match bind_for_command(&fixture.store, &fixture.checkout, 0, None, None, false) {
-        Err(reason) => reason,
-        Ok(_) => panic!("the binding refuses a prepared transition"),
+    let Err(refused) = bind_for_command(&fixture.store, &fixture.checkout, 0, None, None, false)
+    else {
+        panic!("the binding refuses a prepared transition")
     };
     assert_eq!(
             refused,
@@ -1192,7 +1198,7 @@ fn barge_pins_selected_members_and_detach_releases_only_their_pin() {
     symlink(&foreign, selected.root().join("foreign-link")).unwrap();
     let copied_marker = fs::read(selected.root().join(MARKER)).unwrap();
     let holds = area.hold(&id, barge::Mode::Shared).unwrap();
-    let (detached, changed) = detach_profile(&context, &fixture.control, committed).unwrap();
+    let (detached, changed) = detach_profile(&context, &fixture.control, &committed).unwrap();
     assert!(changed);
     assert!(fs::symlink_metadata(context.link().join("debug"))
         .unwrap()

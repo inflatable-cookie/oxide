@@ -44,6 +44,7 @@ pub const VOLUME_PAYLOAD_FOLDER: &str = "oxide-pool";
 
 /// Keep the refusal floor inside a configured nonzero reserve.
 /// A zero reserve disables reserve pruning and retains Barge's default floor.
+#[must_use]
 pub fn reserve_floor(reserve_bytes: u64) -> u64 {
     if reserve_bytes == 0 {
         barge::volume::DEFAULT_FLOOR_BYTES
@@ -98,36 +99,43 @@ impl AreaConfig {
         }
     }
 
+    #[must_use]
     pub fn uuid(mut self, uuid: Option<String>) -> Self {
         self.uuid = uuid;
         self
     }
 
+    #[must_use]
     pub fn root_dir(mut self, root_dir: impl Into<String>) -> Self {
         self.root_dir = root_dir.into();
         self
     }
 
+    #[must_use]
     pub fn folder(mut self, folder: impl Into<String>) -> Self {
         self.folder = folder.into();
         self
     }
 
+    #[must_use]
     pub fn fallback(mut self, fallback: Option<PathBuf>) -> Self {
         self.fallback = fallback;
         self
     }
 
+    #[must_use]
     pub fn soft_cap_bytes(mut self, soft_cap_bytes: Option<u64>) -> Self {
         self.soft_cap_bytes = soft_cap_bytes;
         self
     }
 
+    #[must_use]
     pub fn reserve_bytes(mut self, reserve_bytes: u64) -> Self {
         self.reserve_bytes = reserve_bytes;
         self
     }
 
+    #[must_use]
     pub fn floor_bytes(mut self, floor_bytes: u64) -> Self {
         self.floor_bytes = floor_bytes;
         self
@@ -301,10 +309,8 @@ impl barge::Os for DirectoryOs {
         );
         digest[6] = (digest[6] & 0x0f) | 0x80;
         digest[8] = (digest[8] & 0x3f) | 0x80;
-        let hex: String = digest[..16]
-            .iter()
-            .map(|byte| format!("{byte:02X}"))
-            .collect();
+        let (uuid_halves, _) = digest.as_chunks::<16>();
+        let hex = format!("{:032X}", u128::from_be_bytes(uuid_halves[0]));
         Ok(Some(format!(
             "{}-{}-{}-{}-{}",
             &hex[..8],
@@ -343,6 +349,7 @@ pub fn judge_mount_identity(
 ///
 /// A stale directory left there by an unclean detach is not a mounted volume,
 /// which is the one fact Barge's platform seam cannot see for itself.
+#[must_use]
 pub fn is_drive_mount_point(path: &Path) -> bool {
     let mut components = path.components();
     matches!(
@@ -406,10 +413,12 @@ impl Storage {
 
     /// The Barge library behind this authority, for callers that use its
     /// types directly.
+    #[must_use]
     pub fn barge(&self) -> &Barge {
         &self.barge
     }
 
+    #[must_use]
     pub fn state_dir(&self) -> &Path {
         self.barge.state_dir()
     }
@@ -691,6 +700,7 @@ pub struct PoolBacking {
 impl PoolBacking {
     /// A budget-only directory pool at `root`: the area folder is the
     /// existing `payload/slots`, and admission is bounded by the soft cap.
+    #[must_use]
     pub fn budget(root: &Path, soft_cap_bytes: u64) -> Self {
         Self {
             mount: root.to_path_buf(),
@@ -704,6 +714,7 @@ impl PoolBacking {
     }
 
     /// A pool whose slot roots live on a removable volume.
+    #[must_use]
     pub fn volume(
         mount: &Path,
         uuid: &str,
@@ -840,21 +851,25 @@ impl PoolStorage {
     }
 
     /// Where the pool's new slot roots go right now, or why there is nowhere.
+    #[must_use]
     pub fn location(&self) -> &Location {
         &self.location
     }
 
     /// The storage account behind this pool.
+    #[must_use]
     pub fn storage(&self) -> &Storage {
         &self.storage
     }
 
     /// The declared area.
+    #[must_use]
     pub fn area(&self) -> &Area {
         &self.area
     }
 
     /// Whether the pool's roots are on a removable volume.
+    #[must_use]
     pub fn is_removable(&self) -> bool {
         self.backing.removable && self.location.on_volume()
     }
@@ -1240,6 +1255,7 @@ pub(crate) fn eviction_protected(error: &barge::Error) -> bool {
 
 /// The pinned Barge API reports a post-rename deletion error as source-less
 /// I/O with this trash diagnosis. Ordinary path I/O still has its source kind.
+#[must_use]
 pub fn eviction_moved(error: &barge::Error) -> bool {
     error.kind() == barge::ErrorKind::Io
         && error.io_kind().is_none()
@@ -1256,6 +1272,7 @@ fn valid_barge_root_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
+#[allow(unsafe_code, reason = "Inspects or acquires a lock using libc")]
 fn read_barge_record_json(
     parent: &std::fs::File,
     name: &std::ffi::CStr,
@@ -1357,6 +1374,7 @@ pub(crate) fn slot_root_identity(
     })
 }
 
+#[allow(unsafe_code, reason = "Inspects or acquires a lock using libc")]
 fn slot_hold_is_locked_in(parent: &std::fs::File, id: &str) -> Result<bool, ()> {
     use crate::fs_util::open_directory_at;
     use std::ffi::CString;
@@ -1430,6 +1448,7 @@ pub(crate) fn slot_hold_is_locked(path: &Path, id: &str) -> Result<bool, ()> {
 /// Any missing marker, unreadable pin, unreadable lock, or unexpected metadata
 /// returns `false` (unknown stays unknown and is never evictable). Barge's own
 /// `evict` still re-verifies marker, hold, and pin under its area lock.
+#[allow(unsafe_code, reason = "Uses POSIX descriptor and file operations")]
 pub(crate) fn slot_is_unprotected(path: &Path, folder: Option<&str>, id: &str) -> bool {
     use crate::fs_util::open_directory_at;
     use std::ffi::CString;
@@ -1507,9 +1526,8 @@ pub(crate) fn slot_pin_reason(
                 .ok_or(())?;
             Ok(Some(entry_label(OsStr::new(reason))))
         }
-        Ok(_) => Err(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(()),
+        _ => Err(()),
     }
 }
 
@@ -1534,6 +1552,7 @@ fn slug(text: &str) -> String {
 }
 
 /// The name Oxide assigns to a legacy nested slot area.
+#[must_use]
 pub fn project_area_name(area: &str, folder: &str) -> String {
     format!("{area}-{}", slug(folder))
 }
@@ -1552,6 +1571,7 @@ fn project_folder(base: &str, area_folder: &str) -> Option<String> {
 /// The directory is opened without following a final symlink and changed
 /// through its own descriptor, so a path swapped between the open and the
 /// chmod can never widen another entry, and a non-directory refuses.
+#[allow(unsafe_code, reason = "Calls libc fchmod")]
 pub fn make_private(path: &Path) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
@@ -1569,6 +1589,7 @@ pub fn make_private(path: &Path) -> std::io::Result<()> {
 
 /// The control directory must be a real directory of this user, owner-only:
 /// it is created that way and never reopened through a link or a wider mode.
+#[allow(unsafe_code, reason = "Calls libc getuid")]
 fn verify_private_control(control: &Path, metadata: &std::fs::Metadata) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
     // SAFETY: getuid has no preconditions.
@@ -1660,7 +1681,7 @@ mod tests {
     }
 
     struct Fixture {
-        _temp: TempDir,
+        temp: TempDir,
         storage: Storage,
         os: FakeOs,
         clock: Arc<ManualClock>,
@@ -1681,7 +1702,7 @@ mod tests {
             )
             .expect("storage");
             Self {
-                _temp: temp,
+                temp,
                 storage,
                 os,
                 clock,
@@ -1713,13 +1734,13 @@ mod tests {
         );
         let listing = area.list().expect("list");
         assert_eq!(listing.roots.len(), 1);
-        assert!(listing.stragglers.is_empty());
+        assert_eq!(listing.stragglers, [] as [barge::Straggler; 0]);
     }
 
     #[test]
     fn declare_preserves_volume_read_errors() {
         let fixture = Fixture::new("storage-corrupt-volumes");
-        let path = fixture._temp.path().join("state/volumes.json");
+        let path = fixture.temp.path().join("state/volumes.json");
         std::fs::write(&path, b"not json").unwrap();
         let error = fixture.storage.declare(&fixture.pool()).unwrap_err();
         assert!(error.starts_with("volume Builds:"), "{error}");
@@ -1753,7 +1774,7 @@ mod tests {
         let eviction = area.evict(&root.id).expect("evicted");
         assert!(!root.path.exists());
         assert!(!eviction.trash_path.exists() || eviction.deleted);
-        assert!(area.list().expect("list").roots.is_empty());
+        assert_eq!(area.list().expect("list").roots, [] as [barge::RootInfo; 0]);
     }
 
     #[test]
@@ -1775,7 +1796,7 @@ mod tests {
         let fixture = Fixture::new("storage-eviction-text");
         let area = fixture.storage.declare(&fixture.pool()).expect("area");
         let held = area.create_root("held").expect("root");
-        let hold = area.hold(&held.id, Mode::Exclusive).expect("hold");
+        let root_guard = area.hold(&held.id, Mode::Exclusive).expect("hold");
         let refusal = area.evict(&held.id).expect_err("held root");
         assert_eq!(refusal.kind(), barge::ErrorKind::Refused);
         assert_eq!(
@@ -1783,7 +1804,7 @@ mod tests {
             format!("root {} is held; refusing to evict it", held.id)
         );
         assert!(eviction_protected(&refusal), "{refusal}");
-        drop(hold);
+        drop(root_guard);
 
         let pinned = area.create_root("pinned").expect("root");
         area.pin(&pinned.id, "selected output").expect("pin");
@@ -1814,7 +1835,7 @@ mod tests {
     fn an_absent_volume_uses_the_declared_fallback_and_reports_it() {
         let fixture = Fixture::new("storage-fallback");
         let fallback = fixture
-            ._temp
+            .temp
             .path()
             .join("Library/Caches/oxide-pool")
             .join(PAYLOAD_FOLDER)
@@ -1863,16 +1884,6 @@ mod tests {
 
     #[test]
     fn a_reserve_prunes_the_least_recently_used_idle_unpinned_root() {
-        let fixture = Fixture::new("storage-prune");
-        let pool = fixture.pool();
-        let area = fixture.storage.declare(&pool).expect("area");
-        let older = area.create_root("quick").expect("root");
-        std::fs::write(older.path.join("file"), vec![0_u8; 8192]).expect("write");
-        fixture.clock.advance(1_000);
-        let newer = area.create_root("quick").expect("root");
-        fixture.clock.advance(1_000);
-        // Barge samples the filesystem again after deleting a root. The
-        // fake mount gains space only after the older root has disappeared.
         #[derive(Debug)]
         struct FreeAfterEviction {
             volume: FakeOs,
@@ -1880,6 +1891,8 @@ mod tests {
             reserve: u64,
         }
 
+        // Barge samples the filesystem again after deleting a root. The
+        // fake mount gains space only after the older root has disappeared.
         impl Os for FreeAfterEviction {
             fn volume_identity(&self, mount: &Path) -> barge::Result<Option<String>> {
                 self.volume.volume_identity(mount)
@@ -1895,6 +1908,14 @@ mod tests {
             }
         }
 
+        let fixture = Fixture::new("storage-prune");
+        let pool = fixture.pool();
+        let area = fixture.storage.declare(&pool).expect("area");
+        let older = area.create_root("quick").expect("root");
+        std::fs::write(older.path.join("file"), vec![0_u8; 8192]).expect("write");
+        fixture.clock.advance(1_000);
+        let newer = area.create_root("quick").expect("root");
+        fixture.clock.advance(1_000);
         let reserve = 20_u64 << 30;
         fixture.os.set_free(&fixture.mount, reserve - 1);
         let storage = Storage::open_with(
@@ -1959,7 +1980,7 @@ mod tests {
         std::fs::create_dir_all(&foreign).expect("foreign");
         std::fs::write(foreign.join("keep"), b"keep").expect("write");
         let report = fixture.storage.sweep_trash("Builds").expect("sweep");
-        assert!(report.deleted.is_empty());
+        assert_eq!(report.deleted, [] as [barge::SweptRoot; 0]);
         assert_eq!(report.kept.len(), 1);
         assert!(foreign.join("keep").exists());
     }
@@ -1978,7 +1999,7 @@ mod tests {
     }
 
     fn pool_storage(fixture: &Fixture, label: &str) -> PoolStorage {
-        let control = fixture._temp.path().join(format!("pool-{label}"));
+        let control = fixture.temp.path().join(format!("pool-{label}"));
         let managed = owner_only_control(&control);
         fixture.os.add_volume(&control, Some(UUID), 100 << 30);
         PoolStorage::open(&managed, &PoolBacking::budget(&control, 1 << 30)).expect("pool storage")
@@ -1991,7 +2012,7 @@ mod tests {
         let root = pool.create("quick").expect("root");
         assert!(root
             .path
-            .starts_with(fixture._temp.path().join("pool-create/payload/slots")));
+            .starts_with(fixture.temp.path().join("pool-create/payload/slots")));
         assert!(root.path.join(".barge-root.json").is_file());
         let listing = pool.list().expect("list");
         assert_eq!(listing.roots.len(), 1);
@@ -2029,13 +2050,13 @@ mod tests {
         assert!(pool.try_hold(&root.id).expect("try").is_some());
         evict_after_release(&pool, &root.id);
         assert!(!root.path.exists());
-        assert!(pool.list().expect("list").roots.is_empty());
+        assert_eq!(pool.list().expect("list").roots, [] as [barge::RootInfo; 0]);
     }
 
     #[test]
     fn a_pool_space_policy_reports_its_cap_and_refuses_below_the_floor() {
         let fixture = Fixture::new("storage-pool-space");
-        let control = fixture._temp.path().join("pool-space");
+        let control = fixture.temp.path().join("pool-space");
         let managed = owner_only_control(&control);
         fixture.os.add_volume(&control, Some(UUID), 1 << 30);
         let pool = PoolStorage::open(
@@ -2103,6 +2124,8 @@ mod tests {
 
     #[test]
     fn adoption_refuses_a_foreign_marker_a_symlink_and_a_writable_folder() {
+        use std::os::unix::fs::PermissionsExt;
+
         let fixture = Fixture::new("storage-adopt-refuse");
         let area = fixture.storage.declare(&fixture.pool()).expect("area");
         let other = fixture
@@ -2131,7 +2154,6 @@ mod tests {
 
         let writable = base.join("oxide-writable");
         std::fs::create_dir_all(&writable).expect("dir");
-        use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o777)).expect("mode");
         assert!(area
             .adopt_root("oxide-writable", "checkout", "1111222233334444")
@@ -2154,7 +2176,7 @@ mod tests {
     #[test]
     fn a_pool_adopts_a_legacy_nested_slot_in_its_project_area() {
         let fixture = Fixture::new("storage-adopt-nested");
-        let control = fixture._temp.path().join("pool-nested");
+        let control = fixture.temp.path().join("pool-nested");
         let managed = owner_only_control(&control);
         fixture.os.add_volume(&control, Some(UUID), 100 << 30);
         let pool = PoolStorage::open(&managed, &PoolBacking::budget(&control, 1 << 30))
@@ -2206,7 +2228,7 @@ mod tests {
     #[test]
     fn an_internal_pool_is_a_volume_at_its_own_directory() {
         let fixture = Fixture::new("storage-internal");
-        let pool_dir = fixture._temp.path().join("pool");
+        let pool_dir = fixture.temp.path().join("pool");
         std::fs::create_dir_all(&pool_dir).expect("pool");
         // The fake seam answers for the containing filesystem, so the pool's
         // own directory is a present volume and its area is a plain folder.
@@ -2370,7 +2392,7 @@ mod revision_tests {
         let pinned = area.create_root("quick").expect("root");
         area.pin(&pinned.id, "selected output").expect("pin");
         let held = area.create_root("quick").expect("root");
-        let hold = area.hold(&held.id, Mode::Exclusive).expect("hold");
+        let root_guard = area.hold(&held.id, Mode::Exclusive).expect("hold");
         let eligible = area.create_root("quick").expect("root");
         std::fs::write(eligible.path.join("file"), vec![0_u8; 8192]).expect("write");
         let eligible_bytes = area
@@ -2387,13 +2409,13 @@ mod revision_tests {
         assert_eq!(report.evicted[0].id, eligible.id);
         assert!(pinned.path.exists(), "the pin kept its root");
         assert!(held.path.exists(), "the hold kept its root");
-        drop(hold);
+        drop(root_guard);
     }
 
     #[test]
     fn a_removable_area_records_the_front_door_reserve() {
-        let (_temp, storage, os, mount) = fixture("storage-reserve");
-        let control = _temp.path().join("pool");
+        let (temp, storage, os, mount) = fixture("storage-reserve");
+        let control = temp.path().join("pool");
         std::fs::create_dir_all(control.join("oxide-managed")).expect("control");
         os.add_volume(&control, Some(UUID), 100 << 30);
         let pool = PoolStorage::from_storage(

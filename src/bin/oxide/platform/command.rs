@@ -309,11 +309,11 @@ pub(super) fn build(
                 advice: PATH_REFUSAL_ADVICE.to_owned(),
             }
         })?;
-    let mut argv = vec!["oxide".to_owned()];
+    let mut command_line = vec!["oxide".to_owned()];
     if exec.is_some() {
-        argv.push("exec".to_owned());
-        argv.push("--profile".to_owned());
-        argv.push(invocation.profile.label().to_owned());
+        command_line.push("exec".to_owned());
+        command_line.push("--profile".to_owned());
+        command_line.push(invocation.profile.label().to_owned());
         if let Some(manifest) = &invocation.manifest_path {
             let manifest = manifest.to_str().ok_or_else(|| BuildError::Refused {
                 reason: "--manifest-path must be UTF-8".to_owned(),
@@ -324,27 +324,27 @@ pub(super) fn build(
                     reason,
                     advice: PATH_REFUSAL_ADVICE.to_owned(),
                 })?;
-            argv.push("--manifest-path".to_owned());
-            argv.push(remote);
+            command_line.push("--manifest-path".to_owned());
+            command_line.push(remote);
         }
-        argv.push("--".to_owned());
-        argv.push("cargo".to_owned());
-        argv.extend(selector.clone());
-        argv.extend(cargo_options);
+        command_line.push("--".to_owned());
+        command_line.push("cargo".to_owned());
+        command_line.extend(selector.clone());
+        command_line.extend(cargo_options);
     } else if cli::classify(name) == cli::Class::Modelled {
-        argv.push(name.to_owned());
-        argv.push("--profile".to_owned());
-        argv.push(invocation.profile.label().to_owned());
+        command_line.push(name.to_owned());
+        command_line.push("--profile".to_owned());
+        command_line.push(invocation.profile.label().to_owned());
         if invocation.no_dep_debug {
-            argv.push(cli::NO_DEP_DEBUG.to_owned());
+            command_line.push(cli::NO_DEP_DEBUG.to_owned());
         }
-        argv.extend(cargo_options.into_iter().skip(1).filter(|argument| {
+        command_line.extend(cargo_options.into_iter().skip(1).filter(|argument| {
             !(invocation.profile == Profile::Release && argument == "--release")
         }));
     } else {
-        argv.extend(cargo_options);
+        command_line.extend(cargo_options);
         if invocation.no_dep_debug {
-            argv.push(cli::NO_DEP_DEBUG.to_owned());
+            command_line.push(cli::NO_DEP_DEBUG.to_owned());
         }
     }
     let manifest = match given.manifest {
@@ -363,7 +363,7 @@ pub(super) fn build(
                 advice: PATH_REFUSAL_ADVICE.to_owned(),
             }
         })?;
-        argv.push(argument.clone());
+        command_line.push(argument.clone());
     }
 
     let mut env =
@@ -393,7 +393,7 @@ pub(super) fn build(
 
     let note = unpinned_toolchain(&mut env, caller);
     Ok(RemoteCommand {
-        argv,
+        argv: command_line,
         prepare,
         env,
         note,

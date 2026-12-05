@@ -66,6 +66,7 @@ struct Notifications {
 
 #[cfg(target_os = "macos")]
 impl Notifications {
+    #[allow(unsafe_code, reason = "Calls libc kqueue")]
     fn new() -> io::Result<Self> {
         // SAFETY: kqueue takes no arguments. On success it returns a new fd
         // and the kernel closes it across exec.
@@ -81,9 +82,10 @@ impl Notifications {
         })
     }
 
+    #[allow(unsafe_code, reason = "Calls libc kevent")]
     fn watch(&self, file: &File) -> io::Result<()> {
         let interest = libc::kevent {
-            ident: file.as_raw_fd() as libc::uintptr_t,
+            ident: libc::uintptr_t::try_from(file.as_raw_fd()).map_err(io::Error::other)?,
             filter: libc::EVFILT_VNODE,
             flags: libc::EV_ADD,
             fflags: libc::NOTE_FUNLOCK
@@ -98,7 +100,7 @@ impl Notifications {
         let result = unsafe {
             libc::kevent(
                 self.queue.as_raw_fd(),
-                &interest,
+                &raw const interest,
                 1,
                 std::ptr::null_mut(),
                 0,
@@ -113,6 +115,7 @@ impl Notifications {
         self.markers.push(file);
     }
 
+    #[allow(unsafe_code, reason = "Calls libc kevent")]
     fn unchanged(&self) -> io::Result<bool> {
         let mut event = std::mem::MaybeUninit::<libc::kevent>::uninit();
         let timeout = libc::timespec {
@@ -127,7 +130,7 @@ impl Notifications {
                 0,
                 event.as_mut_ptr(),
                 1,
-                &timeout,
+                &raw const timeout,
             )
         };
         check_syscall(result).map(|count| count == 0)
@@ -139,6 +142,7 @@ struct Notifications(OwnedFd);
 
 #[cfg(target_os = "linux")]
 impl Notifications {
+    #[allow(unsafe_code, reason = "Calls libc inotify_init1")]
     fn new() -> io::Result<Self> {
         // SAFETY: inotify_init1 creates a new queue with the requested flags.
         let fd =
@@ -147,6 +151,7 @@ impl Notifications {
         Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
     }
 
+    #[allow(unsafe_code, reason = "Calls libc inotify_add_watch")]
     fn watch(&self, file: &File) -> io::Result<()> {
         // Procfs resolves the already validated descriptor, pinning the watch
         // to the inode even if the original path is replaced during setup.
@@ -159,8 +164,13 @@ impl Notifications {
         check_syscall(result).map(|_| ())
     }
 
+    #[allow(
+        clippy::unused_self,
+        reason = "Only the macOS event queue needs to retain a watched descriptor"
+    )]
     fn keep(&mut self, _file: File) {}
 
+    #[allow(unsafe_code, reason = "Calls libc poll")]
     fn unchanged(&self) -> io::Result<bool> {
         let mut queue = libc::pollfd {
             fd: self.0.as_raw_fd(),
@@ -168,7 +178,7 @@ impl Notifications {
             revents: 0,
         };
         // SAFETY: queue has one initialized entry and the timeout is zero.
-        let result = unsafe { libc::poll(&mut queue, 1, 0) };
+        let result = unsafe { libc::poll(&raw mut queue, 1, 0) };
         check_syscall(result).map(|count| count == 0)
     }
 }
@@ -189,6 +199,10 @@ impl Notifications {
         unreachable!("creating the notification queue must succeed first")
     }
 
+    #[allow(
+        clippy::unused_self,
+        reason = "Only the macOS event queue needs to retain a watched descriptor"
+    )]
     fn keep(&mut self, _file: File) {}
 
     fn unchanged(&self) -> io::Result<bool> {
@@ -212,10 +226,10 @@ mod tests {
     use std::process::{Command, Stdio};
 
     #[test]
+    #[allow(unsafe_code, reason = "Calls libc fcntl")]
     fn an_exited_marker_owner_invalidates_the_permit_watch() {
         let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+            .map_or_else(std::env::temp_dir, std::path::PathBuf::from);
         let dir = base.join(format!("oxide-permit-owner-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("marker");

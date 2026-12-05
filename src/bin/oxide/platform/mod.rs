@@ -324,9 +324,7 @@ fn dispatch(
             requested_platform: None,
         }));
     };
-    let root = command::git_metadata_root(&host.cwd)
-        .map(Ok)
-        .unwrap_or_else(|| source::root(&directory));
+    let root = command::git_metadata_root(&host.cwd).map_or_else(|| source::root(&directory), Ok);
     let root = admitted!(root);
     let cwd = command::working_directory(&root, &host.cwd).map_err(|error| match error {
         command::BuildError::Refused { reason, advice } => {
@@ -358,7 +356,7 @@ fn dispatch(
         // never limited by what can be sent.
         command: Vec::new(),
         cwd,
-        env: Default::default(),
+        env: std::collections::BTreeMap::new(),
         budget: Duration::from_millis(budget::MAX_DURATION_MS),
         fallback,
         container_project: None,

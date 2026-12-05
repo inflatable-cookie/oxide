@@ -18,6 +18,7 @@ use super::{
 };
 use crate::lease::HeldEvictionFailure;
 use crate::volume::Binding;
+use std::fmt::Write as _;
 use std::os::fd::AsFd;
 use std::path::Path;
 use std::time::Duration;
@@ -144,10 +145,11 @@ pub fn create_scratch_leaf(pool: &Path) -> Result<ScratchLeaf, LeaseError> {
 impl ScratchLeaf {
     /// Compensate only while the path still names the held leaf.
     pub fn remove_if_owned(&self, binding: &[u8]) -> Result<(), LeaseError> {
+        use std::os::unix::fs::MetadataExt;
+
         verify_scratch_initializer(&self.path, &self.file, binding, false)?;
         let current = std::fs::symlink_metadata(&self.path).map_err(io_error)?;
         let held = self.file.metadata().map_err(io_error)?;
-        use std::os::unix::fs::MetadataExt;
         if !current.is_dir()
             || current.file_type().is_symlink()
             || current.dev() != held.dev()
@@ -248,8 +250,8 @@ fn init_budget_pool_locked(pool: &Path, budget_bytes: u64) -> Result<PoolInfo, L
         holding: Vec::new(),
         slots: Vec::new(),
     };
-    write_config(&pool, &config)?;
-    write_ledger(&pool, &ledger)?;
+    write_config(pool, &config)?;
+    write_ledger(pool, &ledger)?;
     Ok(PoolInfo {
         version: LEASE_VERSION,
         store_id,
@@ -266,6 +268,10 @@ pub fn lease(request: LeaseRequest) -> Result<Leased, LeaseError> {
 }
 
 /// [`lease`], with this admission's accounting notes.
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "Keep the owned request contract shared with lease"
+)]
 pub fn lease_measured(request: LeaseRequest) -> Result<Leased, LeaseError> {
     use super::prelock::{
         discard_unused_pre_lease, prepare_lease, prepare_open, LockedOutcome, PreLease,
@@ -276,8 +282,7 @@ pub fn lease_measured(request: LeaseRequest) -> Result<Leased, LeaseError> {
         let cleanup_storage = pre_open.as_ref().and_then(|pre| pre.storage.clone());
         let orphans = pre_open
             .as_ref()
-            .map(super::prelock::orphaned_checkouts)
-            .unwrap_or_default();
+            .map_or_default(super::prelock::orphaned_checkouts);
         let mut pre_lease = match pre_open.as_ref() {
             Some(pre) => prepare_lease(&request, pre, false)?,
             None => PreLease::None,
@@ -298,7 +303,7 @@ pub fn lease_measured(request: LeaseRequest) -> Result<Leased, LeaseError> {
         discard_unused_pre_lease(&request.pool, cleanup_storage.as_ref(), pre_lease);
         match outcome? {
             LockedOutcome::Done(leased) => return Ok(leased),
-            LockedOutcome::Retry => continue,
+            LockedOutcome::Retry => {}
         }
     }
     // Exhausted bounded retries: all pre-acquired holds and roots have already
@@ -357,8 +362,7 @@ pub fn with_current_lease<P, T>(
     let cleanup_storage = pre_open.as_ref().and_then(|pre| pre.storage.clone());
     let orphans = pre_open
         .as_ref()
-        .map(super::prelock::orphaned_checkouts)
-        .unwrap_or_default();
+        .map_or_default(super::prelock::orphaned_checkouts);
     let mut prepared = match (request, pre_open.as_ref()) {
         (Some(request), Some(pre)) => prepare_lease(request, pre, true)?,
         _ => PreLease::None,
@@ -371,7 +375,7 @@ pub fn with_current_lease<P, T>(
             return Ok(None);
         };
         pool.orphaned_checkouts = orphans;
-        let current = pool.ledger_view()?;
+        let current = pool.ledger_view();
         if selection.store_id != current.store_id
             || selection.backend != current.backend
             || selection.cap_bytes != current.cap_bytes
@@ -410,11 +414,11 @@ pub fn recover(pool: &Path, lease_id: &str) -> Result<ReleaseReceipt, LeaseError
 }
 
 pub fn status(pool: &Path) -> Result<PoolStatus, LeaseError> {
-    Pool::open_passive(
+    Ok(Pool::open_passive(
         pool,
         std::time::Instant::now() + Duration::from_millis(ACCOUNTING_MAX_ELAPSED_MS),
     )?
-    .accounted(false)
+    .accounted(false))
 }
 
 /// Pin reasons for known slot paths, without a lock or root inventory.
@@ -440,7 +444,7 @@ pub fn pinned_roots(pool: &Path) -> Result<String, LeaseError> {
         describe_pins(&reasons, usize::MAX)
     );
     if unreadable != 0 {
-        line.push_str(&format!(" ({unreadable} unreadable)"));
+        let _ = write!(line, " ({unreadable} unreadable)");
     }
     Ok(line)
 }
@@ -502,13 +506,13 @@ pub fn barge_held_slots(pool: &Path) -> Result<std::collections::BTreeSet<String
 pub fn prepare_pool(pool: &Path) -> Result<LedgerView, LeaseError> {
     let mut pool = Pool::open_observed(pool, Phase::Adoption)?;
     pool.adopt_legacy_roots()?;
-    pool.ledger_view()
+    Ok(pool.ledger_view())
 }
 
 /// Ledger membership without accounting walks; it takes the pool lock
 /// and reconciles recorded evictions before returning.
 pub fn ledger_view(pool: &Path) -> Result<LedgerView, LeaseError> {
-    Pool::open_observed(pool, Phase::Accounting)?.ledger_view()
+    Ok(Pool::open_observed(pool, Phase::Accounting)?.ledger_view())
 }
 
 /// Recorded identity and ledger membership of a pool, read with no lock,

@@ -38,6 +38,7 @@ struct Child {
 impl Child {
     /// Closes the write end so `cat` sees end of input, then reaps the child and
     /// returns its wait status. `None` once the child is already reaped.
+    #[allow(unsafe_code, reason = "Uses POSIX process, signal or terminal control")]
     fn release(&mut self) -> Option<libc::c_int> {
         if let Some(fd) = self.write.take() {
             // SAFETY: `fd` is this test's own pipe descriptor, closed once.
@@ -47,7 +48,7 @@ impl Child {
         let mut status = 0;
         // SAFETY: `pid` is this test's own child and `status` is a valid out
         // pointer for one `c_int`.
-        let reaped = unsafe { libc::waitpid(pid, &mut status, 0) };
+        let reaped = unsafe { libc::waitpid(pid, &raw mut status, 0) };
         (reaped == pid).then_some(status)
     }
 }
@@ -59,6 +60,10 @@ impl Drop for Child {
 }
 
 #[test]
+#[allow(
+    unsafe_code,
+    reason = "Uses libc _exit, close, dup2, execv, fork, pipe"
+)]
 fn a_child_keeps_the_inherited_hold_across_exec_and_eviction_waits_for_it() {
     let temp = TempDir::new("hold-inheritance").expect("temp dir");
     let mount = temp.path().join("Builds");

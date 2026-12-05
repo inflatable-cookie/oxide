@@ -71,7 +71,7 @@ impl HeldEvictionIntent {
         persist_private_file(&Self::path(pool), &bytes)
     }
 
-    fn clear(&self, pool: &Path) -> Result<(), LeaseError> {
+    fn clear(pool: &Path) -> Result<(), LeaseError> {
         fs::remove_file(Self::path(pool)).map_err(io_error)?;
         File::open(pool.join(MANAGED_NAME))
             .and_then(|control| control.sync_all())
@@ -148,7 +148,7 @@ impl Pool {
         }
         let Some(slot) = self.slot(intent.slot_id) else {
             // The ledger replacement already committed; only cleanup remains.
-            return intent.clear(&self.root);
+            return HeldEvictionIntent::clear(&self.root);
         };
         if !intent.matches(slot) {
             return Err(LeaseError::UnknownAccounting);
@@ -172,7 +172,7 @@ impl Pool {
             return Err(LeaseError::UnknownAccounting);
         }
         if intent.remains_at(&area, &path, metadata.dev())? {
-            return intent.clear(&self.root);
+            return HeldEvictionIntent::clear(&self.root);
         }
         self.settle_held_eviction(intent, &parent, publish_fence)
     }
@@ -185,17 +185,17 @@ impl Pool {
     ) -> Result<(), LeaseError> {
         parent.sync_all().map_err(io_error)?;
         #[cfg(test)]
-        interrupt_at(Interruption::BeforeFence)?;
+        interrupt_at(Interruption::Fence)?;
         if publish_fence {
             fence_admission_writer(&self.root.join(MANAGED_NAME))?;
         }
         #[cfg(test)]
-        interrupt_at(Interruption::BeforeLedger)?;
+        interrupt_at(Interruption::Ledger)?;
         self.ledger.slots.retain(|slot| slot.id != intent.slot_id);
         self.persist_revised()?;
         #[cfg(test)]
-        interrupt_at(Interruption::BeforeCleanup)?;
-        intent.clear(&self.root)
+        interrupt_at(Interruption::Cleanup)?;
+        HeldEvictionIntent::clear(&self.root)
     }
 
     pub(super) fn evict_held(
@@ -289,11 +289,11 @@ impl Pool {
             };
         }
         #[cfg(test)]
-        interrupt_at(Interruption::BeforeRename).map_err(post)?;
+        interrupt_at(Interruption::Rename).map_err(post)?;
         // Once the rename commits, settle the intent even if Barge could not
         // remove the trash entry. A refusal before rename leaves the row held.
         let deletion = match area.evict(&intent.root_id) {
-            Ok(evicted) => require_deleted(evicted),
+            Ok(evicted) => require_deleted(&evicted),
             Err(error) if crate::storage::eviction_moved(&error) => {
                 Err(LeaseError::EvictionIncomplete(error.to_string()))
             }
@@ -312,7 +312,7 @@ impl Pool {
                         intent.root_id
                     ))
                 };
-                intent.clear(&self.root).map_err(pre)?;
+                HeldEvictionIntent::clear(&self.root).map_err(pre)?;
                 return Err(pre(refusal));
             }
         };
@@ -332,10 +332,10 @@ impl Pool {
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq)]
 enum Interruption {
-    BeforeRename,
-    BeforeFence,
-    BeforeLedger,
-    BeforeCleanup,
+    Rename,
+    Fence,
+    Ledger,
+    Cleanup,
 }
 
 #[cfg(test)]
@@ -364,34 +364,10 @@ mod tests {
     #[test]
     fn interrupted_held_eviction_settles_only_its_recorded_root() {
         for (label, interruption, renamed, fenced, ledger_saved) in [
-            (
-                "before-rename",
-                Interruption::BeforeRename,
-                false,
-                false,
-                false,
-            ),
-            (
-                "before-fence",
-                Interruption::BeforeFence,
-                true,
-                false,
-                false,
-            ),
-            (
-                "before-ledger",
-                Interruption::BeforeLedger,
-                true,
-                true,
-                false,
-            ),
-            (
-                "before-cleanup",
-                Interruption::BeforeCleanup,
-                true,
-                true,
-                true,
-            ),
+            ("before-rename", Interruption::Rename, false, false, false),
+            ("before-fence", Interruption::Fence, true, false, false),
+            ("before-ledger", Interruption::Ledger, true, true, false),
+            ("before-cleanup", Interruption::Cleanup, true, true, true),
         ] {
             let fixture = Fixture::new(label);
             let pool = fixture.pool();
@@ -454,7 +430,7 @@ mod tests {
                 "passive status consumed the intent"
             );
 
-            if interruption == Interruption::BeforeFence {
+            if interruption == Interruption::Fence {
                 // A parent this open cannot prove is quarantined, not a global
                 // refusal: the open continues, the row keeps the generation it
                 // recorded, and nothing is settled from the intent.
@@ -471,7 +447,7 @@ mod tests {
                 fs::remove_dir(parent).unwrap();
                 fs::rename(original, parent).unwrap();
             }
-            if interruption == Interruption::BeforeLedger {
+            if interruption == Interruption::Ledger {
                 assert!(matches!(
                     managed::evict_held_slot(&pool, &slot, "different lease"),
                     Err(HeldEvictionFailure::PreCommit(LeaseError::Busy))

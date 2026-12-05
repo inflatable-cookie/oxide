@@ -3,7 +3,7 @@
 //! These replace the retired engine's tests: each one asserts a preserved
 //! product behaviour on a fresh temporary pool, not a removed mechanism.
 
-use super::{managed, LeaseError, LeaseRequest, Profile, SlotLayout, SlotOccupancy};
+use super::{managed, LeaseError, LeaseRequest, LedgerSlot, Profile, SlotLayout, SlotOccupancy};
 use crate::storage::{count_pool_walks, PoolBacking, PoolStorage, PoolWalk};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -156,7 +156,10 @@ fn held_eviction_publishes_the_writer_fence_only_after_commit() {
     drop(leased);
     managed::evict_held_slot(&pool, &slot, &lease).unwrap();
     assert!(!root.exists());
-    assert!(managed::snapshot(&pool).unwrap().slots.is_empty());
+    assert_eq!(
+        managed::snapshot(&pool).unwrap().slots,
+        [] as [LedgerSlot; 0]
+    );
     let committed = parse_state(&fs::read(state_path).unwrap()).unwrap();
     assert_eq!(committed.minimum_writer_generation, Some(WRITER_GENERATION));
 }
@@ -217,8 +220,7 @@ pub(super) struct Fixture {
 impl Fixture {
     pub(super) fn new(label: &str) -> Self {
         let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+            .map_or_else(std::env::temp_dir, PathBuf::from);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = base.join(format!("lease-direct-{label}-{}-{id}", std::process::id()));
         if path.exists() {
@@ -266,9 +268,8 @@ pub(super) fn request(pool: &Path, project: &Path, workspace: &Path, holder: &st
 }
 
 fn entity(name: &str) -> PathBuf {
-    let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+    let base =
+        std::env::var_os("OXIDE_TASK_SCRATCH_ROOT").map_or_else(std::env::temp_dir, PathBuf::from);
     let path = base.join(format!("lease-entity-{name}-{}", std::process::id()));
     fs::create_dir_all(&path).unwrap();
     fs::canonicalize(path).unwrap()
@@ -335,10 +336,7 @@ fn a_second_holder_is_refused_while_the_first_keeps_its_hold() {
     // The first grant's hold is alive; another holder cannot take the record.
     let second = managed::lease(request(&pool, &project, &workspace, "b"));
     assert!(
-        matches!(
-            second,
-            Err(LeaseError::Busy) | Err(LeaseError::HolderConflict)
-        ),
+        matches!(second, Err(LeaseError::Busy | LeaseError::HolderConflict)),
         "{second:?}"
     );
     drop(first);
@@ -352,7 +350,7 @@ fn release_marks_the_slot_idle_and_a_replay_is_idempotent() {
     let workspace = fixture.dir("workspace");
     let leased = managed::lease_measured(request(&pool, &project, &workspace, "a")).expect("lease");
     let store = managed::status(&pool).unwrap().store_id;
-    let lease_id = format!("v1.{}.1.1.1", store);
+    let lease_id = format!("v1.{store}.1.1.1");
     managed::release(&pool, &lease_id).expect("release");
     let replay = managed::release(&pool, &lease_id).expect("replay");
     assert!(replay.replay, "the second release is a replay");
@@ -563,9 +561,7 @@ fn a_foreign_legacy_root_is_never_reused_or_deleted() {
     let workspace = fixture.dir("workspace");
     let outcome = managed::lease(request(&pool, &project, &workspace, "new"));
     assert!(
-        outcome
-            .map(|leased| leased.grant.slot_id != "42")
-            .unwrap_or(true),
+        outcome.map_or(true, |leased| leased.grant.slot_id != "42"),
         "an unowned legacy root is never granted"
     );
     assert!(
@@ -591,14 +587,14 @@ fn a_nested_legacy_slot_is_adopted_in_its_area_and_reused_after_a_repeat() {
     // Status skips adoption. Preparation performs it only once.
     let (status, walks) = count_pool_walks(|| managed::status(&pool));
     assert_eq!(status.unwrap().slots.len(), 1);
-    assert!(walks.is_empty());
+    assert_eq!(walks, [] as [PoolWalk; 0]);
     assert!(!dir.join(".barge-root.json").exists());
     let (prepared, walks) = count_pool_walks(|| managed::prepare_pool(&pool));
     assert_eq!(prepared.unwrap().slots.len(), 1);
     assert!(matches!(walks.as_slice(), [PoolWalk::Adopt(_)]));
     let (prepared, walks) = count_pool_walks(|| managed::prepare_pool(&pool));
     assert_eq!(prepared.unwrap().slots.len(), 1);
-    assert!(walks.is_empty());
+    assert_eq!(walks, [] as [PoolWalk; 0]);
     let workspace = fixture.dir("workspace");
     let reused =
         managed::lease_measured(request(&pool, &project, &workspace, "new")).expect("reuse");
@@ -718,10 +714,7 @@ fn a_second_grant_for_the_same_holder_is_refused_because_it_would_carry_no_hold(
         managed::lease_measured(request(&pool, &project, &workspace, "same")).expect("lease");
     let second = managed::lease(request(&pool, &project, &workspace, "same"));
     assert!(
-        matches!(
-            second,
-            Err(LeaseError::Busy) | Err(LeaseError::HolderConflict)
-        ),
+        matches!(second, Err(LeaseError::Busy | LeaseError::HolderConflict)),
         "an independent replay must be refused: {second:?}"
     );
     drop(first);
@@ -791,7 +784,7 @@ fn an_idle_legacy_root_stays_out_of_eviction_while_its_old_holder_lives() {
 
     let (prepared, walks) = count_pool_walks(|| managed::prepare_pool(&pool));
     prepared.expect("retain the live holder's row");
-    assert!(walks.is_empty());
+    assert_eq!(walks, [] as [PoolWalk; 0]);
     assert!(matches!(
         managed::evict_idle_slot(&pool, "61"),
         Err(LeaseError::Busy)
@@ -823,7 +816,7 @@ fn an_idle_legacy_root_with_an_unverifiable_holder_stays_outside_eviction() {
 
         let (prepared, walks) = count_pool_walks(|| managed::prepare_pool(&pool));
         assert_eq!(prepared.unwrap().slots.len(), 1);
-        assert!(walks.is_empty());
+        assert_eq!(walks, [] as [PoolWalk; 0]);
         assert!(!path.join(".barge-root.json").exists());
         assert!(matches!(
             managed::evict_idle_slot(&pool, "62"),
@@ -862,7 +855,7 @@ fn an_unfinished_legacy_transition_preserves_existing_barge_pins() {
 
         let (prepared, walks) = count_pool_walks(|| managed::prepare_pool(&pool));
         prepared.expect("finish the prior transition");
-        assert!(walks.is_empty());
+        assert_eq!(walks, [] as [PoolWalk; 0]);
         assert!(storage.all_roots().unwrap()[0].1.pinned);
         assert!(matches!(
             managed::evict_idle_slot(&pool, "62"),
@@ -910,7 +903,10 @@ fn held_eviction_refuses_a_held_root_and_deletes_an_owner_locked_child() {
     assert!(!path.exists());
     let trash = path.parent().unwrap().join(".trash");
     assert!(fs::read_dir(trash).unwrap().next().is_none());
-    assert!(managed::snapshot(&pool).unwrap().slots.is_empty());
+    assert_eq!(
+        managed::snapshot(&pool).unwrap().slots,
+        [] as [LedgerSlot; 0]
+    );
 }
 
 #[test]
@@ -922,15 +918,7 @@ fn held_eviction_reports_a_postcommit_immutable_file() {
 
     #[cfg(target_os = "macos")]
     {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::PermissionsExt;
-
-        if super::current_uid() == 0 {
-            eprintln!("skipped: root can clear UF_IMMUTABLE during trash deletion");
-            return;
-        }
-
+        #[allow(unsafe_code, reason = "Calls libc chflags")]
         fn set_immutable(path: &std::path::Path, immutable: bool) -> std::io::Result<()> {
             let path = CString::new(path.as_os_str().as_bytes())
                 .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
@@ -941,6 +929,15 @@ fn held_eviction_reports_a_postcommit_immutable_file() {
             } else {
                 Err(std::io::Error::last_os_error())
             }
+        }
+
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        if super::current_uid() == 0 {
+            eprintln!("skipped: root can clear UF_IMMUTABLE during trash deletion");
+            return;
         }
 
         let fixture = Fixture::new("held-eviction-immutable-file");
@@ -992,7 +989,10 @@ fn held_eviction_reports_a_postcommit_immutable_file() {
         );
         assert!(!path.exists());
         assert!(retained_path.join("protected/file").is_file());
-        assert!(managed::snapshot(&pool).unwrap().slots.is_empty());
+        assert_eq!(
+            managed::snapshot(&pool).unwrap().slots,
+            [] as [LedgerSlot; 0]
+        );
     }
 }
 
@@ -1028,7 +1028,7 @@ fn an_eviction_reports_a_trash_that_cannot_be_created_from_the_settle() {
         walks.iter().all(|walk| !matches!(walk, PoolWalk::Evict(_))),
         "{walks:?}"
     );
-    assert!(decided.unwrap().is_empty());
+    assert_eq!(decided.unwrap(), [] as [std::string::String; 0]);
     assert!(!slots.join(".trash").exists());
     assert!(path.is_dir(), "the decision alone moves nothing");
 
@@ -1113,7 +1113,7 @@ fn a_settle_that_cannot_open_barge_state_reports_barge() {
     fs::write(control.join("barge"), b"not a directory").unwrap();
     match managed::settle_pending_evictions(&pool) {
         Err(LeaseError::Barge(message)) => {
-            assert!(message.contains("storage state"), "{message}")
+            assert!(message.contains("storage state"), "{message}");
         }
         other => panic!("a Barge open failure is not a backing mismatch: {other:?}"),
     }
@@ -1334,7 +1334,7 @@ fn admission_cost_and_protection_at_the_256_slot_ceiling() {
         super::pool::check_ample_reserve(&pool, &fixture.dir("reserve-account"))
     });
     reserve.unwrap();
-    assert!(walks.is_empty());
+    assert_eq!(walks, [] as [PoolWalk; 0]);
     let (reserve_us, walked, listed, opaque) = admission_cost::latest(&pool);
     assert_eq!((walked, listed, opaque), (0, 0, false));
 
@@ -1385,7 +1385,7 @@ fn admission_cost_and_protection_at_the_256_slot_ceiling() {
     let (settled, settle_walks) = count_pool_walks(|| managed::settle_pending_evictions(&pool));
     assert!(matches!(settle_walks.as_slice(), [PoolWalk::Evict(_)]));
     assert!(super::pool::last_settle_held_no_pool_lock());
-    assert!(settled.unwrap().is_empty());
+    assert_eq!(settled.unwrap(), [] as [std::string::String; 0]);
     assert!(!victim_path.exists());
     assert!(!pool.join("oxide-managed/idle-evictions.json").exists());
     assert!(pool.join("payload/slots/1").is_dir());
@@ -1404,7 +1404,7 @@ fn admission_cost_and_protection_at_the_256_slot_ceiling() {
     let (refused, walks) = count_pool_walks(|| {
         managed::lease(request(&pool, &fixture.dir("third"), &workspace, "refused"))
     });
-    let error = refused.err().expect("ceiling refusal");
+    let error = refused.expect_err("ceiling refusal");
     assert_eq!(error.reason(), "ledger_exhausted");
     let diagnosis = error.to_string();
     assert!(
@@ -1482,7 +1482,7 @@ fn admission_release_and_status_only_walk_the_roots_they_need() {
     });
     assert_eq!(status.recorded_slots, 31);
     assert_eq!(status.unrecorded_slots, 1);
-    assert!(walks.is_empty());
+    assert_eq!(walks, [] as [PoolWalk; 0]);
 
     let project = fixture.dir("new");
     let (lease, walks) =
@@ -1515,7 +1515,7 @@ fn admission_release_and_status_only_walk_the_roots_they_need() {
     );
     let (settled, settle_walks) = count_pool_walks(|| managed::settle_pending_evictions(&pool));
     assert_eq!(settle_walks, vec![PoolWalk::Evict(victim.id)]);
-    assert!(settled.unwrap().is_empty());
+    assert_eq!(settled.unwrap(), [] as [std::string::String; 0]);
     assert!(!roots[0].exists());
     managed::release(&pool, &lease.grant.lease_id).unwrap();
 
@@ -1523,7 +1523,7 @@ fn admission_release_and_status_only_walk_the_roots_they_need() {
     let (warm, walks) =
         count_pool_walks(|| managed::lease(request(&pool, &project, &workspace, "warm")));
     assert!(warm.unwrap().grant.reused_slot);
-    assert!(walks.is_empty());
+    assert_eq!(walks, [] as [PoolWalk; 0]);
 }
 
 #[test]
@@ -1540,7 +1540,7 @@ fn an_unmeasurable_idle_slot_refuses_byte_admission_without_evicting() {
     let blocked = path.join("build/no-access");
     fs::create_dir(&blocked).unwrap();
     update_ledger(&pool, |ledger| {
-        ledger["slots"][0]["recorded"] = serde_json::Value::Null
+        ledger["slots"][0]["recorded"] = serde_json::Value::Null;
     });
     fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
     let other = fixture.dir("other");
@@ -1694,11 +1694,14 @@ fn a_failed_ledger_save_rolls_its_deferred_eviction_back() {
 
     // The pair is untouched: the same settle the front door runs beside a
     // command must not delete a root the ledger still records.
-    assert!(managed::settle_pending_evictions(&pool).unwrap().is_empty());
+    assert_eq!(
+        managed::settle_pending_evictions(&pool).unwrap(),
+        [] as [std::string::String; 0]
+    );
     assert!(root.is_dir());
     assert_eq!(managed::ledger_view(&pool).unwrap().slots.len(), 1);
-    let reused = managed::lease(request(&pool, &project, &workspace, "second")).unwrap();
-    assert!(reused.grant.reused_slot);
+    let second_grant = managed::lease(request(&pool, &project, &workspace, "second")).unwrap();
+    assert!(second_grant.grant.reused_slot);
 }
 
 /// When the roll-forward itself cannot be saved, the record must go: the row
@@ -1815,7 +1818,10 @@ fn a_corrupt_idle_eviction_list_is_quarantined_and_the_pool_keeps_working() {
 
     let next = managed::lease(request(&pool, &project, &workspace, "second")).unwrap();
     managed::release(&pool, &next.grant.lease_id).unwrap();
-    assert!(managed::settle_pending_evictions(&pool).unwrap().is_empty());
+    assert_eq!(
+        managed::settle_pending_evictions(&pool).unwrap(),
+        [] as [std::string::String; 0]
+    );
     assert!(root.is_dir(), "the settle never invented a record for it");
 }
 
@@ -2045,7 +2051,7 @@ fn populate_barge_owned_slots(
     workspace: &Path,
     count: usize,
 ) {
-    assert!(count >= 2 && count <= super::MAX_SLOTS);
+    assert!((2..=super::MAX_SLOTS).contains(&count));
     let seed = managed::lease(request(pool, warm_project, workspace, "seed")).unwrap();
     let seed_lease_id = seed.grant.lease_id.clone();
     managed::release(pool, &seed_lease_id).unwrap();
@@ -2470,7 +2476,7 @@ fn a_barge_writer_cannot_change_a_root_between_measurement_and_size_commit() {
 
     let expected_size = managed::snapshot(&pool).unwrap().recorded_total.unwrap();
     update_ledger(&pool, |ledger| {
-        ledger["slots"][0]["recorded"] = serde_json::Value::Null
+        ledger["slots"][0]["recorded"] = serde_json::Value::Null;
     });
     let writer = fixture_storage(&pool);
     let (folder, root) = writer.all_roots().unwrap().remove(0);
@@ -2518,7 +2524,7 @@ fn fresh_admission_remeasures_after_the_slot_lease_changes() {
         .pin_in(None, &root.id, "keep the accounting candidate")
         .unwrap();
     update_ledger(&pool, |ledger| {
-        ledger["slots"][0]["recorded"] = serde_json::Value::Null
+        ledger["slots"][0]["recorded"] = serde_json::Value::Null;
     });
 
     let changed_pool = pool.clone();

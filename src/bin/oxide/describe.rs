@@ -422,14 +422,13 @@ fn bounded(program: &str, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>
     // keeps the pipe open cannot extend the caller's wait past READ_TIMEOUT in
     // total, as a second full bound after the child exited would.
     let remaining = deadline.saturating_duration_since(Instant::now());
-    let bytes = match receiver.recv_timeout(remaining) {
-        Ok(read) => read.map_err(|error| format!("cannot read {program}: {error}"))?,
-        Err(_) => {
-            // A process in the group still holds the pipe open. Stop the whole
-            // group and reap the leader, so it cannot keep running unseen.
-            stop_group_and_reap(&mut child);
-            return Err(format!("{program} output did not finish"));
-        }
+    let bytes = if let Ok(read) = receiver.recv_timeout(remaining) {
+        read.map_err(|error| format!("cannot read {program}: {error}"))?
+    } else {
+        // A process in the group still holds the pipe open. Stop the whole
+        // group and reap the leader, so it cannot keep running unseen.
+        stop_group_and_reap(&mut child);
+        return Err(format!("{program} output did not finish"));
     };
     if bytes.len() > MAX_PLIST_BYTES {
         return Err(format!("{program} output is over the cap"));
@@ -443,6 +442,7 @@ fn bounded(program: &str, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>
 /// Stop a child that outlived its bound: SIGKILL its whole process group, which
 /// the caller made with `process_group(0)`, so a grandchild that inherited the
 /// pipes cannot outlive it, then reap the leader inside a finite bound.
+#[allow(unsafe_code, reason = "Calls libc kill")]
 pub(crate) fn stop_group_and_reap(child: &mut std::process::Child) {
     if let Ok(pid) = i32::try_from(child.id()) {
         // SAFETY: the negative PID addresses the group this child leads.
@@ -491,6 +491,7 @@ mod tests {
     /// Regression: a timed-out command's grandchild, which inherited the pipes,
     /// outlived the KILL of its direct child. The whole group is stopped now.
     #[test]
+    #[allow(unsafe_code, reason = "Calls libc kill")]
     fn a_timed_out_command_leaves_no_grandchild_behind() {
         let dir = std::env::temp_dir().join(format!("oxide-describe-group-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -515,8 +516,9 @@ mod tests {
 
     /// Regression: after the direct child exited, the output read waited a second
     /// full bound, so a slow command could hold the caller for nearly twice
-    /// READ_TIMEOUT. The child and its output now share one deadline.
+    /// `READ_TIMEOUT`. The child and its output now share one deadline.
     #[test]
+    #[allow(unsafe_code, reason = "Calls libc kill")]
     fn output_held_open_by_a_grandchild_stays_within_one_deadline() {
         let dir = std::env::temp_dir().join(format!("oxide-describe-held-{}", std::process::id()));
         fs::create_dir(&dir).expect("fresh fixture");

@@ -6,7 +6,7 @@
 //! verdict is the conservative half: unknown writers are reported as unknown,
 //! never as clear.
 
-use super::*;
+use super::{Clean, Phase, State, Store, MAX_TICKETS};
 use crate::identity;
 use crate::process;
 use oxide_storage::timing;
@@ -32,6 +32,7 @@ pub struct CleanGuard {
 impl CleanGuard {
     /// Let the next spawned child inherit the clean lock, so the barrier
     /// holds until that child and everything sharing the descriptor ends.
+    #[allow(unsafe_code, reason = "Calls libc fcntl")]
     pub fn share_with_children(&self) -> Result<(), String> {
         // SAFETY: the descriptor is open; F_SETFD with 0 only clears
         // FD_CLOEXEC on it.
@@ -351,6 +352,10 @@ impl Store {
     }
 
     /// Drop this checkout's slot affinity and end the clean. Slots stay intact.
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "Finishing consumes the guard and releases its locks at return"
+    )]
     pub fn finish_clean(&self, guard: CleanGuard, checkout: &Path) -> Result<usize, String> {
         let _admission = self.admission()?;
         let mut state = self.load()?;
@@ -370,6 +375,10 @@ impl Store {
     }
 
     /// End a refused or failed clean without touching affinity.
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "Abandoning consumes the guard and releases its locks at return"
+    )]
     pub fn abandon_clean(&self, guard: CleanGuard) -> Result<(), String> {
         let _admission = self.admission()?;
         let mut state = self.load()?;

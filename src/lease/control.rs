@@ -108,7 +108,7 @@ pub const MAX_DIAGNOSTIC_BYTES: usize = 1024;
 
 /// Compact serialized object ceilings, so the record-count bound and the
 /// byte bound hold together: 512*40960 + 128*128 + 128*7168 + 16*9216 +
-/// 16*8192 + 4096 = 22,188,032 bytes < MAX_STATE_BYTES (oxide#177).
+/// 16*8192 + 4096 = 22,188,032 bytes < `MAX_STATE_BYTES` (oxide#177).
 pub const MAX_RECORD_OBJECT_BYTES: usize = 40 * 1024;
 pub const MAX_TICKET_OBJECT_BYTES: usize = 128;
 pub const MAX_CLEAN_OBJECT_BYTES: usize = 7 * 1024;
@@ -133,6 +133,7 @@ pub const RELEASED_OWNED_OUTPUTS_FENCE: &str = "oxide.outputs/1";
 /// control may be new — so a pool fenced by the released binary can never be
 /// migrated by one branch and refused as unknown by another (oxide#159).
 /// [`Store::load`] is the validation gate for every other value.
+#[must_use]
 pub fn predecessor_owned_outputs_fence(fence: &str) -> bool {
     fence == LEGACY_OWNED_OUTPUTS_FENCE || fence == RELEASED_OWNED_OUTPUTS_FENCE
 }
@@ -197,6 +198,7 @@ pub struct Record {
 
 impl Record {
     /// Holds a command now: neither idle nor retired.
+    #[must_use]
     pub fn active(&self) -> bool {
         !matches!(self.phase, Phase::Idle | Phase::Retired)
     }
@@ -219,6 +221,7 @@ pub struct Lost {
 }
 
 impl Lost {
+    #[must_use]
     pub fn describe(&self, closed_by_boot: bool) -> String {
         match (&self.unclosed, closed_by_boot) {
             (None, _) => {
@@ -386,6 +389,7 @@ pub enum OutputsInit {
 }
 
 impl OutputsInit {
+    #[must_use]
     pub fn transaction(&self) -> &str {
         match self {
             Self::Initializing { transaction, .. } | Self::Ready { transaction, .. } => transaction,
@@ -678,10 +682,12 @@ pub fn validate_recovery(recovery: &Recovery) -> Result<(), String> {
     object_fits(recovery, MAX_RECOVERY_OBJECT_BYTES, "recovery")
 }
 
+#[must_use]
 pub fn bounded_text(value: &str, max: usize) -> bool {
     !value.is_empty() && value.len() <= max
 }
 
+#[must_use]
 pub fn path_text(path: &Path) -> bool {
     path.as_os_str().as_bytes().len() <= MAX_PATH_TEXT_BYTES
 }

@@ -1,0 +1,27 @@
+[graph]
+all-features = true
+
+[advisories]
+unmaintained = "all"
+unsound = "all"
+
+[licenses]
+allow = ["Apache-2.0", "BSD-3-Clause", "MIT", "Unicode-3.0", "Zlib"]
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+skip = [
+    { crate = "cpufeatures@=0.2.17", reason = "Required by the transitive chacha20 0.9 release" },
+    { crate = "crypto-common@=0.1.7", reason = "Required by Barge's chacha20poly1305 0.10 dependency tree" },
+    { crate = "syn@=2.0.119", reason = "Required by transitive proc macros that have not moved to syn 3" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+required-git-spec = "tag"
+allow-git = [
+    "https://github.com/inflatable-cookie/barge",
+    "https://github.com/inflatable-cookie/longhorn.git",
+]

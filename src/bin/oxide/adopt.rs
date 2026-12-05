@@ -9,6 +9,7 @@ use crate::identity::{self, Identity};
 use crate::store;
 use crate::CARGO;
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -27,18 +28,16 @@ pub const COVERS_CLOSE: &str = "-->";
 pub fn block(covers: Option<&[String]>) -> String {
     let mut text = format!("{BEGIN}\n");
     if let Some(covers) = covers {
-        text.push_str(&format!(
-            "{COVERS_OPEN} {} {COVERS_CLOSE}\n",
-            covers.join(" ")
-        ));
+        let _ = writeln!(text, "{COVERS_OPEN} {} {COVERS_CLOSE}", covers.join(" "));
     }
     text.push_str("## Rust commands: use `oxide`\n");
     if let Some(covers) = covers {
         let listed: Vec<String> = covers.iter().map(|cover| format!("`{cover}`")).collect();
-        text.push_str(&format!(
+        let _ = write!(
+            text,
             "\nCovers Cargo workspaces {}, relative to this file's folder.\n",
             listed.join(", ")
-        ));
+        );
     }
     text.push_str(
         "
@@ -214,7 +213,7 @@ fn write_guidance(workspace: &Path, placement: &Placement) -> Result<Guidance, S
         Placement::Outside => {
             let path = workspace.join(AGENTS);
             let existing = read_for_write(&path, &block(None))?;
-            let written = write_block(&path, existing, &block(None))?;
+            let written = write_block(&path, existing.as_deref(), &block(None))?;
             Ok(Guidance {
                 path,
                 written,
@@ -237,7 +236,7 @@ fn write_guidance(workspace: &Path, placement: &Placement) -> Result<Guidance, S
                 .is_ok_and(|metadata| metadata.file_type().is_file());
             let covers = guidance::merged_covers(text, manifest, &current)
                 .map_err(|problem| format!("{}: {problem}; nothing was written", path.display()))?;
-            let written = write_block(&path, existing, &block(Some(&covers)))?;
+            let written = write_block(&path, existing.as_deref(), &block(Some(&covers)))?;
             Ok(Guidance {
                 path,
                 written,
@@ -411,12 +410,12 @@ impl std::fmt::Display for Written {
 }
 
 /// Write `block` into `agents`, whose current bytes the caller has read.
-fn write_block(agents: &Path, existing: Option<Vec<u8>>, block: &str) -> Result<Written, String> {
-    let updated = apply_block(existing.as_deref(), block)
+fn write_block(agents: &Path, existing: Option<&[u8]>, block: &str) -> Result<Written, String> {
+    let updated = apply_block(existing, block)
         .map_err(|problem| format!("{}: {problem}; nothing was written", agents.display()))?;
-    let outcome = match &existing {
+    let outcome = match existing {
         None => Written::Created,
-        Some(before) if *before == updated => return Ok(Written::Unchanged),
+        Some(before) if before == updated => return Ok(Written::Unchanged),
         Some(before) if find_block(before).ok().flatten().is_some() => Written::Refreshed,
         Some(_) => Written::Added,
     };
@@ -431,24 +430,21 @@ fn apply_block(existing: Option<&[u8]>, block: &str) -> Result<Vec<u8>, String> 
         return Ok(block.as_bytes().to_vec());
     };
     let mut updated = Vec::with_capacity(existing.len() + block.len() + 2);
-    match find_block(existing)? {
-        Some((start, end)) => {
-            updated.extend_from_slice(&existing[..start]);
-            updated.extend_from_slice(block.as_bytes());
-            updated.extend_from_slice(&existing[end..]);
-        }
-        None => {
-            updated.extend_from_slice(existing);
-            if !existing.is_empty() {
-                if !existing.ends_with(b"\n") {
-                    updated.push(b'\n');
-                }
-                if !existing.ends_with(b"\n\n") {
-                    updated.push(b'\n');
-                }
+    if let Some((start, end)) = find_block(existing)? {
+        updated.extend_from_slice(&existing[..start]);
+        updated.extend_from_slice(block.as_bytes());
+        updated.extend_from_slice(&existing[end..]);
+    } else {
+        updated.extend_from_slice(existing);
+        if !existing.is_empty() {
+            if !existing.ends_with(b"\n") {
+                updated.push(b'\n');
             }
-            updated.extend_from_slice(block.as_bytes());
+            if !existing.ends_with(b"\n\n") {
+                updated.push(b'\n');
+            }
         }
+        updated.extend_from_slice(block.as_bytes());
     }
     Ok(updated)
 }
@@ -935,7 +931,7 @@ mod tests {
         );
         let bare = parse(&[]);
         assert_eq!(bare.path, None);
-        assert!(bare.options.is_empty());
+        assert_eq!(bare.options, [] as [std::ffi::OsString; 0]);
         let separated = parse(&args(&["--edition", "2021", "--", "-odd"]));
         assert_eq!(separated.path, Some(OsString::from("-odd")));
         // A help request is Cargo's, forwarded before this parse ever runs, so
@@ -1048,8 +1044,7 @@ Managed by `oxide init`; edits between these markers are replaced.
     fn rewriting_gitignore_keeps_its_permissions() {
         use std::os::unix::fs::PermissionsExt;
         let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+            .map_or_else(std::env::temp_dir, PathBuf::from);
         let workspace = base.join(format!("gitignore-mode-{}", std::process::id()));
         fs::create_dir_all(&workspace).unwrap();
         let path = workspace.join(GITIGNORE);
@@ -1067,8 +1062,7 @@ Managed by `oxide init`; edits between these markers are replaced.
     #[test]
     fn readiness_names_the_pool_a_build_would_use() {
         let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+            .map_or_else(std::env::temp_dir, PathBuf::from);
         let present = base.join(format!("readiness-mount-{}", std::process::id()));
         fs::create_dir_all(&present).unwrap();
         let absent = base.join(format!("readiness-absent-{}", std::process::id()));

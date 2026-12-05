@@ -19,6 +19,7 @@ pub fn is_tolerated_metadata_file(metadata: &fs::Metadata, device: u64) -> bool 
     metadata.file_type().is_file() && metadata.dev() == device && metadata.uid() == caller_uid()
 }
 
+#[allow(unsafe_code, reason = "Calls libc getuid")]
 fn caller_uid() -> u32 {
     // SAFETY: getuid has no preconditions and cannot fail.
     unsafe { libc::getuid() }
@@ -46,6 +47,7 @@ pub(crate) fn entry_label(name: &OsStr) -> String {
 
 /// Open `name` in `parent` as a directory, never through a link. Used by the
 /// callers' own recursion so every level stays descriptor-relative.
+#[allow(unsafe_code, reason = "Calls libc openat")]
 pub fn open_directory_at(parent: BorrowedFd<'_>, name: &CStr) -> io::Result<OwnedFd> {
     // SAFETY: `parent` and the C string are live for the call.
     let fd = unsafe {
@@ -64,7 +66,20 @@ pub fn open_directory_at(parent: BorrowedFd<'_>, name: &CStr) -> io::Result<Owne
 
 /// Read names from an owned directory descriptor. The stream closes it on drop.
 /// The caller chooses whether its offset is shared or independent.
+#[allow(
+    unsafe_code,
+    reason = "Reads a POSIX directory stream and its thread-local errno"
+)]
 pub fn directory_names(fd: OwnedFd, limit: usize) -> io::Result<Vec<CString>> {
+    struct Stream(*mut libc::DIR);
+    impl Drop for Stream {
+        #[allow(unsafe_code, reason = "Calls libc closedir")]
+        fn drop(&mut self) {
+            // SAFETY: this guard owns the live stream.
+            unsafe { libc::closedir(self.0) };
+        }
+    }
+
     let fd = fd.into_raw_fd();
     // SAFETY: fd is an owned open directory descriptor.
     let raw = unsafe { libc::fdopendir(fd) };
@@ -73,13 +88,6 @@ pub fn directory_names(fd: OwnedFd, limit: usize) -> io::Result<Vec<CString>> {
         // SAFETY: fdopendir failed and did not take ownership.
         unsafe { libc::close(fd) };
         return Err(error);
-    }
-    struct Stream(*mut libc::DIR);
-    impl Drop for Stream {
-        fn drop(&mut self) {
-            // SAFETY: this guard owns the live stream.
-            unsafe { libc::closedir(self.0) };
-        }
     }
     let stream = Stream(raw);
     let mut names = Vec::new();

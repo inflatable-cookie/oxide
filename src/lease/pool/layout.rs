@@ -1,6 +1,13 @@
 //! Pool directory layout: preparing a new pool and refusing foreign or retired entries.
 
-use super::*;
+use super::{
+    canonical_existing_dir, current_uid, fs, io_error, is_finder_metadata,
+    is_tolerated_metadata_file, measurement_remaining, open_directory_at, read_config,
+    unexpected_entry, AsFd, AsRawFd, BackingPaths, DirBuilderExt, File, LeaseError, MetadataExt,
+    OpenOptions, OpenOptionsExt, OsStrExt, Path, PathBuf, PermissionsExt,
+    BUDGET_BACKEND_DIRECTORY_V1, CONFIG_NAME, LOCK_NAME, MAX_PATH_BYTES, POOL_PLACE,
+    VOLUME_BACKEND_APFS_V1,
+};
 
 pub(super) fn prepare_new_pool(pool: &Path) -> Result<PathBuf, LeaseError> {
     super::require_absolute(pool)?;
@@ -51,6 +58,7 @@ pub(super) fn prepare_new_pool(pool: &Path) -> Result<PathBuf, LeaseError> {
 }
 
 /// Check the creator's held leaf and the complete prepared shape under the init lock.
+#[allow(unsafe_code, reason = "Calls libc openat")]
 pub(super) fn verify_scratch_initializer(
     pool: &Path,
     leaf: &File,

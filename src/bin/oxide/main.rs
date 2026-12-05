@@ -168,7 +168,7 @@ fn main() -> ExitCode {
         Some("trace") => oxide_storage::timing::start_lock_trace(),
         _ => {}
     }
-    let result = run(std::env::args_os().skip(1).collect());
+    let result = run(&std::env::args_os().skip(1).collect::<Vec<_>>());
     runner::print_timing();
     if store::writer_updated() {
         let refusal = oxide_storage::lease::LeaseError::WriterUpdated;
@@ -187,7 +187,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(args: Vec<OsString>) -> Result<u8, String> {
+fn run(args: &[OsString]) -> Result<u8, String> {
     let Some(first) = args.first() else {
         print!("{USAGE}");
         return Ok(0);
@@ -204,9 +204,9 @@ fn run(args: Vec<OsString>) -> Result<u8, String> {
             // exactly as the caller's Cargo gives them. `--list` stays a
             // direct pass to Cargo with no identity lines.
             version::print_identity();
-            return Err(exec_cargo(&args));
+            return Err(exec_cargo(args));
         }
-        "--list" => return Err(exec_cargo(&args)),
+        "--list" => return Err(exec_cargo(args)),
         _ if command.starts_with('+') => {
             return Err(
                 "toolchain overrides are refused: Oxide uses the toolchain rustup resolves for the project"
@@ -283,20 +283,21 @@ fn run(args: Vec<OsString>) -> Result<u8, String> {
         }
     }
     match class {
-        Class::Plain => Err(exec_cargo(&args)),
+        Class::Plain => Err(exec_cargo(args)),
         Class::Status => status::run(rest),
         Class::Pool => removable::run(rest),
         Class::Outputs => outputs::run(rest),
         Class::Clean => clean::run(rest),
         Class::Init => adopt::run_init(rest),
         Class::New => adopt::run_new(rest),
-        Class::Exec => match cli::parse_exec(rest)? {
-            Some(invocation) => runner::run_invocation(invocation),
-            None => {
+        Class::Exec => {
+            if let Some(invocation) = cli::parse_exec(rest)? {
+                runner::run_invocation(invocation)
+            } else {
                 print!("{}", cli::EXEC_USAGE);
                 Ok(0)
             }
-        },
+        }
         Class::Modelled | Class::Building => {
             runner::run_invocation(cli::parse_leased(command, rest)?)
         }

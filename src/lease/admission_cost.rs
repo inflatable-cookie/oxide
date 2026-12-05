@@ -55,10 +55,18 @@ pub(crate) enum AccountingSubPhase {
     LedgerWrite,
 }
 
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "Serde skip_serializing_if takes a reference"
+)]
 fn is_zero_u64(value: &u64) -> bool {
     *value == 0
 }
 
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "Serde skip_serializing_if takes a reference"
+)]
 fn is_zero_usize(value: &usize) -> bool {
     *value == 0
 }
@@ -114,6 +122,10 @@ impl AccountingBreakdown {
         *slot = slot.saturating_add(elapsed);
     }
 
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "Diagnostic timings are rounded to one decimal place"
+    )]
     fn format_sub_phases(&self) -> Option<String> {
         let mut parts: Vec<String> = [
             ("ledger-read", self.ledger_read_us),
@@ -169,6 +181,10 @@ impl Sample {
         self.phases.iter().any(|cost| cost.opaque_listing)
     }
 
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "Diagnostic timings are rounded to one decimal place"
+    )]
     fn describe(&self) -> String {
         let mut phases = Vec::new();
         for phase in PHASES {
@@ -181,8 +197,7 @@ impl Sample {
                 let sub = if phase == Phase::Accounting {
                     self.accounting
                         .format_sub_phases()
-                        .map(|detail| format!(" [{detail}]"))
-                        .unwrap_or_default()
+                        .map_or_default(|detail| format!(" [{detail}]"))
                 } else {
                     String::new()
                 };
@@ -241,6 +256,7 @@ pub fn start_summary() {
 }
 
 /// Consume this command's notable holds. Each phase keeps its strongest sample.
+#[must_use]
 pub fn take_summary() -> Option<String> {
     let samples = SUMMARY.take()?;
     let descriptions: Vec<_> = samples
@@ -492,10 +508,15 @@ fn replace(control: &Path, history: &str, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
+#[allow(
+    clippy::large_types_passed_by_value,
+    reason = "The history writer takes ownership of the sample"
+)]
 fn record(control: &Path, sample: Sample) -> Result<(), String> {
     record_history(control, HISTORY, sample)
 }
 
+#[allow(unsafe_code, reason = "Calls libc flock")]
 fn record_history<T: Serialize + serde::de::DeserializeOwned>(
     control: &Path,
     name: &str,
@@ -533,6 +554,10 @@ fn record_history<T: Serialize + serde::de::DeserializeOwned>(
 }
 
 /// Describe recent maxima using recorded data only.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Diagnostic timings are rounded to one decimal place"
+)]
 pub fn recorded(pool: &Path) -> Result<Option<String>, String> {
     let history = read(&pool.join(MANAGED_NAME))?;
     let Some(slowest) = history.iter().max_by_key(|sample| sample.micros) else {

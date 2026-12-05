@@ -5,7 +5,12 @@
 //! holder is the only writer of `state.json`, and a contender either takes it
 //! or is refused with the precise reason, never a silent "no lock".
 
-use super::*;
+use super::{
+    parse_state, prepare_pool, Backend, LedgerView, PathBuf, State, HOST_RESERVE_BYTES,
+    MANAGED_NAME, MAX_STATE_BYTES,
+};
+#[cfg(test)]
+use super::{Holder, Phase, Record, Store};
 use oxide_storage::lease::managed::{init_budget_pool, snapshot};
 use oxide_storage::lease::{check_control_writer, fence_admission_writer, LeaseError};
 use oxide_storage::timing::AdmissionLock;
@@ -32,6 +37,9 @@ pub(super) fn free_bytes_for_creation(parent: &Path) -> Option<u64> {
         return Some(injected);
     }
     statfs(parent).and_then(|sample| {
+        #[cfg(target_os = "macos")]
+        let block = u64::from(sample.f_bsize);
+        #[cfg(not(target_os = "macos"))]
         let block = u64::try_from(sample.f_bsize).ok()?;
         sample.f_bavail.checked_mul(block)
     })
@@ -114,6 +122,7 @@ pub(super) fn ensure_private_dir(path: &Path) -> Result<(), String> {
 
 /// Open an existing owner-only control directory without following its final
 /// path component. The descriptor is suitable for relative control-file I/O.
+#[allow(unsafe_code, reason = "Calls libc getuid")]
 pub(crate) fn open_control_directory(path: &Path) -> Result<Option<File>, String> {
     let named = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -158,6 +167,7 @@ pub(super) fn verify_private_dir(path: &Path) -> Result<(), String> {
 }
 
 /// The pool's admission lock file, created once and opened, but not locked.
+#[allow(unsafe_code, reason = "Uses libc getuid, openat")]
 pub(super) fn open_admission_file(control: &Path) -> Result<Option<File>, String> {
     let Some(directory) = open_control_directory(control)? else {
         return Ok(None);
@@ -510,6 +520,7 @@ pub(super) fn read_private_file(path: &Path) -> Result<Option<File>, String> {
     open_private_file(path, false, false)
 }
 
+#[allow(unsafe_code, reason = "Calls libc getuid")]
 fn open_private_file(path: &Path, writable: bool, create: bool) -> Result<Option<File>, String> {
     let mut options = OpenOptions::new();
     options
@@ -785,6 +796,7 @@ pub(super) fn flock_shared_nonblocking(file: &File) -> Result<bool, String> {
     flock_try(file, libc::LOCK_SH)
 }
 
+#[allow(unsafe_code, reason = "Calls libc flock")]
 fn flock_try(file: &File, operation: libc::c_int) -> Result<bool, String> {
     // SAFETY: the descriptor is open for the duration of the call.
     if unsafe { libc::flock(file.as_raw_fd(), operation | libc::LOCK_NB) } == 0 {
@@ -798,6 +810,7 @@ fn flock_try(file: &File, operation: libc::c_int) -> Result<bool, String> {
     }
 }
 
+#[allow(unsafe_code, reason = "Calls libc flock")]
 fn flock(file: &File, operation: libc::c_int) -> Result<(), String> {
     loop {
         // SAFETY: the descriptor is open for the duration of the call.
@@ -811,6 +824,7 @@ fn flock(file: &File, operation: libc::c_int) -> Result<(), String> {
     }
 }
 
+#[allow(unsafe_code, reason = "Calls libc statfs")]
 pub(crate) fn statfs(path: &Path) -> Option<libc::statfs> {
     let mut bytes = path.as_os_str().as_bytes().to_vec();
     bytes.push(0);
@@ -867,6 +881,7 @@ mod tests {
     /// which a new directory carried the umask-controlled mode. The mode is set
     /// at creation now, so even a fully permissive umask cannot widen it.
     #[test]
+    #[allow(unsafe_code, reason = "Calls libc umask")]
     fn new_private_directories_are_owner_only_from_creation() {
         let root = fixture("private-mode");
         // SAFETY: `umask` is process-wide. The adoption suite runs with

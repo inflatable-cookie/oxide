@@ -132,13 +132,14 @@ struct LockTrace {
 }
 
 impl LockTrace {
+    #[allow(unsafe_code, reason = "Calls libc clock_gettime")]
     fn new() -> Option<Self> {
         let mut time = libc::timespec {
             tv_sec: 0,
             tv_nsec: 0,
         };
         // SAFETY: time is writable and CLOCK_MONOTONIC is supported on Unix.
-        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) } != 0 {
+        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut time) } != 0 {
             return None;
         }
         Some(Self {
@@ -377,7 +378,7 @@ pub fn start_lock_trace() {
 pub struct AdmissionLock {
     _file: File,
     _sample: Option<LockSample>,
-    _cost: Option<crate::lease::admission_cost::front::Hold>,
+    cost: Option<crate::lease::admission_cost::front::Hold>,
 }
 
 #[derive(Debug)]
@@ -388,13 +389,15 @@ struct LockSample {
 }
 
 impl AdmissionLock {
+    #[must_use]
     pub fn acquired_for(file: File, waiting: Instant, control: &std::path::Path) -> Self {
         let cost = crate::lease::admission_cost::front::Hold::start(control);
         let mut lock = Self::acquired(file, waiting);
-        lock._cost = cost;
+        lock.cost = cost;
         lock
     }
 
+    #[must_use]
     pub fn acquired(file: File, waiting: Instant) -> Self {
         let sample = with(|recorder| {
             let acquired = Instant::now();
@@ -411,7 +414,7 @@ impl AdmissionLock {
         Self {
             _file: file,
             _sample: sample,
-            _cost: None,
+            cost: None,
         }
     }
 }
@@ -446,6 +449,7 @@ impl Drop for LockSample {
 
 /// Stop recording and return the report line, once. `None` when nothing was
 /// recording.
+#[must_use]
 pub fn take_line() -> Option<String> {
     let recorder = RECORDER.with(|cell| cell.borrow_mut().take())?;
     Some(recorder.finish(Instant::now()))
@@ -506,17 +510,20 @@ pub fn attempt(blocked: bool, elapsed: Duration) {
 
 /// Wall time between this process's creation and now; zero when unknown.
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code, reason = "Uses libc getpid, proc_pidinfo")]
 fn since_process_creation() -> Duration {
     // SAFETY: an all-zero `proc_bsdinfo` is a valid value of plain integers.
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let Ok(size) = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()) else {
+        return Duration::ZERO;
+    };
     // SAFETY: `info` is writable for exactly `size` bytes.
     let written = unsafe {
         libc::proc_pidinfo(
             libc::getpid(),
             libc::PROC_PIDTBSDINFO,
             0,
-            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            (&raw mut info).cast(),
             size,
         )
     };

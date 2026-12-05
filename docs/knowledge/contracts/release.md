@@ -17,12 +17,17 @@ Creating a tag, bumping the version in `Cargo.toml` and changing release workflo
 
 Tom authorized adding `.github/workflows/ci.yml` and `.github/workflows/release-binaries.yml` on 2026-11-21.
 
+Both workflows pin `dtolnay/rust-toolchain` to a full commit SHA. The action
+installs the Rust channel declared in `rust-toolchain.toml`.
+
 ### Continuous integration (`.github/workflows/ci.yml`)
 
 - Triggers on `pull_request` (`opened`, `synchronize`, `reopened`), `push` to `main`, and `workflow_dispatch`, cancelling superseded runs per PR or ref.
-- Reads the pinned Rust channel from `rust-toolchain.toml` rather than floating `stable`, and installs `rustfmt`.
 - Runs three jobs:
-  - `lint` (`ubuntu-24.04`): `cargo fmt --all -- --check`, `cargo check --workspace --all-targets --locked`, `RUSTFLAGS='-D warnings' cargo build --release --locked --bin oxide`, `python3 scripts/changelog.py check`, `bash scripts/changelog.test.sh`, and `python3 -m unittest discover -s scripts -p 'test_dogfood_scripts.py'`.
+  - `lint` (`ubuntu-24.04`) installs `clippy` and `rustfmt`, checks formatting
+    and runs `cargo clippy --workspace --all-targets --all-features -- -D warnings`.
+    It also checks all workspace targets, builds the release binary with warnings
+    denied, validates changelog fragments and runs the changelog and dogfood script tests.
   - `test-macos` (`macos-15`): installs Cargo `1.97.1` alongside the pinned toolchain and runs `cargo test --workspace --locked -- --test-threads=1` with a clean canonical `0700` scratch root (`TMPDIR`, `TMP`, `TEMP`, `OXIDE_TASK_SCRATCH_ROOT`, `OXIDE_TEST_INTERNAL_ROOT`).
   - `check-linux` (`ubuntu-24.04`): runs `cargo check --workspace --all-targets --locked`,
     `RUSTFLAGS='-D warnings' cargo build --release --locked --bin oxide`, and
@@ -32,6 +37,11 @@ Tom authorized adding `.github/workflows/ci.yml` and `.github/workflows/release-
     `cargo test --locked --test cli_papercuts nested_sessions -- --test-threads=1`.
     The rest of the library, binary and integration suites remain macOS-only for
     now.
+
+Run `effigy rust:clippy` locally for the same lint policy. The local
+dependency gates are `effigy rust:machete` and `effigy rust:deny`.
+See [Rust toolchain and quality](../rust-toolchain-and-quality.md) for the
+workspace lint and dependency policies.
 
 ### Binary releases (`.github/workflows/release-binaries.yml`)
 

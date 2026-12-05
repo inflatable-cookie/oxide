@@ -19,8 +19,10 @@ fn installed_rustup_home() -> PathBuf {
     let invoking_home = std::env::var_os("HOME").expect("invoking HOME");
     let rustup_home = std::env::var_os("RUSTUP_HOME")
         .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(invoking_home).join(".rustup"));
+        .map_or_else(
+            || PathBuf::from(invoking_home).join(".rustup"),
+            PathBuf::from,
+        );
     fs::canonicalize(rustup_home).expect("installed RUSTUP_HOME")
 }
 
@@ -112,6 +114,7 @@ fn create_adopted_workspace(
     app
 }
 
+#[allow(unsafe_code, reason = "Calls libc flock")]
 fn verify_runs_and_skips_for_channel(channel: &str) {
     let scratch = Scratch::new("cargo-cache-clean");
     let cargo_home = scratch.path().join("cargo-home");

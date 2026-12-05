@@ -421,6 +421,7 @@ pub struct RootLock {
 }
 
 /// Lock the root directory, waiting up to [`LOCK_WAIT`] without blocking.
+#[allow(unsafe_code, reason = "Calls libc flock")]
 pub fn lock_root(root: &Path) -> Result<RootLock, String> {
     let held = File::open(root)
         .map_err(|error| format!("cannot open {} for its lock: {error}", root.display()))?;
@@ -451,8 +452,7 @@ mod tests {
 
     fn scratch(label: &str) -> PathBuf {
         let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+            .map_or_else(std::env::temp_dir, PathBuf::from);
         let dir = base.join(format!("guidance-{label}-{:x}", std::process::id()));
         fs::create_dir(&dir).expect("scratch dir");
         fs::canonicalize(dir).expect("canonical scratch")
