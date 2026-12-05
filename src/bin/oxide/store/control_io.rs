@@ -548,7 +548,7 @@ fn open_private_file(path: &Path, writable: bool, create: bool) -> Result<Option
 /// means the file is absent. A file longer than `max` is an error, never a
 /// truncated read, so a caller cannot parse a prefix of an oversized document.
 pub(super) fn bounded_read(path: &Path, max: u64) -> Result<Option<Vec<u8>>, String> {
-    let Some(file) = private_file(path, false)? else {
+    let Some(file) = read_private_file(path)? else {
         return Ok(None);
     };
     read_bounded_file(&file, path, max).map(Some)
@@ -726,19 +726,22 @@ pub(super) fn stage_private_write(
     name: &str,
     bytes: &[u8],
 ) -> std::io::Result<StagedWrite> {
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let temp = dir.join(format!(
-        "{name}.{}.{}.tmp",
-        std::process::id(),
-        SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    ));
+    stage_private_write_with_sequence(dir, name, bytes, &STAGE_SEQUENCE)
+}
+
+static STAGE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// Bound stale-name retries so a damaged directory cannot make staging loop forever.
+const STAGE_ATTEMPTS: usize = 32;
+
+fn stage_private_write_with_sequence(
+    dir: &Path,
+    name: &str,
+    bytes: &[u8],
+    sequence: &AtomicU64,
+) -> std::io::Result<StagedWrite> {
     let directory = File::open(dir)?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&temp)?;
+    let (temp, mut file) = create_stage_file(dir, name, sequence)?;
     let staged = StagedWrite {
         temp: Some(temp),
         dest: dir.join(name),
@@ -750,6 +753,35 @@ pub(super) fn stage_private_write(
     );
     file.sync_all()?;
     Ok(staged)
+}
+
+fn create_stage_file(
+    dir: &Path,
+    name: &str,
+    sequence: &AtomicU64,
+) -> std::io::Result<(PathBuf, File)> {
+    for _ in 0..STAGE_ATTEMPTS {
+        let temp = dir.join(format!(
+            "{name}.{}.{}.tmp",
+            std::process::id(),
+            sequence.fetch_add(1, Ordering::Relaxed)
+        ));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&temp)
+        {
+            Ok(file) => return Ok((temp, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("cannot find an unused staging name for {name}"),
+    ))
 }
 
 pub(super) enum Probe {
@@ -871,7 +903,21 @@ mod tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::PathBuf;
 
-    fn fixture(label: &str) -> PathBuf {
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fixture(label: &str) -> Fixture {
         let base = std::env::temp_dir();
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -881,40 +927,54 @@ mod tests {
             std::process::id()
         ));
         fs::create_dir_all(&root).expect("fixture");
-        root
+        Fixture(root)
+    }
+
+    struct UmaskGuard(libc::mode_t);
+
+    impl UmaskGuard {
+        #[allow(unsafe_code, reason = "Calls libc umask")]
+        fn set(mask: libc::mode_t) -> Self {
+            // SAFETY: the adoption suite serializes tests while umask is changed.
+            Self(unsafe { libc::umask(mask) })
+        }
+    }
+
+    #[allow(unsafe_code, reason = "Calls libc umask")]
+    impl Drop for UmaskGuard {
+        fn drop(&mut self) {
+            // SAFETY: this restores the process umask captured when the guard was created.
+            unsafe { libc::umask(self.0) };
+        }
     }
 
     /// Regression: `create_dir` followed by `set_permissions` left a window in
     /// which a new directory carried the umask-controlled mode. The mode is set
     /// at creation now, so even a fully permissive umask cannot widen it.
     #[test]
-    #[allow(unsafe_code, reason = "Calls libc umask")]
     fn new_private_directories_are_owner_only_from_creation() {
         let root = fixture("private-mode");
-        // SAFETY: `umask` is process-wide. The adoption suite runs with
-        // `--test-threads=1`, and the previous value is restored immediately.
-        let previous = unsafe { libc::umask(0) };
-        let nested = create_parents(&root.join("a/b/c"));
-        let private = ensure_private_dir(&root.join("private"));
-        unsafe { libc::umask(previous) };
+        let umask = UmaskGuard::set(0);
+        let nested = create_parents(&root.path().join("a/b/c"));
+        let private = ensure_private_dir(&root.path().join("private"));
+        drop(umask);
         nested.expect("the ancestors");
         private.expect("the private directory");
         for path in [
-            root.join("a"),
-            root.join("a/b"),
-            root.join("a/b/c"),
-            root.join("private"),
+            root.path().join("a"),
+            root.path().join("a/b"),
+            root.path().join("a/b/c"),
+            root.path().join("private"),
         ] {
             let mode = fs::symlink_metadata(&path).expect("directory").mode() & 0o777;
             assert_eq!(mode, 0o700, "{} has mode {mode:o}", path.display());
         }
-        fs::remove_dir_all(&root).expect("remove own fixture");
     }
 
     #[test]
     fn an_existing_directory_is_left_as_it_is() {
         let root = fixture("existing");
-        let existing = root.join("existing");
+        let existing = root.path().join("existing");
         fs::create_dir(&existing).expect("fixture directory");
         fs::set_permissions(&existing, fs::Permissions::from_mode(0o755)).expect("mode");
         create_parents(&existing).expect("existing ancestors are accepted");
@@ -923,6 +983,39 @@ mod tests {
             fs::symlink_metadata(&existing).expect("directory").mode() & 0o777,
             0o755
         );
-        fs::remove_dir_all(&root).expect("remove own fixture");
+    }
+
+    #[test]
+    fn bounded_read_accepts_an_owner_read_only_file() {
+        let root = fixture("read-only");
+        let path = root.path().join("state");
+        fs::write(&path, b"state").expect("write fixture");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).expect("read-only mode");
+
+        assert_eq!(
+            bounded_read(&path, 16).expect("read owner-only file"),
+            Some(b"state".to_vec())
+        );
+    }
+
+    #[test]
+    fn staged_write_skips_a_stale_next_temp_name() {
+        let root = fixture("stale-stage");
+        let sequence = AtomicU64::new(0);
+        let stale = root
+            .path()
+            .join(format!("state.{}.0.tmp", std::process::id()));
+        fs::write(&stale, b"stale").expect("stale staging file");
+
+        let staged = stage_private_write_with_sequence(root.path(), "state", b"fresh", &sequence)
+            .expect("retry after stale staging file");
+        let temp = staged.temp.as_ref().expect("temporary staging file");
+        assert!(temp.ends_with(format!("state.{}.1.tmp", std::process::id())));
+        assert_eq!(fs::read(&stale).expect("read stale file"), b"stale");
+        staged.publish().expect("publish staged file");
+        assert_eq!(
+            fs::read(root.path().join("state")).expect("published file"),
+            b"fresh"
+        );
     }
 }

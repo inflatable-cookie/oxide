@@ -146,7 +146,9 @@ and never extend the outer budget; the outer process-group kill remains the hard
 backstop. This is Tom's 2026-11-23 ruling on Q-020 and Q-018.
 - **Paused:** the unchanged-source `oxide run` fast path. Its plan is preserved
   in #089's closed task and its committee contract.
-- **Deferred:** remote builds. The executor seam stays local-only.
+- **Platform runs:** checks, clippy, tests and nextest can run on another Barge
+  platform through `--platform`; the remote machine runs in-slot `oxide`
+  (oxide#384, #417, #423). Local builds stay on the local Barge-backed pool.
 
 ### Current storage direction (2026-11-17)
 

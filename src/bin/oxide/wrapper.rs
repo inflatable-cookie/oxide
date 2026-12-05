@@ -499,6 +499,7 @@ fn private_cache_dir(path: &Path) -> Result<(), String> {
         .create(true)
         .truncate(false)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&lock_path)
         .map_err(|e| format!("cannot open Kache setup lock: {e}"))?;
     let metadata = std::fs::symlink_metadata(&lock_path).map_err(|e| e.to_string())?;
@@ -752,6 +753,13 @@ pub(crate) fn config_values(args: &[OsString]) -> Result<Vec<String>, String> {
     let mut values = Vec::new();
     let mut iter = args.iter();
     while let Some(argument) = iter.next() {
+        let encoded = argument.as_encoded_bytes();
+        if let Some(value) = encoded.strip_prefix(b"--config=") {
+            let value = std::str::from_utf8(value)
+                .map_err(|_| "a --config value is not valid UTF-8".to_owned())?;
+            values.push(value.to_owned());
+            continue;
+        }
         let Some(text) = argument.to_str() else {
             continue;
         };
@@ -764,8 +772,6 @@ pub(crate) fn config_values(args: &[OsString]) -> Result<Vec<String>, String> {
                 Some(value) => values.push(value.to_owned()),
                 None => return Err("a --config value is not valid UTF-8".to_owned()),
             }
-        } else if let Some(value) = text.strip_prefix("--config=") {
-            values.push(value.to_owned());
         }
     }
     Ok(values)
@@ -1129,7 +1135,17 @@ mod tests {
             OsString::from("--config"),
             OsString::from(std::ffi::OsStr::from_bytes(b"a=\xff")),
         ];
-        assert!(config_values(&non_utf8).is_err());
+        assert_eq!(
+            config_values(&non_utf8).unwrap_err(),
+            "a --config value is not valid UTF-8"
+        );
+        let non_utf8_equals = vec![OsString::from(std::ffi::OsStr::from_bytes(
+            b"--config=a=\xff",
+        ))];
+        assert_eq!(
+            config_values(&non_utf8_equals).unwrap_err(),
+            "a --config value is not valid UTF-8"
+        );
         assert_eq!(
             config_values(&[OsString::from("--config")]).unwrap(),
             Vec::<String>::new()

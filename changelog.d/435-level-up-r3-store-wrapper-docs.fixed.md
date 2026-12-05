@@ -1,0 +1,1 @@
+- Fixed read-only store access, stale staging recovery, wrapper edge cases and outdated project docs.
