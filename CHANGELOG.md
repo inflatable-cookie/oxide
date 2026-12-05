@@ -2,6 +2,35 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-05
+
+### Added
+- Run leased commands directly inside Barge slots with their cache and Oxide profiles.
+- Prune superseded layout-v2 executable and test units on warm slot release.
+- Automatically use an isolated Kache compiler cache when available, with a config opt-out.
+- Add Clippy, unused-dependency and dependency policy checks, and pin the Rust toolchain action in CI and release workflows.
+- Enable the isolated, 12 GiB Kache compiler cache for Barge in-slot builds when available.
+
+### Changed
+- Prefer idle slots from deleted checkouts during eviction while preserving LRU within each tier.
+- Unified direct `oxide --platform` remote runs onto remote in-slot `oxide` so remote runs share in-slot profile recipes and compiler-cache setup with Effigy.
+- Replace the unmaintained TOML parser with `toml`.
+- Share test fixtures and descriptor walks, and simplify lease admission and capacity output.
+- Correct Oxide's platform, configuration and CI documentation, and record retained command surfaces.
+
+### Fixed
+- Fixed correctness, safety and contention in lease admission and command execution.
+- Fixed lease accounting and lock contention, allowed detaching owned output links while their drive is absent, and corrected storage status and volume checks.
+- Fix concurrent and nested Kache setup and update Rust workflow guidance.
+- Fixed read-only store access, stale staging recovery, wrapper edge cases and outdated project docs.
+- Fixed Kache socket paths and suppressed account-pool notices in Barge in-slot runs.
+
+### Removed
+- Retire `OXIDE_PLATFORM`; use `--platform` to request remote verification.
+- Remove the retired pool migration commands, quarantined-slot release command, launch check, legacy profiles and backend environment flag. Barge machine support is always included.
+- Removed unused standalone inventory reporting; bounded accounting remains available to Oxide's Cargo layout and Cargo home commands.
+- Remove cold-slot seeding and `OXIDE_COLD_SEED`. Kache provides compiler-result reuse across worktrees when available.
+
 ## [0.5.0] - 2026-12-03
 
 ### Added
