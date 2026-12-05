@@ -1,28 +1,26 @@
-//! oxide#390: a command waits for an evicted slot's trash only after it has
-//! released its own slot and host permit, with a recording fake `cargo`, a
-//! private pool and a host limit of one.
+//! oxide#390 & oxide#438: eviction cleanup never blocks command exit.
 //!
-//! The evicted slot is over the pool's budget. A debug-build control keeps the
-//! evicting command's settle pass waiting while a file exists, which stands for
-//! a deletion that takes long, however fast the disk is.
+//! When an admission evicts an idle slot over the pool's budget, the decision
+//! is committed durably to `oxide-managed/idle-evictions.json` under the pool
+//! lock and handed off to a detached `__oxide-settle-trash` worker. The
+//! evicting command releases its slot and host permit and exits immediately
+//! without waiting on trash deletion. If the detached worker crashes mid-pass,
+//! the durable record stays and the next command resumes and finishes it.
 
 use super::{private_env, Scratch, OXIDE};
 use serde_json::Value;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
-
-/// The progress line a command prints once it has waited a while for trash.
-const WAITING: &str = "only this command is waiting for it";
 
 struct Fixture {
     scratch: Scratch,
     bin: PathBuf,
     hold: PathBuf,
+    worker_pid: PathBuf,
 }
 
 impl Fixture {
@@ -49,7 +47,13 @@ esac
         fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
         let hold = scratch.path().join("hold");
         fs::write(&hold, "").unwrap();
-        Self { scratch, bin, hold }
+        let worker_pid = scratch.path().join("trash-worker.pid");
+        Self {
+            scratch,
+            bin,
+            hold,
+            worker_pid,
+        }
     }
 
     fn checkout(&self, name: &str) -> PathBuf {
@@ -87,31 +91,27 @@ esac
         success(&output);
     }
 
-    /// Start the command whose admission evicts the victim, with its deletion
-    /// held, and return once it is waiting for that trash.
-    fn start_the_evictor(&self) -> Evictor {
+    /// Run the command whose admission evicts the victim, with the detached
+    /// trash worker held on `self.hold`, and return `(elapsed, stderr)`.
+    fn run_held_evictor(&self) -> (Duration, String) {
         let checkout = self.checkout("evictor");
-        let log = self.scratch.path().join("evictor.log");
-        let child = self
+        let started = Instant::now();
+        let output = self
             .command(&checkout)
             .env("OXIDE_TEST_TRASH_HOLD", &self.hold)
+            .env("OXIDE_TEST_TRASH_WORKER_PID", &self.worker_pid)
             .arg("check")
-            .stdout(Stdio::null())
-            .stderr(fs::File::create(&log).unwrap())
-            .spawn()
+            .output()
             .unwrap();
-        let mut evictor = Evictor {
-            child,
-            log,
-            hold: self.hold.clone(),
-        };
-        evictor.wait_until_waiting();
-        evictor
+        let elapsed = started.elapsed();
+        success(&output);
+        (
+            elapsed,
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
     }
 
-    /// Another project's command at the host limit of one. The admission
-    /// budget ends the wait if a held permit blocks it. Its pool budget has
-    /// room beside any slot still held, so only the host limit could stop it.
+    /// Another project's command at the host limit of one.
     fn next_command(&self) -> String {
         let checkout = self.checkout("next");
         let output = self
@@ -142,54 +142,42 @@ esac
             .map(|record| PathBuf::from(record["path"].as_str().unwrap()))
             .collect()
     }
-}
 
-/// The evicting command. Dropping it lets its settle pass go and reaps it, so
-/// a failing assertion leaves no process behind.
-struct Evictor {
-    child: Child,
-    log: PathBuf,
-    hold: PathBuf,
-}
-
-impl Evictor {
-    fn log(&self) -> String {
-        fs::read_to_string(&self.log).unwrap()
-    }
-
-    fn wait_until_waiting(&mut self) {
-        let until = Instant::now() + Duration::from_secs(60);
-        while !self.log().contains(WAITING) {
+    fn wait_for_worker_pid(&self) -> i32 {
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Ok(text) = fs::read_to_string(&self.worker_pid) {
+                if let Ok(pid) = text.trim().parse::<i32>() {
+                    return pid;
+                }
+            }
             assert!(
-                self.child.try_wait().unwrap().is_none() && Instant::now() < until,
-                "the evicting command never waited for its trash: {}",
-                self.log()
+                Instant::now() < until,
+                "detached trash worker never recorded its PID at {}",
+                self.worker_pid.display()
             );
-            thread::sleep(Duration::from_millis(50));
+            thread::sleep(Duration::from_millis(20));
         }
     }
 
-    fn is_running(&mut self) -> bool {
-        self.child.try_wait().unwrap().is_none()
-    }
-
-    fn wait(&mut self) -> std::process::ExitStatus {
-        let until = Instant::now() + Duration::from_secs(60);
-        loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                return status;
-            }
-            assert!(Instant::now() < until, "{}", self.log());
+    fn wait_until_settled(&self, victim_path: &Path) {
+        let until = Instant::now() + Duration::from_secs(30);
+        while !self.pending_evictions().is_empty() || victim_path.exists() {
+            assert!(
+                Instant::now() < until,
+                "evicted slot trash did not settle: pending={:?}, exists={}",
+                self.pending_evictions(),
+                victim_path.exists()
+            );
             thread::sleep(Duration::from_millis(25));
         }
     }
 }
 
-impl Drop for Evictor {
+impl Drop for Fixture {
     fn drop(&mut self) {
+        // Always release the hold file so no detached test worker lingers.
         let _ = fs::remove_file(&self.hold);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
@@ -211,88 +199,107 @@ fn host_limit_ms(stderr: &str) -> f64 {
     timing["phases_ms"]["host_limit"].as_f64().unwrap()
 }
 
-/// Counterfactual: the wait ran before the release, so the next command sat on
-/// the host limit until the deletion ended and its admission budget expired.
+/// Regression (oxide#438): command exit never waits on an evicted slot's trash
+/// deletion. The evicting command finishes promptly while the detached worker
+/// is still held, another command is never blocked by the host limit, and
+/// releasing the hold lets the detached worker complete the deletion.
 #[test]
-fn the_next_command_never_waits_for_an_evicted_slots_trash() {
+fn command_exit_never_waits_for_an_evicted_slots_trash_and_detached_worker_finishes_it() {
     let fixture = Fixture::new();
     fixture.build_the_victim();
-    let mut evictor = fixture.start_the_evictor();
+
+    let (elapsed, stderr) = fixture.run_held_evictor();
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "evicting command waited {elapsed:?} for trash deletion: {stderr}"
+    );
+    assert!(
+        !stderr.contains("only this command is waiting for it"),
+        "evicting command should not block waiting on trash: {stderr}"
+    );
+    let _worker_pid = fixture.wait_for_worker_pid();
     let pending = fixture.pending_evictions();
     assert_eq!(pending.len(), 1, "{pending:?}");
     assert!(pending[0].is_dir(), "the deletion is still outstanding");
 
     let next = fixture.next_command();
     assert_eq!(host_limit_ms(&next), 0.0, "{next}");
-    assert!(
-        evictor.is_running(),
-        "the evicting command still waits for its trash: {}",
-        evictor.log()
-    );
 
     fs::remove_file(&fixture.hold).unwrap();
-    assert!(evictor.wait().success(), "{}", evictor.log());
-    assert_eq!(fixture.pending_evictions(), [] as [std::path::PathBuf; 0]);
-    assert!(!pending[0].exists());
+    fixture.wait_until_settled(&pending[0]);
 }
 
+/// Regression (oxide#438): killing the detached trash worker mid-handoff
+/// (`SIGKILL`) leaves the durable eviction record and victim intact, releases
+/// the per-pool worker lock, and the next `oxide` command resumes and finishes
+/// the deletion.
 #[test]
-#[allow(unsafe_code, reason = "Calls libc kill")]
-fn a_signal_or_crash_during_the_trash_wait_leaves_the_record_for_the_next_command() {
-    for signal in [libc::SIGTERM, libc::SIGKILL] {
-        let fixture = Fixture::new();
-        fixture.build_the_victim();
-        let mut evictor = fixture.start_the_evictor();
-        let pid = i32::try_from(evictor.child.id()).unwrap();
-        // SAFETY: the child is unreaped, so its PID still names it.
-        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
-        let status = evictor.wait();
-        if signal == libc::SIGTERM {
-            // The command's own child had succeeded.
-            assert!(status.success(), "{status:?}: {}", evictor.log());
-            assert!(
-                evictor
-                    .log()
-                    .contains("the signal ends this command, its durable record stays"),
-                "{}",
-                evictor.log()
-            );
-        } else {
-            assert_eq!(status.signal(), Some(libc::SIGKILL));
-        }
-        let pending = fixture.pending_evictions();
-        assert_eq!(pending.len(), 1, "{signal}: {pending:?}");
-        assert!(pending[0].is_dir(), "{signal}");
+#[allow(
+    unsafe_code,
+    reason = "Calls libc kill to simulate detached worker crash"
+)]
+fn a_crash_during_handed_off_trash_deletion_is_resumed_by_the_next_command() {
+    let fixture = Fixture::new();
+    fixture.build_the_victim();
 
-        // The slot was released before the wait, so nothing holds the next
-        // command, and it finishes the deletion.
-        let next = fixture.next_command();
-        assert_eq!(host_limit_ms(&next), 0.0, "{signal}: {next}");
-        assert!(fixture.pending_evictions().is_empty(), "{signal}: {next}");
-        assert!(!pending[0].exists(), "{signal}: {next}");
+    let (elapsed, stderr) = fixture.run_held_evictor();
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "evicting command waited {elapsed:?}: {stderr}"
+    );
+    let worker_pid = fixture.wait_for_worker_pid();
+    let pending = fixture.pending_evictions();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert!(pending[0].is_dir(), "the deletion is still outstanding");
+
+    // Crash the detached worker with SIGKILL while it is held before settle.
+    // SAFETY: `worker_pid` is the detached worker we just spawned for this fixture.
+    assert_eq!(unsafe { libc::kill(worker_pid, libc::SIGKILL) }, 0);
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        // SAFETY: signal 0 probes whether the PID still exists.
+        let alive = unsafe { libc::kill(worker_pid, 0) } == 0;
+        if !alive {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "killed worker {worker_pid} still alive"
+        );
+        thread::sleep(Duration::from_millis(20));
     }
+
+    // Durable record and victim root both survived the worker crash.
+    assert_eq!(fixture.pending_evictions(), pending);
+    assert!(pending[0].is_dir());
+
+    // Release the hold and run the next command: it resumes and completes the deletion.
+    fs::remove_file(&fixture.hold).unwrap();
+    let next = fixture.next_command();
+    assert_eq!(host_limit_ms(&next), 0.0, "{next}");
+    fixture.wait_until_settled(&pending[0]);
 }
 
-/// A nested build borrows the outer `exec`'s host permit. It returns the permit
-/// once its slot is released, before it waits for trash.
+/// A nested build borrows the outer `exec`'s host permit. It releases its slot,
+/// returns the borrowed permit, and exits promptly without waiting for trash.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-fn a_nested_build_returns_its_borrowed_permit_before_it_waits_for_trash() {
+fn a_nested_build_returns_its_borrowed_permit_and_does_not_wait_for_trash() {
     let fixture = Fixture::new();
     let outer = fixture.checkout("outer");
     let evicting = fixture.checkout("evictor");
     let log = fixture.scratch.path().join("evictor.log");
+    let done = fixture.scratch.path().join("nested-done");
     let go = fixture.scratch.path().join("go");
     let ready = fixture.scratch.path().join("ready");
-    // The nested build inherits this budget. The held outer slot is charged
-    // like the largest measured one, so the budget leaves room beside it once
-    // the victim goes, and not before.
-    let child = fixture
+    let mut child = fixture
         .command(&outer)
         .env("OXIDE_POOL_CAP", "6MiB")
         .env("OXIDE", OXIDE)
         .env("HOLD", &fixture.hold)
+        .env("PID_FILE", &fixture.worker_pid)
         .env("LOG", &log)
+        .env("DONE", &done)
         .env("GO", &go)
         .env("READY", &ready)
         .env("EVICTING", &evicting)
@@ -304,42 +311,52 @@ fn a_nested_build_returns_its_borrowed_permit_before_it_waits_for_trash() {
             r#": > "$READY"
 while [ ! -f "$GO" ]; do sleep 0.02; done
 cd "$EVICTING"
-OXIDE_TEST_TRASH_HOLD="$HOLD" "$OXIDE" check 2> "$LOG""#,
+OXIDE_TEST_TRASH_HOLD="$HOLD" OXIDE_TEST_TRASH_WORKER_PID="$PID_FILE" "$OXIDE" check 2> "$LOG"
+: > "$DONE""#,
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
     fs::write(&log, "").unwrap();
-    let mut session = Evictor {
-        child,
-        log,
-        hold: fixture.hold.clone(),
-    };
     let until = Instant::now() + Duration::from_secs(60);
     while !ready.exists() {
         assert!(
-            session.is_running() && Instant::now() < until,
+            child.try_wait().unwrap().is_none() && Instant::now() < until,
             "the outer tool never started"
         );
         thread::sleep(Duration::from_millis(25));
     }
-    // The victim is built after the outer command's admission, so the nested
-    // build's admission is the one that evicts it.
     fixture.build_the_victim();
     fs::write(&go, "").unwrap();
-    session.wait_until_waiting();
+
+    // The nested build AND outer exec both finish promptly while trash is held.
+    let until = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < until,
+            "nested build blocked waiting on trash: {}",
+            fs::read_to_string(&log).unwrap_or_default()
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+    assert!(status.success(), "{status:?}");
+    assert!(done.exists(), "nested command completed");
+    let nested_log = fs::read_to_string(&log).unwrap();
+    assert!(
+        nested_log.contains("quick profile"),
+        "the nested build ran: {nested_log}"
+    );
+    let _worker_pid = fixture.wait_for_worker_pid();
+    let pending = fixture.pending_evictions();
+    assert_eq!(pending.len(), 1, "{pending:?}");
 
     let next = fixture.next_command();
     assert_eq!(host_limit_ms(&next), 0.0, "{next}");
-    assert!(session.is_running(), "{}", session.log());
 
     fs::remove_file(&fixture.hold).unwrap();
-    assert!(session.wait().success(), "{}", session.log());
-    assert!(
-        session.log().contains("quick profile"),
-        "the nested build ran: {}",
-        session.log()
-    );
-    assert_eq!(fixture.pending_evictions(), [] as [std::path::PathBuf; 0]);
+    fixture.wait_until_settled(&pending[0]);
 }

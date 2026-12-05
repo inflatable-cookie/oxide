@@ -159,6 +159,11 @@ fn main() -> ExitCode {
     if let Some(code) = capacity::hidden() {
         return ExitCode::from(code);
     }
+    // The detached idle-eviction trash settler (oxide#438), before any other
+    // work: spawned only when pending evictions or Barge trash exist.
+    if let Some(code) = runner::hidden_trash_settle() {
+        return ExitCode::from(code);
+    }
     process::started_ms();
     match std::env::var_os("OXIDE_TIMING")
         .as_deref()

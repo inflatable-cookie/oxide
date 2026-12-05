@@ -1288,15 +1288,21 @@ impl Store {
         Ok(removed)
     }
 
-    /// Lease this checkout's slot, waiting in FIFO order. Ctrl-C while waiting
-    /// cancels without touching any slot.
+    /// Lease this checkout's slot, waiting in FIFO order, excluding any shared
+    /// record IDs that the freshness gate already refused for this command.
+    /// Ctrl-C while waiting cancels without touching any slot.
     /// `share` allows taking another checkout's idle compatible slot.
     /// `label` names the holder in `oxide status` (`exec <program>`).
-    pub(crate) fn acquire(
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Extends acquire with per-command freshness exclusions"
+    )]
+    pub(crate) fn acquire_excluding(
         &self,
         key: &SlotKey,
         profile: Profile,
         share: bool,
+        excluded_shared: &BTreeSet<u64>,
         label: Option<&str>,
         waits: &mut WaitAccounting,
         admission: Admission<'_>,
@@ -1342,7 +1348,9 @@ impl Store {
             let attempt_started = Instant::now();
             let attempt = joined
                 .map_or(Ok(()), JoinedSession::check_live)
-                .and_then(|()| self.poll_slot(ticket, key, profile, permit, share, label));
+                .and_then(|()| {
+                    self.poll_slot(ticket, key, profile, permit, share, excluded_shared, label)
+                });
             let blocked = matches!(attempt, Ok(Err(_)));
             if blocked {
                 attempting.rename(timing::Phase::AdmissionPoll);
@@ -1427,9 +1435,36 @@ impl Store {
         share: bool,
         label: Option<&str>,
     ) -> Result<Result<Lease, Wait>, String> {
+        let excluded = BTreeSet::new();
+        self.attempt_excluding(
+            ticket,
+            key,
+            profile,
+            independent_limit,
+            share,
+            &excluded,
+            label,
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Test entry point mirroring attempt with excluded shared records"
+    )]
+    pub(super) fn attempt_excluding(
+        &self,
+        ticket: u64,
+        key: &SlotKey,
+        profile: Profile,
+        independent_limit: Option<usize>,
+        share: bool,
+        excluded_shared: &BTreeSet<u64>,
+        label: Option<&str>,
+    ) -> Result<Result<Lease, Wait>, String> {
         let _cost = front::track();
         let permit = independent_limit.map_or(Permit::Inherited, Permit::Independent);
-        self.attempt_with_permit(ticket, key, profile, permit, share, label)
+        self.attempt_with_permit(ticket, key, profile, permit, share, excluded_shared, label)
     }
 
     #[cfg(test)]
@@ -1438,16 +1473,22 @@ impl Store {
         ticket: u64,
         key: &SlotKey,
     ) -> Result<Result<Lease, Wait>, String> {
+        let excluded = BTreeSet::new();
         self.poll_slot(
             ticket,
             key,
             Profile::Quick,
             Permit::Independent(self.max_active),
             false,
+            &excluded,
             None,
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Internal poll helper threading excluded shared records"
+    )]
     fn poll_slot(
         &self,
         ticket: u64,
@@ -1455,6 +1496,7 @@ impl Store {
         profile: Profile,
         permit: Permit,
         share: bool,
+        excluded_shared: &BTreeSet<u64>,
         label: Option<&str>,
     ) -> Result<Result<Lease, Wait>, String> {
         if matches!(permit, Permit::Independent(_)) {
@@ -1462,9 +1504,13 @@ impl Store {
                 return Ok(Err(wait));
             }
         }
-        self.attempt_with_permit(ticket, key, profile, permit, share, label)
+        self.attempt_with_permit(ticket, key, profile, permit, share, excluded_shared, label)
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Internal admission helper threading excluded shared records"
+    )]
     fn attempt_with_permit(
         &self,
         ticket: u64,
@@ -1472,6 +1518,7 @@ impl Store {
         profile: Profile,
         permit: Permit,
         share: bool,
+        excluded_shared: &BTreeSet<u64>,
         label: Option<&str>,
     ) -> Result<Result<Lease, Wait>, String> {
         let mut attempt = SlotAttempt {
@@ -1512,7 +1559,7 @@ impl Store {
             };
             let (selection, request, claim) = {
                 let _selection = front::span(front::Phase::Selection);
-                let selection = self.choose_slot(&mut state, key, share, &view);
+                let selection = self.choose_slot(&mut state, key, share, excluded_shared, &view);
                 let prepared = selection
                     .as_ref()
                     .ok()
@@ -2043,12 +2090,14 @@ impl Store {
 
     /// Choose the record and slot this attempt uses: this checkout's own idle
     /// record, another checkout's shareable idle slot, or a new record. A
-    /// project at its slot cap may offer one idle whole slot to replace.
+    /// project at its slot cap prefers taking over an idle compatible slot from
+    /// another checkout before falling back to evicting an idle whole slot.
     pub(super) fn choose_slot(
         &self,
         state: &mut State,
         key: &SlotKey,
         share: bool,
+        excluded_shared: &BTreeSet<u64>,
         view: &LedgerView,
     ) -> Result<SlotChoice, String> {
         let mut forgotten = self.forget_stale_records(state, key, view);
@@ -2060,10 +2109,11 @@ impl Store {
         // A project-cap replacement the library performs as part of the
         // admission below; choosing it never deletes anything itself.
         let mut replace: Option<(u64, String)> = None;
+        let at_cap = self.project_slot_count(state, &key.identity, view) >= PROJECT_SLOT_CAP;
         let shared = if share
             && !existing.is_some_and(|index| self.record_has_slot(&state.records[index], view))
         {
-            self.shared_candidate(state, key, view, &mut barge_holds)?
+            self.shared_candidate(state, key, view, at_cap, excluded_shared, &mut barge_holds)?
         } else {
             None
         };
@@ -2124,6 +2174,15 @@ impl Store {
         self.record_slot(record, view).is_some()
     }
 
+    /// Count slots currently owned by records of `identity` in `view`.
+    fn project_slot_count(&self, state: &State, identity: &str, view: &LedgerView) -> usize {
+        state
+            .records
+            .iter()
+            .filter(|record| record.identity == identity && self.record_has_slot(record, view))
+            .count()
+    }
+
     /// Decide what this project's slot cap allows a record that owns no slot
     /// of it. A record that is held, retired, Barge-held or uncertain (a live
     /// or unattributable lock) is never a candidate for replacement.
@@ -2135,11 +2194,7 @@ impl Store {
         own: &OwnSlotProbe,
         barge_holds: &mut BargeHolds<'_>,
     ) -> Result<ProjectCap, String> {
-        let project_slots = state
-            .records
-            .iter()
-            .filter(|record| record.identity == key.identity && self.record_has_slot(record, view))
-            .count();
+        let project_slots = self.project_slot_count(state, &key.identity, view);
         if project_slots < PROJECT_SLOT_CAP {
             return Ok(ProjectCap::Room);
         }
@@ -2455,23 +2510,34 @@ impl Store {
         }
     }
 
-    /// The most recently used idle slot of the same repository and key whose
-    /// last checkout is another live affinity and whose origin is trusted.
-    /// Detached records (after `oxide clean`) are never shared.
+    /// An idle compatible slot of the same repository and key whose last
+    /// checkout is another affinity and whose origin is trusted.
+    ///
+    /// Detached records (after `oxide clean`), held, Barge-held, retired,
+    /// untrusted, or excluded records are never shared. Positively orphaned
+    /// checkouts come first (most recently used first, preserving live
+    /// checkouts' affinity). Among live checkouts, at the project cap we prefer
+    /// the least-recently-used compatible slot (reusing the coldest slot
+    /// instead of evicting it and rebuilding cold while preserving active
+    /// checkouts' affinity); below the cap we prefer the most-recently-used
+    /// slot.
     pub(super) fn shared_candidate(
         &self,
         state: &State,
         key: &SlotKey,
         view: &LedgerView,
+        at_cap: bool,
+        excluded_shared: &BTreeSet<u64>,
         barge_holds: &mut BargeHolds<'_>,
     ) -> Result<Option<u64>, String> {
-        let mut candidates: Vec<(&Record, &str)> = state
+        let mut candidates: Vec<(bool, u64, u64, &Record, &str)> = state
             .records
             .iter()
             .filter(|record| {
                 record.phase == Phase::Idle
                     && record.identity == key.identity
                     && record.compatibility == key.compatibility
+                    && !excluded_shared.contains(&record.id)
                     && record
                         .checkout
                         .as_ref()
@@ -2482,11 +2548,28 @@ impl Store {
                 view.slots
                     .iter()
                     .find(|slot| slot.project == project && slot.state == SlotOccupancy::Idle)
-                    .map(|slot| (record, slot.slot_id.as_str()))
+                    .map(|slot| {
+                        let live_checkout = !checkout_is_orphaned(record.checkout.as_deref());
+                        // Orphaned checkouts: warmest (highest last_used) first.
+                        // Live checkouts at cap: coldest (lowest last_used) first.
+                        // Live checkouts below cap: warmest (highest last_used) first.
+                        let recency_key = if live_checkout && at_cap {
+                            record.last_used
+                        } else {
+                            u64::MAX - record.last_used
+                        };
+                        (
+                            live_checkout,
+                            recency_key,
+                            record.id,
+                            record,
+                            slot.slot_id.as_str(),
+                        )
+                    })
             })
             .collect();
-        candidates.sort_by_key(|(record, _)| std::cmp::Reverse(record.last_used));
-        for (record, slot_id) in candidates {
+        candidates.sort_by_key(|&(live, recency, id, _, _)| (live, recency, id));
+        for (_, _, _, record, slot_id) in candidates {
             if !matches!(self.trusted_origin(record), Some(Built::Content(_))) {
                 continue;
             }
