@@ -14,7 +14,7 @@ use super::{
     lock_pool, measure_within as measure_walks, open_budget_payload, prepare_new_pool, random_hex,
     read_config, read_consistent_pair, read_ledger, recorded_volume, refuse_foreign_pool_entries,
     refuse_retired_image_pool, snapshot_of, verify_scratch_initializer, write_config, write_ledger,
-    Ledger, Payload, Pool, PoolConfig, SlotPersistState, VolumeConfig,
+    Ledger, Pool, PoolConfig, SlotPersistState, VolumeConfig,
 };
 use crate::lease::HeldEvictionFailure;
 use crate::volume::Binding;
@@ -223,17 +223,32 @@ pub fn init_scratch_pool(
     init_budget_pool_locked(pool, budget_bytes)
 }
 
-/// Flush an `apfs-volume-v1` pool's volume with the pool lock held and
-/// return the time the flush took. Any doubt about the volume is an
-/// error.
+/// Flush an `apfs-volume-v1` pool's volume and return the time the flush
+/// took. The flush needs only the volume binding the pool's config names,
+/// and [`Binding::flush`] verifies that binding before and after the flush.
+/// It takes no pool lock: a full-volume flush must not hold back a lease or
+/// release that is waiting for the pool lock. Any doubt about the volume is
+/// an error.
 pub fn flush_volume(pool: &Path) -> Result<Duration, LeaseError> {
-    let opened = crate::release_trace::phase("pool open", || Pool::open_for_release(pool, None))?;
-    match &opened.backing {
-        Payload::Volume { binding, .. } => binding.flush().map_err(LeaseError::Io),
-        Payload::Budget(_) => Err(LeaseError::Unsupported(
-            "the pool is not on a removable volume",
-        )),
+    let config = read_config(pool)?;
+    match config.backend.as_str() {
+        VOLUME_BACKEND_APFS_V1 => {}
+        BUDGET_BACKEND_DIRECTORY_V1 => {
+            return Err(LeaseError::Unsupported(
+                "the pool is not on a removable volume",
+            ))
+        }
+        _ => return Err(LeaseError::BackingMismatch),
     }
+    let volume = config.volume.as_ref().ok_or(LeaseError::BackingMismatch)?;
+    // The same config checks `open_volume_payload` applies. The full open
+    // still runs before any release, so a mismatched pool never releases.
+    if config.version != LEASE_VERSION || config.cap_bytes == 0 || config.image_bytes != 0 {
+        return Err(LeaseError::BackingMismatch);
+    }
+    let binding = Binding::open(&volume.mount_point, Some(&volume.volume_uuid))
+        .map_err(|_| LeaseError::BackingMismatch)?;
+    binding.flush().map_err(LeaseError::Io)
 }
 
 /// Create a budget-only directory pool. The budget is recorded once and

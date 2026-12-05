@@ -379,9 +379,11 @@ enum SlotPersistState {
 enum Payload {
     Budget(PathBuf),
     /// A directory on a verified removable volume. Barge creates every slot
-    /// root through the retained binding, never by path.
+    /// root through the retained binding, never by path. The binding is kept
+    /// open for the pool's lifetime; flushes open their own binding and do not
+    /// read this one.
     Volume {
-        binding: Binding,
+        _binding: Binding,
         root: PathBuf,
     },
 }

@@ -252,7 +252,7 @@ pub(super) fn open_volume_payload(
     }
     validate_lease_payload_entries(&payload, &[])?;
     Ok(Payload::Volume {
-        binding,
+        _binding: binding,
         root: payload,
     })
 }

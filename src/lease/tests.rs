@@ -267,6 +267,20 @@ pub(super) fn request(pool: &Path, project: &Path, workspace: &Path, holder: &st
     }
 }
 
+/// Regression (oxide#440): the lock-free return flush refuses any pool that is
+/// not an `apfs-volume-v1` pool, and any directory without a pool config,
+/// before it touches a volume.
+#[test]
+fn flush_refuses_a_pool_that_is_not_on_a_removable_volume() {
+    let fixture = Fixture::new("flush-refusals");
+    let pool = fixture.pool();
+    assert!(matches!(
+        managed::flush_volume(&pool),
+        Err(LeaseError::Unsupported(_))
+    ));
+    assert!(managed::flush_volume(&fixture.dir("no-pool-here")).is_err());
+}
+
 fn entity(name: &str) -> PathBuf {
     let base =
         std::env::var_os("OXIDE_TASK_SCRATCH_ROOT").map_or_else(std::env::temp_dir, PathBuf::from);

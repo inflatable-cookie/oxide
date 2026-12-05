@@ -52,6 +52,15 @@ pub enum Cleaning {
     Interrupted(i32),
 }
 
+/// One locked attempt at the clean barrier.
+enum CleanAttempt {
+    Acquired(CleanGuard),
+    Waiting,
+    /// A removable recovery needs its flush, which runs outside admission. The
+    /// attempt released its guards; the caller settles it and retries.
+    RecoverFirst,
+}
+
 /// What a checkout's cooperative custody allows; see
 /// [`Store::checkout_custody`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -294,7 +303,11 @@ impl Store {
                 let _admission = self.admission()?;
                 let mut state = self.load()?;
                 let tickets_dropped = self.drop_dead_tickets(&mut state)?;
-                let records_changed = self.recover_settled(&mut state)?;
+                let (records_changed, flush_deferred) =
+                    self.recover_settled_or_defer(&mut state)?;
+                if flush_deferred {
+                    return Ok(CleanAttempt::RecoverFirst);
+                }
                 let busy = state.cleans.iter().any(|clean| clean.checkout == checkout)
                     || state.records.iter().any(|record| {
                         record.checkout.as_deref() == Some(checkout) && record.active()
@@ -314,24 +327,32 @@ impl Store {
                         process_group: None,
                     });
                     self.save(&state)?;
-                    return Ok(Some(CleanGuard { id, lock }));
+                    return Ok(CleanAttempt::Acquired(CleanGuard { id, lock }));
                 }
                 if tickets_dropped || records_changed {
                     self.save(&state)?;
                 }
-                Ok(None)
+                Ok(CleanAttempt::Waiting)
             })();
             match attempt {
                 Err(error) => {
                     waits.stop(Instant::now());
                     return Err(error);
                 }
-                Ok(Some(guard)) => {
+                Ok(CleanAttempt::Acquired(guard)) => {
                     waits.stop(Instant::now());
                     waits.print_completion("clean barrier acquired");
                     return Ok(Cleaning::Guard(guard));
                 }
-                Ok(None) => {
+                Ok(CleanAttempt::RecoverFirst) => {
+                    // Settle the recovery outside admission, then retry. Without
+                    // progress, wait one poll rather than spin.
+                    let (snapshot, stamp) = self.stamped_writer_state()?;
+                    if !self.recover_for_slot(&snapshot, stamp.as_ref())? {
+                        std::thread::sleep(WAIT_POLL);
+                    }
+                }
+                Ok(CleanAttempt::Waiting) => {
                     waits.observe_with_reason(
                         &Wait::Clean,
                         Instant::now(),
