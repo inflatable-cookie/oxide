@@ -1288,29 +1288,11 @@ impl Store {
         Ok(removed)
     }
 
-    /// Lease this checkout's slot, waiting in FIFO order. Ctrl-C while waiting
-    /// cancels without touching any slot.
+    /// Lease this checkout's slot, waiting in FIFO order, excluding any shared
+    /// record IDs that the freshness gate already refused for this command.
+    /// Ctrl-C while waiting cancels without touching any slot.
     /// `share` allows taking another checkout's idle compatible slot.
     /// `label` names the holder in `oxide status` (`exec <program>`).
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "Used by tests; runner calls acquire_excluding")
-    )]
-    pub(crate) fn acquire(
-        &self,
-        key: &SlotKey,
-        profile: Profile,
-        share: bool,
-        label: Option<&str>,
-        waits: &mut WaitAccounting,
-        admission: Admission<'_>,
-    ) -> Result<Acquired, String> {
-        let excluded = BTreeSet::new();
-        self.acquire_excluding(key, profile, share, &excluded, label, waits, admission)
-    }
-
-    /// Lease this checkout's slot, excluding any shared record IDs that the
-    /// freshness gate already refused for this command.
     #[allow(
         clippy::too_many_arguments,
         reason = "Extends acquire with per-command freshness exclusions"

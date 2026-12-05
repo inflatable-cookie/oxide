@@ -131,6 +131,18 @@ pub fn try_lock_trash_worker(pool: &Path) -> Result<Option<std::fs::File>, Lease
     super::pending::try_lock_worker(pool)
 }
 
+/// Persist bounded settle diagnostics from a detached worker so the next
+/// command can report them.
+pub fn record_trash_diagnostics(pool: &Path, messages: &[String]) {
+    super::pending::record_diagnostics(pool, messages);
+}
+
+/// Atomically drain any persisted diagnostics left by a detached trash worker.
+#[must_use]
+pub fn take_trash_diagnostics(pool: &Path) -> Vec<String> {
+    super::pending::take_diagnostics(pool)
+}
+
 /// A capability issued only by exclusive creation of the scratch leaf.
 pub struct ScratchLeaf {
     path: std::path::PathBuf,

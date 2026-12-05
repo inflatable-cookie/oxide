@@ -543,7 +543,15 @@ fn platform_flag_uses_barges_grammar() {
 fn fixture_lease(store: &Store, key: &SlotKey, admission: Admission<'_>) -> Lease {
     let mut waits = WaitAccounting::default();
     let Acquired::Lease(lease) = store
-        .acquire(key, Profile::Quick, false, None, &mut waits, admission)
+        .acquire_excluding(
+            key,
+            Profile::Quick,
+            false,
+            &std::collections::BTreeSet::new(),
+            None,
+            &mut waits,
+            admission,
+        )
         .unwrap()
     else {
         panic!("fixture slot was not granted");

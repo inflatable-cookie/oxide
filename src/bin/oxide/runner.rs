@@ -1330,11 +1330,9 @@ fn finish_released_invocation(
     // before the terminal event: the event is emitted below with the code this
     // command returns, and the release error travels after it.
     let release = custody.finish_and_release(successful);
-    // The slot and its permit are back before the wait for an evicted slot's
-    // trash, which concerns another root and must not hold other builds
-    // (oxide#390). The command's own deletion still finishes before its summary,
-    // inside the bounded wait (oxide#324), and before a `run` replaces this
-    // process.
+    // The slot and its permit are back before non-blocking trash closeout,
+    // which concerns another root and never delays this command or other
+    // builds (oxide#390, oxide#438).
     trash.finish();
     // A failed wait or a missing status is this command's own error, reported
     // after its terminal record rather than past it.
@@ -1841,8 +1839,8 @@ fn run_owned_program(
     // suppresses the terminal event: the code this command returns and the
     // event always agree, and the release's own error is preserved.
     let release = custody.finish_and_release(prune_successful);
-    // As for any other command, the wait for an evicted slot's trash follows
-    // the release.
+    // As for any other command, non-blocking trash closeout follows the
+    // release.
     trash.finish();
     if let Some(origin) = budget::origin() {
         budget::report_stop(origin);
@@ -2297,15 +2295,31 @@ pub fn hidden_trash_settle() -> Option<u8> {
     record_trash_worker_pid_for_tests();
     #[cfg(debug_assertions)]
     hold_trash_for_tests();
+    let mut diagnostics = Vec::new();
     for pass in 0..2 {
-        if oxide_storage::lease::managed::settle_pending_evictions(&pool).is_err() {
-            break;
+        match oxide_storage::lease::managed::settle_pending_evictions(&pool) {
+            Ok(messages) => diagnostics.extend(messages),
+            Err(error) => {
+                diagnostics.push(format!(
+                    "an evicted idle slot's trash could not be settled: {error}"
+                ));
+                break;
+            }
         }
         if pass == 0 && !oxide_storage::lease::managed::has_pending_evictions_or_trash(&pool) {
             break;
         }
     }
+    if !diagnostics.is_empty() {
+        oxide_storage::lease::managed::record_trash_diagnostics(&pool, &diagnostics);
+    }
     Some(0)
+}
+
+fn print_trash_diagnostics(pool: &Path) {
+    for message in oxide_storage::lease::managed::take_trash_diagnostics(pool) {
+        eprintln!("oxide: {message}");
+    }
 }
 
 /// Hands off the Barge trash of idle slots this command evicted, and of any an
@@ -2316,24 +2330,29 @@ pub fn hidden_trash_settle() -> Option<u8> {
 /// pool lock and records it durably in `oxide-managed/idle-evictions.json`.
 /// Barge's eviction (rechecking the marker, hold, and pin and renaming into
 /// `.trash/`) runs in a detached `__oxide-settle-trash` worker without ever
-/// extending this command's exit wall time. If the worker crashes or a signal
+/// extending this command's exit wall time. Any kept-trash or sweep-failure
+/// diagnostics are persisted in `oxide-managed/trash-settle-diagnostics.json`
+/// and printed by the next command. If the worker crashes or a signal
 /// interrupts this command, the durable record and Barge `.trash/` stay on disk
 /// and the next command resumes them.
 struct TrashSettler<'a> {
     pool: PathBuf,
     child: Option<std::process::Child>,
+    finished: bool,
     /// The outer session this command joined, whose borrowed permit goes back
     /// at closeout.
     joined: Option<&'a JoinedSession>,
 }
 
 impl<'a> TrashSettler<'a> {
-    /// Resume any pending evictions or Barge trash left by an earlier command
-    /// without blocking this command.
+    /// Drain any diagnostics left by an earlier detached worker and resume any
+    /// pending evictions or Barge trash without blocking this command.
     fn start(pool: PathBuf, joined: Option<&'a JoinedSession>) -> Self {
+        print_trash_diagnostics(&pool);
         let mut settler = Self {
             pool,
             child: None,
+            finished: false,
             joined,
         };
         settler.spawn_if_pending();
@@ -2362,7 +2381,8 @@ impl<'a> TrashSettler<'a> {
 
     /// Non-blocking closeout: return any borrowed permit, reap a worker that
     /// already finished, hand off any remaining pending evictions when not
-    /// interrupted, and detach without waiting.
+    /// interrupted, and detach without waiting. Idempotent so `Drop` after an
+    /// explicit `finish()` is a no-op.
     fn finish(&mut self) {
         self.finish_while(|| process::received_signal().is_some() || budget::origin().is_some());
     }
@@ -2370,6 +2390,10 @@ impl<'a> TrashSettler<'a> {
     /// [`Self::finish`] skipping any new spawn when `interrupted` reports that
     /// this command is already ending (signal or latched budget stop).
     fn finish_while(&mut self, interrupted: impl Fn() -> bool) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
         if let Some(joined) = self.joined {
             joined.return_permit();
         }
@@ -2379,6 +2403,7 @@ impl<'a> TrashSettler<'a> {
                 self.child = None;
             }
         }
+        print_trash_diagnostics(&self.pool);
         if !interrupted() && self.child.is_none() {
             self.spawn_if_pending();
         }
@@ -2993,6 +3018,7 @@ mod tests {
             let mut settler = TrashSettler {
                 pool: PathBuf::from("/nonexistent-oxide-test-pool"),
                 child: Some(child),
+                finished: false,
                 joined: None,
             };
             let started = Instant::now();
@@ -3001,10 +3027,14 @@ mod tests {
                 started.elapsed() < Duration::from_secs(1),
                 "finish_while(interrupted={interrupted}) blocked on the worker"
             );
+            assert!(settler.finished);
             assert!(
                 settler.child.is_none(),
                 "the still-running worker stays detached"
             );
+            // Calling finish again (as Drop does after an explicit finish) is a no-op.
+            settler.finish_while(|| false);
+            assert!(settler.child.is_none());
             // Clean up the test sleep child so it doesn't linger.
             // SAFETY: `pid` is the child we just spawned.
             #[allow(unsafe_code, reason = "Clean up test sleep child")]
@@ -3084,6 +3114,7 @@ mod tests {
         TrashSettler {
             pool: PathBuf::from("/nonexistent-oxide-test-pool"),
             child: None,
+            finished: false,
             joined: None,
         }
     }

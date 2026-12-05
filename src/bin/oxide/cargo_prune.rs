@@ -1725,10 +1725,11 @@ mod tests {
     fn acquire_slot(store: &Store, key: &SlotKey) -> Lease {
         let mut waits = WaitAccounting::default();
         match store
-            .acquire(
+            .acquire_excluding(
                 key,
                 Profile::Quick,
                 false,
+                &std::collections::BTreeSet::new(),
                 None,
                 &mut waits,
                 Admission::Independent,

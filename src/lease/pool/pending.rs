@@ -22,6 +22,10 @@ use std::path::{Path, PathBuf};
 
 const RECORDS_NAME: &str = "idle-evictions.json";
 const WORKER_LOCK_NAME: &str = "trash-settle.lock";
+const DIAGNOSTICS_NAME: &str = "trash-settle-diagnostics.json";
+const DIAGNOSTICS_VERSION: u32 = 1;
+const DIAGNOSTICS_MAX_MESSAGES: usize = 32;
+const DIAGNOSTICS_MAX_BYTES: u64 = 16 * 1024;
 const RECORDS_VERSION: u32 = 1;
 const RECORDS_MAX_BYTES: u64 = 128 * 1024;
 /// One pool's bounded hand-off list. A full list makes the admission fall back
@@ -66,20 +70,121 @@ struct Records {
     records: Vec<PendingEviction>,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerDiagnostics {
+    version: u32,
+    messages: Vec<String>,
+}
+
 fn records_path(pool: &Path) -> PathBuf {
     pool.join(MANAGED_NAME).join(RECORDS_NAME)
 }
 
+fn diagnostics_path(pool: &Path) -> PathBuf {
+    pool.join(MANAGED_NAME).join(DIAGNOSTICS_NAME)
+}
+
+fn dir_is_non_empty(path: &Path) -> bool {
+    fs::read_dir(path)
+        .ok()
+        .and_then(|mut entries| entries.next())
+        .is_some()
+}
+
 /// Fast, lock-free check for whether this pool has pending idle-eviction
-/// records or remaining Barge `.trash/` entries to settle.
+/// records or remaining Barge `.trash/` entries (flat or legacy nested areas)
+/// to settle.
 pub fn has_pending_work(pool: &Path) -> bool {
     if fs::symlink_metadata(records_path(pool)).is_ok() {
         return true;
     }
-    fs::read_dir(pool.join(super::SLOTS_NAME).join(".trash"))
+    let slots = pool.join(super::SLOTS_NAME);
+    if dir_is_non_empty(&slots.join(".trash")) {
+        return true;
+    }
+    let Ok(entries) = fs::read_dir(&slots) else {
+        return false;
+    };
+    for entry in entries.flatten().take(super::MAX_SLOTS) {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() || entry.file_name() == ".trash" {
+            continue;
+        }
+        if dir_is_non_empty(&entry.path().join(".trash")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Persist bounded settle diagnostics from a detached worker so the next
+/// command can print them to stderr.
+pub fn record_diagnostics(pool: &Path, messages: &[String]) {
+    use std::os::unix::fs::DirBuilderExt;
+
+    if messages.is_empty() {
+        return;
+    }
+    let managed = pool.join(MANAGED_NAME);
+    if !managed.is_dir() && fs::DirBuilder::new().mode(0o700).create(&managed).is_err() {
+        return;
+    }
+    let path = diagnostics_path(pool);
+    let mut combined = crate::lease::read_private_file_bounded(&path, DIAGNOSTICS_MAX_BYTES)
         .ok()
-        .and_then(|mut entries| entries.next())
-        .is_some()
+        .and_then(|bytes| serde_json::from_slice::<WorkerDiagnostics>(&bytes).ok())
+        .filter(|doc| doc.version == DIAGNOSTICS_VERSION)
+        .map_or_else(Vec::new, |doc| doc.messages);
+    combined.extend(messages.iter().cloned());
+    if combined.len() > DIAGNOSTICS_MAX_MESSAGES {
+        let drop_count = combined.len() - DIAGNOSTICS_MAX_MESSAGES;
+        combined.drain(..drop_count);
+    }
+    while !combined.is_empty() {
+        let document = WorkerDiagnostics {
+            version: DIAGNOSTICS_VERSION,
+            messages: combined.clone(),
+        };
+        let Ok(bytes) = serde_json::to_vec(&document) else {
+            return;
+        };
+        if bytes.len() as u64 <= DIAGNOSTICS_MAX_BYTES {
+            let _ = crate::lease::persist_private_file(&path, &bytes);
+            return;
+        }
+        combined.remove(0);
+    }
+}
+
+/// Atomically drain any persisted diagnostics left by a detached trash worker.
+///
+/// Uses a unique rename before reading so concurrent commands never print the
+/// same diagnostic twice and a newly written diagnostic from a concurrent
+/// worker is not lost. Missing or unreadable files return an empty list.
+pub fn take_diagnostics(pool: &Path) -> Vec<String> {
+    let path = diagnostics_path(pool);
+    if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file()) {
+        return Vec::new();
+    }
+    let Ok(nonce) = random_hex(8) else {
+        return Vec::new();
+    };
+    let claimed = pool
+        .join(MANAGED_NAME)
+        .join(format!("{DIAGNOSTICS_NAME}.drain-{nonce}"));
+    if fs::rename(&path, &claimed).is_err() {
+        return Vec::new();
+    }
+    let messages = crate::lease::read_private_file_bounded(&claimed, DIAGNOSTICS_MAX_BYTES)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<WorkerDiagnostics>(&bytes).ok())
+        .filter(|doc| doc.version == DIAGNOSTICS_VERSION)
+        .map_or_else(Vec::new, |doc| doc.messages);
+    let _ = fs::remove_file(&claimed);
+    messages
 }
 
 /// Take the non-blocking per-pool lock that serializes detached trash-settle
@@ -561,6 +666,61 @@ mod regressions {
                 .is_some_and(|rows| !rows.is_empty()),
             "{records}"
         );
+        fs::remove_dir_all(&root).expect("remove own fixture");
+    }
+
+    #[test]
+    fn worker_diagnostics_persist_bound_and_drain_once() {
+        let (root, pool, _project) = fixture("worker-diagnostics");
+        managed::init_budget_pool(&pool, 8 << 20).expect("pool");
+        assert_eq!(take_diagnostics(&pool), Vec::<String>::new());
+
+        record_diagnostics(
+            &pool,
+            &[
+                "trash at /x was kept: foreign".to_owned(),
+                "could not sweep Barge trash: busy".to_owned(),
+            ],
+        );
+        // Appends across multiple passes and bounds to DIAGNOSTICS_MAX_MESSAGES.
+        let overflow: Vec<String> = (0..DIAGNOSTICS_MAX_MESSAGES + 5)
+            .map(|i| format!("diag-{i}"))
+            .collect();
+        record_diagnostics(&pool, &overflow);
+
+        let drained = take_diagnostics(&pool);
+        assert_eq!(drained.len(), DIAGNOSTICS_MAX_MESSAGES);
+        assert_eq!(drained[0], "diag-5");
+        assert_eq!(
+            drained[DIAGNOSTICS_MAX_MESSAGES - 1],
+            format!("diag-{}", DIAGNOSTICS_MAX_MESSAGES + 4)
+        );
+        // Second drain sees nothing; the file was atomically consumed.
+        assert_eq!(take_diagnostics(&pool), Vec::<String>::new());
+        assert!(!diagnostics_path(&pool).exists());
+        fs::remove_dir_all(&root).expect("remove own fixture");
+    }
+
+    #[test]
+    fn has_pending_work_detects_flat_and_legacy_nested_trash() {
+        let (root, pool, _project) = fixture("nested-trash");
+        managed::init_budget_pool(&pool, 8 << 20).expect("pool");
+        assert!(!has_pending_work(&pool));
+
+        // Legacy nested area trash (`slots/<folder>/.trash/<entry>`).
+        let nested_trash = pool.join("slots/legacy-proj/.trash/kept-entry");
+        fs::create_dir_all(&nested_trash).expect("nested trash");
+        assert!(has_pending_work(&pool));
+        fs::remove_dir_all(&nested_trash).expect("clear nested trash");
+        assert!(!has_pending_work(&pool));
+
+        // Flat area trash (`slots/.trash/<entry>`).
+        let flat_trash = pool.join("slots/.trash/kept-entry");
+        fs::create_dir_all(&flat_trash).expect("flat trash");
+        assert!(has_pending_work(&pool));
+        fs::remove_dir_all(&flat_trash).expect("clear flat trash");
+        assert!(!has_pending_work(&pool));
+
         fs::remove_dir_all(&root).expect("remove own fixture");
     }
 }

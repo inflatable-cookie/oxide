@@ -120,11 +120,16 @@ roots. A record whose root is still present stays for a later pass; recovery
 never deletes it directly.
 
 A command hands off pending evictions and any remaining Barge `.trash/` entries
-to a detached `__oxide-settle-trash` worker (oxide#438), serialized per pool by
-a non-blocking exclusive lock on `oxide-managed/trash-settle.lock`. The worker
+(in flat `slots/.trash` or legacy nested `slots/<folder>/.trash` areas) to a
+detached `__oxide-settle-trash` worker (oxide#438), serialized per pool by a
+non-blocking exclusive lock on `oxide-managed/trash-settle.lock`. The worker
 runs with null stdio, its own session, and all inheritable descriptors above
 stderr closed, with the pool, admission, slot, and host-permit locks released.
 Deleting an evicted slot's trash never extends the command's exit wall time.
+Any kept-trash, pin/hold, or sweep-failure diagnostics from the worker are
+persisted in a bounded `oxide-managed/trash-settle-diagnostics.json` file and
+atomically drained to stderr by the next command (or at closeout when the
+worker already finished).
 
 At closeout, a command returns its slot and any borrowed host permit (oxide#390),
 reaps a worker that already finished without waiting, and detaches any worker

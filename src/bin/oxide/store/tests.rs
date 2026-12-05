@@ -108,10 +108,11 @@ fn a_failed_attempt_leaves_no_dead_wait_ticket() {
     // before any admission work runs.
     let store = store.with_sibling(&root.join("paired-control"), true);
     let mut waits = WaitAccounting::default();
-    let refused = store.acquire(
+    let refused = store.acquire_excluding(
         &key,
         Profile::Quick,
         false,
+        &std::collections::BTreeSet::new(),
         None,
         &mut waits,
         Admission::Independent,
@@ -4512,10 +4513,11 @@ fn acquire_does_not_hol_block_unrelated_checkout_behind_barge_held_waiter() {
     // Unrelated checkout B calls `acquire()` and succeeds immediately without waiting on ticket A!
     let mut waits_b = WaitAccounting::default();
     let acquired_b = store
-        .acquire(
+        .acquire_excluding(
             &key_b,
             Profile::Quick,
             false,
+            &std::collections::BTreeSet::new(),
             None,
             &mut waits_b,
             Admission::Independent,
