@@ -175,6 +175,18 @@ digest and the receipt digest are reported under separate labels.
   `--profile dev`.
 - External tools receive the default quick recipe through the inherited `dev`
   settings. Use `oxide nextest run` for that.
+- A `nextest run` Oxide can see shares the slot class with `oxide test` under
+  the same profile: `oxide nextest run` with no `--cargo-profile`, or with
+  `--cargo-profile dev|test|release|bench`, `-r`/`--release` (which selects
+  the release profile), and `oxide exec -- cargo nextest run` in the same
+  shape, resolve the effective incremental setting the same way `test` does
+  (the same `--config`, config-file and environment layers, with
+  `CARGO_INCREMENTAL` winning). A run that selects configuration Oxide
+  cannot model keeps the unknown-setting slot: `--cargo-profile` naming any
+  other profile, `--release` combined with `--cargo-profile`, an explicit
+  nextest profile (`--profile`/`-P` or `NEXTEST_PROFILE`), or an explicit
+  nextest config file (`--config-file`, or `--user-config-file` naming a
+  file). Every other external tool keeps its unknown-setting slot.
 - Cargo's own `--profile debug` is not Oxide's `debug`. A tool argument such as
   `--cargo-profile debug` passes through and selects Cargo's profile. On Cargo
   1.97.1 and 1.98.1 Cargo itself rejects `--profile debug`; on Cargo 1.99.1 and
@@ -219,7 +231,8 @@ At the project slot cap, Oxide first prefers taking over an idle compatible slot
   `debug:dev-recipe-2` or `release`), the resolved toolchain (`rustc -vV` of
   `RUSTC` or `rustc`, run in the command's working directory), the target triple,
   the codegen backend, and the effective incremental setting (`CARGO_INCREMENTAL`,
-  then `build.incremental`, then the profile). A checkout that writes outputs into
+  then `build.incremental`, then the profile; a modelable `nextest run` resolves
+  like `test`, while any other external tool keeps the unknown-setting slot). A checkout that writes outputs into
   a root also keys its destination. A different key never shares intermediates.
   Oxide does not select or pin a toolchain. `rustup` does.
 
