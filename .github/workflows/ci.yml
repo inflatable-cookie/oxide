@@ -53,6 +53,8 @@ jobs:
           RUSTFLAGS: "-D warnings"
         run: cargo build --release --locked --bin oxide
 
+      # cargo deny fetches the advisory database; dependency checks run through
+      # Effigy outside this job until CI has a pinned, cached tool installation.
       - name: Check changelog fragments
         run: python3 scripts/changelog.py check
 
@@ -110,10 +112,8 @@ jobs:
 
   # Linux runs `cargo check` for every target, a release build, and the targeted
   # session-broker unit tests plus the nested-session CLI tests (Q-020). The
-  # rest of the lib, bin and integration suites stay macOS-only for now:
-  # `src/lease/seed/tests.rs` asserts cloning outcomes that `src/lease/seed/mod.rs`
-  # marks unsupported outside macOS, and most integration suites assume macOS
-  # scratch and launch paths.
+  # rest of the lib, bin and integration suites stay macOS-only for now;
+  # most integration suites assume macOS scratch and launch paths.
   check-linux:
     name: Check & Build (Linux)
     runs-on: ubuntu-24.04

@@ -93,11 +93,11 @@ fn passwd_home() -> Result<OsString, String> {
     HOME.get_or_init(lookup_passwd_home).clone()
 }
 
-#[allow(unsafe_code, reason = "Uses libc geteuid, getpwuid_r")]
+#[allow(unsafe_code, reason = "Uses libc getpwuid_r")]
 fn lookup_passwd_home() -> Result<OsString, String> {
     use std::ffi::CStr;
-    // SAFETY: geteuid has no preconditions.
-    let uid = unsafe { libc::geteuid() };
+
+    let uid = crate::process::effective_uid();
     let mut size = 1024usize;
     loop {
         let mut buffer = vec![0 as libc::c_char; size];

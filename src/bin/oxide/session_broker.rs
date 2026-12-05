@@ -261,10 +261,8 @@ fn socket_fits(parent: &Path, prefix: &str) -> bool {
 }
 
 /// Name prefix for a fallback directory: `oxide-<uid>-`, so it is per user.
-#[allow(unsafe_code, reason = "Calls libc geteuid")]
 fn fallback_prefix() -> String {
-    // SAFETY: geteuid takes no arguments and has no preconditions.
-    format!("oxide-{}-", unsafe { libc::geteuid() })
+    format!("oxide-{}-", crate::process::effective_uid())
 }
 
 /// Places a socket directory may go when the caller's root makes the socket
@@ -357,11 +355,10 @@ fn peer_uid(stream: &UnixStream) -> io::Result<libc::uid_t> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-#[allow(unsafe_code, reason = "Calls libc geteuid")]
 fn check_peer(stream: &UnixStream) -> io::Result<()> {
     let uid = peer_uid(stream)?;
-    // SAFETY: geteuid takes no arguments and has no preconditions.
-    if uid != unsafe { libc::geteuid() } {
+
+    if uid != crate::process::effective_uid() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "session broker peer has a different effective UID",

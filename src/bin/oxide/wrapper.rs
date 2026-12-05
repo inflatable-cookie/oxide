@@ -104,10 +104,11 @@ pub fn kache_candidate(
     if crate::runner::in_barge_slot_env() {
         return Err("disabled inside Barge slot".into());
     }
-    let program = kache_program()?;
     let parent = pool.parent().ok_or("disabled (pool has no parent)")?;
     let cache = parent.join("oxide-kache-cache-v1");
-    candidate_for(program, cache, pool, None)
+    let candidate = candidate_for(kache_program()?, cache, pool, None)?;
+    candidate.check_inherited()?;
+    Ok(candidate)
 }
 
 /// Select an isolated Kache candidate for a Barge in-slot command.
@@ -136,27 +137,18 @@ pub fn kache_barge_candidate(mode: crate::config::CompilerCacheMode) -> Result<K
         .filter(|value| !value.is_empty())
         .ok_or("disabled (BARGE_WORK_DIR is not set)")?;
     let program = kache_program()?;
-    candidate_for(
+    let candidate = candidate_for(
         program,
         shared.join("kache"),
         Path::new(&work),
         Some(BARGE_KACHE_MAX_SIZE),
-    )
+    )?;
+    candidate.check_inherited()?;
+    Ok(candidate)
 }
 
 fn kache_program() -> Result<PathBuf, String> {
     use std::os::unix::fs::PermissionsExt;
-    for name in [
-        "KACHE_CONFIG",
-        "KACHE_HOST_CONFIG",
-        "KACHE_SOCKET_PATH",
-        "KACHE_RUNTIME_DIR",
-        "KACHE_CACHE_DIR",
-    ] {
-        if std::env::var_os(name).is_some() {
-            return Err(format!("disabled (inherited {name})"));
-        }
-    }
     check_host_config(Path::new("/etc/kache/config.toml"))?;
     let path = std::env::var_os("PATH").ok_or("not installed")?;
     let program = std::env::split_paths(&path)
@@ -172,7 +164,6 @@ fn kache_program() -> Result<PathBuf, String> {
     Ok(program)
 }
 
-#[allow(unsafe_code, reason = "Calls libc geteuid")]
 fn candidate_for(
     program: PathBuf,
     cache: PathBuf,
@@ -188,8 +179,7 @@ fn candidate_for(
     let primary_socket = primary_runtime.join("k.sock");
     let (runtime, test_relative_runtime) =
         if primary_socket.as_os_str().as_bytes().len() >= KACHE_SOCKET_PATH_LIMIT {
-            // SAFETY: geteuid has no arguments or memory preconditions.
-            let uid = unsafe { libc::geteuid() };
+            let uid = crate::process::effective_uid();
             let (short_root, test_relative_runtime) = match kache_short_runtime_root() {
                 Ok(Some(root)) => (root, true),
                 Ok(None) => (
@@ -309,7 +299,6 @@ impl Kache {
     }
 
     /// Check existing state without creating it; missing state is prepared on a build.
-    #[allow(unsafe_code, reason = "Calls libc geteuid")]
     pub fn inspect(&self) -> Result<(), String> {
         use std::os::unix::fs::MetadataExt;
         for path in [&self.cache, &self.runtime] {
@@ -317,8 +306,7 @@ impl Kache {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Ok(m)
                     if m.is_dir()
-                        // SAFETY: geteuid has no preconditions.
-                    && m.uid() == unsafe { libc::geteuid() }
+                        && m.uid() == crate::process::effective_uid()
                         && m.mode() & 0o777 == 0o700 => {}
                 Ok(_) => {
                     return Err(format!(
@@ -343,26 +331,61 @@ impl Kache {
         }
         match std::fs::symlink_metadata(&self.config) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Ok(m)
-                if m.is_file()
-                    // SAFETY: geteuid has no preconditions.
-                    && m.uid() == unsafe { libc::geteuid() }
-                    && m.mode() & 0o777 == 0o600
-                    && m.len() == self.config_text()?.len() as u64 =>
-            {
-                if std::fs::read(&self.config).map_err(|e| e.to_string())?
-                    == self.config_text()?.as_bytes()
-                {
-                    Ok(())
-                } else {
-                    Err("Kache config differs from Oxide's expected configuration".into())
-                }
-            }
-            Ok(_) => {
-                Err("Kache config is not a private regular file with the expected size".into())
-            }
+            Ok(_) => verify_private_file(&self.config, self.config_text()?.as_bytes(), 0o600),
             Err(error) => Err(format!("cannot inspect Kache config: {error}")),
         }
+    }
+
+    fn check_inherited(&self) -> Result<(), String> {
+        let inherited: Vec<_> = std::env::vars_os()
+            .filter(|(name, _)| name.to_string_lossy().starts_with("KACHE_"))
+            .collect();
+        if inherited.is_empty() {
+            return Ok(());
+        }
+        let fail = || format!("disabled (inherited {})", inherited[0].0.to_string_lossy());
+        if std::env::var_os("OXIDE_MANAGED_KACHE").as_deref() != Some(OsStr::new("1")) {
+            return Err(fail());
+        }
+        let runtime = PathBuf::from(std::env::var_os("KACHE_RUNTIME_DIR").ok_or_else(fail)?);
+        let mut previous = self.clone();
+        previous.runtime.clone_from(&runtime);
+        previous.config = runtime.join("kache.toml");
+        previous.socket = runtime.join("k.sock");
+        previous.shim = runtime.join(self.shim.file_name().ok_or_else(fail)?);
+        let mut expected = vec![
+            ("KACHE_CONFIG", previous.config.as_os_str()),
+            ("KACHE_HOST_CONFIG", OsStr::new("")),
+            ("KACHE_CACHE_DIR", previous.cache.as_os_str()),
+            ("KACHE_RUNTIME_DIR", previous.runtime.as_os_str()),
+            ("KACHE_SOCKET_PATH", previous.socket.as_os_str()),
+            ("KACHE_LOCAL_ONLY", OsStr::new("1")),
+        ];
+        for name in MUTATORS {
+            expected.push((name, OsStr::new("0")));
+        }
+        if let Some(size) = self.max_size {
+            expected.push(("KACHE_MAX_SIZE", OsStr::new(size)));
+        }
+        if inherited.len() != expected.len()
+            || expected
+                .iter()
+                .any(|(name, value)| std::env::var_os(name).as_deref() != Some(*value))
+        {
+            return Err(fail());
+        }
+        // All expected files must already exist; inspect alone permits missing state.
+        for path in [
+            &previous.cache,
+            &previous.runtime,
+            &previous.config,
+            &previous.shim,
+        ] {
+            if !path.exists() {
+                return Err(fail());
+            }
+        }
+        previous.inspect().map_err(|_| fail())
     }
 
     /// Create or verify private state before activating the wrapper.
@@ -382,6 +405,7 @@ impl Kache {
             }
         }
         command
+            .env("OXIDE_MANAGED_KACHE", "1")
             .env("RUSTC_WRAPPER", &self.shim)
             .env("KACHE_CONFIG", &self.config)
             .env("KACHE_HOST_CONFIG", "")
@@ -401,29 +425,47 @@ impl Kache {
 fn write_private_file(path: &Path, text: &[u8], mode: u32) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    match std::fs::OpenOptions::new()
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    if path.exists() {
+        return verify_private_file(path, text, mode);
+    }
+    let parent = path.parent().ok_or("Kache file has no parent")?;
+    let temp = parent.join(format!(
+        ".oxide-{}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed),
+        path.file_name()
+            .ok_or("Kache file has no name")?
+            .to_string_lossy()
+    ));
+    let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(mode)
-        .open(path)
-    {
-        Ok(mut file) => file
-            .write_all(text)
-            .map_err(|e| format!("cannot write {}: {e}", path.display()))?,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(format!("cannot create {}: {e}", path.display())),
-    }
-    verify_private_file(path, text, mode)
+        .open(&temp)
+        .map_err(|e| format!("cannot create {}: {e}", temp.display()))?;
+    let result = (|| {
+        file.write_all(text)
+            .map_err(|e| format!("cannot write {}: {e}", temp.display()))?;
+        // Linking publishes complete content without replacing an existing, possibly foreign file.
+        match std::fs::hard_link(&temp, path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("cannot publish {}: {e}", path.display())),
+        }
+        verify_private_file(path, text, mode)
+    })();
+    let _ = std::fs::remove_file(temp);
+    result
 }
 
-#[allow(unsafe_code, reason = "Calls libc geteuid")]
 fn verify_private_file(path: &Path, text: &[u8], mode: u32) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
     let metadata = std::fs::symlink_metadata(path)
         .map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
     if !metadata.is_file()
-        // SAFETY: geteuid has no preconditions.
-        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.uid() != crate::process::effective_uid()
         || metadata.mode() & 0o777 != mode
         || metadata.len() != text.len() as u64
     {
@@ -442,8 +484,34 @@ fn verify_private_file(path: &Path, text: &[u8], mode: u32) -> Result<(), String
 }
 
 fn private_cache_dir(path: &Path) -> Result<(), String> {
-    use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+    // A stable parent lock serializes creation and the marker, so an existing
+    // unmarked directory is never claimed by a concurrent setup.
+    let parent = path.parent().ok_or("Kache directory has no parent")?;
+    let lock_path = parent.join(format!(
+        ".{}.oxide-lock",
+        path.file_name()
+            .ok_or("Kache directory has no name")?
+            .to_string_lossy()
+    ));
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .map_err(|e| format!("cannot open Kache setup lock: {e}"))?;
+    let metadata = std::fs::symlink_metadata(&lock_path).map_err(|e| e.to_string())?;
+    let opened = lock.metadata().map_err(|e| e.to_string())?;
+    if !metadata.is_file()
+        || metadata.uid() != crate::process::effective_uid()
+        || metadata.mode() & 0o777 != 0o600
+        || metadata.ino() != opened.ino()
+        || metadata.dev() != opened.dev()
+    {
+        return Err("Kache setup lock is not a private file".into());
+    }
+    crate::budget::lock(&lock, "Kache setup")?;
     let mut builder = std::fs::DirBuilder::new();
     builder.mode(0o700);
     let created = match builder.create(path) {
@@ -452,29 +520,23 @@ fn private_cache_dir(path: &Path) -> Result<(), String> {
         Err(error) => return Err(format!("cannot create {}: {error}", path.display())),
     };
     private_dir(path)?;
-    let marker = path.join(".oxide-kache-v1");
     if created {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&marker)
-            .map_err(|e| format!("cannot mark Kache store: {e}"))?;
-        file.write_all(b"oxide kache store v1\n")
-            .map_err(|e| format!("cannot mark Kache store: {e}"))?;
+        write_private_file(
+            &path.join(".oxide-kache-v1"),
+            b"oxide kache store v1\n",
+            0o600,
+        )?;
     }
     verify_cache_marker(path)
 }
 
-#[allow(unsafe_code, reason = "Calls libc geteuid")]
 fn verify_cache_marker(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
     let marker = path.join(".oxide-kache-v1");
     let metadata = std::fs::symlink_metadata(&marker)
         .map_err(|e| format!("cannot verify Kache store marker: {e}"))?;
     if !metadata.is_file()
-        // SAFETY: geteuid has no preconditions.
-        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.uid() != crate::process::effective_uid()
         || metadata.mode() & 0o777 != 0o600
         || metadata.len() != 21
         || std::fs::read(&marker).map_err(|e| e.to_string())? != b"oxide kache store v1\n"
@@ -484,7 +546,6 @@ fn verify_cache_marker(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-#[allow(unsafe_code, reason = "Calls libc geteuid")]
 fn private_dir(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     let mut builder = std::fs::DirBuilder::new();
@@ -497,8 +558,7 @@ fn private_dir(path: &Path) -> Result<(), String> {
     let metadata = std::fs::symlink_metadata(path)
         .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
     if !metadata.is_dir()
-        // SAFETY: geteuid has no preconditions.
-        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.uid() != crate::process::effective_uid()
         || metadata.mode() & 0o777 != 0o700
     {
         return Err(format!(
@@ -796,6 +856,37 @@ mod tests {
                 .ok_or("missing")?;
             toml::from_str(text).map_err(|_| "unparseable".to_owned())
         }
+    }
+
+    #[test]
+    fn concurrent_first_preparation_publishes_complete_private_state() {
+        let root = std::env::temp_dir().join(format!("oxide-kache-race-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let candidate = Kache {
+            program: root.join("kache"),
+            cache: root.join("cache"),
+            runtime: root.join("runtime"),
+            config: root.join("runtime/kache.toml"),
+            socket: root.join("runtime/k.sock"),
+            shim: root.join("runtime/shim-test"),
+            max_size: None,
+        };
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(16));
+        let threads: Vec<_> = (0..16)
+            .map(|_| {
+                let candidate = candidate.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    candidate.prepare()
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap().unwrap();
+        }
+        candidate.inspect().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

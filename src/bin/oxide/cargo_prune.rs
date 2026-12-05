@@ -140,7 +140,7 @@ pub(crate) fn prepare_with(build_dir: &Path, limits: Limits) -> Option<Session> 
     }
     let build_started = SystemTime::now();
     let mut armed_units = BTreeSet::new();
-    let euid = effective_uid();
+    let euid = crate::process::effective_uid();
     let Some((build_fd, build_dev)) = open_verified_dir(build_dir, euid) else {
         return Some(Session {
             build_started,
@@ -265,7 +265,7 @@ pub(crate) fn finish_with(
             (SystemTime::now(), BTreeSet::new(), false)
         }
     };
-    let euid = effective_uid();
+    let euid = crate::process::effective_uid();
     let Some((build_fd, build_dev)) = open_verified_dir(&lease.build_dir, euid) else {
         return PruneReport::default();
     };
@@ -1085,7 +1085,7 @@ fn write_activity_file(units_dir: &Path, lease: &Lease, doc: &UnitActivityFile) 
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error),
     }
-    let euid = effective_uid();
+    let euid = crate::process::effective_uid();
     let dir_fd = SafeDir::open(units_dir)?;
     let dir_stat = dir_fd.stat()?;
     if !is_owned_dir(
@@ -1346,12 +1346,6 @@ fn is_owned_regular(st: &libc::stat, expected_dev: u64, euid: u32) -> bool {
     is_regular_mode(st)
         && oxide_storage::volume::metadata_device_number(st.st_dev) == expected_dev
         && st.st_uid == euid
-}
-
-#[allow(unsafe_code, reason = "Calls libc geteuid")]
-fn effective_uid() -> u32 {
-    // SAFETY: `geteuid` has no preconditions and cannot fail.
-    unsafe { libc::geteuid() }
 }
 
 fn system_time_ms(time: SystemTime) -> u64 {

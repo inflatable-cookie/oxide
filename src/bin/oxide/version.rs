@@ -142,7 +142,6 @@ fn unverified(reason: impl Into<String>) -> Provenance {
 
 /// Provenance with the running executable and HOME injected, so unit tests
 /// never touch the process environment or a real installation.
-#[allow(unsafe_code, reason = "Calls libc geteuid")]
 pub(crate) fn provenance_in(
     running: Option<&Path>,
     home: Option<&Path>,
@@ -219,8 +218,8 @@ pub(crate) fn provenance_in(
     let Ok(opened_facts) = opened.metadata() else {
         return unverified("the installed binary cannot be inspected");
     };
-    // SAFETY: geteuid has no preconditions.
-    let uid = unsafe { libc::geteuid() };
+
+    let uid = crate::process::effective_uid();
     if !opened_facts.is_file()
         || opened_facts.uid() != uid
         || opened_facts.mode() & 0o022 != 0

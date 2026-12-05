@@ -643,6 +643,7 @@ fn prepare_invocation(
     if budget::admission_expired() {
         return Ok(Step::Exit(stop_for_admission(budget::Lease::Released)));
     }
+    drop(outputs_span);
     let store = selected.store;
     let cache_pool = if store.backend == Backend::ApfsVolume {
         &store.payload
@@ -666,14 +667,15 @@ fn prepare_invocation(
     // is exactly what `oxide exec -- cargo <name>` runs, so it derives its
     // member set from this checkout's committed receipt through the SAME
     // function as a derived `exec`. One path, one key, one set of refusals.
+    let outputs_span = timing::span(Phase::Outputs);
     let derives_from_receipt =
         cli::derives_from_receipt(&invocation.command, &invocation.declared_outputs);
-    let declaration = outputs::lease_declaration(
+    let declaration = prep!(outputs::lease_declaration(
         invocation,
         Some(&output_control),
         &checkout,
         pool_fallback.as_deref(),
-    )?;
+    ));
     // A future owned root gets its durable random nonce reserved before the
     // destination is planned and keyed (oxide#129); the binding lock is
     // released again before this command waits for a slot. A derived profile

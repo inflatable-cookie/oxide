@@ -913,7 +913,7 @@ explicit recovery.
 
 ## Inherited rustc wrapper
 
-**Rustc wrapper.** For local leased commands, Oxide uses Kache found on `PATH` when `[compiler_cache] mode` (or `OXIDE_COMPILER_CACHE`) is `auto` and private setup succeeds. It creates a private same-volume store and a private local-only config, runtime and socket. A private wrapper restores those settings after Cargo applies its environment configuration and disables target-directory maintenance. Ambient Kache connection settings or a host config cause a fail-closed bypass, as does unverified private state. Status reports the decision. [Barge in-slot commands](#barge-in-slot-execution) use their shared cache directory.
+**Rustc wrapper.** For local leased commands, Oxide uses Kache found on `PATH` when `[compiler_cache] mode` (or `OXIDE_COMPILER_CACHE`) is `auto` and private setup succeeds. It creates a private same-volume store and a private local-only config, runtime and socket. A private wrapper restores those settings after Cargo applies its environment configuration and disables target-directory maintenance. Ambient Kache settings or a host config cause a fail-closed bypass, as does unverified private state. Nested Oxide commands recognize the complete, verified Oxide-managed environment; foreign settings still bypass Kache. Concurrent first setup publishes complete private files and serializes directory ownership marking. Status reports the decision. [Barge in-slot commands](#barge-in-slot-execution) use their shared cache directory.
 
 Otherwise Oxide sets `RUSTC_WRAPPER=""`, bypassing inherited wrappers such as sccache. The override beats Cargo config and child Cargo calls inherit it. Plain Cargo is untouched. `RUSTC_WORKSPACE_WRAPPER` and the clippy driver are untouched. `OXIDE_ALLOW_RUSTC_WRAPPER=1` keeps the inherited wrapper instead; interruption and toolchain identity for that path remain unqualified.
 
@@ -976,6 +976,9 @@ says `temp: inherited <path>` or `temp: oxide <path>`.
   path = "~/Dev/oxide"   # absolute, no . or .. components
   budget = "100GB"       # or a byte count
   max_active = 3         # integer from 1 to 32
+
+  [compiler_cache]
+  mode = "auto"
   ```
 
 - **Environment:** `OXIDE_POOL` selects the pool path. `OXIDE_POOL_CREATE=1`
