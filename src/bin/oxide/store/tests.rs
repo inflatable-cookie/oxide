@@ -2463,6 +2463,9 @@ fn a_crash_after_the_return_flush_recovers_through_a_fresh_flush() {
     // Cargo's group was recorded and is now empty.
     let flushed = store.flush_outside_admission(|_| Ok(Duration::from_millis(1)));
     assert!(matches!(flushed, Some(Ok(_))), "the flush succeeded");
+    // The slot's Barge root hold stays with the ledger. Dropping it lets the
+    // pool's own reconciliation (`recover_abandoned_holds`) mark the row idle
+    // before Oxide's recovery runs, which this test does not model.
     let root_hold = leased.root_hold.take();
     drop(leased);
     let mut group = std::process::Command::new("true")
@@ -2481,23 +2484,30 @@ fn a_crash_after_the_return_flush_recovers_through_a_fresh_flush() {
     record.process_group = Some(group_id);
     store.save(&state).unwrap();
 
+    // Recovery is the production path: the record is settled outside admission
+    // and its flush runs with admission free.
     let recovery_flushes = std::cell::Cell::new(0);
-    let mut state = store.load().unwrap();
+    let admitted_during_flush = std::cell::Cell::new(None);
+    let control = store.control.clone();
+    let (snapshot, stamp) = store.stamped_writer_state().unwrap();
     store
-        .recover_settled_with(&mut state, |store, slot, record| {
-            // The recovery flush: the production path flushes, then records.
-            let outcome = store.flush_outside_admission(|_| {
-                recovery_flushes.set(recovery_flushes.get() + 1);
-                Ok(Duration::from_millis(1))
-            });
-            store.record_flush(slot, record, outcome)
+        .recover_for_slot_with(&snapshot, stamp.as_ref(), |_| {
+            admitted_during_flush.set(Some(admission_is_free(&control)));
+            recovery_flushes.set(recovery_flushes.get() + 1);
+            Ok(Duration::from_millis(1))
         })
         .expect("recovery settles the crashed slot");
+    assert_eq!(
+        admitted_during_flush.get(),
+        Some(true),
+        "the recovery flush ran with the admission lock free"
+    );
     assert_eq!(
         recovery_flushes.get(),
         1,
         "recovery flushes again before the slot goes idle"
     );
+    let state = store.load().unwrap();
     let settled = state
         .records
         .iter()
@@ -2518,6 +2528,97 @@ fn a_crash_after_the_return_flush_recovers_through_a_fresh_flush() {
         "the recovered slot is no longer held"
     );
     drop(root_hold);
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Regression (oxide#440): an explicit recovery of an interrupted slot flushes
+/// its volume with admission free, between the write-ahead event and the
+/// settlement.
+#[test]
+fn recover_interrupted_flushes_outside_admission() {
+    let (root, mut store, crashed, _live, _root_hold) =
+        crashed_record_beside_a_live_one("recover-interrupted-outside-admission");
+    store.backend = Backend::ApfsVolume;
+    // Cargo's group was never recorded, so only an explicit recovery settles
+    // the slot; a Running record with no group is that shape.
+    let mut state = store.load().unwrap();
+    let record = state
+        .records
+        .iter_mut()
+        .find(|record| record.id == crashed)
+        .expect("the crashed record");
+    record.phase = Phase::Running;
+    record.process_group = None;
+    store.save(&state).unwrap();
+    let slot_id = store
+        .ledger()
+        .unwrap()
+        .slots
+        .iter()
+        .find(|slot| slot.state == SlotOccupancy::Held)
+        .expect("the crashed slot is held")
+        .slot_id
+        .clone();
+    let control = store.control.clone();
+    let admitted_during_flush = std::cell::Cell::new(None);
+    store
+        .recover_interrupted_with(&slot_id, |_| {
+            admitted_during_flush.set(Some(admission_is_free(&control)));
+            Ok(Duration::from_millis(1))
+        })
+        .expect("the interrupted slot is recovered");
+    assert_eq!(
+        admitted_during_flush.get(),
+        Some(true),
+        "the explicit recovery flush ran with the admission lock free"
+    );
+    let state = store.load().unwrap();
+    let settled = state
+        .records
+        .iter()
+        .find(|record| record.id == crashed)
+        .expect("the settled record is kept");
+    assert_eq!(settled.phase, Phase::Idle);
+    assert!(state
+        .recoveries
+        .iter()
+        .any(|event| event.slot_id == slot_id));
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Regression (oxide#440): the clean barrier's locked sweep does not flush a
+/// removable recovery. It journals the record, reports the deferral, and leaves
+/// the slot held for `recover_for_slot` to settle outside admission.
+#[test]
+fn the_clean_sweep_defers_a_removable_recovery_flush() {
+    let (root, mut store, crashed, _live, _root_hold) =
+        crashed_record_beside_a_live_one("sweep-defers-flush");
+    store.backend = Backend::ApfsVolume;
+    let mut state = store.load().unwrap();
+    let (_changed, deferred) = store
+        .recover_settled_or_defer(&mut state)
+        .expect("the sweep runs");
+    assert!(deferred, "the removable recovery is deferred");
+    let persisted = store.load().unwrap();
+    let record = persisted
+        .records
+        .iter()
+        .find(|record| record.id == crashed)
+        .expect("the crashed record is kept");
+    assert_ne!(record.phase, Phase::Idle, "the slot did not go idle");
+    assert!(
+        record.pending_recovery.is_some(),
+        "the write-ahead event is journaled"
+    );
+    assert!(
+        store
+            .ledger()
+            .unwrap()
+            .slots
+            .iter()
+            .any(|slot| slot.state == SlotOccupancy::Held),
+        "the slot stays held"
+    );
     fs::remove_dir_all(root).unwrap();
 }
 

@@ -240,14 +240,6 @@ impl Store {
         Ok(flushed)
     }
 
-    /// The flush and its recording, both under admission. Recovery uses this
-    /// form: a crash-recovery flush still runs while the caller holds
-    /// admission (the barrier's settle loop), so it is not yet outside it.
-    pub(super) fn flush_before_idle(&self, slot_id: &str, record: u64) -> Result<bool, String> {
-        let outcome = self.flush_outside_admission(Self::sample_return_flush);
-        self.record_flush(slot_id, record, outcome)
-    }
-
     fn record_return_flush(
         &self,
         state: &mut State,
@@ -400,6 +392,18 @@ impl Store {
         state: &State,
         stamp: Option<&super::control_io::FileStamp>,
     ) -> Result<bool, String> {
+        self.recover_for_slot_with(state, stamp, Self::sample_return_flush)
+    }
+
+    /// [`Store::recover_for_slot`] with its removable flush supplied, so a test
+    /// can observe the flush while admission is free. Each settled record gets
+    /// one flush; the flush runs outside admission.
+    pub(super) fn recover_for_slot_with(
+        &self,
+        state: &State,
+        stamp: Option<&super::control_io::FileStamp>,
+        flush: impl Fn(&Self) -> Result<std::time::Duration, LeaseError>,
+    ) -> Result<bool, String> {
         use super::control_io::file_still_current;
         use oxide_storage::lease::admission_cost::front;
 
@@ -469,7 +473,9 @@ impl Store {
                     let mut journaled = record.clone();
                     journaled.pending_recovery = Some(recovery.clone());
                     if self.backend == Backend::ApfsVolume {
-                        let flush = self.sample_return_flush();
+                        // Outside admission: the record lock fences the slot, and
+                        // only the receipt below takes admission.
+                        let flush = flush(self);
                         let flushed = self.update_slot_state(|state| {
                             recovery_index(state, &journaled)?;
                             Ok(self.record_return_flush(
@@ -519,8 +525,21 @@ impl Store {
     /// no live Oxide owner. [`settle`] decides whether its held lease can be
     /// recovered; each recovery is logged for `oxide status`. Returns
     /// whether any record was settled without a subsequent save.
-    pub(super) fn recover_settled(&self, state: &mut State) -> Result<bool, String> {
-        self.recover_settled_with(state, Self::flush_before_idle)
+    pub(super) fn recover_settled_or_defer(
+        &self,
+        state: &mut State,
+    ) -> Result<(bool, bool), String> {
+        let deferred = std::cell::Cell::new(false);
+        let changed = self.recover_settled_with(state, |_store, _slot, _record| {
+            if self.backend != Backend::ApfsVolume {
+                return Ok(true);
+            }
+            // The flush runs outside admission, in `recover_for_slot`. This
+            // sweep leaves the record journaled and skips it (`false`).
+            deferred.set(true);
+            Ok(false)
+        })?;
+        Ok((changed, deferred.get()))
     }
 
     /// [`Store::recover_settled`] with the removable-volume flush supplied, so a
@@ -623,7 +642,20 @@ impl Store {
     /// refuses while any live command holds the record or the slot is
     /// retired, and logs the release like an automatic recovery.
     pub fn recover_interrupted(&self, slot_id: &str) -> Result<(), String> {
-        let _admission = self.admission()?;
+        self.recover_interrupted_with(slot_id, Self::sample_return_flush)
+    }
+
+    /// [`Store::recover_interrupted`] with its removable flush supplied, so a
+    /// test can observe the flush while admission is free. The write-ahead
+    /// event and the final settlement run under admission; the flush runs
+    /// between them, outside admission, while the record lock still fences the
+    /// slot.
+    pub(super) fn recover_interrupted_with(
+        &self,
+        slot_id: &str,
+        flush: impl FnOnce(&Self) -> Result<std::time::Duration, LeaseError>,
+    ) -> Result<(), String> {
+        let admission = self.admission()?;
         let mut state = self.load()?;
         let view = self.ledger()?;
         let slot = view
@@ -670,7 +702,11 @@ impl Store {
         state.records[index].pending_recovery = Some(recovery.clone());
         self.save(&state)?;
         let record_id = state.records[index].id;
-        if !self.flush_before_idle(&recovery.slot_id, record_id)? {
+        // The record lock (`_owner`) fences the slot across the flush.
+        drop(admission);
+        let outcome = self.flush_outside_admission(flush);
+        let _admission = self.admission()?;
+        if !self.record_flush(&recovery.slot_id, record_id, outcome)? {
             return Err(format!(
                 "slot {slot_id} stays held: the removable volume flush failed"
             ));

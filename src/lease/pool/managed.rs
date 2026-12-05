@@ -241,7 +241,9 @@ pub fn flush_volume(pool: &Path) -> Result<Duration, LeaseError> {
         _ => return Err(LeaseError::BackingMismatch),
     }
     let volume = config.volume.as_ref().ok_or(LeaseError::BackingMismatch)?;
-    if config.version != LEASE_VERSION {
+    // The same config checks `open_volume_payload` applies. The full open
+    // still runs before any release, so a mismatched pool never releases.
+    if config.version != LEASE_VERSION || config.cap_bytes == 0 || config.image_bytes != 0 {
         return Err(LeaseError::BackingMismatch);
     }
     let binding = Binding::open(&volume.mount_point, Some(&volume.volume_uuid))

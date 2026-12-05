@@ -1,1 +1,1 @@
-- Fixed removable-volume releases holding the admission lock through the volume flush. The flush now runs before admission, under the slot's record lock, and the pool lock is no longer held across it.
+- Fixed removable-volume releases and recoveries holding the admission lock through the volume flush. The flush now runs before admission, under the slot's record lock, and the pool lock is no longer held across it.

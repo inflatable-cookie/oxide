@@ -222,10 +222,10 @@ the grant. A crashed holder's marker closes through the kernel, so a retry
 counts its unsettled record conservatively. A new host permit publishes a
 control change. Recovery
 holds the abandoned command's record lock and publishes a write-ahead event
-under admission. Its volume flush and ledger recovery still run inside the
-barrier's settle loop, so they hold admission. Moving them outside admission, as
-[returns](#commands) now do, is a follow-up. It then publishes the settled record
-and recovery log.
+under admission, then performs the volume flush outside admission, as
+[returns](#commands) do. It then publishes the settled record and recovery log.
+A clean barrier's sweep does not flush. It journals a removable recovery, drops
+admission, and settles the record through the same outside-admission path.
 [Slots and admission](workflow.md#slots-and-admission) covers ticket and
 host-permit eligibility.
 
