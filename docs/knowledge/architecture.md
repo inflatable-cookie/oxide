@@ -56,8 +56,10 @@ liveness, the host-permit census, slot selection and Barge preparation run
 outside it. The claim verifies the observed control files and checks one
 kernel notification queue for changes to the observed permit marks. It also
 rechecks FIFO and the selected record locks. Crash recovery keeps the record lock across
-the journal, volume flush and ledger recovery. Admission is held only to
-publish the control changes. The pool lock keeps the checked ledger
+the journal, volume flush and ledger recovery; its flush still runs under
+admission. A return flushes before admission is taken and records the outcome
+under it. Otherwise admission is held only to publish the control changes.
+The pool lock keeps the checked ledger
 generation stable across the control claim and ledger grant. A claim that already holds
 the pool lock probes admission once and releases the pool lock on contention,
 so it cannot block a return that holds admission and needs the pool lock.

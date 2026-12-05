@@ -3,11 +3,17 @@
 //!
 //! Every path here runs after the caller saw its own writer group close, and
 //! every one keeps the slot held when a later step cannot confirm closure.
+//!
+//! The owned temporary directory's removal and the removable volume flush run
+//! while the slot is still held and fenced by its record lock, but outside the
+//! admission lock. Admission is taken only for the control writes that hand the
+//! slot back, so a slow flush never blocks other commands' admission.
 
 use super::{Lease, Store};
 use crate::freshness::Built;
 use oxide_storage::lease::admission_cost::front;
 use oxide_storage::lease::managed::{evict_idle_slot, release};
+use oxide_storage::lease::LeaseError;
 use oxide_storage::timing;
 
 use super::control_io::lease_error;
@@ -38,15 +44,34 @@ impl Store {
         held: Lease,
         origin: Option<Built>,
     ) -> Result<ReleaseDisposition, String> {
+        self.release_with_flush(held, origin, Self::sample_return_flush)
+    }
+
+    /// [`Store::release`] with its removable flush supplied, so a test can
+    /// observe the flush while the admission lock is free.
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "Release consumes the lease and drops its holds after settlement"
+    )]
+    pub(super) fn release_with_flush(
+        &self,
+        held: Lease,
+        origin: Option<Built>,
+        flush: impl FnOnce(&Self) -> Result<std::time::Duration, LeaseError>,
+    ) -> Result<ReleaseDisposition, String> {
         let _cost = front::track();
         let _timing = timing::span(timing::Phase::Release);
-        let _admission =
-            oxide_storage::release_trace::phase("admission lock", || self.release_admission(None))?;
         if !oxide_storage::release_trace::phase("temporary directory removal", || {
             Self::discard_scratch(&held)
-        }) || !oxide_storage::release_trace::phase("removable flush", || {
-            self.flush_before_idle(&held.slot_id, held.record)
-        })? {
+        }) {
+            return Ok(ReleaseDisposition::Deferred);
+        }
+        let outcome = oxide_storage::release_trace::phase("removable flush", || {
+            self.flush_outside_admission(flush)
+        });
+        let _admission =
+            oxide_storage::release_trace::phase("admission lock", || self.release_admission(None))?;
+        if !self.record_flush(&held.slot_id, held.record, outcome)? {
             return Ok(ReleaseDisposition::Deferred);
         }
         release(&self.pool, &held.lease_id)
@@ -76,8 +101,12 @@ impl Store {
     pub fn unshare(&self, held: Lease) -> Result<(), String> {
         let _cost = front::track();
         let _timing = timing::span(timing::Phase::Release);
+        if !Self::discard_scratch(&held) {
+            return Ok(());
+        }
+        let outcome = self.flush_outside_admission(Self::sample_return_flush);
         let _admission = self.release_admission(Some(crate::budget::UNBUDGETED_LOCK_BOUND))?;
-        if !Self::discard_scratch(&held) || !self.flush_before_idle(&held.slot_id, held.record)? {
+        if !self.record_flush(&held.slot_id, held.record, outcome)? {
             return Ok(());
         }
         release(&self.pool, &held.lease_id)
@@ -131,10 +160,12 @@ impl Store {
         // while the lease's record lock still fences recovery. A descriptor
         // inherited by a child still prevents Barge from evicting the root.
         drop(held.root_hold.take());
-        let _admission = self.release_admission(Some(crate::budget::UNBUDGETED_LOCK_BOUND))?;
         // Even an evicted removable slot is flushed first: a failed flush
-        // retires it held instead of releasing and deleting it.
-        if !self.flush_before_idle(&held.slot_id, held.record)? {
+        // retires it held instead of releasing and deleting it. The flush runs
+        // before admission; its outcome is recorded under admission.
+        let outcome = self.flush_outside_admission(Self::sample_return_flush);
+        let _admission = self.release_admission(Some(crate::budget::UNBUDGETED_LOCK_BOUND))?;
+        if !self.record_flush(&held.slot_id, held.record, outcome)? {
             return Ok(());
         }
         release(&self.pool, &held.lease_id)

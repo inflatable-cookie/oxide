@@ -1064,8 +1064,10 @@ says `temp: inherited <path>` or `temp: oxide <path>`.
 - **Surprise removal:** the watchdog stops the running command on removal, and the
   command reports the lost volume. A slot whose writer closure is unknown stays
   held or quarantined. `recover-interrupted` can release an interrupted slot;
-  legacy quarantined generations remain retained. A removable slot is flushed before it goes idle. A failed flush retires the
-  slot.
+  legacy quarantined generations remain retained. A removable slot is flushed
+  before it goes idle. The flush runs outside admission, under the slot's record
+  lock, and its outcome is recorded under admission (see
+  [local lease](local-lease.md#commands)). A failed flush retires the slot.
 - **Previous registrations:** a registration under another pool's control root is
   never moved, adopted or removed. `register-removable` refuses while one exists
   or while the payload directory is not empty.

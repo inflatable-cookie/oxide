@@ -56,6 +56,13 @@ can retain legacy `oxide-managed/seeds/` sidecars. Oxide ignores them.
   while the caller still holds that exclusive Barge hold and after positive
   writer closure, before taking the pool lock to run the closing measurement
   walk and mark the slot idle.
+- **Return** (release, unshare and discard) removes the owned child temporary
+  directory and flushes a removable volume while the slot is still held and its
+  record lock fences it. Both run before admission is taken, and neither holds the
+  pool lock during the flush. Admission then records the flush outcome and hands
+  the slot back. A failed or unconfirmed flush retires the record and keeps the
+  lease held. A crash after the flush and before the release leaves the slot held,
+  and the next recovery flushes again before the slot can go idle.
 - **Release measurement** records a bounded measurement of the closing slot and updates the
   Rust lease state before the caller drops its hold. That one walk is bounded well
   below the pool-lock wait, so no other command waits behind it.
@@ -214,9 +221,11 @@ one notification queue. A marker notification or an unreadable queue prevents
 the grant. A crashed holder's marker closes through the kernel, so a retry
 counts its unsettled record conservatively. A new host permit publishes a
 control change. Recovery
-holds the abandoned command's record lock, publishes a write-ahead event
-under admission and performs the volume flush and ledger recovery outside
-admission. It then publishes the settled record and recovery log.
+holds the abandoned command's record lock and publishes a write-ahead event
+under admission. Its volume flush and ledger recovery still run inside the
+barrier's settle loop, so they hold admission. Moving them outside admission, as
+[returns](#commands) now do, is a follow-up. It then publishes the settled record
+and recovery log.
 [Slots and admission](workflow.md#slots-and-admission) covers ticket and
 host-permit eligibility.
 

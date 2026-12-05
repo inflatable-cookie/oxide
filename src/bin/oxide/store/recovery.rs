@@ -196,31 +196,56 @@ fn recovery_event(record: &Record, slot: &LedgerSlot) -> Result<Recovery, String
 }
 
 impl Store {
-    /// A removable-volume slot is flushed to the device before it can go
-    /// idle; any other backend returns `true` at once. A failed or unknown
-    /// flush retires the slot: the record becomes [`Phase::Retired`], the
-    /// lease stays held, and `false` tells the caller not to release. This is
-    /// a durability step after writer closure, not a closure proof. When the
-    /// volume itself is gone the retirement also records [`Lost`], so the
-    /// slot is deleted or quarantined once the volume returns. The caller
-    /// holds the admission lock.
-    pub(super) fn flush_before_idle(&self, slot_id: &str, record: u64) -> Result<bool, String> {
-        if self.backend != Backend::ApfsVolume {
+    /// The removable-volume flush a slot takes before it can go idle, run
+    /// without admission. The caller holds the slot's record lock, which keeps
+    /// the slot fenced and its writers closed. `None` means the backend needs
+    /// no flush. The outcome goes to [`Store::record_flush`] under admission,
+    /// so a flush that fails or never returns cannot hold admission hostage.
+    pub(super) fn flush_outside_admission(
+        &self,
+        flush: impl FnOnce(&Self) -> Result<std::time::Duration, LeaseError>,
+    ) -> Option<Result<std::time::Duration, LeaseError>> {
+        (self.backend == Backend::ApfsVolume).then(|| flush(self))
+    }
+
+    /// The production return flush, timed for the admission-cost accounting.
+    pub(super) fn sample_return_flush(&self) -> Result<std::time::Duration, LeaseError> {
+        use oxide_storage::lease::admission_cost::front;
+
+        let _timing = oxide_storage::timing::span(oxide_storage::timing::Phase::Flush);
+        let _flush = front::span(front::Phase::Flush);
+        flush_volume(&self.pool)
+    }
+
+    /// Record a flush outcome from [`Store::flush_outside_admission`]. The
+    /// caller holds admission. `None` (no flush needed) records nothing and is
+    /// `Ok(true)`. `Ok(false)` means the slot was retired and the caller must
+    /// not release it. A failed or unknown flush retires the slot:
+    /// the record becomes [`Phase::Retired`], the lease stays held, and the
+    /// retirement records [`Lost`] when the volume itself is gone, so the slot
+    /// is deleted or quarantined once the volume returns. This is a
+    /// durability step after writer closure, not a closure proof.
+    pub(super) fn record_flush(
+        &self,
+        slot_id: &str,
+        record: u64,
+        outcome: Option<Result<std::time::Duration, LeaseError>>,
+    ) -> Result<bool, String> {
+        let Some(outcome) = outcome else {
             return Ok(true);
-        }
-        let outcome = self.sample_return_flush();
+        };
         let mut state = self.load()?;
         let flushed = self.record_return_flush(&mut state, slot_id, record, &outcome);
         self.save(&state)?;
         Ok(flushed)
     }
 
-    fn sample_return_flush(&self) -> Result<std::time::Duration, LeaseError> {
-        use oxide_storage::lease::admission_cost::front;
-
-        let _timing = oxide_storage::timing::span(oxide_storage::timing::Phase::Flush);
-        let _flush = front::span(front::Phase::Flush);
-        flush_volume(&self.pool)
+    /// The flush and its recording, both under admission. Recovery uses this
+    /// form: a crash-recovery flush still runs while the caller holds
+    /// admission (the barrier's settle loop), so it is not yet outside it.
+    pub(super) fn flush_before_idle(&self, slot_id: &str, record: u64) -> Result<bool, String> {
+        let outcome = self.flush_outside_admission(Self::sample_return_flush);
+        self.record_flush(slot_id, record, outcome)
     }
 
     fn record_return_flush(

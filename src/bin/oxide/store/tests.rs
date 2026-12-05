@@ -2351,6 +2351,176 @@ fn recover_settled_finds_its_record_after_a_reload_reorders_them() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// Whether another command could take admission right now: the probe takes
+/// the lock only if it is free, and releases it again straight away.
+fn admission_is_free(control: &Path) -> bool {
+    let file = open_admission_file(control)
+        .unwrap()
+        .expect("the admission lock file exists");
+    try_admission(control, file).unwrap().is_some()
+}
+
+/// Regression (oxide#440): a removable return flushes the volume before it
+/// takes admission, so another command is admitted during a slow flush.
+#[test]
+fn the_return_flush_runs_outside_admission() {
+    let (root, mut store, key) = lease_fixture("return-flush-outside-admission");
+    let leased = lease(&store, &key, None).expect("a slot");
+    let (record_id, slot_id) = (leased.record_id(), leased.slot_id.clone());
+    store.backend = Backend::ApfsVolume;
+    let control = store.control.clone();
+    let admitted_during_flush = std::cell::Cell::new(None);
+    let disposition = store.release_with_flush(leased, None, |_| {
+        admitted_during_flush.set(Some(admission_is_free(&control)));
+        // A slow flush: the slot stays held and fenced until the release.
+        std::thread::sleep(Duration::from_millis(50));
+        Ok(Duration::from_millis(50))
+    });
+    assert_eq!(
+        disposition,
+        Ok(ReleaseDisposition::Released),
+        "a successful flush releases the slot"
+    );
+    assert_eq!(
+        admitted_during_flush.get(),
+        Some(true),
+        "the flush ran with the admission lock free"
+    );
+    let state = store.load().unwrap();
+    let record = state
+        .records
+        .iter()
+        .find(|record| record.id == record_id)
+        .expect("the record is kept");
+    assert_eq!(record.phase, Phase::Idle);
+    assert!(
+        state
+            .flushes
+            .iter()
+            .any(|flush| flush.slot_id == slot_id && flush.error.is_none()),
+        "the successful flush is recorded"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Regression (oxide#440): a failed return flush still retires the slot. It
+/// stays held and never goes idle, even though the flush ran outside admission.
+#[test]
+fn a_failed_return_flush_still_retires_the_slot() {
+    let (root, mut store, key) = lease_fixture("return-flush-fails");
+    let leased = lease(&store, &key, None).expect("a slot");
+    let (record_id, slot_id) = (leased.record_id(), leased.slot_id.clone());
+    store.backend = Backend::ApfsVolume;
+    let disposition = store.release_with_flush(leased, None, |_| {
+        Err(LeaseError::Io("fsync_volume_np failed".to_owned()))
+    });
+    assert_eq!(
+        disposition,
+        Ok(ReleaseDisposition::Deferred),
+        "a failed flush defers the release"
+    );
+    let state = store.load().unwrap();
+    let record = state
+        .records
+        .iter()
+        .find(|record| record.id == record_id)
+        .expect("the retired record is kept");
+    assert_eq!(record.phase, Phase::Retired);
+    assert!(record.retired.is_some(), "the retirement is recorded");
+    assert!(
+        state
+            .flushes
+            .iter()
+            .any(|flush| flush.slot_id == slot_id && flush.error.is_some()),
+        "the failed flush is recorded"
+    );
+    // The pool ledger never saw the release, so the slot is still held on
+    // disk. The ledger view can read it idle once the lease's Barge hold
+    // drops; admission excludes retired records, so that view is not reuse.
+    let ledger: serde_json::Value =
+        serde_json::from_slice(&fs::read(store.pool.join("ledger.json")).unwrap()).unwrap();
+    let held_on_disk = ledger["slots"]
+        .as_array()
+        .expect("slots")
+        .iter()
+        .any(|slot| slot["state"] == serde_json::json!("held"));
+    assert!(held_on_disk, "the pool ledger still records the slot held");
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Regression (oxide#440): a crash after a successful return flush and before
+/// the release leaves the slot held. The next recovery flushes again before
+/// the slot can go idle.
+#[test]
+fn a_crash_after_the_return_flush_recovers_through_a_fresh_flush() {
+    use std::os::unix::process::CommandExt as _;
+    let (root, mut store, key) = lease_fixture("return-flush-crash");
+    let mut leased = lease(&store, &key, None).expect("a slot");
+    let (record_id, slot_id) = (leased.record_id(), leased.slot_id.clone());
+    store.backend = Backend::ApfsVolume;
+    // The flush succeeds; the process then dies before the release records
+    // anything. The record lock goes with the process, the lease stays held.
+    // Cargo's group was recorded and is now empty.
+    let flushed = store.flush_outside_admission(|_| Ok(Duration::from_millis(1)));
+    assert!(matches!(flushed, Some(Ok(_))), "the flush succeeded");
+    let root_hold = leased.root_hold.take();
+    drop(leased);
+    let mut group = std::process::Command::new("true")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let group_id = i32::try_from(group.id()).unwrap();
+    group.wait().unwrap();
+    let mut state = store.load().unwrap();
+    let record = state
+        .records
+        .iter_mut()
+        .find(|record| record.id == record_id)
+        .expect("the crashed record");
+    record.phase = Phase::Running;
+    record.process_group = Some(group_id);
+    store.save(&state).unwrap();
+
+    let recovery_flushes = std::cell::Cell::new(0);
+    let mut state = store.load().unwrap();
+    store
+        .recover_settled_with(&mut state, |store, slot, record| {
+            // The recovery flush: the production path flushes, then records.
+            let outcome = store.flush_outside_admission(|_| {
+                recovery_flushes.set(recovery_flushes.get() + 1);
+                Ok(Duration::from_millis(1))
+            });
+            store.record_flush(slot, record, outcome)
+        })
+        .expect("recovery settles the crashed slot");
+    assert_eq!(
+        recovery_flushes.get(),
+        1,
+        "recovery flushes again before the slot goes idle"
+    );
+    let settled = state
+        .records
+        .iter()
+        .find(|record| record.id == record_id)
+        .expect("the settled record is kept");
+    assert_eq!(settled.phase, Phase::Idle);
+    assert!(state
+        .recoveries
+        .iter()
+        .any(|recovery| recovery.slot_id == slot_id));
+    assert!(
+        store
+            .ledger()
+            .unwrap()
+            .slots
+            .iter()
+            .all(|slot| slot.slot_id != slot_id || slot.state != SlotOccupancy::Held),
+        "the recovered slot is no longer held"
+    );
+    drop(root_hold);
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn pool_cap_parses_decimal_and_binary_units() {
     let budget = Backend::DirectoryBudget;
