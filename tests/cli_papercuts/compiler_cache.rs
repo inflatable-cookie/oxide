@@ -409,3 +409,27 @@ fn barge_kache_overrides_cargo_forced_settings_and_caps_the_store() {
         assert!(String::from_utf8_lossy(&out.stderr).contains("compiler cache: kache"));
     }
 }
+
+#[test]
+fn nested_oxide_exec_preserves_managed_kache_and_rejects_foreign_options() {
+    let scratch = Scratch::new("cli-papercuts");
+    let root = scratch.path();
+    fixture(root);
+    let output = run(command(root).args(["exec", "--", super::OXIDE, "check"]));
+    let log = super::environment_file(&root.join("record"));
+    assert_ne!(log["RUSTC_WRAPPER"], "");
+    assert_eq!(log["KACHE_LOCAL_ONLY"], "1");
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("disabled (inherited"));
+
+    let output = run(command(root).args([
+        "exec",
+        "--",
+        "env",
+        "KACHE_FOREIGN=1",
+        super::OXIDE,
+        "check",
+    ]));
+    let log = super::environment_file(&root.join("record"));
+    assert_eq!(log["RUSTC_WRAPPER"], "");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("disabled (inherited"));
+}

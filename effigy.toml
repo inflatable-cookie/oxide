@@ -14,7 +14,7 @@ run = "oxide fmt --all -- --check"
 [tasks."rust:compile-release"]
 description = "Compile workspace binaries in release mode with warnings denied."
 group = "Rust"
-run = "RUSTFLAGS='-D warnings' oxide check --release --workspace --bins --locked"
+run = "RUSTFLAGS='-D warnings' oxide build --release --workspace --bins --locked"
 
 [tasks."rust:clippy"]
 description = "Check Clippy lints across all workspace targets and features."

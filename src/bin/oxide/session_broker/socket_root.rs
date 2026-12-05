@@ -18,14 +18,12 @@ use std::ptr::{self, NonNull};
 /// Establish trust from `/` down so an unchecked parent cannot replace an
 /// already-checked entry. In a sticky directory, each next entry must itself
 /// belong to a trusted owner to be protected against rename or removal.
-#[allow(unsafe_code, reason = "Calls libc geteuid")]
 #[allow(
     clippy::useless_conversion,
     reason = "The POSIX sticky-bit constant differs in width across platforms"
 )]
 pub(super) fn verify(root: &Path) -> io::Result<()> {
-    // SAFETY: geteuid takes no arguments and has no preconditions.
-    let uid = unsafe { libc::geteuid() };
+    let uid = crate::process::effective_uid();
     let mut prefix = PathBuf::new();
     let mut device = None;
     for component in root.components() {
@@ -179,10 +177,8 @@ const POSIX_ACL_ACCESS: &CStr = c"system.posix_acl_access";
 
 /// Users whose entries are trusted: the root user and the effective user.
 #[cfg(target_os = "linux")]
-#[allow(unsafe_code, reason = "Calls libc geteuid")]
 fn trusted_principals() -> [u32; 2] {
-    // SAFETY: geteuid takes no arguments and has no preconditions.
-    [0, unsafe { libc::geteuid() }]
+    [0, crate::process::effective_uid()]
 }
 
 /// The access ACL bytes for `path`, or `None` when it has only mode bits.

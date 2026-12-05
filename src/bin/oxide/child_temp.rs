@@ -228,7 +228,7 @@ fn prepare(
             reported(slot)
         ));
     }
-    if slot_meta.uid() != effective_uid() {
+    if slot_meta.uid() != crate::process::effective_uid() {
         return Err(format!(
             "the held slot {} is not owned by this user",
             reported(slot)
@@ -459,7 +459,10 @@ fn read_owner(dir: &Dir, label: &std::path::Path) -> Result<String, String> {
     let meta = file
         .metadata()
         .map_err(|error| format!("cannot read the marker {}: {error}", reported(&path)))?;
-    if !meta.is_file() || meta.uid() != effective_uid() || meta.len() > MAX_OWNER_BYTES {
+    if !meta.is_file()
+        || meta.uid() != crate::process::effective_uid()
+        || meta.len() > MAX_OWNER_BYTES
+    {
         return Err(format!(
             "the marker {} is not a bounded file of this user",
             reported(&path)
@@ -563,7 +566,7 @@ pub(crate) fn remove(path: &std::path::Path, dev: u64, identity: &Identity) -> R
             reported(path)
         ));
     }
-    if entry.uid != effective_uid() {
+    if entry.uid != crate::process::effective_uid() {
         return Err(format!(
             "{} is not owned by this user, so it is kept",
             reported(path)
@@ -696,12 +699,6 @@ fn remove_contents(dir: &Dir, dev: u64, label: &std::path::Path) -> Result<(), S
             names,
         });
     }
-}
-
-#[allow(unsafe_code, reason = "Calls libc geteuid")]
-fn effective_uid() -> u32 {
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    unsafe { libc::geteuid() }
 }
 
 /// The status line for the selected pool's device, without creating

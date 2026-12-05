@@ -2160,7 +2160,6 @@ mod plan_identity_tests {
     /// registry must settle that root like any eviction, and the plan must not
     /// count the still-present trash copy as freed.
     #[test]
-    #[allow(unsafe_code, reason = "Calls libc geteuid")]
     fn a_root_moved_to_trash_is_settled_and_not_counted_as_freed() {
         #[cfg(not(target_os = "macos"))]
         {
@@ -2186,9 +2185,8 @@ mod plan_identity_tests {
                 }
             }
 
-            // SAFETY: geteuid has no preconditions and cannot fail. Root can clear
-            // a user immutable flag during deletion, so it cannot force this failure.
-            if unsafe { libc::geteuid() } == 0 {
+            // Root can clear a user immutable flag during deletion, so it cannot force this failure.
+            if crate::process::effective_uid() == 0 {
                 eprintln!("skipped: root can clear UF_IMMUTABLE during trash deletion");
                 return;
             }

@@ -37,8 +37,8 @@ including the configuration used by [`clean --cargo-cache`](contracts/workflow.m
 Since oxide#314 the package depends on Barge's lean storage core at one full
 40-hex commit, the `rev` pinned in [`Cargo.toml`](../../Cargo.toml). It includes the
 lean core, adopted-root seam, under-lock eviction identity checks and read-only
-account opener (Barge PRs 65, 66, 68 and 67). `Cargo.lock` gains only the `barge`
-package; its `serde`, `serde_json` and `libc` are already pinned. Offline builds
+account opener (Barge PRs 65, 66, 68 and 67). `Cargo.lock` records Barge and
+its dependency closure. Offline builds
 take the locked Barge source from the bounded seeder, as they do for Longhorn.
 
 Oxide's Cargo invocations set `CARGO_BUILD_BUILD_DIR` to the storage-owned build

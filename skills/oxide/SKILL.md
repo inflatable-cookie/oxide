@@ -47,9 +47,9 @@ checkout Oxide reports it once, by name, in its `tool directories kept local`
 line, and never walks it. Other layouts (never converted, ephemeral,
 whole-target, detached) print no such line. A member
 the receipt records as a real directory is kept local and reported once in its
-own unplaced-member line. `oxide outputs adopt` selects that layout explicitly
-and `oxide outputs detach` returns the checkout to real directories; a checkout
-that has not been converted keeps the whole-target layout.
+own unplaced-member line. First conversion uses profile layout by default; `oxide outputs adopt` also selects
+it explicitly. `oxide outputs detach` returns the checkout to real directories.
+Existing whole-target links remain until explicitly detached and adopted.
 
 Plain `cargo` still works but builds privately and wastes space;
 `oxide status` reports that output.
@@ -64,6 +64,7 @@ Plain `cargo` still works but builds privately and wastes space;
 `target/debug/` as with plain Cargo; the latest build wins.
 External tools get the quick recipe with no flag: `oxide nextest run`.
 A tool's `--cargo-profile debug` selects Cargo's own profile.
+`--no-dep-debug` opts quick builds into reduced dependency debug info.
 
 ## Version
 
@@ -76,7 +77,7 @@ Cargo.
 ## What Oxide prints
 
 After each building command, one stderr line:
-`oxide: quick profile, build strategy, slot 3 warm, 4.2s, pool 210 MiB allocated of 95367 MiB budget (directory-budget-v1, budget-only)`.
+`oxide: quick profile, build strategy, slot 3 warm, 4.2s, pool total: see oxide status`.
 The pool's soft budget (100 GB by default) steers admission and eviction but
 is not a ceiling: a running build may pass it.
 The strategy is how Oxide met the profile: `build+execute` for Cargo `run`,
@@ -88,7 +89,9 @@ A new worktree of the same repository usually starts warm on another
 checkout's idle slot: the line then adds what the freshness gate refreshed and
 that inputs outside Git or ignored by it are not checked. If
 Oxide says the gate refused a slot, it builds cold. Kache shares compiler
-results across worktrees when available.
+results across worktrees when available. Set `[compiler_cache] mode = "off"` or
+`OXIDE_COMPILER_CACHE=off` to disable it; `auto` is the default. Barge in-slot
+commands use Barge's shared cache. Set `OXIDE_TIMING=1` for preparation timing.
 
 If admission waited, Oxide prints `oxide: waited …; slot ready` after the
 final freshness gate and cancellation check, before spawning Cargo or a tool.

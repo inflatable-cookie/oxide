@@ -159,8 +159,7 @@ with a fake volume identity. Validation follows the lean policy in [vision](../v
   target, including the Linux pool-opening regression. It claims no runtime result.
 
 Required coverage: a compatible idle root is reused with its path and bytes, and
-a competing exclusive hold refuses the second claim; a shared donor hold is
-compatible with the recipient's exclusive hold; a pinned root survives prune, an
+a competing exclusive hold refuses the second claim; a pinned root survives prune, an
 idle unpinned root is evicted by reserve, and the soft cap evicts only its own
 area's roots; an absent volume uses the declared fallback and reports it, and a
 different volume at the mount is refused; a fallback root remains resolvable,

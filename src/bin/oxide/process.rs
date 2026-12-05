@@ -28,6 +28,13 @@ static RECEIVED: AtomicI32 = AtomicI32::new(0);
 /// Wall-clock start of this process, set first thing in `main`.
 static STARTED_MS: OnceLock<u64> = OnceLock::new();
 
+/// Return the effective account ID used for ownership checks.
+#[allow(unsafe_code, reason = "Calls libc geteuid")]
+pub(crate) fn effective_uid() -> u32 {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() }
+}
+
 /// Milliseconds since the epoch; 0 if the clock is before it.
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -196,7 +203,10 @@ impl<'session> Stop<'session> {
             terminate_group(group);
             return false;
         }
-        if self.kill_at.is_none() && now.duration_since(self.term_at.unwrap()) >= STOP_GRACE {
+        let Some(term_at) = self.term_at else {
+            return false;
+        };
+        if self.kill_at.is_none() && now.duration_since(term_at) >= STOP_GRACE {
             self.kill_at = Some(now);
             signal_group(group, libc::SIGKILL);
             return false;

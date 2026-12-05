@@ -341,7 +341,7 @@ fn temp_line(
 }
 
 /// The most recently used slot across pools, from each pool's recorded
-/// latest use. Pools are listed in display order; equal times name the
+/// latest use. Pools are listed in display order.
 fn recent_use_line(uses: &[(&str, Result<Option<store::LastUse>, String>)], now_ms: u64) -> String {
     let describe = |pool: &str, last: &store::LastUse| {
         let slot = last

@@ -155,7 +155,6 @@ fn peek_version(path: &Path, cap: u64, current: u32) -> Option<u32> {
 /// A private, user-owned regular control file, opened without following a
 /// final symlink. `version`'s identity line reads install receipts with the
 /// same rule.
-#[allow(unsafe_code, reason = "Calls libc geteuid")]
 pub(crate) fn open_control_file(path: &Path, cap: u64) -> Result<File, String> {
     let file = fs::OpenOptions::new()
         .read(true)
@@ -165,8 +164,8 @@ pub(crate) fn open_control_file(path: &Path, cap: u64) -> Result<File, String> {
     let metadata = file
         .metadata()
         .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
-    // SAFETY: geteuid has no preconditions.
-    let uid = unsafe { libc::geteuid() };
+
+    let uid = crate::process::effective_uid();
     if !metadata.is_file() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
         return Err(format!(
             "{} is not an owner-only regular file",
@@ -258,7 +257,6 @@ struct Refusal(#[allow(dead_code)] &'static str);
 /// foreign receipt, a mismatching path, hash, size or capability, an
 /// untrusted destination, another `oxide` on `PATH`, the running binary
 /// itself, or a replaced candidate refuses.
-#[allow(unsafe_code, reason = "Calls libc geteuid")]
 fn attempt(inputs: &Inputs, observed: Observed) -> Result<Prepared, Refusal> {
     if inputs.marker {
         return Err(Refusal("the internal hand-off marker is already set"));
@@ -275,8 +273,8 @@ fn attempt(inputs: &Inputs, observed: Observed) -> Result<Prepared, Refusal> {
     let opened = file
         .metadata()
         .map_err(|_| Refusal("the candidate cannot be inspected"))?;
-    // SAFETY: geteuid has no preconditions.
-    let uid = unsafe { libc::geteuid() };
+
+    let uid = crate::process::effective_uid();
     if !opened.is_file() || opened.uid() != uid || opened.mode() & 0o100 == 0 {
         return Err(Refusal("the candidate is not an owned executable file"));
     }
@@ -390,7 +388,6 @@ fn newest_receipt(home: &Path, destination: &Path) -> Result<Receipt, Refusal> {
 /// receipts an older installer left at 0644. `version`'s identity line reads
 /// the same bytes, so its receipt digest is over exactly what was parsed, and
 /// it alone requires the private mode a new receipt gets.
-#[allow(unsafe_code, reason = "Calls libc geteuid")]
 #[allow(
     clippy::verbose_bit_mask,
     reason = "Octal file-mode bits describe exactly which permissions are forbidden"
@@ -399,8 +396,8 @@ pub(crate) fn newest_receipt_bytes(home: &Path) -> Result<(String, Vec<u8>, bool
     let directory = home.join(".local/state/oxide/install");
     let metadata =
         fs::symlink_metadata(&directory).map_err(|_| "no install receipt directory".to_owned())?;
-    // SAFETY: geteuid has no preconditions.
-    let uid = unsafe { libc::geteuid() };
+
+    let uid = crate::process::effective_uid();
     if !metadata.is_dir() || metadata.uid() != uid {
         return Err("the receipt directory is not an owned real directory".to_owned());
     }
@@ -457,7 +454,6 @@ fn capability(value: &serde_json::Value, name: &'static str) -> Result<u32, Refu
 /// Every component from `HOME` to the destination's parent is a real
 /// directory owned by this user; none below `HOME` is group or world
 /// writable. The same predicate the installer applies.
-#[allow(unsafe_code, reason = "Calls libc geteuid")]
 fn verify_owned_directories(home: &Path, destination: &Path) -> Result<(), Refusal> {
     let parent = destination
         .parent()
@@ -466,8 +462,8 @@ fn verify_owned_directories(home: &Path, destination: &Path) -> Result<(), Refus
         .strip_prefix(home)
         .map_err(|_| Refusal("the destination is outside HOME"))?;
     let parts: Vec<&OsStr> = relative.iter().collect();
-    // SAFETY: geteuid has no preconditions.
-    let uid = unsafe { libc::geteuid() };
+
+    let uid = crate::process::effective_uid();
     for count in 0..=parts.len() {
         // `HOME` itself is checked without a trailing separator, so a
         // symlinked home is inspected rather than followed (as the installer
