@@ -6,18 +6,21 @@ use super::{
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
 use std::fs::{File, OpenOptions};
-use std::io::Write as _;
+use std::io::{self, Write as _};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub mod front;
 
 const HISTORY: &str = "admission-cost.json";
+const HISTORY_LOCK: &str = "admission-cost.lock";
 const HISTORY_LEN: usize = 32;
 const SLOW_HOLD_MICROS: u64 = 2_000_000;
 const HISTORY_BYTES: u64 = 32 * 1024;
+const HISTORY_LOCK_WAIT: Duration = Duration::from_millis(50);
+const HISTORY_LOCK_POLL: Duration = Duration::from_millis(5);
 const PHASES: [Phase; 4] = [
     Phase::Accounting,
     Phase::Adoption,
@@ -531,15 +534,36 @@ fn record_history<T: Serialize + serde::de::DeserializeOwned>(
         .create(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(control.join("admission-cost.lock"))
+        .open(control.join(HISTORY_LOCK))
         .map_err(|error| error.to_string())?;
     let metadata = lock.metadata().map_err(|error| error.to_string())?;
     if !metadata.is_file() || metadata.uid() != current_uid() || metadata.mode() & 0o077 != 0 {
         return Err("admission cost lock is not private".into());
     }
-    // SAFETY: the open descriptor stays live until the durable write ends.
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(std::io::Error::last_os_error().to_string());
+    // Recording is best-effort and can run from Drop. A stuck history
+    // writer must not hold up the command indefinitely.
+    let deadline = Instant::now() + HISTORY_LOCK_WAIT;
+    loop {
+        // SAFETY: the open descriptor stays live until the write ends.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            break;
+        }
+        let error = io::Error::last_os_error();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(error.to_string());
+        }
+        match error.kind() {
+            io::ErrorKind::Interrupted => {}
+            io::ErrorKind::WouldBlock => {
+                #[cfg(test)]
+                if let Some(release) = history_tests::RELEASE_ON_CONTENTION.take() {
+                    release();
+                }
+                std::thread::sleep(remaining.min(HISTORY_LOCK_POLL));
+            }
+            _ => return Err(error.to_string()),
+        }
     }
     let mut history = parse::<T>(&read_bytes(control, name)?).unwrap_or_default();
     if history.len() == HISTORY_LEN {
@@ -625,9 +649,68 @@ pub(super) fn recent_walk_counts(pool: &Path, limit: usize) -> Vec<(usize, u64, 
 }
 
 #[cfg(test)]
-mod replace_tests {
+mod history_tests {
     use super::*;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::sync::{mpsc, Arc, Mutex};
+
+    thread_local! {
+        pub(super) static RELEASE_ON_CONTENTION: Cell<Option<Box<dyn FnOnce()>>> =
+            const { Cell::new(None) };
+    }
+
+    fn record_while_locked(control: &Path, release_on_contention: bool) -> Result<(), String> {
+        let holder = File::open(control.join(HISTORY_LOCK)).unwrap();
+        assert!(crate::lock_retry::exclusive(&holder).unwrap());
+        let holder = Arc::new(Mutex::new(Some(holder)));
+        let retry_holder = Arc::clone(&holder);
+        let result = std::thread::scope(|scope| {
+            let (send, receive) = mpsc::channel();
+            scope.spawn(move || {
+                if release_on_contention {
+                    // Release only after the first failed flock attempt.
+                    RELEASE_ON_CONTENTION.set(Some(Box::new(move || {
+                        drop(retry_holder.lock().unwrap().take());
+                    })));
+                }
+                let _ = send.send(record_history(control, HISTORY, 2_u64));
+            });
+            let result = receive.recv_timeout(Duration::from_secs(5));
+            // If recording regresses to a blocking flock, release the holder
+            // before the scope joins so the test fails without hanging.
+            drop(holder.lock().unwrap().take());
+            result
+        });
+        result.expect("history recording blocked behind the held lock")
+    }
+
+    fn history_fixture(label: &str) -> (barge::testing::TempDir, PathBuf) {
+        let fixture = barge::testing::TempDir::new(label).unwrap();
+        let control = fixture.path().canonicalize().unwrap();
+        std::fs::set_permissions(&control, std::fs::Permissions::from_mode(0o700)).unwrap();
+        record_history(&control, HISTORY, 1_u64).unwrap();
+        (fixture, control)
+    }
+
+    #[test]
+    fn a_contended_history_lock_times_out_without_replacing_history() {
+        let (_fixture, control) = history_fixture("history-held");
+        let path = control.join(HISTORY);
+        let before = std::fs::read(&path).unwrap();
+        let error = record_while_locked(&control, false).unwrap_err();
+        assert_eq!(
+            error,
+            io::Error::from_raw_os_error(libc::EWOULDBLOCK).to_string()
+        );
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+
+    #[test]
+    fn history_recording_retries_after_a_contended_lock_is_released() {
+        let (_fixture, control) = history_fixture("history-retry");
+        record_while_locked(&control, true).unwrap();
+        assert_eq!(read_history::<u64>(&control, HISTORY).unwrap(), [1, 2]);
+    }
 
     /// The history is replaced without a disk flush, so a crash may leave it
     /// empty or partial. The next sample starts it again, privately, instead

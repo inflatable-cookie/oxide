@@ -654,6 +654,30 @@ fn a_passive_measurement_reports_logical_bytes_without_claiming_allocation() {
 }
 
 #[test]
+fn an_evicting_slot_makes_coverage_unknown_even_when_its_root_is_readable() {
+    let fixture = Fixture::new("measure-evicting");
+    let pool = fixture.pool();
+    let project = fixture.dir("project");
+    let leased = managed::lease(request(&pool, &project, &project, "a")).unwrap();
+    let lease_id = leased.grant.lease_id.clone();
+    drop(leased);
+    managed::release(&pool, &lease_id).unwrap();
+
+    let path = pool.join("ledger.json");
+    let mut ledger: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    // A predecessor can leave an eviction recorded before the root moves.
+    ledger["slots"][0]["state"] = serde_json::json!("evicting");
+    let bytes = serde_json::to_vec(&ledger).unwrap();
+    fs::write(&path, &bytes).unwrap();
+
+    let status = managed::measure(&pool).unwrap().status;
+    assert!(status.slots[0].logical_bytes.is_some());
+    assert_eq!(status.coverage, super::AccountingCoverage::Unknown);
+    assert_eq!(status.full, None);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
 fn an_unreadable_slot_makes_a_passive_measurement_partial() {
     let fixture = Fixture::new("measure-partial");
     let pool = fixture.pool();
@@ -2608,17 +2632,23 @@ fn budget_eviction_prefers_orphans_and_preserves_lru_within_each_tier() {
 }
 
 #[test]
-fn no_retry_warm_mismatch_releases_its_hold_before_fallback() {
+fn a_warm_mismatch_after_retries_releases_its_hold_before_readmission() {
     let fixture = Fixture::new("warm-mismatch-no-retry");
     let pool = fixture.pool();
     let project = fixture.dir("project");
     let workspace = fixture.dir("workspace");
     let first = managed::lease(request(&pool, &project, &workspace, "first")).unwrap();
+    let slot_id = first.grant.slot_id.clone();
     managed::release(&pool, &first.grant.lease_id).unwrap();
     drop(first);
-    let leased = super::pool::lease_with_mismatched_warm_and_no_retry(&request(
-        &pool, &project, &workspace, "second",
-    ));
+
+    let next = request(&pool, &project, &workspace, "second");
+    let _ = super::pool::take_deferred_hold_drops_unlocked();
+    super::pool::reject_mismatched_warm_after_retries(&next);
+    assert_eq!(super::pool::take_deferred_hold_drops_unlocked(), 1);
+
+    let leased = managed::lease(next).unwrap();
     assert!(leased.grant.reused_slot);
+    assert_eq!(leased.grant.slot_id, slot_id);
     managed::release(&pool, &leased.grant.lease_id).unwrap();
 }

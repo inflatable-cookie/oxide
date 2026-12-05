@@ -204,7 +204,7 @@ pub(crate) fn decide(f: Facts<'_>) -> Decision {
         _ => return refusal(Refusal::Class("scratch-binding-invalid")),
     };
     if let Some(b) = &binding {
-        if b.volume_uuid != f.volume_uuid
+        if !b.volume_uuid.eq_ignore_ascii_case(&f.volume_uuid)
             || b.mount_point != f.mount_point
             || b.scratch_root != root
             || b.pool != f.pool
@@ -219,11 +219,11 @@ pub(crate) fn decide(f: Facts<'_>) -> Decision {
         };
     }
     if let Some(r) = &record {
-        if r.volume_uuid != f.volume_uuid
+        if !r.volume_uuid.eq_ignore_ascii_case(&f.volume_uuid)
             || r.mount_point != f.mount_point
             || r.scratch_root != root
             || binding.as_ref().is_none_or(|b| {
-                r.volume_uuid != b.volume_uuid
+                !r.volume_uuid.eq_ignore_ascii_case(&b.volume_uuid)
                     || r.mount_point != b.mount_point
                     || r.scratch_root != b.scratch_root
                     || r.pool != b.pool

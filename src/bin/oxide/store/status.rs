@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use super::control_io::{
-    atomic_write_private, bounded_read, flock_nonblocking, lease_error, private_file, probe_lock,
+    atomic_write_private, bounded_read, flock_nonblocking, lease_error, observe_lock, private_file,
     read_control_state_if_present, Probe,
 };
 use super::recovery::{boot_session, closed_by_boot, return_path};
@@ -80,7 +80,10 @@ impl SlotSize {
                     crate::cargo_home::size(*bytes),
                     logical.map_or_else(|| "unknown".to_owned(), crate::cargo_home::size)
                 ),
-                None => "size unknown (measured now)".to_owned(),
+                None => logical.map_or_else(
+                    || "size unknown (measured now)".to_owned(),
+                    |bytes| format!("{} logical (measured now)", crate::cargo_home::size(bytes)),
+                ),
             },
             Self::Recorded {
                 allocated_bytes,
@@ -124,6 +127,26 @@ impl SlotSize {
             Self::NotMeasured(reason) => reason.clone(),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn measured_slot_describes_logical_bytes_without_allocated_bytes() {
+    let size = SlotSize::Measured {
+        logical: Some(4096),
+        unique: None,
+        scan: AccountingScan {
+            coverage: oxide_storage::lease::AccountingCoverage::Complete,
+            gaps: Vec::new(),
+            vanished: 0,
+            entries_visited: 1,
+            elapsed_ms: 0,
+            max_entries: 0,
+            max_depth: 0,
+            max_elapsed_ms: 0,
+        },
+    };
+    assert_eq!(size.describe(), "4 KiB logical (measured now)");
 }
 
 /// Compact wall-clock age: seconds, minutes, hours or days.
@@ -713,9 +736,9 @@ impl Store {
                         .filter(|record| {
                             record.active()
                                 && slot.state == SlotOccupancy::Held
-                                && !matches!(
-                                    probe_lock(&self.lock_path(record.id), false),
-                                    Ok(Probe::Held)
+                                && matches!(
+                                    observe_lock(&self.lock_path(record.id)),
+                                    Ok(Probe::Free(_) | Probe::Missing)
                                 )
                         })
                         .map(|record| Interrupted {

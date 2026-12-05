@@ -259,11 +259,10 @@ impl Pool {
                         };
                         return Ok(prelock::LockedOutcome::Retry);
                     }
-                    drop(hold);
-                    let mut leased = self.lease_inner(request)?;
-                    leased.hold = self.pending_hold.take();
-                    self.attach_eviction_notes(&mut leased);
-                    return Ok(prelock::LockedOutcome::Done(leased));
+                    self.deferred_hold_drops.push(hold);
+                    // Unwind the claim before probing again. Pool::drop
+                    // releases this stale hold after releasing the pool lock.
+                    return Ok(prelock::LockedOutcome::Retry);
                 }
                 if self
                     .storage
@@ -1066,7 +1065,9 @@ impl Pool {
         let mut slots = Vec::new();
         let mut incomplete = 0_u64;
         let mut total = 0_u64;
+        let mut evicting = false;
         for slot in &self.ledger.slots {
+            evicting |= measure && slot.state == SlotPersistState::Evicting;
             let measured = if measure {
                 self.deadline.and_then(|deadline| {
                     self.slot_path(slot.id)
@@ -1097,12 +1098,15 @@ impl Pool {
                 accounting: barge_scan(measured),
             });
         }
-        let coverage = if incomplete == 0 {
+        let coverage = if evicting {
+            AccountingCoverage::Unknown
+        } else if incomplete == 0 {
             AccountingCoverage::Complete
         } else {
             AccountingCoverage::Partial
         };
-        let full = (incomplete == 0).then_some(total >= self.config.cap_bytes);
+        let full =
+            (coverage == AccountingCoverage::Complete).then_some(total >= self.config.cap_bytes);
         PoolStatus {
             version: LEASE_VERSION,
             store_id: self.config.store_id.clone(),

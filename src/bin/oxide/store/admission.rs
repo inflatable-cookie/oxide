@@ -2701,9 +2701,11 @@ impl Store {
         }
     }
 
-    pub(super) fn drop_dead_tickets(&self, state: &mut State) -> Result<(), String> {
-        self.remove_dead_waiter_files(self.prepare_dead_waiters(state)?);
-        Ok(())
+    pub(super) fn drop_dead_tickets(&self, state: &mut State) -> Result<bool, String> {
+        let dead = self.prepare_dead_waiters(state)?;
+        let changed = !dead.is_empty();
+        self.remove_dead_waiter_files(dead);
+        Ok(changed)
     }
 }
 
@@ -2747,20 +2749,12 @@ mod marker_tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    fn marker_path(name: &str) -> PathBuf {
-        let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map_or_else(std::env::temp_dir, PathBuf::from);
-        let dir = base.join(format!("oxide-marker-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir.join("yielded")
-    }
-
     /// A read-only probe that holds the marker for an instant must not make
     /// the owner's yield fail.
     #[test]
     fn a_marker_briefly_held_by_a_probe_is_still_taken() {
-        let path = marker_path("brief");
+        let fixture = barge::testing::TempDir::new("oxide-marker-brief").unwrap();
+        let path = fixture.child("yielded");
         let Probe::Free(probe) = probe_lock(&path, true).unwrap() else {
             panic!("a fresh marker is free");
         };
@@ -2776,7 +2770,8 @@ mod marker_tests {
     /// A marker that stays held past the bound is still refused.
     #[test]
     fn a_marker_held_past_the_bound_is_refused() {
-        let path = marker_path("held");
+        let fixture = barge::testing::TempDir::new("oxide-marker-held").unwrap();
+        let path = fixture.child("yielded");
         let Probe::Free(_holder) = probe_lock(&path, true).unwrap() else {
             panic!("a fresh marker is free");
         };

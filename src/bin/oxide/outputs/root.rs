@@ -2,8 +2,8 @@
 
 use super::git::git_would_track;
 use super::receipt::{
-    member_destination, read_marker, safe_absolute, sync_directory, write_private, Marker, Receipt,
-    RootKind, Selected, MARKER_VERSION, MAX_MARKER_BYTES,
+    member_destination, read_marker, safe_absolute, stage_private_file, sync_directory, Marker,
+    Receipt, RootKind, Selected, MARKER_VERSION, MAX_MARKER_BYTES,
 };
 use super::transition::rename_no_replace;
 use super::{Context, TargetState, GITIGNORE_LINE, LOCAL_DIR, LOCAL_ROOT, MARKER, MEMBER, RECIPE};
@@ -567,6 +567,13 @@ pub(in crate::outputs) fn link_state(
         if owned_root(checkout, checkout_id, &root).is_ok() {
             return Ok(TargetState::OwnedLink(root));
         }
+        match fs::symlink_metadata(&root) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(TargetState::Dangling(root))
+            }
+            Err(error) => return Err(format!("cannot inspect {}: {error}", root.display())),
+            Ok(_) => {}
+        }
         // A profile member link selects a distinct subpath beneath the owned
         // root, whose marker lives at the root itself. Ownership is decided by
         // that root marker, never by following an arbitrary ancestor, and the
@@ -574,20 +581,10 @@ pub(in crate::outputs) fn link_state(
         // a candidate list: it grants nothing without the marker.
         for member_root in member_root_candidates(&root) {
             if owned_root(checkout, checkout_id, &member_root).is_ok() {
-                // The root is ours; the member destination is only an owned
-                // link while it actually exists.
-                return Ok(if fs::symlink_metadata(&root).is_ok() {
-                    TargetState::OwnedLink(root)
-                } else {
-                    TargetState::Dangling(root)
-                });
+                return Ok(TargetState::OwnedLink(root));
             }
         }
-        return Ok(if fs::symlink_metadata(&root).is_err() {
-            TargetState::Dangling(root)
-        } else {
-            TargetState::Foreign
-        });
+        return Ok(TargetState::Foreign);
     }
     if !metadata.is_dir() {
         return Ok(TargetState::Foreign);
@@ -1100,9 +1097,7 @@ pub(in crate::outputs) fn create_marker(
     if bytes.len() as u64 > MAX_MARKER_BYTES {
         return Err("the output root marker exceeds its byte limit".to_owned());
     }
-    let temp = root.join(format!(".{MARKER}.tmp-{}", std::process::id()));
-    let _ = fs::remove_file(&temp);
-    write_private(&temp, &bytes)?;
+    let temp = stage_private_file(root, MARKER, &bytes)?;
     publish_marker_file(&temp, &path)?;
     sync_directory(root)?;
     Ok(marker)

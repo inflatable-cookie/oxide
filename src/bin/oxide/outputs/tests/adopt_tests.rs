@@ -186,6 +186,58 @@ fn legacy_whole_target_receipts_switch_via_detach_then_adopt() {
     }
 }
 
+#[test]
+fn detach_restores_a_whole_target_whose_recorded_root_is_absent() {
+    let (fixture, receipt) = legacy_checkout();
+    let store = Store::for_tests(&fixture.root.join("pool"));
+    let context = Context::new(
+        Some(store.control().to_path_buf()),
+        fixture.checkout.clone(),
+    );
+    crate::prune::ensure_ready(&store, &context.workspace).unwrap();
+    write_receipt(store.control(), &receipt).unwrap();
+    let root = receipt.selected().unwrap().root();
+    let offline = fixture.root.join("offline");
+    fs::write(root.join("artifact"), b"kept").unwrap();
+    fs::rename(root, &offline).unwrap();
+
+    assert_eq!(
+        detach_at(&context, || Ok(Some(store.handle_for_tests()))).unwrap(),
+        0
+    );
+    assert!(fs::symlink_metadata(context.link()).unwrap().is_dir());
+    assert!(fs::read_dir(context.link()).unwrap().next().is_none());
+    let detached = read_receipt(store.control(), &context.workspace, &context.checkout_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(detached.state, ReceiptState::Detached);
+    assert!(detached.roots.iter().any(|known| known.root() == root));
+    assert_eq!(fs::read(offline.join("artifact")).unwrap(), b"kept");
+    assert!(!root.exists());
+}
+
+#[test]
+fn detach_restores_profile_members_whose_recorded_root_is_absent() {
+    let fixture = Fixture::new();
+    let members = ["debug", "aarch64-apple-darwin/release"];
+    let (context, receipt, root) = placed_profile(&fixture, &members, &[]);
+    let offline = fixture.root.join("offline");
+    fs::write(root.join("debug/artifact"), b"kept").unwrap();
+    fs::rename(&root, &offline).unwrap();
+
+    let (detached, changed) = detach_profile(&context, &fixture.control, &receipt).unwrap();
+    assert!(changed);
+    assert_eq!(detached.state, ReceiptState::Detached);
+    assert!(detached.roots.iter().any(|known| known.root() == root));
+    for member in members {
+        let path = context.link().join(member);
+        assert!(fs::symlink_metadata(&path).unwrap().is_dir());
+        assert!(fs::read_dir(path).unwrap().next().is_none());
+    }
+    assert_eq!(fs::read(offline.join("debug/artifact")).unwrap(), b"kept");
+    assert!(!root.exists());
+}
+
 /// Contradictory version-1 receipts (successor-only fields or unknown
 /// versions) are refused by both ordinary and read-only readers, and their
 /// bytes never change.

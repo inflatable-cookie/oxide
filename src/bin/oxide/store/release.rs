@@ -127,12 +127,11 @@ impl Store {
     pub fn discard(&self, mut held: Lease) -> Result<(), String> {
         let _cost = front::track();
         let _timing = timing::span(timing::Phase::Release);
-        let _admission = self.release_admission(Some(crate::budget::UNBUDGETED_LOCK_BOUND))?;
-        // Barge refuses to evict a root that is still held. This command is
-        // discarding its own generation, so its cooperative hold is dropped
-        // before the eviction; any child that kept the inherited descriptor
-        // still keeps the root held, and the eviction then refuses as it should.
+        // Dropping the Barge hold can walk the root. Do that outside admission
+        // while the lease's record lock still fences recovery. A descriptor
+        // inherited by a child still prevents Barge from evicting the root.
         drop(held.root_hold.take());
+        let _admission = self.release_admission(Some(crate::budget::UNBUDGETED_LOCK_BOUND))?;
         // Even an evicted removable slot is flushed first: a failed flush
         // retires it held instead of releasing and deleting it.
         if !self.flush_before_idle(&held.slot_id, held.record)? {

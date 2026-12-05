@@ -1250,11 +1250,5 @@ fn random_hex(bytes: usize) -> Result<String, LeaseError> {
     File::open("/dev/urandom")
         .and_then(|mut file| file.read_exact(&mut value))
         .map_err(io_error)?;
-    let mut result = String::with_capacity(bytes * 2);
-    for byte in value {
-        use std::fmt::Write as _;
-        write!(&mut result, "{byte:02x}")
-            .map_err(|_| LeaseError::Io("token encoding failed".into()))?;
-    }
-    Ok(result)
+    Ok(crate::lower_hex(&value))
 }

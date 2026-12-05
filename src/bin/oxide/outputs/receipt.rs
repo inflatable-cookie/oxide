@@ -995,8 +995,6 @@ pub(in crate::outputs) fn receipt_path(control: &Path, checkout_id: &str) -> Pat
 }
 
 pub(in crate::outputs) fn write_receipt(control: &Path, receipt: &Receipt) -> Result<(), String> {
-    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-
     receipt.validate(&receipt.checkout, &receipt.checkout_id)?;
     // One critical section for the registry and the receipt. The registry's
     // revision advances before the changed receipt becomes visible.
@@ -1010,16 +1008,26 @@ pub(in crate::outputs) fn write_receipt(control: &Path, receipt: &Receipt) -> Re
         return Err("the output receipt exceeds its byte limit".to_owned());
     }
     let path = receipt_path(control, &receipt.checkout_id);
-    // Only the admission-lock holder writes, but a stale temp file from a
-    // killed process can still carry this PID: each candidate name is tried
-    // exclusively, so no writer ever appends to another's file.
+    let temp = stage_private_file(&directory, &receipt.checkout_id, &bytes)?;
+    fs::rename(&temp, &path).map_err(|error| {
+        let _ = fs::remove_file(&temp);
+        format!("cannot publish the output receipt: {error}")
+    })?;
+    sync_directory(&directory)?;
+    crate::prune::finish_receipt(control, receipt)
+}
+
+/// Stage a synced private file beside its destination. Each name is tried
+/// exclusively because a killed writer may leave a file with the same PID.
+pub(in crate::outputs) fn stage_private_file(
+    directory: &Path,
+    name: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     let (temp, mut file) = loop {
         let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-        let temp = directory.join(format!(
-            ".{}.tmp-{}-{seq}",
-            receipt.checkout_id,
-            std::process::id()
-        ));
+        let temp = directory.join(format!(".{name}.tmp-{}-{seq}", std::process::id()));
         match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1032,17 +1040,11 @@ pub(in crate::outputs) fn write_receipt(control: &Path, receipt: &Receipt) -> Re
             Err(error) => return Err(format!("cannot write {}: {error}", temp.display())),
         }
     };
-    if let Err(error) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
         let _ = fs::remove_file(&temp);
         return Err(format!("cannot write {}: {error}", temp.display()));
     }
-    drop(file);
-    fs::rename(&temp, &path).map_err(|error| {
-        let _ = fs::remove_file(&temp);
-        format!("cannot publish the output receipt: {error}")
-    })?;
-    sync_directory(&directory)?;
-    crate::prune::finish_receipt(control, receipt)
+    Ok(temp)
 }
 
 pub(crate) fn receipt_path_public(control: &Path, checkout_id: &str) -> PathBuf {
@@ -1122,25 +1124,6 @@ pub(in crate::outputs) fn read_marker(root: &Path) -> Result<Marker, String> {
         .validate()
         .map_err(|reason| format!("{} is invalid ({reason})", path.display()))?;
     Ok(marker)
-}
-
-pub(in crate::outputs) fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut file = match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(error) => return Err(format!("cannot create {}: {error}", path.display())),
-    };
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(|error| {
-            let _ = fs::remove_file(path);
-            format!("cannot write {}: {error}", path.display())
-        })
 }
 
 pub(in crate::outputs) fn sync_directory(path: &Path) -> Result<(), String> {

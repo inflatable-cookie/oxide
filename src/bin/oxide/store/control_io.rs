@@ -693,14 +693,19 @@ pub(crate) fn atomic_write_private(dir: &Path, name: &str, bytes: &[u8]) -> std:
 /// The data is durable in a private temporary file. Publishing it requires
 /// only the rename and directory sync. A stale preparation unlinks its temp.
 pub(super) struct StagedWrite {
-    temp: PathBuf,
+    temp: Option<PathBuf>,
     dest: PathBuf,
     dir: File,
 }
 
 impl StagedWrite {
-    pub(super) fn publish(self) -> std::io::Result<()> {
-        fs::rename(&self.temp, &self.dest)?;
+    pub(super) fn publish(mut self) -> std::io::Result<()> {
+        let temp = self
+            .temp
+            .as_ref()
+            .expect("staged write has a temporary file");
+        fs::rename(temp, &self.dest)?;
+        self.temp = None;
         let _flush = oxide_storage::lease::admission_cost::front::span(
             oxide_storage::lease::admission_cost::front::Phase::Flush,
         );
@@ -710,7 +715,9 @@ impl StagedWrite {
 
 impl Drop for StagedWrite {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.temp);
+        if let Some(temp) = &self.temp {
+            let _ = fs::remove_file(temp);
+        }
     }
 }
 
@@ -733,7 +740,7 @@ pub(super) fn stage_private_write(
         .custom_flags(libc::O_NOFOLLOW)
         .open(&temp)?;
     let staged = StagedWrite {
-        temp,
+        temp: Some(temp),
         dest: dir.join(name),
         dir: directory,
     };
