@@ -504,7 +504,7 @@ and executes a remote run; Oxide builds the request and maps the result
 ([`platform/`](../../../src/bin/oxide/platform/mod.rs)).
 
 - Barge parses `<platform>[+<need>]...` through `PlatformRequirement::parse`
-  (see [Barge's platform strings](https://github.com/inflatable-cookie/barge/blob/d6020d06b65f82477a94135259ace271de397e72/docs/knowledge/runs.md#platform-strings)
+  (see [Barge's platform strings](https://github.com/inflatable-cookie/barge/blob/ad6f6fba81374e5f736982263e7965c0a3f63830/docs/knowledge/runs.md#platform-strings)
   for the need suffixes and units). The base `<platform>` takes `os-arch`,
   `os-any`, `any-arch` and `any`; bare `linux`, `darwin` or `macos` means that
   OS on any architecture, `arm64`/`aarch64` means `any-arm64`, `amd64`/`x86_64`
@@ -520,8 +520,8 @@ and executes a remote run; Oxide builds the request and maps the result
   once every installed Oxide and Effigy includes this pin: an older client
   disables the host display on an unknown `host` key.
 - Target and machine registries are forward-compatible with newer Barge schemas
-  (see [Barge's targets](https://github.com/inflatable-cookie/barge/blob/d6020d06b65f82477a94135259ace271de397e72/docs/knowledge/runs.md#targets)
-  and [consumption contract](https://github.com/inflatable-cookie/barge/blob/d6020d06b65f82477a94135259ace271de397e72/docs/knowledge/contracts/consumption.md)):
+  (see [Barge's targets](https://github.com/inflatable-cookie/barge/blob/ad6f6fba81374e5f736982263e7965c0a3f63830/docs/knowledge/runs.md#targets)
+  and [consumption contract](https://github.com/inflatable-cookie/barge/blob/ad6f6fba81374e5f736982263e7965c0a3f63830/docs/knowledge/contracts/consumption.md)):
   `run-targets.json` ignores unknown top-level keys and skips target entries
   that carry unknown fields, and `machines.json` ignores unknown fields and
   keeps them when rewritten.
@@ -547,7 +547,7 @@ and executes a remote run; Oxide builds the request and maps the result
   target comes first (a sleeping one is woken), and the unlocked host display
   takes the run only when no remote display target qualifies. A full remote
   display target is waited for within the capacity wait before the host is used.
-  [Barge's placement order and live-state filters](https://github.com/inflatable-cookie/barge/blob/d6020d06b65f82477a94135259ace271de397e72/docs/knowledge/runs.md#resolution-order)
+  [Barge's placement order and live-state filters](https://github.com/inflatable-cookie/barge/blob/ad6f6fba81374e5f736982263e7965c0a3f63830/docs/knowledge/runs.md#resolution-order)
 - Oxide shows wait positions for the host or machine and prints Barge's
   explanation once as `oxide: placement: …`, including any skipped-target notes
   (such as a `run-targets.json` entry skipped for an unknown field). Ctrl-C
@@ -740,9 +740,9 @@ the run, and the remote machine does not keep it. The client must stay connected
 through `prepare` to answer relay requests. A denied or unavailable credential
 fails preparation and follows the matching-host fallback or exits 75 as above.
 
-See Barge's [version 2 places and phases](https://github.com/inflatable-cookie/barge/blob/d6020d06b65f82477a94135259ace271de397e72/docs/knowledge/runs.md#version-2-places-and-phases),
-its [remote execution contract](https://github.com/inflatable-cookie/barge/blob/d6020d06b65f82477a94135259ace271de397e72/docs/knowledge/runs.md#remote-execution)
-and the [migration example](https://github.com/inflatable-cookie/barge/blob/d6020d06b65f82477a94135259ace271de397e72/docs/knowledge/contracts/consumption.md#migrating-remote-runs-to-v2).
+See Barge's [version 2 places and phases](https://github.com/inflatable-cookie/barge/blob/ad6f6fba81374e5f736982263e7965c0a3f63830/docs/knowledge/runs.md#version-2-places-and-phases),
+its [remote execution contract](https://github.com/inflatable-cookie/barge/blob/ad6f6fba81374e5f736982263e7965c0a3f63830/docs/knowledge/runs.md#remote-execution)
+and the [migration example](https://github.com/inflatable-cookie/barge/blob/ad6f6fba81374e5f736982263e7965c0a3f63830/docs/knowledge/contracts/consumption.md#migrating-remote-runs-to-v2).
 
 Output streams live to stdout and stderr. Barge sends a keepalive after 15
 seconds of quiet; the client enforces a 60-second idle timeout for daemons that

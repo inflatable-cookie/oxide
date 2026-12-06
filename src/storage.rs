@@ -513,6 +513,7 @@ impl Storage {
             },
             soft_cap_bytes: config.soft_cap_bytes,
             counts_toward_reserve: true,
+            extra: std::collections::BTreeMap::new(),
         };
         let differing = area.record().differing_fields(&proposed);
         let volume = area.volume().spec();
@@ -1745,6 +1746,47 @@ mod tests {
         let error = fixture.storage.declare(&fixture.pool()).unwrap_err();
         assert!(error.starts_with("volume Builds:"), "{error}");
         assert_eq!(std::fs::read(path).unwrap(), b"not json");
+    }
+
+    #[test]
+    fn volume_read_accepts_unknown_operator_fields() {
+        let fixture = Fixture::new("storage-forward-compatible-volume");
+        fixture.storage.declare(&fixture.pool()).unwrap();
+        let path = fixture.temp.path().join("state/volumes.json");
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let volumes = document["volumes"].as_array_mut().unwrap();
+        volumes[0]["future_field"] = serde_json::json!({ "setting": 1024 });
+        std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+
+        let volume = fixture.storage.volume("Builds").expect("read volume");
+        assert_eq!(volume.name(), "Builds");
+    }
+
+    #[test]
+    fn area_declarations_accept_unknown_operator_fields() {
+        let fixture = Fixture::new("storage-forward-compatible-area");
+        fixture.storage.declare(&fixture.pool()).unwrap();
+        let path = std::fs::read_dir(fixture.temp.path().join("state/areas"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        document["future_field"] = serde_json::json!({ "setting": 1024 });
+        std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+
+        assert!(fixture
+            .storage
+            .existing_area(&fixture.pool())
+            .unwrap()
+            .is_some());
+        fixture.storage.declare(&fixture.pool()).unwrap();
+        let retained: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(retained["future_field"], document["future_field"]);
     }
 
     #[test]

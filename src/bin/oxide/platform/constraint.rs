@@ -3,7 +3,11 @@
 use barge::run::{Platform, PlatformConstraint, PlatformRequirement};
 
 pub(crate) fn parse(value: &str) -> Result<PlatformRequirement, String> {
-    PlatformRequirement::parse(value).map_err(|error| error.to_string())
+    let requirement = PlatformRequirement::parse(value).map_err(|error| error.to_string())?;
+    if requirement.image.is_some() {
+        return Err(format!("unknown need \"image\" in {value:?}"));
+    }
+    Ok(requirement)
 }
 
 pub(super) fn host() -> Platform {

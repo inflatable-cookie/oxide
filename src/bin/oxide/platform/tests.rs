@@ -168,6 +168,7 @@ impl Fixture {
         let request = RunRequest {
             platform: PlatformConstraint::Any,
             needs: Capabilities::default(),
+            image: None,
             source: RunSource {
                 repo: "other".to_owned(),
                 base: "0000000".to_owned(),
@@ -179,6 +180,7 @@ impl Fixture {
             command: Vec::new(),
             cwd: None,
             env: BTreeMap::new(),
+            env_place_defaults: BTreeMap::new(),
             budget: Duration::from_secs(1),
             fallback: Fallback::RemoteOnly,
             container_project: None,
@@ -533,7 +535,7 @@ fn platform_flag_uses_barges_grammar() {
         let selected = select(&flag, |_| None).unwrap().unwrap();
         assert_eq!(selected.platform.unwrap().1, expected, "--platform {value}");
     }
-    for value in ["unknown", "invalid", "any+dispaly"] {
+    for value in ["unknown", "invalid", "any+dispaly", "any+image=oxide-rust"] {
         let flag = invocation("check", &["--platform", value]);
         let error = select(&flag, |_| None).unwrap_err();
         assert!(error.contains("--platform"), "{error}");
@@ -576,6 +578,7 @@ impl RemoteStateProbe for AvailableMemory<'_> {
                 ..RemoteLoad::default()
             }),
             run_capabilities: Vec::new(),
+            run_images: Vec::new(),
         }
     }
 }
@@ -3994,6 +3997,7 @@ impl RemoteStateProbe for LabeledProbe {
             }),
             labels: self.labels.clone(),
             run_capabilities: Vec::new(),
+            run_images: Vec::new(),
         }
     }
 }

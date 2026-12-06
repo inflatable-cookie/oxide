@@ -341,6 +341,7 @@ fn dispatch(
     let mut request = RunRequest {
         platform: requirement.platform,
         needs: requirement.needs,
+        image: None,
         // A source refusal only needs local placement verification; this is
         // replaced with the snapshot before any normal placement request.
         source: RunSource {
@@ -357,6 +358,7 @@ fn dispatch(
         command: Vec::new(),
         cwd,
         env: std::collections::BTreeMap::new(),
+        env_place_defaults: std::collections::BTreeMap::new(),
         budget: Duration::from_millis(budget::MAX_DURATION_MS),
         fallback,
         container_project: None,
