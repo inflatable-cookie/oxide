@@ -122,12 +122,25 @@ oxide exec [--manifest-path <Cargo.toml>] [--profile quick|debug|release] [--out
 ### Version identity
 
 `oxide --version` prints the package identity, a build line and a provenance
-line. An installer-stamped build carries the authenticated source pin and a
-per-build instance. Provenance is `verified` only when the newest receipt under
-this account's `~/.local/state/oxide/install/` names the running executable,
-with the same pin and instance, and matching size and SHA-256. Otherwise the line
-says `unverified` with the reason. An unstamped build says `unknown`. The binary
-digest and the receipt digest are reported under separate labels.
+line. An installer-stamped build (`OXIDE_BUILD_PIN` and `OXIDE_BUILD_INSTANCE`)
+carries the authenticated source pin and a per-build instance. Provenance is
+`verified` only when the newest receipt under this account's
+`~/.local/state/oxide/install/` names the running executable, with the same pin
+and instance, and matching size and SHA-256. Otherwise the line says `unverified`
+with the reason. The binary digest and the receipt digest are reported under
+separate labels.
+
+A published release build carries a separate release stamp: `OXIDE_RELEASE_PIN`
+(the commit the requested release tag resolves to) and `OXIDE_RELEASE_TAG`. Only
+`.github/workflows/release-binaries.yml` sets them. The build line names the
+commit and tag, and provenance says the build is a published release artifact to
+check against the release's `SHA256SUMS.txt`, not verified locally. A release
+stamp never reports `verified` and never matches an install receipt. An installer
+stamp wins if both are present. A build with neither says `unknown`.
+
+The hidden `__oxide-build-identity` probe reports only the installer stamp. A
+release-stamped binary reports `null` for both fields, so the installer refuses
+it as it refuses an unstamped build, and the installer's checks are unchanged.
 
 ## Profiles and strategies
 

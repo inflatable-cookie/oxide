@@ -22,7 +22,6 @@
 //! `git` or touches the network.
 
 use crate::handoff::{self, CANDIDATE_MAX_BYTES};
-use std::fmt::Write as _;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -36,8 +35,18 @@ use std::path::{Path, PathBuf};
 const EMBEDDED_PIN: Option<&str> = option_env!("OXIDE_BUILD_PIN");
 const EMBEDDED_INSTANCE: Option<&str> = option_env!("OXIDE_BUILD_INSTANCE");
 
+// The release workflow sets `OXIDE_RELEASE_PIN` (the commit the requested tag
+// resolves to) and `OXIDE_RELEASE_TAG` for published artifacts only. It is a
+// separate stamp: a release build carries no installer stamp, so it can never
+// match an install receipt, and the installer's pin and instance are untouched.
+const EMBEDDED_RELEASE_PIN: Option<&str> = option_env!("OXIDE_RELEASE_PIN");
+const EMBEDDED_RELEASE_TAG: Option<&str> = option_env!("OXIDE_RELEASE_TAG");
+
 /// The hidden, effect-free probe the installer runs on the built binary, so
 /// it only writes a receipt for a build whose stamp is the one it supplied.
+/// It reports the installer stamp alone. A release stamp is not reported, so
+/// the installer refuses a release-stamped binary exactly as it refuses an
+/// unstamped one.
 pub const IDENTITY_PROBE: &str = "__oxide-build-identity";
 
 /// `main` answers the installer's build-identity probe before any other work.
@@ -71,21 +80,42 @@ pub fn print_identity() {
         env!("CARGO_PKG_VERSION"),
         env!("CARGO_PKG_NAME")
     );
-    match (wellformed_pin(EMBEDDED_PIN), wellformed_instance(EMBEDDED_INSTANCE)) {
-        (Some(pin), Some(instance)) => {
-            let _ = writeln!(text, "  build: source pin {pin}, installer instance {instance}");
-            let running = std::env::current_exe().ok();
-            let home = crate::config::Facts::from_env().account_home();
-            let provenance = provenance_in(running.as_deref(), home.as_deref(), pin, instance);
-            let _ = writeln!(text, "  provenance: {}", provenance.describe());
-        }
-        _ => text.push_str(
-            "  build: source pin unknown (this build carries no installer stamp)\n  provenance: unknown (an unstamped build cannot name its source)\n",
-        ),
-    }
+    let installer = wellformed_pin(EMBEDDED_PIN).zip(wellformed_instance(EMBEDDED_INSTANCE));
+    let release = wellformed_pin(EMBEDDED_RELEASE_PIN)
+        .map(|commit| (commit, wellformed_tag(EMBEDDED_RELEASE_TAG)));
+    text.push_str(&identity_lines(installer, release, |pin, instance| {
+        let running = std::env::current_exe().ok();
+        let home = crate::config::Facts::from_env().account_home();
+        provenance_in(running.as_deref(), home.as_deref(), pin, instance)
+    }));
     let mut stdout = std::io::stdout();
     let _ = stdout.write_all(text.as_bytes());
     let _ = stdout.flush();
+}
+
+/// The build and provenance lines for the stamps a build carries. An installer
+/// stamp wins when both are present, and only it reaches `verify`. A release
+/// stamp never does: it names the commit and says the provenance is the
+/// published artifact, to be checked against the release's checksums.
+fn identity_lines(
+    installer: Option<(&str, &str)>,
+    release: Option<(&str, Option<&str>)>,
+    verify: impl FnOnce(&str, &str) -> Provenance,
+) -> String {
+    if let Some((pin, instance)) = installer {
+        let provenance = verify(pin, instance);
+        return format!(
+            "  build: source pin {pin}, installer instance {instance}\n  provenance: {}\n",
+            provenance.describe()
+        );
+    }
+    if let Some((commit, tag)) = release {
+        let tag = tag.map_or_else(String::new, |tag| format!(", tag {tag}"));
+        return format!(
+            "  build: release commit {commit}{tag}\n  provenance: published release artifact, not verified locally; check its SHA-256 against the release's SHA256SUMS.txt\n"
+        );
+    }
+    "  build: source pin unknown (this build carries no installer stamp)\n  provenance: unknown (an unstamped build cannot name its source)\n".to_owned()
 }
 
 /// A lowercase 40-hex commit, the only shape the installer writes.
@@ -96,6 +126,18 @@ fn wellformed_pin(pin: Option<&str>) -> Option<&str> {
 /// A lowercase 32-hex (128-bit) nonce.
 fn wellformed_instance(instance: Option<&str>) -> Option<&str> {
     instance.filter(|instance| instance.len() == 32 && hex(instance))
+}
+
+/// A release tag name: `v` followed by semver-shaped characters.
+fn wellformed_tag(tag: Option<&str>) -> Option<&str> {
+    tag.filter(|tag| {
+        tag.len() > 1
+            && tag.len() <= 64
+            && tag.starts_with('v')
+            && tag
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+'))
+    })
 }
 
 fn hex(text: &str) -> bool {
@@ -523,5 +565,64 @@ mod tests {
         assert_eq!(wellformed_instance(Some(&INSTANCE[..31])), None);
         assert_eq!(wellformed_instance(Some(&"A".repeat(32))), None);
         assert_eq!(wellformed_instance(Some(&"g".repeat(32))), None);
+    }
+
+    const COMMIT: &str = "89abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn a_release_stamp_names_the_commit_and_tag_and_never_verifies() {
+        let text = identity_lines(None, Some((COMMIT, Some("v0.7.0"))), |_, _| {
+            unreachable!("a release stamp is never verified against a receipt")
+        });
+        assert_eq!(
+            text,
+            "  build: release commit 89abcdef0123456789abcdef0123456789abcdef, tag v0.7.0\n  provenance: published release artifact, not verified locally; check its SHA-256 against the release's SHA256SUMS.txt\n"
+        );
+        assert!(!text.contains("verified install receipt"));
+        assert!(!text.contains("source pin"));
+    }
+
+    #[test]
+    fn a_release_stamp_without_a_wellformed_tag_still_names_the_commit() {
+        let text = identity_lines(None, Some((COMMIT, None)), |_, _| unreachable!());
+        assert!(text.starts_with(&format!("  build: release commit {COMMIT}\n")));
+        assert!(text.contains("not verified locally"));
+        assert!(wellformed_tag(Some("0.7.0")).is_none());
+        assert!(wellformed_tag(Some("v")).is_none());
+        assert!(wellformed_tag(Some("v0.7.0 x")).is_none());
+        assert!(wellformed_tag(Some("v0.7.0\n")).is_none());
+        assert!(wellformed_tag(Some(&format!("v{}", "1".repeat(64)))).is_none());
+        assert_eq!(
+            wellformed_tag(Some("v0.7.0-rc.1+build")),
+            Some("v0.7.0-rc.1+build")
+        );
+        assert_eq!(wellformed_pin(Some(&COMMIT.to_uppercase())), None);
+    }
+
+    #[test]
+    fn an_installer_stamp_keeps_its_verify_path_and_wins_over_a_release_stamp() {
+        let text = identity_lines(
+            Some((PIN, INSTANCE)),
+            Some((COMMIT, Some("v0.7.0"))),
+            |pin, instance| {
+                assert_eq!((pin, instance), (PIN, INSTANCE));
+                Provenance::Unverified {
+                    reason: "fixture".to_owned(),
+                }
+            },
+        );
+        assert_eq!(
+            text,
+            format!(
+                "  build: source pin {PIN}, installer instance {INSTANCE}\n  provenance: unverified (fixture); this build is not authenticated as the receipt's installed binary\n"
+            )
+        );
+    }
+
+    #[test]
+    fn an_unstamped_build_still_says_unknown() {
+        let text = identity_lines(None, None, |_, _| unreachable!());
+        assert!(text.contains("source pin unknown"));
+        assert!(text.contains("provenance: unknown"));
     }
 }
