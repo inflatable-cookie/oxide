@@ -1764,6 +1764,32 @@ mod tests {
     }
 
     #[test]
+    fn area_declarations_accept_unknown_operator_fields() {
+        let fixture = Fixture::new("storage-forward-compatible-area");
+        fixture.storage.declare(&fixture.pool()).unwrap();
+        let path = std::fs::read_dir(fixture.temp.path().join("state/areas"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        document["future_field"] = serde_json::json!({ "setting": 1024 });
+        std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+
+        assert!(fixture
+            .storage
+            .existing_area(&fixture.pool())
+            .unwrap()
+            .is_some());
+        fixture.storage.declare(&fixture.pool()).unwrap();
+        let retained: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(retained["future_field"], document["future_field"]);
+    }
+
+    #[test]
     fn a_second_declaration_that_differs_is_refused_by_name() {
         let fixture = Fixture::new("storage-differ");
         fixture.storage.declare(&fixture.pool()).expect("area");

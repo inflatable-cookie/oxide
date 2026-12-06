@@ -535,7 +535,7 @@ fn platform_flag_uses_barges_grammar() {
         let selected = select(&flag, |_| None).unwrap().unwrap();
         assert_eq!(selected.platform.unwrap().1, expected, "--platform {value}");
     }
-    for value in ["unknown", "invalid", "any+dispaly"] {
+    for value in ["unknown", "invalid", "any+dispaly", "any+image=oxide-rust"] {
         let flag = invocation("check", &["--platform", value]);
         let error = select(&flag, |_| None).unwrap_err();
         assert!(error.contains("--platform"), "{error}");

@@ -15,8 +15,8 @@ storage invariants still apply.
 revision in `Cargo.toml` and `Cargo.lock`. Only test builds request Barge's
 `testing` feature.
 
-The pinned Barge reads shared operator files with unknown fields and entries
-without rejecting them, and preserves them on writes. Applied move and bind
+The pinned Barge reads shared operator files with unknown fields without
+rejecting them, and preserves those fields on writes. Applied move and bind
 plans remain strict.
 
 [Platform runs](workflow.md#platform-runs) use Barge's own account

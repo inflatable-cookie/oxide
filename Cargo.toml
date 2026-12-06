@@ -17,7 +17,7 @@ readme = "README.md"
 # volumes, declared areas, marked roots, cooperative holds, durable pins,
 # byte-pressure pruning, idle LRU eviction, marker-checked trash and scratch;
 # Oxide keeps its Cargo front door, slots, leases, recipes and output member
-# links. Barge's serde, serde_json and libc dependencies are already pinned here.
+# links.
 barge = { version = "0.1.0", git = "https://github.com/inflatable-cookie/barge", rev = "ad6f6fba81374e5f736982263e7965c0a3f63830" }
 # Platform runs (oxide#384): the machine registry and the remote run client,
 # at the same revision as `barge`.
