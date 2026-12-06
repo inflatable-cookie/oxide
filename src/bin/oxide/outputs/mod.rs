@@ -283,6 +283,17 @@ impl Context {
         }
     }
 
+    /// Whether this checkout is positively identified on the registered permanent drive.
+    /// Unknown registration or device identity stays false so existing warnings remain.
+    pub(in crate::outputs) fn checkout_on_permanent_drive(&self) -> bool {
+        self.control()
+            .and_then(|control| removable::read_registration(control).ok().flatten())
+            .is_some_and(|registration| {
+                registration.mode == DriveMode::Permanent
+                    && adopt::same_volume(&self.workspace, &registration.mount_point) == Some(true)
+            })
+    }
+
     pub(in crate::outputs) fn receipt(&self) -> Result<Option<Receipt>, String> {
         match self.control() {
             None => Ok(None),

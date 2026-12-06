@@ -1133,8 +1133,10 @@ to the registered drive, and Oxide owns the links that point there.
   absent (a dangling link counts as present), and the checkout is not known to be
   on the registered drive's volume. Oxide compares device identity, not path
   prefixes; if identity is unavailable it still converts. Skipping conversion
-  leaves no receipt or destination in the slot key. Each build prints the existing
-  one-line unconverted warning, which mentions explicit adoption. Already adopted
+  leaves no receipt or destination in the slot key. A checkout positively identified
+  on the permanent drive stays unconverted without a build warning; `oxide outputs
+  status` and `oxide status` explain why. Other unconverted checkouts keep the
+  existing one-line warning, which mentions explicit adoption. Already adopted
   checkouts stay adopted; use `oxide outputs detach` to opt out. Explicit adoption
   remains available on the drive. The conversion creates the profile
   layout under the barrier and the admission lock, moves no existing output, and

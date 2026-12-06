@@ -1,4 +1,5 @@
 use super::*;
+use crate::outputs::plan::output_status_lines;
 use std::fs;
 use std::os::unix::fs::{symlink, MetadataExt};
 use std::path::Path;
@@ -622,6 +623,71 @@ fn a_concurrent_creator_is_kept_and_whole_target_is_unchanged() {
     assert_eq!(binding.outcome.root, None);
     assert!(!unconfigured.checkout.join("target").exists());
     assert!(!receipt_path(plain_store.control(), &context_id(&unconfigured)).exists());
+}
+
+#[test]
+fn permanent_drive_local_unconverted_checkouts_are_quiet_but_off_drive_ones_warn() {
+    let local = Fixture::in_tree("", "/target\n/.oxide-outputs/\n");
+    let local_store = pool_store(&local.root.join("pool"));
+    let local_control = local_store.owner_control().to_path_buf();
+    register_at(&local, &local_control, DriveMode::Permanent);
+    let registration_path = local_control.join("removable.json");
+    let mut registration: removable::Registration =
+        serde_json::from_slice(&fs::read(&registration_path).unwrap()).unwrap();
+    registration.mount_point = local.root.clone();
+    fs::write(
+        &registration_path,
+        serde_json::to_vec(&registration).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        same_volume(&local.checkout, &registration.mount_point),
+        Some(true)
+    );
+
+    let binding = bind_for_command(&local_store, &local.checkout, 0, None, None, false).unwrap();
+    assert_eq!(binding.outcome.warnings, Vec::<String>::new());
+    assert_eq!(binding.outcome.note, None);
+    let local_context = Context::new(Some(local_control), local.checkout.clone());
+    let lines = output_status_lines(&local_context).unwrap();
+    assert!(
+        lines[0].contains("stays unconverted because it already lives on the permanent drive"),
+        "{lines:?}"
+    );
+
+    let off_drive = Fixture::in_tree("", "/target\n/.oxide-outputs/\n");
+    let off_drive_store = pool_store(&off_drive.root.join("pool"));
+    let off_drive_control = off_drive_store.owner_control().to_path_buf();
+    register_at(&off_drive, &off_drive_control, DriveMode::Permanent);
+    let registration_path = off_drive_control.join("removable.json");
+    let mut registration: removable::Registration =
+        serde_json::from_slice(&fs::read(&registration_path).unwrap()).unwrap();
+    registration.mount_point = Path::new("/dev").to_path_buf();
+    fs::write(
+        &registration_path,
+        serde_json::to_vec(&registration).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        same_volume(&off_drive.checkout, &registration.mount_point),
+        Some(false)
+    );
+
+    let binding =
+        bind_for_command(&off_drive_store, &off_drive.checkout, 0, None, None, false).unwrap();
+    assert_eq!(binding.outcome.warnings.len(), 1);
+    assert!(binding.outcome.warnings[0].contains("this checkout is not converted"));
+    assert_eq!(
+        binding.outcome.note.as_deref(),
+        Some("outputs not converted")
+    );
+    let off_drive_context = Context::new(Some(off_drive_control), off_drive.checkout.clone());
+    let lines = output_status_lines(&off_drive_context).unwrap();
+    assert!(
+        lines[0].contains("this checkout is not converted")
+            && lines[0].contains("oxide outputs plan"),
+        "{lines:?}"
+    );
 }
 
 /// P4, ROOT check: the same refusal through the PRODUCTION planning path.
