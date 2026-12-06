@@ -1,0 +1,279 @@
+use super::*;
+use crate::prune::{
+    compact, mark_incomplete, note_reservation, output_area, ready_registry, seed_test_registry,
+    write_registry, MAX_ROWS, ROW_LIMIT,
+};
+use std::os::unix::fs::PermissionsExt;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+struct Fixture {
+    _temp: barge::testing::TempDir,
+    store: Store,
+    checkout: PathBuf,
+    root: barge::Root,
+    area: barge::Area,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let temp = barge::testing::TempDir::new("oxide-expiry").unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let checkout = home.join("checkout");
+        fs::create_dir(&checkout).unwrap();
+        let store = Store::for_tests(&home.join("pool"));
+        let control = store.owner_control();
+        seed_test_registry(control).unwrap();
+        let selected = Selected {
+            kind: RootKind::External,
+            root: home.join("oxide-outputs/placeholder"),
+            volume_uuid: checkout_volume_uuid(&home),
+            nonce: None,
+            generation: 1,
+        };
+        let area = output_area(control, &selected).unwrap();
+        let root = area.create_root("outputs").unwrap();
+        area.pin(&root.id, "selected by Oxide").unwrap();
+        let fixture = Self {
+            _temp: temp,
+            store,
+            checkout,
+            root,
+            area,
+        };
+        fixture.write_marker(checkout_volume_uuid(&fixture.checkout).as_deref());
+        fixture
+    }
+
+    fn write_marker(&self, checkout_uuid: Option<&str>) {
+        let marker = serde_json::json!({
+            "version": "oxide.outputs.root/2",
+            "checkout": self.checkout,
+            "checkout_id": crate::identity::digest(&self.checkout.to_string_lossy()),
+            "label": "checkout",
+            "recipe": outputs::RECIPE_PUBLIC,
+            "kind": "external",
+            "volume_uuid": self.area.volume().spec().uuid,
+            "nonce": "a".repeat(32),
+            "checkout_volume_uuid": checkout_uuid,
+            "generation": 1,
+            "created_ms": 1,
+        });
+        let path = self.root.path.join(outputs::MARKER);
+        fs::write(&path, serde_json::to_vec(&marker).unwrap()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn control(&self) -> &Path {
+        self.store.owner_control()
+    }
+
+    fn preview(&self, registry: &Registry) -> Preview {
+        preview(
+            self.control(),
+            registry,
+            Policy::current(7),
+            Instant::now() + SNAPSHOT_TIME,
+        )
+    }
+}
+
+#[test]
+fn gone_checkout_releases_a_recorded_pin() {
+    let fixture = Fixture::new();
+    let mut registry = ready_registry(fixture.control()).unwrap();
+    let owner = owner(&fixture.root.path, &fixture.root.id, &[]).unwrap();
+    let marker = owner.marker;
+    registry.rows.push(
+        serde_json::from_value(serde_json::json!({
+            "checkout_id": marker.checkout_id,
+            "checkout": fixture.checkout,
+            "checkout_volume_uuid": owner.checkout_uuid,
+            "receipt": outputs::receipt_path_public(fixture.control(), &marker.checkout_id),
+            "member": "debug",
+            "root": fixture.root.path,
+            "barge_id": fixture.root.id,
+            "root_kind": "external",
+            "volume_uuid": marker.volume_uuid(),
+            "recipe": outputs::RECIPE_PUBLIC,
+            "nonce": marker.nonce(),
+            "generation": marker.generation(),
+            "marker_digest": owner.digest,
+            "selected": true,
+            "pending": false,
+        }))
+        .unwrap(),
+    );
+    write_registry(fixture.control(), &registry).unwrap();
+    fs::remove_dir(&fixture.checkout).unwrap();
+    let plan = fixture.preview(&registry);
+    assert_eq!(plan.roots.len(), 1);
+    assert_eq!(
+        plan.roots[0].expiry.as_ref().unwrap().reason,
+        Reason::CheckoutGone
+    );
+    assert_eq!(
+        apply_plan(
+            &fixture.store,
+            &registry,
+            &plan,
+            Policy::current(7),
+            Instant::now() + SNAPSHOT_TIME,
+            false
+        )
+        .unwrap(),
+        0
+    );
+    assert!(!fixture.root.path.exists());
+    assert_eq!(ready_registry(fixture.control()).unwrap().rows, []);
+}
+
+#[test]
+fn unregistered_owned_root_expires_but_a_hold_protects_it() {
+    let fixture = Fixture::new();
+    let registry = ready_registry(fixture.control()).unwrap();
+    fs::remove_dir(&fixture.checkout).unwrap();
+    let plan = fixture.preview(&registry);
+    assert_eq!(plan.roots.len(), 1);
+    let hold = fixture
+        .area
+        .hold(&fixture.root.id, barge::Mode::Shared)
+        .unwrap();
+    assert_eq!(fixture.preview(&registry).roots, []);
+    assert_eq!(
+        apply_plan(
+            &fixture.store,
+            &registry,
+            &plan,
+            Policy::current(7),
+            Instant::now() + SNAPSHOT_TIME,
+            false
+        )
+        .unwrap(),
+        1
+    );
+    assert!(
+        fixture
+            .area
+            .list_without_bytes()
+            .unwrap()
+            .get(&fixture.root.id)
+            .unwrap()
+            .pinned
+    );
+    drop(hold);
+    assert_eq!(
+        apply_plan(
+            &fixture.store,
+            &registry,
+            &plan,
+            Policy::current(7),
+            Instant::now() + SNAPSHOT_TIME,
+            false
+        )
+        .unwrap(),
+        0
+    );
+    assert!(!fixture.root.path.exists());
+}
+
+#[test]
+fn unknown_checkout_volume_and_missing_parent_keep_roots() {
+    let mut fixture = Fixture::new();
+    let registry = ready_registry(fixture.control()).unwrap();
+    fixture.write_marker(Some("00000000-0000-0000-0000-000000000000"));
+    fs::remove_dir(&fixture.checkout).unwrap();
+    assert_eq!(fixture.preview(&registry).roots, []);
+    fixture.checkout = fixture.checkout.join("unreadable-child");
+    fixture.write_marker(
+        checkout_volume_uuid(fixture.checkout.parent().unwrap().parent().unwrap()).as_deref(),
+    );
+    assert_eq!(fixture.preview(&registry).roots, []);
+    assert!(fixture.root.path.is_dir());
+}
+
+#[test]
+fn full_registry_compacts_and_allows_new_reservations() {
+    let fixture = Fixture::new();
+    let mut registry = ready_registry(fixture.control()).unwrap();
+    let marker = outputs::read_marker_for_prune(&fixture.root.path).unwrap();
+    for index in 0..MAX_ROWS {
+        registry.rows.push(
+            serde_json::from_value(serde_json::json!({
+                "checkout_id": marker.checkout_id,
+                "checkout": fixture.checkout,
+                "receipt": outputs::receipt_path_public(fixture.control(), &marker.checkout_id),
+                "member": "debug",
+                "root": fixture.root.path.with_file_name(format!("removed-{index}")),
+                "root_kind": "external",
+                "volume_uuid": marker.volume_uuid(),
+                "recipe": outputs::RECIPE_PUBLIC,
+                "generation": 1,
+                "selected": false,
+                "pending": false,
+            }))
+            .unwrap(),
+        );
+    }
+    mark_incomplete(&mut registry, ROW_LIMIT).unwrap();
+    write_registry(fixture.control(), &registry).unwrap();
+    let absent = absent_rows(&registry, Instant::now() + SNAPSHOT_TIME);
+    compact(fixture.control(), &registry, &absent, &HashMap::new()).unwrap();
+    let mut compacted = ready_registry(fixture.control()).unwrap();
+    assert_eq!(compacted.rows.len(), 0);
+    assert!(compacted.complete && compacted.incomplete.is_none());
+    // Compaction writes once using the current revision, even when a
+    // completed scan had no eviction candidates.
+    assert!(compacted.revision > registry.revision);
+    let receipt: Receipt = serde_json::from_value(serde_json::json!({
+        "version": "oxide.outputs.transition/3",
+        "checkout": fixture.checkout,
+        "checkout_id": marker.checkout_id,
+        "generation": 1,
+        "state": "committed",
+        "layout": "profile",
+        "links": [],
+        "roots": [],
+        "updated_ms": 1,
+        "reserved": {
+            "id": "a".repeat(32),
+            "nonce": "b".repeat(32),
+            "kind": "external",
+            "root": fixture.root.path,
+            "volume_uuid": marker.volume_uuid(),
+            "generation": 2,
+            "created_ms": 1,
+        },
+    }))
+    .unwrap();
+    note_reservation(
+        &mut compacted,
+        &receipt,
+        &outputs::receipt_path_public(fixture.control(), &marker.checkout_id),
+        None,
+    )
+    .unwrap();
+    assert_eq!(compacted.rows.len(), 1);
+}
+
+#[test]
+fn hourly_attempt_is_persistent_and_exclusive() {
+    let fixture = Fixture::new();
+    let directory = registry_dir(fixture.control());
+    let first = claim_attempt(&directory).unwrap().unwrap();
+    assert!(claim_attempt(&directory).unwrap().is_none());
+    drop(first);
+    assert!(claim_attempt(&directory).unwrap().is_none());
+    let stamp = File::options()
+        .write(true)
+        .open(directory.join(STAMP))
+        .unwrap();
+    stamp
+        .set_modified(
+            SystemTime::now()
+                .checked_sub(AUTO_INTERVAL + Duration::from_secs(1))
+                .unwrap_or(UNIX_EPOCH),
+        )
+        .unwrap();
+    assert!(claim_attempt(&directory).unwrap().is_some());
+    assert!(claim_attempt(&directory).unwrap().is_none());
+}

@@ -7,7 +7,7 @@ use super::receipt::{
 };
 use super::root::{
     binding_for_selected, ensure_member_directory, external_choice, is_real_dir, link_state,
-    recreate_target_directory, spec_for, validate_selected,
+    recreate_target_directory, spec_for, successor_spec, validate_selected,
 };
 use super::transition::{
     desired_selection, replay, transition, transition_at, NonceAuthority, Start,
@@ -73,6 +73,127 @@ const BINDING_POLL: Duration = Duration::from_millis(200);
 /// The one notice a binding prints while another command in this checkout may
 /// still be writing, so a relink waits instead of racing it.
 const WAITING_NOTICE: &str = "oxide: waiting for another oxide command in this checkout (a build, an exec tool or a program `oxide run` started) to finish before relinking outputs";
+
+/// Hold expiry off from before output planning until the invocation finishes.
+pub(crate) fn prepare_for_expiry(
+    store: &Store,
+    checkout: &Path,
+    pool_fallback: Option<&str>,
+) -> Result<Option<File>, String> {
+    let control = store.owner_control();
+    let context = Context::new(Some(control.to_path_buf()), checkout.to_path_buf())
+        .with_pool_fallback(pool_fallback);
+    if context.receipt()?.is_none() {
+        return Ok(None);
+    }
+    let in_use = store.lock_output_use(checkout)?;
+    if !crate::prune::read_recovery(control, &context.checkout_id)?.is_empty() {
+        let _binding = store.lock_binding(checkout)?;
+        recover_expired(store, &context)?;
+    }
+    Ok(Some(in_use))
+}
+
+fn recover_expired(store: &Store, context: &Context) -> Result<(), String> {
+    let control = store.owner_control();
+    let recorded = crate::prune::read_recovery(control, &context.checkout_id)?;
+    let Some(mut receipt) = context.receipt()?.filter(Receipt::holds_selection) else {
+        return Ok(());
+    };
+    for expired in &recorded {
+        if !fs::symlink_metadata(expired.root())
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            || !receipt
+                .links()
+                .iter()
+                .any(|place| place.selected_ref() == Some(expired))
+        {
+            continue;
+        }
+        // A disappearing output mount is never proof that expiry took effect.
+        binding_for_selected(context, expired)?;
+        if require_clear_custody(
+            store,
+            context,
+            0,
+            "repair expired output links",
+            "Nothing was changed",
+        )? != CheckoutCustody::Clear
+        {
+            return Err(
+                "outputs: another command is writing in this checkout; try again after it finishes"
+                    .to_owned(),
+            );
+        }
+        if receipt.state == ReceiptState::Prepared {
+            receipt = replay(context, receipt)?;
+        }
+        let recreate_target = if receipt.layout() == LayoutKind::Profile {
+            match context.target()? {
+                TargetState::Missing => true,
+                TargetState::RealEmpty | TargetState::RealNonEmpty => false,
+                state => {
+                    return Err(format!(
+                        "outputs: {} is {}; expired profile links require a real target directory",
+                        context.link().display(),
+                        state.label()
+                    ))
+                }
+            }
+        } else {
+            false
+        };
+        let members = expired_members(context, &receipt, expired)?;
+        if members.is_empty() {
+            continue;
+        }
+        if recreate_target {
+            recreate_target_directory(&context.workspace)?;
+        }
+        let spec = successor_spec(context, &receipt, spec_for(expired))?;
+        for member in members {
+            receipt = transition_at(
+                context,
+                &receipt,
+                &member,
+                &spec,
+                Start::Any,
+                NonceAuthority::Unkeyed,
+            )?;
+        }
+    }
+    crate::prune::keep_recovery(control, &receipt, &recorded)
+}
+
+/// Only the exact dangling receipt link, or an absent link, may be repaired.
+fn expired_members(
+    context: &Context,
+    receipt: &Receipt,
+    expired: &Selected,
+) -> Result<Vec<String>, String> {
+    let mut members = Vec::new();
+    for placement in receipt
+        .links()
+        .iter()
+        .filter(|place| place.selected_ref() == Some(expired))
+    {
+        let member = placement.member();
+        let link = link_path(&context.workspace, member);
+        let state = link_state(&link, &context.workspace, &context.checkout_id)?;
+        if state == TargetState::Missing
+            || matches!(state, TargetState::Dangling(ref destination) if destination == &member_destination(expired.root(), member))
+        {
+            members.push(member.to_owned());
+        } else {
+            return Err(format!(
+                "outputs: {} is {}; the expired link was not replaced",
+                link.display(),
+                state.label()
+            ));
+        }
+    }
+    Ok(members)
+}
 
 /// A build binds its checkout's output root once, before Cargo starts. The
 /// check and any transition run under the checkout's binding mutex, a plain

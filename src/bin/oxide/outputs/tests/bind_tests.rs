@@ -1892,3 +1892,83 @@ fn custody_wait_stops_at_admission_deadline() {
     assert!(started.elapsed() < Duration::from_secs(3));
     assert_eq!(context.receipt().unwrap().unwrap(), receipt);
 }
+
+#[test]
+fn a_build_repairs_links_after_selected_outputs_expire() {
+    let mut fixture = Fixture::new();
+    let store = pool_store(&fixture.root.join("pool"));
+    fixture.control = store.owner_control().to_path_buf();
+    let context = fixture.context();
+    recreate_target_directory(&fixture.checkout).unwrap();
+    let mut receipt =
+        Receipt::first_with(&fixture.checkout, &context.checkout_id, LayoutKind::Profile);
+    for member in ["debug", "release"] {
+        receipt = transition_at(
+            &context,
+            &receipt,
+            member,
+            &fixture.local(),
+            Start::Any,
+            NonceAuthority::Unkeyed,
+        )
+        .unwrap();
+    }
+    let expired = receipt.selected().unwrap().clone();
+    fs::write(context.link().join("debug/old"), b"old build").unwrap();
+    assert_eq!(
+        crate::prune::expire_for_test(&store, crate::process::now_ms()),
+        0
+    );
+    let later = crate::process::now_ms() + 8 * 86_400_000;
+    assert_eq!(crate::prune::expire_for_test(&store, later), 1);
+    assert!(!expired.root().exists());
+    assert!(fs::symlink_metadata(context.link().join("debug"))
+        .unwrap()
+        .is_symlink());
+
+    let _in_use = prepare_for_expiry(&store, &fixture.checkout, None)
+        .unwrap()
+        .unwrap();
+    let declaration = declared(&["debug"]);
+    reserve(
+        &store,
+        Some(&fixture.control),
+        &fixture.checkout,
+        &declaration,
+        None,
+    )
+    .unwrap();
+    let plan = planned_destination(
+        Some(&fixture.control),
+        &fixture.checkout,
+        &declaration,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    let _binding =
+        bind_for_command(&store, &fixture.checkout, 0, Some(&plan), None, false).unwrap();
+
+    let repaired = context.receipt().unwrap().unwrap();
+    let fresh = repaired.selected_for("debug").unwrap();
+    assert_ne!(fresh.root(), expired.root());
+    assert_ne!(fresh.nonce(), expired.nonce());
+    for member in ["debug", "release"] {
+        let link = context.link().join(member);
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            member_destination(fresh.root(), member)
+        );
+        assert!(link.is_dir());
+    }
+    fs::write(context.link().join("debug/new"), b"cold build").unwrap();
+    assert_eq!(
+        fs::read(fresh.root().join("debug/new")).unwrap(),
+        b"cold build"
+    );
+    assert!(!context.link().join("debug/old").exists());
+    assert_eq!(
+        crate::prune::read_recovery(&fixture.control, &context.checkout_id).unwrap(),
+        []
+    );
+}

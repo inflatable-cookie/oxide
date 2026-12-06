@@ -267,8 +267,10 @@ operator instruction; the general lean reset is not deletion authority.
   inside it. That exception and this temporary-file rule cover Oxide-owned
   scratch only: CI, Nucleus worktrees, containers and host settings stay as they
   are.
-- **Leftover output roots** of checkouts that no longer exist are removed
-  only by an explicit `oxide outputs prune`, never automatically.
+- **Owned output retention** (Tom, 2026-12-06). Final build outputs are
+  usually single-use. Reclaim them when the owning checkout disappears or after
+  a short idle period, as specified in the [pruning contract](contracts/workflow.md#final-outputs).
+  The policy applies to final outputs only.
 - Tom's 2026-11-05 selected-root protection ruling and its conservative
   alignment boundary are recorded in the superseded controlled decision
   comparison and the [lean adoption contract](contracts/barge-adoption.md).

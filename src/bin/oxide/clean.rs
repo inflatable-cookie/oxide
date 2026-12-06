@@ -659,17 +659,23 @@ fn run_whole(
     // Plan again under the clean barrier: what is removed is what this plan
     // lists, from the roots the receipt selects now. The targets the plan used
     // are the ones the closing message reports.
-    let outcome = refuse_unknown_custody_opt(store.as_ref(), workspace)
-        .and_then(|()| outputs::clean_placement(workspace))
-        .and_then(|placement| {
-            let targets = WholeTargets::from_placement(workspace, placement.as_ref());
-            let planned = targets.plans(include_foreign, settings)?;
-            let mut removed = Vec::new();
-            for (root, plan) in planned {
-                remove(&plan)?;
-                removed.push((root, plan));
-            }
-            Ok((targets, removed))
+    let outcome = store
+        .as_ref()
+        .map(|store| store.lock_binding(workspace))
+        .transpose()
+        .and_then(|_binding| {
+            refuse_unknown_custody_opt(store.as_ref(), workspace)
+                .and_then(|()| outputs::clean_placement(workspace))
+                .and_then(|placement| {
+                    let targets = WholeTargets::from_placement(workspace, placement.as_ref());
+                    let planned = targets.plans(include_foreign, settings)?;
+                    let mut removed = Vec::new();
+                    for (root, plan) in planned {
+                        remove(&plan)?;
+                        removed.push((root, plan));
+                    }
+                    Ok((targets, removed))
+                })
         });
     let (targets, planned) = match (outcome, &store, guard) {
         (Ok(done), Some(store), Some(guard)) => {
@@ -818,8 +824,14 @@ fn run_selected(args: &[OsString], workspace: &Path, settings: &Settings) -> Res
     // the barrier is held: an output transition may have failed or left a
     // preparation while this clean waited, and Cargo must not clean through a
     // link the protocol would refuse.
-    let rechecked = refuse_unknown_custody_opt(store.as_ref(), workspace)
-        .and_then(|()| outputs::clean_placement(workspace).map(|_| ()));
+    let rechecked = store
+        .as_ref()
+        .map(|store| store.lock_binding(workspace))
+        .transpose()
+        .and_then(|_binding| {
+            refuse_unknown_custody_opt(store.as_ref(), workspace)
+                .and_then(|()| outputs::clean_placement(workspace).map(|_| ()))
+        });
     if let Err(reason) = rechecked {
         if let (Some(store), Some(guard)) = (&store, guard.take()) {
             store.abandon_clean(guard)?;

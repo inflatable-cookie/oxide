@@ -537,6 +537,13 @@ pub struct ConfigFile {
 struct FileConfig {
     pool: Option<PoolSection>,
     compiler_cache: Option<CompilerCacheSection>,
+    outputs: Option<OutputsSection>,
+}
+
+#[derive(Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct OutputsSection {
+    idle_ttl_days: Option<std::num::NonZeroU32>,
 }
 
 #[derive(Debug, Default, Deserialize, Eq, PartialEq)]
@@ -585,6 +592,7 @@ enum Budget {
 pub struct Settings {
     pub pool: PathBuf,
     pub compiler_cache: CompilerCacheMode,
+    pub output_ttl_days: u32,
     pub pool_source: Source,
     pub budget: u64,
     pub budget_source: Source,
@@ -697,6 +705,10 @@ pub fn settings(facts: &Facts) -> Result<Settings, String> {
     Ok(Settings {
         pool,
         compiler_cache,
+        output_ttl_days: parsed
+            .outputs
+            .and_then(|section| section.idle_ttl_days)
+            .map_or(7, std::num::NonZeroU32::get),
         pool_source,
         budget,
         budget_source,

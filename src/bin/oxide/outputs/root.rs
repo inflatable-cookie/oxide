@@ -509,7 +509,19 @@ pub(in crate::outputs) fn current_or_successor_spec(
     if !crate::prune::needs_successor(control, spec.root())? {
         return Ok(spec);
     }
-    let root = crate::prune::fresh_output(control, &wanted)?;
+    successor_spec(context, receipt, spec)
+}
+
+/// Allocate a distinct Barge generation and mark it before a transition uses it.
+pub(in crate::outputs) fn successor_spec(
+    context: &Context,
+    receipt: &Receipt,
+    spec: RootSpec,
+) -> Result<RootSpec, String> {
+    let control = context
+        .control()
+        .ok_or("the output control directory is missing")?;
+    let root = crate::prune::fresh_output(control, &spec.selected(0))?;
     let replacement = match spec {
         RootSpec::External { uuid, .. } => RootSpec::External {
             leaf: root.folder,

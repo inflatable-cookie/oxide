@@ -14,8 +14,8 @@ shared/exclusive holds, durable selected-output pins, reserve/floor pruning,
 idle LRU eviction and marker-checked trash ([adoption
 contract](contracts/barge-adoption.md)). Oxide retains Cargo, lease workflow
 state, compatibility, freshness, recipes/profiles, output member
-links and exec. There is one storage authority; Oxide's owned-delete,
-descriptor census and output-prune eligibility/journal engines are removed.
+links and exec. There is one storage authority. Oxide judges checkout absence and output inactivity, records repair
+intent for expired selections, and asks Barge to evict their roots.
 
 **Barge resolves and executes remote runs.** Oxide builds the request (source
 tree, command, allowlisted environment and budgets) and maps the result to its

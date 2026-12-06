@@ -844,8 +844,8 @@ impl<'de> Deserialize<'de> for Receipt {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Marker {
     pub(in crate::outputs) version: String,
-    pub(in crate::outputs) checkout: PathBuf,
-    pub(in crate::outputs) checkout_id: String,
+    pub(crate) checkout: PathBuf,
+    pub(crate) checkout_id: String,
     pub(in crate::outputs) label: String,
     pub(in crate::outputs) recipe: String,
     pub(in crate::outputs) kind: RootKind,
@@ -858,7 +858,7 @@ pub(crate) struct Marker {
     /// The APFS volume UUID of the checkout when the root was created
     /// (shared `oxide.outputs.root/2`); absent in version-1 markers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(in crate::outputs) checkout_volume_uuid: Option<String>,
+    pub(crate) checkout_volume_uuid: Option<String>,
     /// The generation the root was created at; never rewritten.
     pub(in crate::outputs) generation: u64,
     pub(in crate::outputs) created_ms: u64,
@@ -999,6 +999,7 @@ pub(in crate::outputs) fn write_receipt(control: &Path, receipt: &Receipt) -> Re
     // One critical section for the registry and the receipt. The registry's
     // revision advances before the changed receipt becomes visible.
     let _guard = store::publication_guard(control)?;
+    let _registry = crate::prune::lock_registry(control)?;
     crate::prune::note_receipt(control, receipt)?;
     let directory = control.join("outputs");
     super::root::create_owned_directory(&directory)?;
@@ -1133,7 +1134,7 @@ pub(in crate::outputs) fn sync_directory(path: &Path) -> Result<(), String> {
 }
 
 /// A path must be absolute and free of `..` for use in a receipt.
-pub(in crate::outputs) fn safe_absolute(path: &Path) -> bool {
+pub(crate) fn safe_absolute(path: &Path) -> bool {
     path.is_absolute()
         && path
             .components()

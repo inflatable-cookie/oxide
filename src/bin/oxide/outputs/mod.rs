@@ -46,6 +46,7 @@ mod transition;
 mod tests;
 
 pub use adopt::auto_adopt;
+pub(crate) use bind::prepare_for_expiry;
 pub use bind::{bind_for_command, reserve, OutputBinding};
 pub use clean::{clean_placement, CleanPlacement};
 pub use exec::{
@@ -55,8 +56,8 @@ pub use exec::{
 pub use git::gitignore_diagnostic;
 pub use plan::status_lines_for;
 pub(crate) use receipt::{
-    marker_digest, read_marker_for_prune, read_receipt_for_prune, receipt_path_public, LayoutKind,
-    LinkPlacement, Receipt, Reservation,
+    marker_digest, read_marker_for_prune, read_receipt_for_prune, receipt_path_public,
+    safe_absolute, LayoutKind, LinkPlacement, Marker, Receipt, Reservation,
 };
 pub use receipt::{RootKind, Selected};
 pub(crate) use root::is_real_dir_path;

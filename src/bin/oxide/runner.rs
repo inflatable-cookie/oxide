@@ -335,6 +335,8 @@ struct PreparedInvocation {
     planned: Option<outputs::Plan>,
     pool_fallback: Option<String>,
     derives_from_receipt: bool,
+    _output_use: Option<std::fs::File>,
+    _output_expiry: crate::prune::ExpiryHandoff,
     selection_mode: Option<removable::DriveMode>,
     fallback_reason: Option<String>,
     exec: bool,
@@ -625,6 +627,7 @@ fn prepare_invocation(
         (None, None) => unreachable!("a build has a selected or internal pool"),
     };
     let output_control = selected.store.owner_control().to_path_buf();
+    let output_expiry = crate::prune::ExpiryHandoff(output_control.clone());
     if budget::admission_expired() {
         return Ok(Step::Exit(stop_for_admission(budget::Lease::Released)));
     }
@@ -645,6 +648,11 @@ fn prepare_invocation(
     }
     drop(outputs_span);
     let store = selected.store;
+    let output_use = prep!(outputs::prepare_for_expiry(
+        &store,
+        &checkout,
+        pool_fallback.as_deref()
+    ));
     let cache_pool = if store.backend == Backend::ApfsVolume {
         &store.payload
     } else {
@@ -737,6 +745,8 @@ fn prepare_invocation(
         planned,
         pool_fallback,
         derives_from_receipt,
+        _output_use: output_use,
+        _output_expiry: output_expiry,
         selection_mode,
         fallback_reason,
         exec,
@@ -2376,7 +2386,7 @@ impl<'a> TrashSettler<'a> {
         if !oxide_storage::lease::managed::has_pending_evictions_or_trash(&self.pool) {
             return;
         }
-        self.child = spawn_detached_trash_worker(&self.pool);
+        self.child = spawn_detached_worker(SETTLE_TRASH, &self.pool);
     }
 
     /// Non-blocking closeout: return any borrowed permit, reap a worker that
@@ -2460,21 +2470,21 @@ fn inheritable_fds_above_stderr() -> Vec<libc::c_int> {
     fds
 }
 
-/// Spawn a detached `oxide __oxide-settle-trash <pool>` worker with null stdio,
+/// Spawn a detached Oxide worker with null stdio,
 /// its own session (`setsid`), and all inheritable fds > 2 closed.
 #[allow(
     unsafe_code,
     reason = "Uses pre_exec with async-signal-safe setsid/close"
 )]
-fn spawn_detached_trash_worker(pool: &Path) -> Option<std::process::Child> {
+pub(crate) fn spawn_detached_worker(verb: &str, path: &Path) -> Option<std::process::Child> {
     use std::os::unix::process::CommandExt;
 
     let exe = std::env::current_exe().ok()?;
     let close_fds = inheritable_fds_above_stderr();
     let mut command = Command::new(exe);
     command
-        .arg(SETTLE_TRASH)
-        .arg(pool)
+        .arg(verb)
+        .arg(path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

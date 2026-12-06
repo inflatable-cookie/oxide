@@ -5,8 +5,9 @@ owns volumes, areas, roots, holds, pins and pruning, and which Oxide keeps for
 Cargo, leases and output links. Barge is the storage authority for pool slots,
 removable-volume selection, output pins and pruning. Oxide's own owned-delete,
 descriptor-census and output-prune engines are removed. The selection and
-reservation index remains Rust workflow state for receipts and links, and grants
-no deletion authority. The [architecture](../architecture.md#storage-invariants)
+reservation index remains Rust workflow state for receipts and links. Oxide
+sets the [output retention policy](workflow.md#final-outputs) and asks Barge
+to evict eligible roots by ID. The [architecture](../architecture.md#storage-invariants)
 storage invariants still apply.
 
 ## The pinned library
@@ -71,7 +72,8 @@ admission bound.
 Each output location has its own account under
 `<control>/output-storage/<parent-path-sha256>/barge` with a literal
 `oxide/outputs` declaration. Selections are pinned before link publication and
-unpinned only after the receipt's durable rename. A root's Barge identity is
+unpinned after the receipt's durable rename, or when Oxide positively
+establishes that the output expired. A root's Barge identity is
 recorded with its selection; a recorded missing identity is never re-adopted,
 even if a stray carries a copied old marker.
 
@@ -87,9 +89,10 @@ reserve, so the floor never exceeds the prune target.
 - Holds are cooperative. A child that closes the descriptor, or a process that
   writes into a root without holding it, is outside the guarantee.
 - A selected output root carries a durable pin independent of any running hold.
-  Pruning evicts only an idle, unpinned root: it takes the root's exclusive lock
-  without waiting, rechecks the pin under the area lock, then renames the root
-  into `.trash/`.
+  Oxide releases an expired root's pin through Barge after rechecking its
+  checkout and ownership. Barge eviction takes the root's exclusive lock without
+  waiting, rechecks the pin under the area lock, then renames into `.trash/`.
+  If Barge refuses before the move, Oxide restores the pin it removed.
 - The rename into trash is the commit point. A post-rename deletion failure
   retires workflow membership and surfaces the trash failure. A workflow failure
   after the rename reports that the root moved. Neither gives freed-space credit.
@@ -115,7 +118,8 @@ matching marker as a straggler and never reuses, evicts or deletes it.
   recorded holder PID absent. Opaque or malformed holder tokens, and still-held
   rows, stay unavailable. Adoption creates no pin. A refused row stays unowned,
   and unrecorded strays are retained.
-- Existing pins are not removed by the pinned API. They need explicit maintenance.
+- An existing output pin can be released by expiry after the same ownership
+  and custody checks as a new pin.
 
 ## Capacity and eviction
 
@@ -171,8 +175,8 @@ holdable and pinnable after the volume returns; deletion does not follow a
 symlink or cross a mount, and a trash entry with a foreign marker is kept; the
 real child-launch path keeps the root's hold across `fork` and `exec`.
 
-Prune previews name the area, the stable root ID and the path, and match the
-recorded ID. Execution resolves and evicts only that ID; matching paths do not
+Prune previews name the area, stable root ID, path and expiry proof, and
+match any recorded ID. Execution resolves and evicts only that ID; matching paths do not
 substitute for identity. Preview uses the passive store and never imports roots,
 reconciles the ledger, sweeps trash or declares an area. Its account opens with
 `Barge::open_read_only_with`, which never creates directories or lock files.

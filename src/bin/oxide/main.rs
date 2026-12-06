@@ -164,6 +164,9 @@ fn main() -> ExitCode {
     if let Some(code) = runner::hidden_trash_settle() {
         return ExitCode::from(code);
     }
+    if let Some(code) = prune::hidden_expiry() {
+        return ExitCode::from(code);
+    }
     process::started_ms();
     match std::env::var_os("OXIDE_TIMING")
         .as_deref()
