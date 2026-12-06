@@ -20,7 +20,7 @@ use crate::process;
 use crate::removable::{self, DriveMode};
 use crate::store::{self, Store, WaitAccounting};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
 /// `oxide outputs adopt`: the explicit first conversion and later relinks.
@@ -482,6 +482,8 @@ pub(in crate::outputs) struct AutoFacts {
     pub(in crate::outputs) external_usable: bool,
     /// The registration in force now is in permanent mode.
     pub(in crate::outputs) permanent: bool,
+    /// A positively identified checkout on the registered drive needs no conversion.
+    pub(in crate::outputs) checkout_on_drive: Option<bool>,
     /// No owned-output receipt of any state, including `detached`.
     pub(in crate::outputs) receipt_absent: bool,
     /// `<checkout>/target` is positively absent: no file, directory or link.
@@ -493,8 +495,15 @@ pub(in crate::outputs) fn auto_adopts(facts: &AutoFacts) -> bool {
         && facts.same_selection
         && facts.external_usable
         && facts.permanent
+        && facts.checkout_on_drive != Some(true)
         && facts.receipt_absent
         && facts.target_absent
+}
+
+pub(in crate::outputs) fn same_volume(checkout: &Path, mount: &Path) -> Option<bool> {
+    let checkout_device = fs::metadata(checkout).ok()?.dev();
+    let mount_device = fs::metadata(mount).ok()?.dev();
+    Some(checkout_device == mount_device)
 }
 
 /// Whether the external root a registration selects is the one a command
@@ -562,6 +571,7 @@ pub fn auto_adopt(
         }),
         external_usable: current.is_ok(),
         permanent: context.mode()? == Some(DriveMode::Permanent),
+        checkout_on_drive: same_volume(checkout, &captured_registration.mount_point),
         receipt_absent: context.receipt()?.is_none(),
         target_absent: context.target()? == TargetState::Missing,
     };

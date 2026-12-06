@@ -578,6 +578,7 @@ fn all_facts() -> AutoFacts {
         same_selection: true,
         external_usable: true,
         permanent: true,
+        checkout_on_drive: Some(false),
         receipt_absent: true,
         target_absent: true,
     }

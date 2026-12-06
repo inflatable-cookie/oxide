@@ -246,12 +246,13 @@ At the project slot cap, Oxide first prefers taking over an idle compatible slot
   An owned whole-target root keys its nonce, kind, path, volume and generation;
   a profile layout keys those facts and each declared member, or `real` plus
   the member for a local directory. Permanent mode auto-adopts eligible fresh
-  checkouts before keying, giving each checkout its own owned root, nonce and
-  generation. Thus these checkouts do not share keys. For a default profile
-  layout, check and clippy declare `debug`, while an `exec` without explicit
-  outputs derives all receipt members, typically `debug` and `release`; their
-  keys differ even in the same checkout. This preserves the binding between a
-  slot and its output root. A different key never shares intermediates.
+  checkouts on other volumes before keying, giving each checkout its own owned
+  root, nonce and generation. Thus these checkouts do not share keys. For a
+  default profile layout, check and clippy declare `debug`, while an `exec`
+  without explicit outputs derives all receipt members, typically `debug` and
+  `release`; their keys differ even in the same checkout. This preserves the
+  binding between a slot and its output root. A different key never shares
+  intermediates.
 - **Diagnosis:** `OXIDE_SLOT_KEY_DEBUG=1` prints one JSON breakdown to stderr
   when a leased command computes its key. It includes checkout and destination
   paths and the exact `rustc -vV` output. It does not alter the key.
@@ -1129,7 +1130,13 @@ to the registered drive, and Oxide owns the links that point there.
 - **Automatic first conversion.** A leased build converts a fresh checkout only
   when all of these hold: the selected pool is the permanent drive, the drive is
   usable now, the checkout has no receipt of any state, and `<checkout>/target` is
-  absent (a dangling link counts as present). The conversion creates the profile
+  absent (a dangling link counts as present), and the checkout is not known to be
+  on the registered drive's volume. Oxide compares device identity, not path
+  prefixes; if identity is unavailable it still converts. Skipping conversion
+  leaves no receipt or destination in the slot key. Each build prints the existing
+  one-line unconverted warning, which mentions explicit adoption. Already adopted
+  checkouts stay adopted; use `oxide outputs detach` to opt out. Explicit adoption
+  remains available on the drive. The conversion creates the profile
   layout under the barrier and the admission lock, moves no existing output, and
   prints `oxide: auto-adopted <target> -> <root> …` once.
 - **Explicit commands.** `oxide outputs status` and `oxide outputs plan` are
