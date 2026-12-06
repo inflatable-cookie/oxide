@@ -226,6 +226,7 @@ fn auto_adoption_needs_every_fact_and_nothing_else() {
             same_selection: bits & 2 != 0,
             external_usable: bits & 4 != 0,
             permanent: bits & 8 != 0,
+            checkout_on_drive: Some(false),
             receipt_absent: bits & 16 != 0,
             target_absent: bits & 32 != 0,
         };
@@ -335,6 +336,7 @@ fn a_detached_receipt_blocks_auto_adoption_of_a_missing_target() {
         same_selection: true,
         external_usable: true,
         permanent: true,
+        checkout_on_drive: Some(false),
         receipt_absent,
         target_absent: context.target().unwrap() == TargetState::Missing,
     }));
@@ -499,4 +501,94 @@ fn an_unreadable_checkout_is_an_error_not_an_absent_target() {
     let result = target_state(&fixture.checkout, &id);
     fs::set_permissions(&fixture.checkout, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(result.is_err(), "{result:?}");
+}
+
+#[test]
+fn drive_checkouts_skip_conversion_and_share_destination_free_keys() {
+    let mut fixture = Fixture::new();
+    let store = Store::for_tests(&fixture.root.join("pool"));
+    fixture.control = store.owner_control().to_path_buf();
+    let (mount, _) = register_live_volume(&fixture);
+    let registration = removable::read_registration(&fixture.control)
+        .unwrap()
+        .unwrap();
+    let selection = removable::Selected {
+        store: Store::for_tests(&fixture.root.join("pool")),
+        note: None,
+        removable: true,
+        mode: Some(DriveMode::Permanent),
+        fallback_reason: None,
+        registration: Some(registration),
+    };
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(&fixture.checkout)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}: {status}");
+    };
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-qm",
+        "root",
+    ]);
+    let other = fixture.root.join("other");
+    git(&["worktree", "add", "--detach", "-q", other.to_str().unwrap()]);
+    let mut keys = Vec::new();
+    for checkout in [&fixture.checkout, &other] {
+        assert_eq!(same_volume(checkout, &mount), Some(true));
+        auto_adopt(&store, checkout, &selection).unwrap();
+        let context = Context::new(Some(fixture.control.clone()), checkout.clone());
+        assert!(context.receipt().unwrap().is_none());
+        assert_eq!(context.target().unwrap(), TargetState::Missing);
+        let plan = planned_destination(
+            Some(&fixture.control),
+            checkout,
+            &declared(&["debug"]),
+            None,
+        )
+        .unwrap();
+        let destination = destination_facts(plan.as_ref());
+        assert_eq!(destination, "");
+        keys.push(
+            identity::SlotKey::resolve_in(checkout, "quick", Some("target"), &destination, "")
+                .unwrap()
+                .compatibility,
+        );
+    }
+    assert_eq!(keys[0], keys[1]);
+    // The private fixture mount cannot be registered as a real /Volumes mount;
+    // use the command's local fallback while exercising explicit adoption.
+    let context = Context::new(Some(fixture.control.clone()), fixture.checkout.clone())
+        .with_pool_fallback(Some("fixture volume"));
+    assert_eq!(
+        adopt_at(&context, || Ok(Some(store.handle_for_tests()))).unwrap(),
+        0
+    );
+    assert!(context.receipt().unwrap().is_some());
+}
+
+#[test]
+fn unknown_or_different_volume_keeps_automatic_adoption() {
+    let fixture = Fixture::new();
+    assert_eq!(
+        same_volume(&fixture.checkout, &fixture.root.join("missing")),
+        None
+    );
+    for checkout_on_drive in [None, Some(false)] {
+        assert!(auto_adopts(&AutoFacts {
+            checkout_on_drive,
+            ..all_facts()
+        }));
+    }
+    assert!(!auto_adopts(&AutoFacts {
+        checkout_on_drive: Some(true),
+        ..all_facts()
+    }));
 }

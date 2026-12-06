@@ -221,8 +221,8 @@ operator instruction; the general lean reset is not deletion authority.
   a new build refuses and a running build stops, with a clear message. Low
   space never sends a build to the internal pool.
 - **Final outputs** stay checkout-local by default. Permanent drive mode adds
-  owned output links: a fresh checkout with no `target` gets its first
-  conversion on build, others by explicit adoption. Existing whole-target
+  owned output links: a fresh checkout on another volume with no `target` gets
+  its first conversion on build, others by explicit adoption. Existing whole-target
   links migrate only by explicit adoption. It never moves existing output,
   and ephemeral mode is unchanged
   ([workflow](contracts/workflow.md)).
