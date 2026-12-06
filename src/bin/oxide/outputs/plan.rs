@@ -366,6 +366,12 @@ pub(in crate::outputs) fn output_status_lines(context: &Context) -> Result<Vec<S
     };
     let mut lines = Vec::new();
     match &receipt {
+        None if mode == Some(DriveMode::Permanent) && context.checkout_on_permanent_drive() => {
+            lines.push(format!(
+                "outputs: mode permanent, this checkout stays unconverted because it already lives on the permanent drive (target {})",
+                target.label()
+            ));
+        }
         None => lines.push(format!(
             "outputs: mode {}, this checkout is not converted (target {}); `oxide outputs plan` shows the conversion plan",
             mode_label(mode),

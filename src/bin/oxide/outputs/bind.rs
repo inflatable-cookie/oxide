@@ -165,7 +165,10 @@ fn bind_for_command_inner(
     if context.receipt()?.is_none() {
         keyed_state_matches(None, expected)?;
         refuse_unowned_link(&context, "outputs")?;
-        return Ok((OutputBinding::unchecked(unconverted_outcome()), None));
+        return Ok((
+            OutputBinding::unchecked(unconverted_outcome(context.checkout_on_permanent_drive())),
+            None,
+        ));
     }
     let mut announced = false;
     loop {
@@ -183,7 +186,7 @@ fn bind_for_command_inner(
             refuse_unowned_link(&context, "outputs")?;
             return Ok((
                 OutputBinding {
-                    outcome: unconverted_outcome(),
+                    outcome: unconverted_outcome(context.checkout_on_permanent_drive()),
                     _lock: Some(lock),
                     holds: Vec::new(),
                     ephemeral: false,
@@ -317,12 +320,12 @@ pub(in crate::outputs) fn refuse_unowned_link(
     }
 }
 
-fn unconverted_outcome() -> Outcome {
+fn unconverted_outcome(checkout_on_permanent_drive: bool) -> Outcome {
+    if checkout_on_permanent_drive {
+        return Outcome::default();
+    }
     Outcome {
-        warnings: vec![
-            "permanent drive mode: this checkout is not converted to owned outputs; `oxide outputs plan` shows the conversion plan and `oxide outputs adopt` performs it. Nothing was moved"
-                .to_owned(),
-        ],
+        warnings: vec!["permanent drive mode: this checkout is not converted to owned outputs; `oxide outputs plan` shows the conversion plan and `oxide outputs adopt` performs it. Nothing was moved".to_owned()],
         note: Some("outputs not converted".to_owned()),
         root: None,
     }
