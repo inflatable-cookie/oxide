@@ -575,11 +575,16 @@ fn drive_checkouts_skip_conversion_and_share_destination_free_keys() {
 }
 
 #[test]
-fn unknown_or_different_volume_keeps_automatic_adoption() {
+fn unknown_and_different_volume_facts_allow_automatic_adoption() {
     let fixture = Fixture::new();
     assert_eq!(
         same_volume(&fixture.checkout, &fixture.root.join("missing")),
         None
+    );
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        same_volume(&fixture.checkout, Path::new("/dev")),
+        Some(false)
     );
     for checkout_on_drive in [None, Some(false)] {
         assert!(auto_adopts(&AutoFacts {

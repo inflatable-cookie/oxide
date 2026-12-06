@@ -236,7 +236,11 @@ absolute or outside-the-checkout path in arguments or flags such as `RUSTFLAGS`.
 - In permanent mode `<workspace>/target` stays a real directory and Oxide owns
   profile-member links (`debug`, `release`, `<triple>/debug`,
   `<triple>/release`) into the drive's output root, after a fresh checkout's
-  first build (one notice) or an explicit `oxide outputs adopt`. Legacy
+  first build when it is not already on the drive's volume, or an explicit
+  `oxide outputs adopt`. A checkout already on the drive stays unconverted and
+  gets the existing one-line warning on each build; explicit adoption remains
+  available. If volume identity is unknown, automatic conversion still proceeds.
+  Legacy
   whole-target checkouts (where `target` itself is a link) switch to the
   profile layout via `oxide outputs detach` followed by `oxide outputs adopt`.
   To keep one checkout's outputs in place, run `oxide outputs detach` in that
@@ -250,7 +254,8 @@ absolute or outside-the-checkout path in arguments or flags such as `RUSTFLAGS`.
   real member directories; a nonempty real `target` or nonempty real member
   refuses and is kept.
 - A first conversion (`oxide outputs adopt`, or the automatic one on a fresh
-  checkout's first build in permanent mode) publishes owned
+  checkout's first build in permanent mode when it is not known to be on the
+  drive) publishes owned
   `<workspace>/target/<member>` links only when Git ignores each exact
   repository-relative path. `/target`, `target`, and the directory-only
   `target/`, `/target/` or `**/target/` all cover the member links; a nested
