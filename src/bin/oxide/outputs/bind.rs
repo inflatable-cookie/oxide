@@ -101,17 +101,18 @@ fn recover_expired(store: &Store, context: &Context) -> Result<(), String> {
         return Ok(());
     };
     for expired in &recorded {
-        if !fs::symlink_metadata(expired.root())
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-            || !receipt
-                .links()
-                .iter()
-                .any(|place| place.selected_ref() == Some(expired))
+        if !receipt
+            .links()
+            .iter()
+            .any(|place| place.selected_ref() == Some(expired))
         {
             continue;
         }
         // A disappearing output mount is never proof that expiry took effect.
         binding_for_selected(context, expired)?;
+        if !crate::prune::needs_successor(control, &receipt, expired)? {
+            continue;
+        }
         if require_clear_custody(
             store,
             context,
@@ -165,7 +166,7 @@ fn recover_expired(store: &Store, context: &Context) -> Result<(), String> {
     crate::prune::keep_recovery(control, &receipt, &recorded)
 }
 
-/// Only the exact dangling receipt link, or an absent link, may be repaired.
+/// Only the exact receipt link, or an absent link, may be repaired.
 fn expired_members(
     context: &Context,
     receipt: &Receipt,
@@ -181,7 +182,7 @@ fn expired_members(
         let link = link_path(&context.workspace, member);
         let state = link_state(&link, &context.workspace, &context.checkout_id)?;
         if state == TargetState::Missing
-            || matches!(state, TargetState::Dangling(ref destination) if destination == &member_destination(expired.root(), member))
+            || state.link_root() == Some(member_destination(expired.root(), member).as_path())
         {
             members.push(member.to_owned());
         } else {

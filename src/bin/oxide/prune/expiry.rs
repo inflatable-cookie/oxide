@@ -2,8 +2,8 @@
 
 use super::{
     apply_plan, checkout_volume_uuid, evict_barge, hex64, output_account, output_area_config,
-    output_roots, pin_record_exists, registry_dir, require_ready, sync_directory, Disposition,
-    PlannedRoot, Preview, Registry, Row, REGISTRY_FILE, SNAPSHOT_TIME,
+    output_roots, pin_record_exists, registry_dir, require_ready, retired, sync_directory,
+    Disposition, PlannedRoot, Preview, Registry, Row, REGISTRY_FILE, SNAPSHOT_TIME,
 };
 use crate::outputs::{self, Receipt, RootKind, Selected};
 use crate::process;
@@ -445,6 +445,7 @@ pub(super) fn evict(
     if let Some(receipt) = receipt.filter(Receipt::holds_selection) {
         record_recovery(control, &receipt, &root.path)?;
     }
+    retired::remember(control, &root.path, Some(&root.id))?;
     let pinned = pin_record_exists(&root.path, &root.id)?;
     if pinned {
         area.unpin(&root.id).map_err(|error| error.to_string())?;

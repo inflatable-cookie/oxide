@@ -497,7 +497,7 @@ pub(in crate::outputs) fn current_or_successor_spec(
         })
     {
         if let Some(control) = context.control() {
-            if crate::prune::needs_successor(control, &selected.root)? {
+            if crate::prune::needs_successor(control, receipt, selected)? {
                 continue;
             }
         }
@@ -506,7 +506,7 @@ pub(in crate::outputs) fn current_or_successor_spec(
     let Some(control) = context.control() else {
         return Ok(spec);
     };
-    if !crate::prune::needs_successor(control, spec.root())? {
+    if !crate::prune::needs_successor(control, receipt, &wanted)? {
         return Ok(spec);
     }
     successor_spec(context, receipt, spec)
@@ -895,6 +895,9 @@ pub(in crate::outputs) fn ensure_root_with(
                             root.display()
                         ));
                     }
+                    if let Some(control) = context.control() {
+                        crate::prune::require_fresh_output_path(control, root)?;
+                    }
                     // Ownership is about to be established here, whether the
                     // empty directory was just created or already existed.
                     if matches!(spec, RootSpec::Local { .. }) {
@@ -924,6 +927,9 @@ pub(in crate::outputs) fn ensure_root_with(
             root.display()
         )),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(control) = context.control() {
+                crate::prune::require_fresh_output_path(control, root)?;
+            }
             create_root(context, spec, binding.as_ref())?;
             create_marker(context, spec, generation, binding.as_ref(), nonce)
         }

@@ -2114,6 +2114,21 @@ mod tests {
     }
 
     #[test]
+    fn output_idle_ttl_defaults_and_requires_positive_whole_days() {
+        let scratch = Scratch::new("outputs-ttl");
+        let path = scratch.0.join("config.toml");
+        let mut chosen = facts(true);
+        chosen.oxide_config = Some(path.clone().into());
+        assert_eq!(settings(&chosen).unwrap().output_ttl_days, 7);
+        fs::write(&path, "[outputs]\nidle_ttl_days = 21\n").unwrap();
+        assert_eq!(settings(&chosen).unwrap().output_ttl_days, 21);
+        for invalid in ["idle_ttl_days = 0", "unknown = 7"] {
+            fs::write(&path, format!("[outputs]\n{invalid}\n")).unwrap();
+            assert!(settings(&chosen).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
     fn precedence_is_environment_then_file_then_default() {
         let scratch = Scratch::new("precedence");
         let file = scratch.0.join("config.toml");

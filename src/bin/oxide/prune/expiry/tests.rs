@@ -214,10 +214,23 @@ fn full_registry_compacts_and_allows_new_reservations() {
             .unwrap(),
         );
     }
+    let removed = registry.rows[0].root.clone();
+    registry.rows[0].barge_id = Some("retired-barge-id".to_owned());
     mark_incomplete(&mut registry, ROW_LIMIT).unwrap();
     write_registry(fixture.control(), &registry).unwrap();
     let absent = absent_rows(&registry, Instant::now() + SNAPSHOT_TIME);
-    compact(fixture.control(), &registry, &absent, &HashMap::new()).unwrap();
+    compact(
+        fixture.control(),
+        &registry,
+        &absent,
+        &HashMap::new(),
+        Instant::now() + SNAPSHOT_TIME,
+    )
+    .unwrap();
+    assert!(matches!(
+        retired::read(fixture.control(), &removed).unwrap(),
+        Some(retired::Identity::Retired)
+    ));
     let mut compacted = ready_registry(fixture.control()).unwrap();
     assert_eq!(compacted.rows.len(), 0);
     assert!(compacted.complete && compacted.incomplete.is_none());

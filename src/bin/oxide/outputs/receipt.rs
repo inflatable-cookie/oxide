@@ -349,6 +349,14 @@ impl Receipt {
             .and_then(|placement| placement.selected.as_ref())
     }
 
+    /// Whether a committed selection or bounded history names this path.
+    pub(crate) fn knows_root(&self, root: &Path) -> bool {
+        self.roots
+            .iter()
+            .chain(self.links.iter().filter_map(LinkPlacement::selected_ref))
+            .any(|selected| selected.root() == root)
+    }
+
     pub(crate) fn prepared_ref(&self) -> Option<&Prepared> {
         self.links
             .iter()
@@ -1020,7 +1028,7 @@ pub(in crate::outputs) fn write_receipt(control: &Path, receipt: &Receipt) -> Re
 
 /// Stage a synced private file beside its destination. Each name is tried
 /// exclusively because a killed writer may leave a file with the same PID.
-pub(in crate::outputs) fn stage_private_file(
+pub(crate) fn stage_private_file(
     directory: &Path,
     name: &str,
     bytes: &[u8],

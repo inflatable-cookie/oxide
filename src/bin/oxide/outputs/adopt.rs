@@ -373,10 +373,7 @@ pub(in crate::outputs) fn adopt_profile_from(
         }
     };
     let spec = current_or_successor_spec(context, &receipt, spec)?;
-    let wanted = match &desired {
-        Some(desired) => Some(desired.clone()),
-        None => Some(spec.selected(receipt.generation.saturating_add(1))),
-    };
+    let wanted = spec.selected(receipt.generation.saturating_add(1));
     let mut committed = receipt;
     let mut converted = false;
     let mut kept = Vec::new();
@@ -395,12 +392,9 @@ pub(in crate::outputs) fn adopt_profile_from(
             TargetState::Missing => {}
             TargetState::OwnedLink(root)
                 if start == Start::Adopt
-                    && wanted.as_ref().is_some_and(|desired| {
-                        root == member_destination(&desired.root, member.name())
-                            && committed
-                                .selected_for(member.name())
-                                .is_some_and(|selected| selected.same_place(desired))
-                    }) =>
+                    && root == member_destination(&wanted.root, member.name())
+                    && committed.selected_for(member.name())
+                        .is_some_and(|selected| selected.same_place(&wanted)) =>
             {
                 // Already the desired destination this adoption would select:
                 // idempotent, nothing is written. A link that still matches an

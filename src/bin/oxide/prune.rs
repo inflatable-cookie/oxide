@@ -5,6 +5,7 @@
 //! Historical registries with non-empty prune intents are refused safely.
 
 mod expiry;
+mod retired;
 
 pub(crate) use expiry::{hidden as hidden_expiry, keep_recovery, read_recovery, ExpiryHandoff};
 
@@ -1363,23 +1364,12 @@ fn import_output(
     checkout_id: &str,
     selected: &Selected,
 ) -> Result<Imported, String> {
-    if registry.is_some_and(|registry| {
-        registry.rows.iter().any(|row| {
-            row.root == selected.root()
-                && row.nonce.as_deref() == selected.nonce()
-                && row.pruned_ms.is_some()
-        })
-    }) {
+    let identity = recorded_output_identity(control, registry, selected.root())?;
+    if identity == Some(retired::Identity::Retired) {
         return Err("a retired output generation cannot adopt its old path".to_owned());
     }
     let area = output_area(control, selected)?;
-    if let Some(id) = registry.and_then(|registry| {
-        registry
-            .rows
-            .iter()
-            .find(|row| row.root == selected.root() && row.barge_id.is_some())
-            .and_then(|row| row.barge_id.clone())
-    }) {
+    if let Some(retired::Identity::Barge(id)) = identity {
         let root = area.resolve(&id).map_err(|error| {
             format!("the recorded Barge output generation is unavailable: {error}")
         })?;
@@ -1441,6 +1431,7 @@ fn import_output(
 }
 
 fn pin_references(control: &Path, receipt: &Receipt, registry: &Registry) -> Result<(), String> {
+    let expired = read_recovery(control, receipt.checkout_id())?;
     for placement in receipt.links() {
         for (selected, pending) in placement
             .selected_ref()
@@ -1464,6 +1455,14 @@ fn pin_references(control: &Path, receipt: &Receipt, registry: &Registry) -> Res
             if (pending || no_store_marker)
                 && fs::symlink_metadata(selected.root().join(outputs::MARKER))
                     .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            {
+                continue;
+            }
+            // A copied marker at a retired path cannot restore the old
+            // selection while the receipt relinks its members elsewhere.
+            if !pending
+                && expired.contains(selected)
+                && needs_successor(control, receipt, selected)?
             {
                 continue;
             }
@@ -1635,6 +1634,7 @@ fn evict_indexed(
     {
         return Err("the planned Barge identity changed; retained".to_owned());
     }
+    retired::remember(control, &planned.path, Some(&planned.id))?;
     evict_barge(&area, &planned.id)
 }
 
@@ -1670,6 +1670,7 @@ fn compact(
     observed: &Registry,
     absent: &std::collections::HashSet<PathBuf>,
     moved: &HashMap<PathBuf, String>,
+    deadline: Instant,
 ) -> Result<(), String> {
     if absent.is_empty()
         && moved.is_empty()
@@ -1678,26 +1679,40 @@ fn compact(
     {
         return Ok(());
     }
-    let mut old = HashMap::<&Path, Vec<&Row>>::new();
+    // Persist the rename result for all candidates, including those that
+    // never had a row. A copied Barge marker cannot undo known retirement.
+    for root in moved.keys() {
+        retired::remember(control, root, None)?;
+    }
+    let mut removable = HashMap::<&Path, Vec<&Row>>::new();
     for row in &observed.rows {
-        old.entry(&row.root).or_default().push(row);
+        // Eviction already saved the identity before releasing any pin. A
+        // vanished indexed root may have disappeared outside Oxide, so save
+        // its evidence here before admitting that row to compaction.
+        let moved_here = moved
+            .get(&row.root)
+            .is_some_and(|id| row.barge_id.as_ref().is_none_or(|recorded| recorded == id));
+        if !moved_here {
+            if row.pruned_ms.is_none() && !absent.contains(&row.root) {
+                continue;
+            }
+            if row.pruned_ms.is_some() || row.barge_id.is_some() || row.marker_digest.is_some() {
+                if Instant::now() >= deadline {
+                    continue;
+                }
+                retired::remember(control, &row.root, None)?;
+            }
+        }
+        removable.entry(&row.root).or_default().push(row);
     }
     let _guard = lock_registry(control)?;
     oxide_storage::lease::check_control_writer(control).map_err(|error| error.to_string())?;
     let mut current = ready_registry(control)?;
     let before = current.rows.len();
     current.rows.retain(|row| {
-        if row.pruned_ms.is_some() {
-            return false;
-        }
-        let observed_absent = absent.contains(&row.root)
-            || moved
-                .get(&row.root)
-                .is_some_and(|id| row.barge_id.as_ref().is_none_or(|recorded| recorded == id));
-        !observed_absent
-            || !old
-                .get(row.root.as_path())
-                .is_some_and(|rows| rows.contains(&row))
+        !removable
+            .get(row.root.as_path())
+            .is_some_and(|rows| rows.contains(&row))
     });
     let limit_recovered = row_limit_recovered(&current);
     if limit_recovered {
@@ -1757,7 +1772,7 @@ fn apply_plan(
             }
         }
     }
-    compact(control, registry, &absent, &moved).map_err(|error| {
+    compact(control, registry, &absent, &moved, deadline).map_err(|error| {
         format!("Barge moved {} output root(s), but the output registry could not be published: {error}", moved.len())
     })?;
     Ok(not_freed)
@@ -1944,32 +1959,102 @@ pub(crate) fn assert_output_neighbors(control: &Path, expected: &HashMap<PathBuf
     assert_eq!(matched, expected.len());
 }
 
-/// Whether an earlier owned generation occupied this path. A missing or
-/// replaced old marker is never ownership for another generation.
-pub(crate) fn needs_successor(control: &Path, root: &Path) -> Result<bool, String> {
-    let Some(registry) = read_registry(control)? else {
-        return Ok(false);
-    };
-    for row in registry.rows.iter().filter(|row| row.root == root) {
-        if row.pruned_ms.is_some() {
-            return Ok(true);
-        }
-        if let Some(id) = &row.barge_id {
-            let selected = row.to_selected();
-            match output_area(control, &selected)?.resolve(id) {
-                Ok(found) if found.path == root => {}
-                Ok(_) => return Ok(true),
-                Err(error) if error.kind() == barge::ErrorKind::NotFound => return Ok(true),
-                Err(error) => return Err(error.to_string()),
-            }
-        } else if row.marker_digest.is_some()
-            && fs::symlink_metadata(root.join(outputs::MARKER))
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+fn recorded_output_identity(
+    control: &Path,
+    registry: Option<&Registry>,
+    root: &Path,
+) -> Result<Option<retired::Identity>, String> {
+    if let Some(registry) = registry {
+        if registry
+            .rows
+            .iter()
+            .any(|row| row.root == root && row.pruned_ms.is_some())
         {
-            return Ok(true);
+            return Ok(Some(retired::Identity::Retired));
         }
     }
-    Ok(false)
+    if let Some(identity) = retired::read(control, root)? {
+        return Ok(Some(identity));
+    }
+    let id = registry.and_then(|registry| {
+        registry
+            .rows
+            .iter()
+            .filter(|row| row.root == root)
+            .find_map(|row| row.barge_id.clone())
+    });
+    Ok(id.map(retired::Identity::Barge))
+}
+
+/// A seeded legacy row can authorize the first Barge import only while its
+/// original directory and marker remain. A copied marker is insufficient.
+fn legacy_identity_matches(registry: Option<&Registry>, selected: &Selected) -> bool {
+    let Some(registry) = registry else {
+        return false;
+    };
+    let current = root_identity(selected);
+    current.digest.is_some()
+        && current.dev.is_some()
+        && current.ino.is_some()
+        && registry.rows.iter().any(|row| {
+            row.root == selected.root()
+                && row.barge_id.is_none()
+                && row.pruned_ms.is_none()
+                && (row.root_dev, row.root_ino) == (current.dev, current.ino)
+                && row.marker_digest == current.digest
+        })
+}
+
+/// Whether an earlier owned generation needs a fresh path. Compaction can
+/// remove its rows, but the recorded Barge ID must still resolve exactly.
+pub(crate) fn needs_successor(
+    control: &Path,
+    receipt: &Receipt,
+    selected: &Selected,
+) -> Result<bool, String> {
+    let registry = read_registry(control)?;
+    let root = selected.root();
+    match recorded_output_identity(control, registry.as_ref(), root)? {
+        Some(retired::Identity::Retired) => return Ok(true),
+        Some(retired::Identity::Barge(id)) => {
+            return match output_area(control, selected)?.resolve(&id) {
+                Ok(found) => Ok(found.path != root),
+                Err(error) if error.kind() == barge::ErrorKind::NotFound => Ok(true),
+                Err(error) => Err(error.to_string()),
+            };
+        }
+        None => {}
+    }
+    if receipt.knows_root(root) {
+        return match fs::symlink_metadata(root.join(oxide_storage::storage::ROOT_MARKER)) {
+            Ok(_) => Ok(!output_roots(&output_area(control, selected)?)?
+                .iter()
+                .any(|known| known.path == root)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(!legacy_identity_matches(registry.as_ref(), selected))
+            }
+            Err(error) => Err(error.to_string()),
+        };
+    }
+    Ok(registry.as_ref().is_some_and(|registry| {
+        registry.rows.iter().any(|row| {
+            row.root == root
+                && row.marker_digest.is_some()
+                && fs::symlink_metadata(root.join(outputs::MARKER))
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        })
+    }))
+}
+
+/// Refuse to create a marker or directory at a previously materialized path.
+pub(crate) fn require_fresh_output_path(control: &Path, root: &Path) -> Result<(), String> {
+    if retired::read(control, root)?.is_some() {
+        return Err(format!(
+            "{} is a retired output path; run `oxide outputs adopt` to choose a fresh root",
+            root.display()
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn fresh_output(control: &Path, selected: &Selected) -> Result<barge::Root, String> {

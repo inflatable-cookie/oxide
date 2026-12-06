@@ -74,8 +74,10 @@ Each output location has its own account under
 `oxide/outputs` declaration. Selections are pinned before link publication and
 unpinned after the receipt's durable rename, or when Oxide positively
 establishes that the output expired. A root's Barge identity is
-recorded with its selection; a recorded missing identity is never re-adopted,
-even if a stray carries a copied old marker.
+recorded with its selection. Expiry preserves that identity by path before
+unpinning, and compaction retains identity evidence outside the bounded
+registry. Adoption allocates a fresh path when the old Barge identity is
+missing, including when a stray carries a copy of the Oxide marker.
 
 Registration imports Oxide's policy into Barge when the volume is positively
 present. A nonzero reserve below the default floor lowers the floor to that
