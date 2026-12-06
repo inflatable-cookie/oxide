@@ -46,13 +46,13 @@ workspace lint and dependency policies.
 ### Binary releases (`.github/workflows/release-binaries.yml`)
 
 - **Explicit dispatch only:** triggered solely by `workflow_dispatch` with required input `tag` (an existing annotated `vX.Y.Z` semver tag). Tag pushes and branch pushes never auto-publish releases. Requires `contents: write`.
-- **`gates` job:** checks out the requested tag, verifies it is an annotated `tag` object matching `Cargo.toml`'s `[package]` `version` for `oxide-storage`, refuses if a GitHub Release for that tag already exists, and runs `cargo fmt --all -- --check`, `python3 scripts/changelog.py check`, and `RUSTFLAGS='-D warnings' cargo build --release --locked --bin oxide`.
+- **`gates` job:** checks out the requested tag, verifies it is an annotated `tag` object matching `Cargo.toml`'s `[package]` `version` for `oxide-storage`, exports the commit the tag resolves to as the `commit` output, refuses if a GitHub Release for that tag already exists, and runs `cargo fmt --all -- --check`, `python3 scripts/changelog.py check`, and `RUSTFLAGS='-D warnings' cargo build --release --locked --bin oxide`.
 - **`build` matrix** (fail-fast, pinned toolchain from `rust-toolchain.toml`):
   - `aarch64-apple-darwin` on `macos-15` (native)
   - `x86_64-apple-darwin` on `macos-15-intel` (native)
   - `x86_64-unknown-linux-gnu` on `ubuntu-22.04` (native)
   - `aarch64-unknown-linux-gnu` on `ubuntu-22.04` (cross-compiled via `taiki-e/setup-cross-toolchain-action@v1`)
-  Each build compiles `oxide` with `RUSTFLAGS='-D warnings' cargo build --release --locked --bin oxide --target <target>`, smoke-tests native binaries (`--version` and `--help`), packages `oxide-<tag>-<target>.tar.gz` containing `oxide`, `LICENSE` and `README.md`, and uploads the artifact.
+  Each build compiles `oxide` with `RUSTFLAGS='-D warnings' cargo build --release --locked --bin oxide --target <target>` and sets the release stamp `OXIDE_RELEASE_PIN` (the `gates` `commit`) and `OXIDE_RELEASE_TAG` (the tag), after checking that `HEAD` is that commit. Native binaries are smoke-tested: `--version` must name that commit and tag, must carry the unverified-release provenance line, and must not report a verified install receipt; `--help` must run. The build then packages `oxide-<tag>-<target>.tar.gz` containing `oxide`, `LICENSE` and `README.md`, and uploads the artifact.
 - **`release` job:** downloads all four tarballs, writes and verifies `SHA256SUMS.txt` (`sha256sum -c`), extracts the `[<version>]` section from `CHANGELOG.md` (falling back to `--generate-notes` if empty), re-checks that the release does not already exist, and publishes the GitHub Release via `gh release create --verify-tag`.
 
 ## Local installation

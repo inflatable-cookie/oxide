@@ -22,6 +22,7 @@ jobs:
     outputs:
       tag: ${{ steps.verify.outputs.tag }}
       version: ${{ steps.verify.outputs.version }}
+      commit: ${{ steps.verify.outputs.commit }}
     steps:
       - name: Checkout tagged commit
         uses: actions/checkout@v7
@@ -79,6 +80,7 @@ jobs:
 
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${cargo_version}" >> "$GITHUB_OUTPUT"
+          echo "commit=${tag_commit}" >> "$GITHUB_OUTPUT"
 
       - name: Read pinned Rust toolchain
         id: toolchain
@@ -167,18 +169,38 @@ jobs:
         env:
           RUSTFLAGS: "-D warnings"
           TARGET: ${{ matrix.target }}
+          OXIDE_RELEASE_PIN: ${{ needs.gates.outputs.commit }}
+          OXIDE_RELEASE_TAG: ${{ needs.gates.outputs.tag }}
         shell: bash
-        run: cargo build --release --locked --bin oxide --target "$TARGET"
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$OXIDE_RELEASE_PIN"
+          cargo build --release --locked --bin oxide --target "$TARGET"
 
       - name: Smoke-test native binary
         if: matrix.native
         env:
           TARGET: ${{ matrix.target }}
+          OXIDE_RELEASE_PIN: ${{ needs.gates.outputs.commit }}
+          OXIDE_RELEASE_TAG: ${{ needs.gates.outputs.tag }}
         shell: bash
         run: |
           set -euo pipefail
           bin="target/${TARGET}/release/oxide"
-          "$bin" --version
+          version=$("$bin" --version)
+          printf '%s\n' "$version"
+          for expected in \
+            "build: release commit ${OXIDE_RELEASE_PIN}, tag ${OXIDE_RELEASE_TAG}" \
+            "provenance: published release artifact, not verified locally"; do
+            if ! grep -Fq -- "$expected" <<<"$version"; then
+              echo "error: '$bin --version' does not print: $expected" >&2
+              exit 1
+            fi
+          done
+          if grep -Fq "verified install receipt" <<<"$version"; then
+            echo "error: a release build must never report verified install provenance" >&2
+            exit 1
+          fi
           "$bin" --help >/dev/null
 
       - name: Package release tarball
