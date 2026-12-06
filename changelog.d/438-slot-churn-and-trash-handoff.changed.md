@@ -1,1 +1,0 @@
-At the project slot cap, prefer reusing another checkout's idle compatible slot (orphaned checkouts first, then LRU live checkouts, retrying remaining compatible candidates on per-slot freshness refusals) instead of evicting and rebuilding cold; hand off evicted-slot Barge trash deletion to a detached, crash-resumable worker so command exit never blocks on trash cleanup.

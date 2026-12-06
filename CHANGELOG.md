@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-06
+
+### Added
+- Add an opt-in breakdown of slot compatibility inputs.
+
+### Changed
+- At the project slot cap, prefer reusing another checkout's idle compatible slot (orphaned checkouts first, then LRU live checkouts, retrying remaining compatible candidates on per-slot freshness refusals) instead of evicting and rebuilding cold; hand off evicted-slot Barge trash deletion to a detached, crash-resumable worker so command exit never blocks on trash cleanup.
+- Skip automatic output adoption when a fresh checkout already lives on the permanent drive.
+
+### Fixed
+- Share one Kache runtime, socket and daemon per store and user instead of starting one per temporary directory, and let an idle daemon exit.
+- Fixed `oxide nextest run` and `oxide exec -- cargo nextest run` sharing the quick-profile slot class with `oxide test` instead of taking an unknown-setting slot.
+- Fixed removable-volume releases and recoveries holding the admission lock through the volume flush. The flush now runs before admission, under the slot's record lock, and the pool lock is no longer held across it.
+- Keep abandoned removable-pool slots out of reuse until Oxide verifies writer closure and flushes the volume.
+- Permanent-drive builds no longer warn when a checkout already lives on the drive.
+
 ## [0.6.0] - 2026-12-05
 
 ### Added

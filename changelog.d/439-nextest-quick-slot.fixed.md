@@ -1,1 +1,0 @@
-- Fixed `oxide nextest run` and `oxide exec -- cargo nextest run` sharing the quick-profile slot class with `oxide test` instead of taking an unknown-setting slot.
