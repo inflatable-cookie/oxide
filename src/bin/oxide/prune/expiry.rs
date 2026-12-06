@@ -76,36 +76,50 @@ pub(super) fn released_checkout_known(row: &Row) -> bool {
     }
 }
 
-/// An opened, readable parent on the recorded volume establishes the
-/// location for a not-found result. Recheck its identity around the lookup
-/// so a disconnected drive or replaced parent cannot look like absence.
+/// An opened ancestor on the recorded volume establishes the location for a
+/// missing entry. Recheck its identity so replacement cannot look like absence.
 fn checkout_state(path: &Path, uuid: Option<&str>) -> Checkout {
-    let (Some(parent), Some(uuid)) = (path.parent(), uuid) else {
+    let Some(uuid) = uuid else {
         return Checkout::Unknown;
     };
     if !outputs::safe_absolute(path) {
         return Checkout::Unknown;
     }
-    let opened = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(parent);
-    let Ok(directory) = opened else {
-        return Checkout::Unknown;
+    let mut entry = path;
+    let (parent, directory) = loop {
+        let Some(parent) = entry.parent() else {
+            return Checkout::Unknown;
+        };
+        match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(parent)
+        {
+            Ok(directory) => break (parent, directory),
+            Err(error) if error.kind() == ErrorKind::NotFound => entry = parent,
+            Err(_) => return Checkout::Unknown,
+        }
     };
+    // O_NOFOLLOW covers the final component; canonicalization also rejects
+    // symlinks in earlier components of the path to the held directory.
+    if !fs::canonicalize(parent).is_ok_and(|actual| actual == parent) {
+        return Checkout::Unknown;
+    }
     let same_volume =
         |actual: Option<String>| actual.is_some_and(|actual| actual.eq_ignore_ascii_case(uuid));
     if !same_volume(oxide_storage::storage::containing_volume_uuid(&directory)) {
         return Checkout::Unknown;
     }
-    let state = match checkout_entry(&directory, path) {
+    let state = match checkout_entry(&directory, entry) {
         Err(error) if error.kind() == ErrorKind::NotFound => Checkout::Gone,
-        Ok(true) if same_volume(checkout_volume_uuid(path)) => Checkout::Present,
+        Ok(true) if entry == path && same_volume(checkout_volume_uuid(path)) => Checkout::Present,
         _ => Checkout::Unknown,
     };
     match (directory.metadata(), fs::symlink_metadata(parent)) {
         (Ok(held), Ok(current))
-            if current.is_dir() && (held.dev(), held.ino()) == (current.dev(), current.ino()) =>
+            if current.is_dir()
+                && (held.dev(), held.ino()) == (current.dev(), current.ino())
+                && fs::canonicalize(parent).is_ok_and(|actual| actual == parent) =>
         {
             state
         }

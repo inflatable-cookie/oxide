@@ -177,18 +177,46 @@ fn unregistered_owned_root_expires_but_a_hold_protects_it() {
 }
 
 #[test]
-fn unknown_checkout_volume_and_missing_parent_keep_roots() {
-    let mut fixture = Fixture::new();
-    let registry = ready_registry(fixture.control()).unwrap();
-    fixture.write_marker(Some("00000000-0000-0000-0000-000000000000"));
-    fs::remove_dir(&fixture.checkout).unwrap();
-    assert_eq!(fixture.preview(&registry).roots, []);
-    fixture.checkout = fixture.checkout.join("unreadable-child");
-    fixture.write_marker(
-        checkout_volume_uuid(fixture.checkout.parent().unwrap().parent().unwrap()).as_deref(),
+fn missing_checkout_ancestors_are_proven_on_the_recorded_volume() {
+    let temp = barge::testing::TempDir::new("oxide-expiry-ancestors").unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let parent = base.join("grandparent/parent");
+    let checkout = parent.join("checkout");
+    fs::create_dir_all(&checkout).unwrap();
+    let uuid = checkout_volume_uuid(&checkout).unwrap();
+    fs::remove_dir_all(base.join("grandparent")).unwrap();
+    assert!(checkout_state(&checkout, Some(&uuid)) == Checkout::Gone);
+    assert!(
+        checkout_state(&checkout, Some("00000000-0000-0000-0000-000000000000"))
+            == Checkout::Unknown
     );
-    assert_eq!(fixture.preview(&registry).roots, []);
-    assert!(fixture.root.path.is_dir());
+}
+
+#[test]
+fn symlinked_ancestor_is_unknown() {
+    use std::os::unix::fs::symlink;
+    let temp = barge::testing::TempDir::new("oxide-expiry-symlink").unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let target = base.join("target");
+    fs::create_dir(&target).unwrap();
+    let uuid = checkout_volume_uuid(&target).unwrap();
+    symlink(&target, base.join("ancestor")).unwrap();
+    assert!(
+        checkout_state(&base.join("ancestor/missing/checkout"), Some(&uuid)) == Checkout::Unknown
+    );
+}
+
+#[test]
+fn unreadable_ancestor_is_unknown() {
+    let temp = barge::testing::TempDir::new("oxide-expiry-unreadable").unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let ancestor = base.join("ancestor");
+    fs::create_dir(&ancestor).unwrap();
+    let uuid = checkout_volume_uuid(&ancestor).unwrap();
+    fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o000)).unwrap();
+    let state = checkout_state(&ancestor.join("missing/checkout"), Some(&uuid));
+    fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(state == Checkout::Unknown);
 }
 
 #[test]
