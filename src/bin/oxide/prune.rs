@@ -4,6 +4,11 @@
 //! transitions. Barge alone decides storage ownership, holds, pins and trash.
 //! Historical registries with non-empty prune intents are refused safely.
 
+mod expiry;
+mod retired;
+
+pub(crate) use expiry::{hidden as hidden_expiry, keep_recovery, read_recovery, ExpiryHandoff};
+
 use crate::outputs::{self, Receipt, RootKind, Selected};
 use crate::process;
 use crate::store::{self, Store};
@@ -28,7 +33,10 @@ const REGISTRY_SCHEMA: u32 = 2;
 const LEGACY_REGISTRY_SCHEMA: u32 = 1;
 const OBSERVATIONS_FILE: &str = "prune-observations.json";
 const MAX_REGISTRY_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_PLAN_BYTES: u64 = 32 * 1024 * 1024;
+const EXPLICIT_PRUNE_TIME: Duration = Duration::from_hours(24);
 const MAX_ROWS: usize = 4096;
+const ROW_LIMIT: &str = "the registry row limit was reached";
 const MAX_TEXT_BYTES: usize = 1024;
 pub(crate) const SNAPSHOT_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const SNAPSHOT_TIME: Duration = Duration::from_secs(10);
@@ -110,7 +118,7 @@ struct Incomplete {
 /// One live reference to an output root. Rows key by checkout, placement
 /// member and root; history rows keep `selected`/`pending` false and never
 /// grant deletion authority.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Row {
     checkout_id: String,
@@ -195,13 +203,6 @@ fn registry_path(control: &Path) -> PathBuf {
 
 fn registry_dir(control: &Path) -> PathBuf {
     control.join("outputs")
-}
-
-/// The internal pool for an output operation, refusing when there is none.
-fn internal_store() -> Result<Store, String> {
-    let settings = store::settings()?;
-    Store::open_existing_with(&settings)?
-        .ok_or_else(|| "no internal pool exists; run a building oxide command first".to_owned())
 }
 
 /// Ensure the shared forward format and the registry exist exactly once.
@@ -447,16 +448,18 @@ fn read_registry(control: &Path) -> Result<Option<Registry>, String> {
 /// anything: a dry run writes nothing, and a real run must not initialize
 /// between preview and effect.
 fn require_ready(store: &Store, control: &Path) -> Result<Registry, String> {
-    match store.outputs_initialization()? {
-        Some(store::OutputsInit::Ready { .. }) => {}
-        _ => {
-            return Err(
-                "the output registry is not initialized; run `oxide outputs adopt` once to establish the shared forward format, then prune"
-                    .to_owned(),
-            );
-        }
+    let Some(store::OutputsInit::Ready { transaction, .. }) = store.outputs_initialization()?
+    else {
+        return Err(
+            "the output registry is not initialized; run `oxide outputs adopt` once to establish the shared forward format, then prune"
+                .to_owned(),
+        );
+    };
+    let registry = ready_registry(control)?;
+    if registry.created_by != transaction {
+        return Err("the output registry does not match the recorded initialization".to_owned());
     }
-    ready_registry(control)
+    Ok(registry)
 }
 
 /// Refuse an output transition or replay before its first effect unless the
@@ -618,6 +621,13 @@ fn sha256_hex(bytes: &[u8]) -> String {
     oxide_storage::lower_hex(&digest)
 }
 
+pub(crate) fn lock_registry(control: &Path) -> Result<File, String> {
+    let path = registry_dir(control).join(".registry.lock");
+    let file = store::private_file(&path, true)?.ok_or("the output registry lock is missing")?;
+    crate::budget::lock(&file, "output registry")?;
+    Ok(file)
+}
+
 /// Publish one receipt's live references into the registry. Called from
 /// `outputs::write_receipt` while the internal publication lock is held, and
 /// strictly before the changed receipt becomes visible.
@@ -775,7 +785,7 @@ fn note_placement(
         if keep_selected && !matched_selected {
             let identity = root_identity(selected);
             if registry.rows.len() >= MAX_ROWS {
-                mark_incomplete(registry, "the registry row limit was reached")?;
+                mark_incomplete(registry, ROW_LIMIT)?;
             } else {
                 let row = Row {
                     checkout_id: checkout_id.to_owned(),
@@ -806,7 +816,7 @@ fn note_placement(
     if let Some(proposed) = proposed {
         if !matched_pending {
             if registry.rows.len() >= MAX_ROWS {
-                mark_incomplete(registry, "the registry row limit was reached")?;
+                mark_incomplete(registry, ROW_LIMIT)?;
             } else {
                 let identity = root_identity(proposed);
                 registry.rows.push(Row {
@@ -913,8 +923,8 @@ fn note_reservation(
         }
         return Ok(());
     }
-    if !registry.complete || registry.rows.len() >= MAX_ROWS {
-        return Err("the output registry reached its row limit; reservation refused".to_owned());
+    if registry.rows.len() >= MAX_ROWS || (!registry.complete && !row_limit_recovered(registry)) {
+        return Err("the output registry cannot record a new reservation; allow expiry to compact it or inspect `oxide outputs prune --dry-run`".to_owned());
     }
     registry.rows.push(Row {
         checkout_id: checkout_id.to_owned(),
@@ -969,6 +979,7 @@ pub fn validate_reservation(control: &Path, reserved: &outputs::Reservation) -> 
 /// Idempotent for the exact same transaction.
 pub fn begin_cancel(control: &Path, reserved: &outputs::Reservation) -> Result<(), String> {
     let _guard = store::publication_guard(control)?;
+    let _registry = lock_registry(control)?;
     let mut registry = ready_registry(control)?;
     registry.validate()?;
     let Some(row) = registry
@@ -991,6 +1002,7 @@ pub fn begin_cancel(control: &Path, reserved: &outputs::Reservation) -> Result<(
 /// reservation: remove the abandoned row.
 pub fn finish_cancel(control: &Path, reserved: &outputs::Reservation) -> Result<(), String> {
     let _guard = store::publication_guard(control)?;
+    let _registry = lock_registry(control)?;
     let mut registry = ready_registry(control)?;
     registry.validate()?;
     registry
@@ -1008,6 +1020,7 @@ pub fn finish_dropped_cancels(
     current: Option<&str>,
 ) -> Result<(), String> {
     let _guard = store::publication_guard(control)?;
+    let _registry = lock_registry(control)?;
     let mut registry = ready_registry(control)?;
     let before = registry.rows.len();
     registry.rows.retain(|row| {
@@ -1109,9 +1122,7 @@ fn root_identity(selected: &Selected) -> RecordedRoot {
 
 /// The checkout's volume UUID for a new marker (shared root/2 field).
 pub fn checkout_volume_uuid(checkout: &Path) -> Option<String> {
-    oxide_storage::volume::observe_path(checkout)
-        .ok()
-        .and_then(|facts| facts.uuid)
+    oxide_storage::storage::checkout_volume_uuid(checkout)
 }
 
 fn write_registry(control: &Path, registry: &Registry) -> Result<(), String> {
@@ -1294,14 +1305,6 @@ pub(crate) fn count_output_listings<T>(action: impl FnOnce() -> T) -> (T, (usize
     })
 }
 
-fn existing_output_area(
-    control: &Path,
-    selected: &Selected,
-) -> Result<Option<barge::Area>, String> {
-    let (account, config) = output_area_config(control, selected)?;
-    Storage::open_read_only(&account)?.existing_area(&config)
-}
-
 fn output_id(root: &Path, generation: u64) -> String {
     sha256_hex(format!("{}:{generation}", root.display()).as_bytes())
 }
@@ -1361,23 +1364,12 @@ fn import_output(
     checkout_id: &str,
     selected: &Selected,
 ) -> Result<Imported, String> {
-    if registry.is_some_and(|registry| {
-        registry.rows.iter().any(|row| {
-            row.root == selected.root()
-                && row.nonce.as_deref() == selected.nonce()
-                && row.pruned_ms.is_some()
-        })
-    }) {
+    let identity = recorded_output_identity(control, registry, selected.root())?;
+    if identity == Some(retired::Identity::Retired) {
         return Err("a retired output generation cannot adopt its old path".to_owned());
     }
     let area = output_area(control, selected)?;
-    if let Some(id) = registry.and_then(|registry| {
-        registry
-            .rows
-            .iter()
-            .find(|row| row.root == selected.root() && row.barge_id.is_some())
-            .and_then(|row| row.barge_id.clone())
-    }) {
+    if let Some(retired::Identity::Barge(id)) = identity {
         let root = area.resolve(&id).map_err(|error| {
             format!("the recorded Barge output generation is unavailable: {error}")
         })?;
@@ -1439,6 +1431,7 @@ fn import_output(
 }
 
 fn pin_references(control: &Path, receipt: &Receipt, registry: &Registry) -> Result<(), String> {
+    let expired = read_recovery(control, receipt.checkout_id())?;
     for placement in receipt.links() {
         for (selected, pending) in placement
             .selected_ref()
@@ -1462,6 +1455,14 @@ fn pin_references(control: &Path, receipt: &Receipt, registry: &Registry) -> Res
             if (pending || no_store_marker)
                 && fs::symlink_metadata(selected.root().join(outputs::MARKER))
                     .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            {
+                continue;
+            }
+            // A copied marker at a retired path cannot restore the old
+            // selection while the receipt relinks its members elsewhere.
+            if !pending
+                && expired.contains(selected)
+                && needs_successor(control, receipt, selected)?
             {
                 continue;
             }
@@ -1572,6 +1573,8 @@ struct PlannedRoot {
     area: String,
     id: String,
     path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expiry: Option<expiry::Proof>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1580,61 +1583,6 @@ struct Preview {
     version: String,
     registry_revision: u64,
     roots: Vec<PlannedRoot>,
-}
-
-fn preview(control: &Path, registry: &Registry) -> Result<Preview, String> {
-    let mut roots = Vec::new();
-    let mut locations = std::collections::HashSet::new();
-    for row in &registry.rows {
-        if row.pruned_ms.is_some() || row.barge_id.is_none() {
-            continue;
-        }
-        let selected = row.to_selected();
-        let Some(parent) = selected.root().parent() else {
-            continue;
-        };
-        if !locations.insert(parent.to_path_buf()) {
-            continue;
-        }
-        let Some(area) = existing_output_area(control, &selected)? else {
-            continue;
-        };
-        for root in output_roots(&area)? {
-            let recorded = registry
-                .rows
-                .iter()
-                .filter(|row| {
-                    row.root == root.path && row.pruned_ms.is_none() && row.barge_id.is_some()
-                })
-                .collect::<Vec<_>>();
-            if recorded.is_empty() {
-                continue;
-            }
-            if recorded
-                .iter()
-                .any(|row| row.barge_id.as_deref() != Some(&root.id))
-            {
-                return Err(format!(
-                    "{} no longer names its recorded Barge root; retained",
-                    root.path.display()
-                ));
-            }
-            if root.idle_and_unpinned() {
-                roots.push(PlannedRoot {
-                    area: area.key().label(),
-                    id: root.id,
-                    path: root.path,
-                });
-            }
-        }
-    }
-    roots.sort_by(|left, right| left.path.cmp(&right.path).then(left.id.cmp(&right.id)));
-    roots.dedup();
-    Ok(Preview {
-        version: "oxide.outputs.barge-prune/2".to_owned(),
-        registry_revision: registry.revision,
-        roots,
-    })
 }
 
 /// What Barge did with one planned root.
@@ -1646,34 +1594,54 @@ enum Disposition {
     MovedToTrash(String),
 }
 
-fn evict_planned_root(
-    control: &Path,
+fn evict_indexed(
+    internal: &Store,
     registry: &Registry,
     planned: &PlannedRoot,
 ) -> Result<Disposition, String> {
+    let control = internal.owner_control();
     let row = registry
         .rows
         .iter()
         .find(|row| {
-            row.root == planned.path
-                && row.barge_id.as_deref() == Some(&planned.id)
-                && row.pruned_ms.is_none()
+            row.root == planned.path && row.barge_id.as_deref() == Some(&planned.id) && !row.live()
         })
         .ok_or("the planned Barge identity is no longer recorded; retained")?;
-    let selected = row.to_selected();
-    let area = output_area(control, &selected)?;
-    if area.key().label() != planned.area {
-        return Err("the planned Barge area changed; retained".to_owned());
+    if registry.rows.iter().any(|other| {
+        other.root == planned.path && other.barge_id.as_ref().is_some_and(|id| id != &planned.id)
+    }) {
+        return Err("the recorded Barge identity changed; retained".to_owned());
     }
-    let root = area
-        .resolve(&planned.id)
-        .map_err(|error| error.to_string())?;
-    if root.path != planned.path {
-        return Err("the planned Barge root moved; retained".to_owned());
+    let _use_gate = internal
+        .try_lock_output_expiry(&row.checkout)?
+        .ok_or("the checkout is preparing or using outputs")?;
+    let _binding = internal
+        .try_lock_binding(&row.checkout)?
+        .ok_or("the checkout is binding outputs")?;
+    if !expiry::released_checkout_known(row) || !internal.output_expiry_is_quiet(&row.checkout)? {
+        return Err("checkout location or writer closure is unknown".to_owned());
     }
+    let (account, config) = output_area_config(control, &row.to_selected())?;
+    let area = Storage::open(&account)?
+        .existing_area(&config)?
+        .ok_or("the output area disappeared")?;
+    if area.key().label() != planned.area
+        || area
+            .resolve(&planned.id)
+            .map_err(|error| error.to_string())?
+            .path
+            != planned.path
+    {
+        return Err("the planned Barge identity changed; retained".to_owned());
+    }
+    retired::remember(control, &planned.path, Some(&planned.id))?;
+    evict_barge(&area, &planned.id)
+}
+
+fn evict_barge(area: &barge::Area, id: &str) -> Result<Disposition, String> {
     // The supplier must validate this ID's current marker under its locks
     // through rename; an outer path check cannot supply that authority.
-    match area.evict(&planned.id) {
+    match area.evict(id) {
         Ok(evicted) if evicted.deleted => Ok(Disposition::Removed),
         Ok(evicted) => Ok(Disposition::MovedToTrash(
             evicted
@@ -1689,65 +1657,142 @@ fn evict_planned_root(
     }
 }
 
-#[derive(Debug)]
-enum EvictError {
-    Retained(String),
-    Publication(String),
+fn row_limit_recovered(registry: &Registry) -> bool {
+    registry.rows.len() < MAX_ROWS && registry.incomplete.as_ref().is_some_and(|why| {
+        why.reason == ROW_LIMIT || why.reason == "the receipt seed was incomplete (the receipt seed reached the registry row limit)"
+    })
 }
 
-fn evict_planned(
+/// Compact only the observed rows. A concurrent reservation or republished
+/// receipt can change a row while the worker is outside admission.
+fn compact(
     control: &Path,
-    registry: &mut Registry,
-    planned: &PlannedRoot,
-) -> Result<Disposition, EvictError> {
-    let disposition =
-        evict_planned_root(control, registry, planned).map_err(EvictError::Retained)?;
-    for row in registry
-        .rows
-        .iter_mut()
-        .filter(|row| row.root == planned.path && row.barge_id.as_deref() == Some(&planned.id))
+    observed: &Registry,
+    absent: &std::collections::HashSet<PathBuf>,
+    moved: &HashMap<PathBuf, String>,
+    deadline: Instant,
+) -> Result<(), String> {
+    if absent.is_empty()
+        && moved.is_empty()
+        && !observed.rows.iter().any(|row| row.pruned_ms.is_some())
+        && !row_limit_recovered(observed)
     {
-        row.pruned_ms = Some(process::now_ms());
+        return Ok(());
     }
-    registry
-        .bump()
-        .and_then(|()| write_registry(control, registry))
-        .map_err(|error| {
-            EvictError::Publication(format!(
-                "Barge evicted {} ({}), but the output registry could not be published: {error}",
-                planned.path.display(),
-                planned.id
-            ))
-        })?;
-    Ok(disposition)
+    // Persist the rename result for all candidates, including those that
+    // never had a row. A copied Barge marker cannot undo known retirement.
+    for root in moved.keys() {
+        retired::remember(control, root, None)?;
+    }
+    let mut removable = HashMap::<&Path, Vec<&Row>>::new();
+    for row in &observed.rows {
+        // Eviction already saved the identity before releasing any pin. A
+        // vanished indexed root may have disappeared outside Oxide, so save
+        // its evidence here before admitting that row to compaction.
+        let moved_here = moved
+            .get(&row.root)
+            .is_some_and(|id| row.barge_id.as_ref().is_none_or(|recorded| recorded == id));
+        if !moved_here {
+            if row.pruned_ms.is_none() && !absent.contains(&row.root) {
+                continue;
+            }
+            if row.pruned_ms.is_some() || row.barge_id.is_some() || row.marker_digest.is_some() {
+                if Instant::now() >= deadline {
+                    continue;
+                }
+                retired::remember(control, &row.root, None)?;
+            }
+        }
+        removable.entry(&row.root).or_default().push(row);
+    }
+    let _guard = lock_registry(control)?;
+    oxide_storage::lease::check_control_writer(control).map_err(|error| error.to_string())?;
+    let mut current = ready_registry(control)?;
+    let before = current.rows.len();
+    current.rows.retain(|row| {
+        !removable
+            .get(row.root.as_path())
+            .is_some_and(|rows| rows.contains(&row))
+    });
+    let limit_recovered = row_limit_recovered(&current);
+    if limit_recovered {
+        current.complete = true;
+        current.incomplete = None;
+    }
+    if current.rows.len() != before || limit_recovered {
+        current.bump()?;
+        write_registry(control, &current)?;
+    }
+    Ok(())
 }
 
-/// Evict each planned root and return how many were not freed: kept by Barge,
-/// or moved to trash with its deletion failed.
-fn execute_plan(
-    control: &Path,
-    registry: &mut Registry,
-    planned: &Preview,
+fn apply_plan(
+    internal: &Store,
+    registry: &Registry,
+    plan: &Preview,
+    policy: expiry::Policy,
+    deadline: Instant,
+    report: bool,
 ) -> Result<usize, String> {
+    let control = internal.owner_control();
+    let absent = expiry::absent_rows(registry, deadline);
+    let mut moved = HashMap::new();
     let mut not_freed = 0;
-    for root in &planned.roots {
-        match evict_planned(control, registry, root) {
-            Ok(Disposition::Removed) => println!("{}: removed", root.path.display()),
+    for (index, root) in plan.roots.iter().enumerate() {
+        if Instant::now() >= deadline {
+            not_freed += plan.roots.len() - index;
+            break;
+        }
+        let result = match &root.expiry {
+            Some(proof) => expiry::evict(internal, registry, root, proof, policy),
+            None => evict_indexed(internal, registry, root),
+        };
+        match result {
+            Ok(Disposition::Removed) => {
+                moved.insert(root.path.clone(), root.id.clone());
+                if report {
+                    println!("{}: removed", root.path.display());
+                }
+            }
             Ok(Disposition::MovedToTrash(reason)) => {
+                moved.insert(root.path.clone(), root.id.clone());
                 not_freed += 1;
-                println!(
-                    "{}: moved to trash; deletion failed: {reason}",
-                    root.path.display()
-                );
+                if report {
+                    println!(
+                        "{}: moved to trash; deletion failed: {reason}",
+                        root.path.display()
+                    );
+                }
             }
-            Err(EvictError::Retained(error)) => {
+            Err(error) => {
                 not_freed += 1;
-                eprintln!("oxide: kept {}: {error}", root.path.display());
+                if report {
+                    eprintln!("oxide: kept {}: {error}", root.path.display());
+                }
             }
-            Err(EvictError::Publication(error)) => return Err(error),
         }
     }
+    compact(control, registry, &absent, &moved, deadline).map_err(|error| {
+        format!("Barge moved {} output root(s), but the output registry could not be published: {error}", moved.len())
+    })?;
     Ok(not_freed)
+}
+
+#[cfg(test)]
+pub(crate) fn expire_for_test(internal: &Store, now_ms: u64) -> usize {
+    let control = internal.owner_control();
+    let registry = ready_registry(control).unwrap();
+    let policy = expiry::Policy {
+        now_ms,
+        ttl_days: 7,
+    };
+    let deadline = Instant::now() + SNAPSHOT_TIME;
+    let plan = expiry::preview(control, &registry, policy, deadline);
+    assert_eq!(
+        apply_plan(internal, &registry, &plan, policy, deadline, false).unwrap(),
+        0
+    );
+    plan.roots.len()
 }
 
 /// One accepted command shape. Parsing happens before any store is opened, so
@@ -1773,25 +1818,22 @@ pub fn run(args: &[std::ffi::OsString]) -> Result<u8, String> {
         .map(|word| word.to_str().ok_or("arguments must be UTF-8"))
         .collect::<Result<Vec<_>, _>>()?;
     if matches!(words.as_slice(), ["prune", "--help" | "-h"]) {
-        println!("usage: oxide outputs prune --dry-run\n       oxide outputs prune --plan FILE --plan-sha256 HEX\n\nBarge prunes idle unpinned output roots; selected member roots stay pinned.");
+        println!("usage: oxide outputs prune --dry-run\n       oxide outputs prune --plan FILE --plan-sha256 HEX\n\nBarge reclaims idle output roots after the checkout disappears or the configured idle TTL passes.");
         return Ok(0);
     }
     let command = parse_command(&words)?;
-    let dry_run = matches!(command, Command::DryRun);
-    let internal = if dry_run {
-        Store::open_recorded(&store::settings()?)?
-            .ok_or("no internal pool exists; run a building oxide command first")?
-    } else {
-        internal_store()?
-    };
+    let settings = store::settings()?;
+    let internal = Store::open_recorded(&settings)?
+        .ok_or("no internal pool exists; run a building oxide command first")?;
     let control = internal.owner_control();
-    let _guard = if dry_run {
-        None
-    } else {
-        Some(store::publication_guard(control)?)
-    };
-    let mut registry = require_ready(&internal, control)?;
-    let planned = preview(control, &registry)?;
+    let registry = require_ready(&internal, control)?;
+    let policy = expiry::Policy::current(settings.output_ttl_days);
+    let planned = expiry::preview(
+        control,
+        &registry,
+        policy,
+        Instant::now() + EXPLICIT_PRUNE_TIME,
+    );
     let bytes = serde_json::to_vec_pretty(&planned).map_err(|error| error.to_string())?;
     match command {
         Command::DryRun => {
@@ -1802,16 +1844,23 @@ pub fn run(args: &[std::ffi::OsString]) -> Result<u8, String> {
         Command::Apply { path, sha256 } => {
             let mut given = Vec::new();
             File::open(path)
-                .and_then(|file| file.take(MAX_REGISTRY_BYTES + 1).read_to_end(&mut given))
+                .and_then(|file| file.take(MAX_PLAN_BYTES + 1).read_to_end(&mut given))
                 .map_err(|error| error.to_string())?;
-            if given.len() as u64 > MAX_REGISTRY_BYTES {
+            if given.len() as u64 > MAX_PLAN_BYTES {
                 return Err("the output prune plan exceeds its byte limit".to_owned());
             }
             let given = given.strip_suffix(b"\n").unwrap_or(&given);
             if sha256_hex(given) != sha256 || given != bytes {
                 return Err("the output prune plan changed; take a new preview".to_owned());
             }
-            let not_freed = execute_plan(control, &mut registry, &planned)?;
+            let not_freed = apply_plan(
+                &internal,
+                &registry,
+                &planned,
+                policy,
+                Instant::now() + EXPLICIT_PRUNE_TIME,
+                true,
+            )?;
             if not_freed == 0 {
                 return Ok(0);
             }
@@ -1910,32 +1959,102 @@ pub(crate) fn assert_output_neighbors(control: &Path, expected: &HashMap<PathBuf
     assert_eq!(matched, expected.len());
 }
 
-/// Whether an earlier owned generation occupied this path. A missing or
-/// replaced old marker is never ownership for another generation.
-pub(crate) fn needs_successor(control: &Path, root: &Path) -> Result<bool, String> {
-    let Some(registry) = read_registry(control)? else {
-        return Ok(false);
-    };
-    for row in registry.rows.iter().filter(|row| row.root == root) {
-        if row.pruned_ms.is_some() {
-            return Ok(true);
-        }
-        if let Some(id) = &row.barge_id {
-            let selected = row.to_selected();
-            match output_area(control, &selected)?.resolve(id) {
-                Ok(found) if found.path == root => {}
-                Ok(_) => return Ok(true),
-                Err(error) if error.kind() == barge::ErrorKind::NotFound => return Ok(true),
-                Err(error) => return Err(error.to_string()),
-            }
-        } else if row.marker_digest.is_some()
-            && fs::symlink_metadata(root.join(outputs::MARKER))
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+fn recorded_output_identity(
+    control: &Path,
+    registry: Option<&Registry>,
+    root: &Path,
+) -> Result<Option<retired::Identity>, String> {
+    if let Some(registry) = registry {
+        if registry
+            .rows
+            .iter()
+            .any(|row| row.root == root && row.pruned_ms.is_some())
         {
-            return Ok(true);
+            return Ok(Some(retired::Identity::Retired));
         }
     }
-    Ok(false)
+    if let Some(identity) = retired::read(control, root)? {
+        return Ok(Some(identity));
+    }
+    let id = registry.and_then(|registry| {
+        registry
+            .rows
+            .iter()
+            .filter(|row| row.root == root)
+            .find_map(|row| row.barge_id.clone())
+    });
+    Ok(id.map(retired::Identity::Barge))
+}
+
+/// A seeded legacy row can authorize the first Barge import only while its
+/// original directory and marker remain. A copied marker is insufficient.
+fn legacy_identity_matches(registry: Option<&Registry>, selected: &Selected) -> bool {
+    let Some(registry) = registry else {
+        return false;
+    };
+    let current = root_identity(selected);
+    current.digest.is_some()
+        && current.dev.is_some()
+        && current.ino.is_some()
+        && registry.rows.iter().any(|row| {
+            row.root == selected.root()
+                && row.barge_id.is_none()
+                && row.pruned_ms.is_none()
+                && (row.root_dev, row.root_ino) == (current.dev, current.ino)
+                && row.marker_digest == current.digest
+        })
+}
+
+/// Whether an earlier owned generation needs a fresh path. Compaction can
+/// remove its rows, but the recorded Barge ID must still resolve exactly.
+pub(crate) fn needs_successor(
+    control: &Path,
+    receipt: &Receipt,
+    selected: &Selected,
+) -> Result<bool, String> {
+    let registry = read_registry(control)?;
+    let root = selected.root();
+    match recorded_output_identity(control, registry.as_ref(), root)? {
+        Some(retired::Identity::Retired) => return Ok(true),
+        Some(retired::Identity::Barge(id)) => {
+            return match output_area(control, selected)?.resolve(&id) {
+                Ok(found) => Ok(found.path != root),
+                Err(error) if error.kind() == barge::ErrorKind::NotFound => Ok(true),
+                Err(error) => Err(error.to_string()),
+            };
+        }
+        None => {}
+    }
+    if receipt.knows_root(root) {
+        return match fs::symlink_metadata(root.join(oxide_storage::storage::ROOT_MARKER)) {
+            Ok(_) => Ok(!output_roots(&output_area(control, selected)?)?
+                .iter()
+                .any(|known| known.path == root)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(!legacy_identity_matches(registry.as_ref(), selected))
+            }
+            Err(error) => Err(error.to_string()),
+        };
+    }
+    Ok(registry.as_ref().is_some_and(|registry| {
+        registry.rows.iter().any(|row| {
+            row.root == root
+                && row.marker_digest.is_some()
+                && fs::symlink_metadata(root.join(outputs::MARKER))
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        })
+    }))
+}
+
+/// Refuse to create a marker or directory at a previously materialized path.
+pub(crate) fn require_fresh_output_path(control: &Path, root: &Path) -> Result<(), String> {
+    if retired::read(control, root)?.is_some() {
+        return Err(format!(
+            "{} is a retired output path; run `oxide outputs adopt` to choose a fresh root",
+            root.display()
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn fresh_output(control: &Path, selected: &Selected) -> Result<barge::Root, String> {
@@ -1950,6 +2069,12 @@ pub(crate) fn fresh_output(control: &Path, selected: &Selected) -> Result<barge:
 
 fn record_import(control: &Path, root: &Path, id: &str) -> Result<(), String> {
     let _guard = store::publication_guard(control)?;
+    if fs::symlink_metadata(registry_path(control))
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Ok(());
+    }
+    let _registry = lock_registry(control)?;
     let Some(mut registry) = read_registry(control)? else {
         return Ok(());
     };
@@ -1974,6 +2099,7 @@ mod plan_identity_tests {
 
     struct Fixture {
         temp: barge::testing::TempDir,
+        store: Store,
         control: PathBuf,
         area: barge::Area,
         original: barge::Root,
@@ -1983,9 +2109,8 @@ mod plan_identity_tests {
 
     fn fixture() -> Fixture {
         let fixture = barge::testing::TempDir::new("oxide-prune-identity").unwrap();
-        let control = fixture.path().join("control");
-        fs::create_dir(&control).unwrap();
-        oxide_storage::storage::make_private(&control).unwrap();
+        let store = Store::for_tests(&fixture.path().join("pool"));
+        let control = store.owner_control().to_path_buf();
         seed_test_registry(&control).unwrap();
         let selected = Selected {
             kind: RootKind::Local,
@@ -2000,7 +2125,7 @@ mod plan_identity_tests {
         registry.rows.push(Row {
             checkout_id: "a".repeat(64),
             checkout: fixture.path().join("checkout"),
-            checkout_volume_uuid: None,
+            checkout_volume_uuid: checkout_volume_uuid(fixture.path()),
             receipt: control.join("receipt.json"),
             member: "debug".to_owned(),
             root: original.path.clone(),
@@ -2025,12 +2150,18 @@ mod plan_identity_tests {
         historical.barge_id = None;
         registry.rows.push(historical);
         write_registry(&control, &registry).unwrap();
-        let plan = preview(&control, &registry).unwrap();
+        let plan = expiry::preview(
+            &control,
+            &registry,
+            expiry::Policy::current(7),
+            Instant::now() + SNAPSHOT_TIME,
+        );
         assert_eq!(plan.roots.len(), 1);
         assert_eq!(plan.roots[0].id, original.id);
         assert_eq!(plan.roots[0].area, "oxide/outputs");
         Fixture {
             temp: fixture,
+            store,
             control,
             area,
             original,
@@ -2097,18 +2228,27 @@ mod plan_identity_tests {
     fn registry_write_failure_after_eviction_is_a_failed_execution() {
         let Fixture {
             temp: _temp,
+            store,
             control,
             area,
             original,
-            mut registry,
+            registry,
             plan,
         } = fixture();
         let path = registry_path(&control);
         fs::remove_file(&path).unwrap();
         fs::create_dir(&path).unwrap();
         fs::write(path.join("block-publication"), b"keep").unwrap();
-        let error = execute_plan(&control, &mut registry, &plan).unwrap_err();
-        assert!(error.contains("Barge evicted"), "{error}");
+        let error = apply_plan(
+            &store,
+            &registry,
+            &plan,
+            expiry::Policy::current(7),
+            Instant::now() + SNAPSHOT_TIME,
+            false,
+        )
+        .unwrap_err();
+        assert!(error.contains("Barge moved 1 output root"), "{error}");
         assert!(error.contains("could not be published"), "{error}");
         assert!(!original.path.exists());
         assert!(area.resolve(&original.id).is_err());
@@ -2119,10 +2259,11 @@ mod plan_identity_tests {
     fn replacing_a_root_at_the_planned_path_never_deletes_the_replacement() {
         let Fixture {
             temp: _temp,
+            store,
             control,
             area,
             original,
-            mut registry,
+            registry,
             plan,
         } = fixture();
         let revision = registry.revision;
@@ -2133,15 +2274,22 @@ mod plan_identity_tests {
             .adopt_root(folder, "replacement", "replacement-id")
             .unwrap();
         fs::write(replacement.path.join("keep"), b"replacement bytes").unwrap();
-        assert!(evict_planned(&control, &mut registry, &plan.roots[0]).is_err());
+        assert!(evict_indexed(&store, &registry, &plan.roots[0]).is_err());
         assert_eq!(registry.revision, revision);
         assert_eq!(
             fs::read(replacement.path.join("keep")).unwrap(),
             b"replacement bytes"
         );
-        assert!(preview(&control, &registry)
-            .unwrap_err()
-            .contains("recorded Barge root"));
+        assert_eq!(
+            expiry::preview(
+                &control,
+                &registry,
+                expiry::Policy::current(7),
+                Instant::now() + SNAPSHOT_TIME
+            )
+            .roots,
+            []
+        );
     }
 
     /// Restore owner write access under `path` so a fixture can be removed
@@ -2192,10 +2340,11 @@ mod plan_identity_tests {
             }
             let Fixture {
                 temp,
+                store,
                 control,
                 area,
                 original,
-                mut registry,
+                registry,
                 plan,
             } = fixture();
             let protected = original.path.join("protected");
@@ -2205,7 +2354,15 @@ mod plan_identity_tests {
             set_immutable(&file, true).expect("set UF_IMMUTABLE on the fixture file");
             fs::set_permissions(&protected, fs::Permissions::from_mode(0o500)).unwrap();
 
-            let not_freed = execute_plan(&control, &mut registry, &plan).unwrap();
+            let not_freed = apply_plan(
+                &store,
+                &registry,
+                &plan,
+                expiry::Policy::current(7),
+                Instant::now() + SNAPSHOT_TIME,
+                false,
+            )
+            .unwrap();
             let retained_path = if original.path.exists() {
                 original.path.clone()
             } else {
@@ -2222,13 +2379,11 @@ mod plan_identity_tests {
             assert_eq!(not_freed, 1);
             assert!(!original.path.exists());
             assert!(area.resolve(&original.id).is_err());
-            let settled = ready_registry(&control)
+            assert!(ready_registry(&control)
                 .unwrap()
                 .rows
-                .into_iter()
-                .find(|row| row.root == original.path)
-                .unwrap();
-            assert!(settled.pruned_ms.is_some());
+                .iter()
+                .all(|row| row.root != original.path));
             make_writable(temp.path());
         }
     }
@@ -2238,10 +2393,11 @@ mod plan_identity_tests {
     fn a_kept_root_is_counted_as_not_freed() {
         let Fixture {
             temp: _temp,
+            store,
             control,
             area,
             original,
-            mut registry,
+            registry,
             plan,
         } = fixture();
         let _hold = area
@@ -2249,7 +2405,15 @@ mod plan_identity_tests {
             .unwrap()
             .expect("the root is free to hold");
 
-        let not_freed = execute_plan(&control, &mut registry, &plan).unwrap();
+        let not_freed = apply_plan(
+            &store,
+            &registry,
+            &plan,
+            expiry::Policy::current(7),
+            Instant::now() + SNAPSHOT_TIME,
+            false,
+        )
+        .unwrap();
 
         assert_eq!(not_freed, 1);
         assert!(original.path.is_dir());

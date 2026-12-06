@@ -1275,6 +1275,75 @@ fn barge_pins_selected_members_and_detach_releases_only_their_pin() {
         .contains("pinned"));
 }
 #[test]
+fn adoption_uses_a_fresh_root_after_expiry_compacts_the_old_identity() {
+    for detached in [false, true] {
+        let mut fixture = Fixture::new();
+        let store = pool_store(&fixture.root.join("pool"));
+        fixture.control = store.owner_control().to_path_buf();
+        let context = fixture.context();
+        let first =
+            Receipt::first_with(&fixture.checkout, &context.checkout_id, LayoutKind::Profile);
+        let (receipt, expired, _) = adopt_profile(&context, first).unwrap();
+        let marker = fs::read(expired.root().join(MARKER)).unwrap();
+        let barge_marker_path = expired.root().join(oxide_storage::storage::ROOT_MARKER);
+        let barge_marker = fs::read(&barge_marker_path).unwrap();
+        let receipt = if detached {
+            detach_profile(&context, &fixture.control, &receipt)
+                .unwrap()
+                .0
+        } else {
+            receipt
+        };
+
+        let later = crate::process::now_ms() + 8 * 86_400_000;
+        assert_eq!(crate::prune::expire_for_test(&store, later), 1);
+        assert!(!expired.root().exists());
+        assert!(crate::prune::test_rows(&fixture.control)
+            .unwrap()
+            .iter()
+            .all(|row| row.0 != expired.root()));
+
+        // A copied owner marker, even with the expected member directories,
+        // does not restore the old Barge identity.
+        for member in ["debug", "release"] {
+            fs::create_dir_all(expired.root().join(member)).unwrap();
+        }
+        fs::write(expired.root().join(MARKER), &marker).unwrap();
+        if detached {
+            fs::write(&barge_marker_path, &barge_marker).unwrap();
+        }
+        let stray = expired.root().join("debug/stray");
+        fs::write(&stray, b"foreign bytes").unwrap();
+        let error = crate::prune::pin_output(
+            &fixture.control,
+            &fixture.checkout,
+            &context.checkout_id,
+            &expired,
+        )
+        .unwrap_err();
+        assert!(error.contains("retired output generation"), "{error}");
+
+        let (_, fresh, converted) = adopt_profile(&context, receipt).unwrap();
+        assert!(converted);
+        assert_ne!(fresh.root(), expired.root());
+        assert_ne!(fresh.nonce(), expired.nonce());
+        for member in ["debug", "release"] {
+            assert_eq!(
+                fs::read_link(context.link().join(member)).unwrap(),
+                member_destination(fresh.root(), member)
+            );
+        }
+        assert_eq!(fs::read(stray).unwrap(), b"foreign bytes");
+        assert_eq!(fs::read(expired.root().join(MARKER)).unwrap(), marker);
+        if detached {
+            assert_eq!(fs::read(barge_marker_path).unwrap(), barge_marker);
+        } else {
+            assert!(!barge_marker_path.exists());
+        }
+    }
+}
+
+#[test]
 fn output_location_distinguishes_absence_mismatch_and_pressure() {
     use std::sync::Arc;
     let fixture = Fixture::new();

@@ -23,6 +23,9 @@ max_active = 3          # integer from 1 to 32
 
 [compiler_cache]
 mode = "auto"           # or "off"
+
+[outputs]
+idle_ttl_days = 7       # positive whole days since last use
 ```
 
 All keys are optional.
@@ -122,6 +125,7 @@ In `permanent` mode, Oxide places a checkout's final binaries on the registered 
 - **Git rules.** Before the first link is published, Git must ignore the member paths (`target/debug`, `target/release`, and their triple variants). A rule such as `/target` covers them. A tracked or negated path does not. `oxide init` adds `/.oxide-outputs/` for the local fallback root, but leaves other rules alone and never adds `target/` rules. If the rules are missing, an explicit adoption refuses and names the fix. Automatic conversion leaves the checkout unconverted and prints one notice.
 - **Automatic conversion.** A fresh checkout with no existing `target/` converts itself on its first build when the permanent drive is usable and the checkout is not already on that drive. Existing output is never moved. Explicit adoption remains available on the drive; already adopted checkouts can opt out with `oxide outputs detach`.
 - **Commands.** `oxide outputs status` and `oxide outputs plan` are read-only. `oxide outputs adopt` converts a checkout explicitly. `oxide outputs detach` restores a real, empty `target/` and keeps every output that is already on the drive. `oxide outputs prune` removes old output roots. Use `--dry-run` first, then apply the exact plan with `--plan <file> --plan-sha256 <hex>`.
+- **Retention.** Owned output roots expire when their checkout disappears or after `[outputs] idle_ttl_days` without use. Oxide checks in the background as builds finish. The next build recreates expired outputs and repairs the owned links.
 - **Limits.** A single command handles at most eight member directories, and a checkout's output receipt records at most 32.
 
 For a checkout that should keep its output on the internal disk, run `oxide outputs detach`.

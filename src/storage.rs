@@ -266,8 +266,7 @@ struct DirectoryOs;
 #[cfg(any(target_os = "linux", test))]
 impl barge::Os for DirectoryOs {
     fn volume_identity(&self, path: &Path) -> barge::Result<Option<String>> {
-        use sha2::{Digest, Sha256};
-        use std::os::fd::AsRawFd;
+        use std::os::fd::AsFd;
         use std::os::unix::fs::OpenOptionsExt;
 
         let directory = match std::fs::OpenOptions::new()
@@ -284,45 +283,83 @@ impl barge::Os for DirectoryOs {
                 )))
             }
         };
-        let mut facts = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-        // SAFETY: the file owns a live directory descriptor and facts is a
-        // writable statvfs buffer; it is read only after a successful call.
-        #[allow(unsafe_code)]
-        let result = unsafe { libc::fstatvfs(directory.as_raw_fd(), facts.as_mut_ptr()) };
-        if result != 0 {
-            return Err(barge::Error::unknown_state(format!(
-                "cannot read directory filesystem at {}: {}",
-                path.display(),
-                std::io::Error::last_os_error()
-            )));
-        }
-        // SAFETY: fstatvfs succeeded and initialized this buffer.
-        #[allow(unsafe_code)]
-        let facts = unsafe { facts.assume_init() };
-        if facts.f_fsid == 0 {
-            return Err(barge::Error::unknown_state(
-                "directory filesystem reports no filesystem ID",
-            ));
-        }
-        let mut digest = Sha256::digest(
-            format!("oxide.directory-filesystem.statvfs.v1:{}", facts.f_fsid).as_bytes(),
-        );
-        digest[6] = (digest[6] & 0x0f) | 0x80;
-        digest[8] = (digest[8] & 0x3f) | 0x80;
-        let (uuid_halves, _) = digest.as_chunks::<16>();
-        let hex = format!("{:032X}", u128::from_be_bytes(uuid_halves[0]));
-        Ok(Some(format!(
-            "{}-{}-{}-{}-{}",
-            &hex[..8],
-            &hex[8..12],
-            &hex[12..16],
-            &hex[16..20],
-            &hex[20..32]
-        )))
+        directory_filesystem_id(directory.as_fd()).map(Some)
     }
 
     fn free_bytes(&self, path: &Path) -> barge::Result<u64> {
         barge::os::platform().free_bytes(path)
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn directory_filesystem_id(directory: std::os::fd::BorrowedFd<'_>) -> barge::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::os::fd::AsRawFd;
+    let mut facts = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: the file owns a live directory descriptor and facts is a
+    // writable statvfs buffer; it is read only after a successful call.
+    #[allow(unsafe_code)]
+    let result = unsafe { libc::fstatvfs(directory.as_raw_fd(), facts.as_mut_ptr()) };
+    if result != 0 {
+        return Err(barge::Error::unknown_state(format!(
+            "cannot read directory filesystem: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: fstatvfs succeeded and initialized this buffer.
+    #[allow(unsafe_code)]
+    let facts = unsafe { facts.assume_init() };
+    if facts.f_fsid == 0 {
+        return Err(barge::Error::unknown_state(
+            "directory filesystem reports no filesystem ID",
+        ));
+    }
+    let mut digest = Sha256::digest(
+        format!("oxide.directory-filesystem.statvfs.v1:{}", facts.f_fsid).as_bytes(),
+    );
+    digest[6] = (digest[6] & 0x0f) | 0x80;
+    digest[8] = (digest[8] & 0x3f) | 0x80;
+    let (uuid_halves, _) = digest.as_chunks::<16>();
+    let hex = format!("{:032X}", u128::from_be_bytes(uuid_halves[0]));
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    ))
+}
+
+/// The filesystem that currently contains a checkout directory.
+#[must_use]
+pub fn checkout_volume_uuid(path: &Path) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::volume::observe_path(path).ok()?.uuid
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        identity(path).ok().flatten()
+    }
+}
+
+/// The containing filesystem on the directory descriptor the caller checked.
+#[must_use]
+pub fn containing_volume_uuid(directory: &std::fs::File) -> Option<String> {
+    use std::os::fd::AsFd;
+    #[cfg(target_os = "macos")]
+    {
+        crate::volume::observe_held(directory.as_fd()).ok()?.uuid
+    }
+    #[cfg(target_os = "linux")]
+    {
+        directory_filesystem_id(directory.as_fd()).ok()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = directory;
+        None
     }
 }
 
@@ -1314,7 +1351,45 @@ fn read_barge_record_json(
     serde_json::from_slice(&bytes).map_err(std::io::Error::other)
 }
 
-fn open_slot_parent_dir(path: &Path) -> Result<std::fs::File, ()> {
+/// Reread the pinned Barge activity record for one root without relisting its
+/// area. A malformed or unreadable record grants no idle-time authority.
+pub fn output_last_use(root: &barge::Root) -> std::io::Result<u64> {
+    use crate::fs_util::open_directory_at;
+    use std::ffi::CString;
+    use std::fs::File;
+    use std::io::ErrorKind;
+    use std::os::fd::AsFd;
+
+    if !valid_barge_root_id(&root.id) {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let parent = open_root_parent_dir(&root.path).map_err(|()| ErrorKind::InvalidData)?;
+    let private = open_directory_at(parent.as_fd(), c".barge")?;
+    let activity = match open_directory_at(private.as_fd(), c"activity") {
+        Ok(activity) => File::from(activity),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(root.created_unix_ms),
+        Err(error) => return Err(error),
+    };
+    let name = CString::new(format!("{}.json", root.id)).map_err(|_| ErrorKind::InvalidData)?;
+    let record = match read_barge_record_json(&activity, &name) {
+        Ok(record) => record,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(root.created_unix_ms),
+        Err(error) => return Err(error),
+    };
+    if !matches!(
+        record["schema"].as_str(),
+        Some("barge.activity/1" | "barge.activity/2")
+    ) || record["root_id"].as_str() != Some(&root.id)
+    {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let last = record["last_used_unix_ms"]
+        .as_u64()
+        .ok_or(ErrorKind::InvalidData)?;
+    Ok(last.max(root.created_unix_ms))
+}
+
+fn open_root_parent_dir(path: &Path) -> Result<std::fs::File, ()> {
     use std::fs::OpenOptions;
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -1368,7 +1443,7 @@ pub(crate) fn slot_root_identity(
 
     admission_cost::counted_entry_stat(1);
     admission_cost::in_accounting_sub_phase(admission_cost::AccountingSubPhase::EntryStat, || {
-        let parent = open_slot_parent_dir(path).ok()?;
+        let parent = open_root_parent_dir(path).ok()?;
         let root = verify_slot_marker_in(&parent, path, folder, id).ok()?;
         let metadata = root.metadata().ok()?;
         Some((metadata.dev(), metadata.ino()))
@@ -1438,7 +1513,7 @@ fn slot_hold_is_locked_in(parent: &std::fs::File, id: &str) -> Result<bool, ()> 
 pub(crate) fn slot_hold_is_locked(path: &Path, id: &str) -> Result<bool, ()> {
     admission_cost::counted_entry_stat(1);
     admission_cost::in_accounting_sub_phase(admission_cost::AccountingSubPhase::EntryStat, || {
-        let parent = open_slot_parent_dir(path)?;
+        let parent = open_root_parent_dir(path)?;
         slot_hold_is_locked_in(&parent, id)
     })
 }
@@ -1457,7 +1532,7 @@ pub(crate) fn slot_is_unprotected(path: &Path, folder: Option<&str>, id: &str) -
 
     admission_cost::counted_entry_stat(1);
     admission_cost::in_accounting_sub_phase(admission_cost::AccountingSubPhase::EntryStat, || {
-        let Ok(parent) = open_slot_parent_dir(path) else {
+        let Ok(parent) = open_root_parent_dir(path) else {
             return false;
         };
         if verify_slot_marker_in(&parent, path, folder, id).is_err() {
@@ -1508,7 +1583,7 @@ pub(crate) fn slot_pin_reason(
     use std::fs::File;
     use std::os::fd::AsFd;
 
-    let parent = open_slot_parent_dir(path)?;
+    let parent = open_root_parent_dir(path)?;
     verify_slot_marker_in(&parent, path, folder, id)?;
     let open_child =
         |parent: &File, name: &CStr| open_directory_at(parent.as_fd(), name).map(File::from);

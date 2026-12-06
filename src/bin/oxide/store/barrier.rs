@@ -17,8 +17,9 @@ use std::time::Instant;
 
 use super::admission::{Wait, WaitAccounting, WAIT_POLL};
 use super::control_io::{
-    ensure_private_dir, lock_admission, lock_named_admission, observe_lock, private_file,
-    probe_lock, publish_writer_generation, read_control_state_if_present, Probe,
+    ensure_private_dir, flock_shared_nonblocking, lock_admission, lock_named_admission,
+    observe_lock, private_file, probe_lock, publish_writer_generation,
+    read_control_state_if_present, Probe,
 };
 use super::recovery::{boot_session, closed_by_boot};
 
@@ -186,6 +187,65 @@ impl Store {
             .ok_or("the checkout binding lock is missing")?;
         crate::budget::lock(&file, "checkout binding")?;
         Ok(file)
+    }
+
+    /// Maintenance yields to a checkout that is binding or changing outputs.
+    pub(crate) fn try_lock_binding(&self, checkout: &Path) -> Result<Option<File>, String> {
+        let directory = self.owner_control().join("bindings");
+        ensure_private_dir(&directory)?;
+        match probe_lock(&binding_path(&directory, checkout), true)? {
+            Probe::Free(file) => Ok(Some(file)),
+            Probe::Held => Ok(None),
+            Probe::Missing => Err("the checkout binding lock is missing".to_owned()),
+        }
+    }
+
+    /// A build plans its output destination before it takes a slot. Protect
+    /// that gap from expiry without serializing concurrent builds.
+    pub(crate) fn lock_output_use(&self, checkout: &Path) -> Result<File, String> {
+        let directory = self.owner_control().join("bindings");
+        ensure_private_dir(&directory)?;
+        let path = binding_path(&directory, checkout).with_extension("outputs-use.lock");
+        let file = private_file(&path, true)?.ok_or("the output-use lock is missing")?;
+        crate::budget::lock_with("checkout output expiry", || flock_shared_nonblocking(&file))?;
+        Ok(file)
+    }
+
+    pub(crate) fn try_lock_output_expiry(&self, checkout: &Path) -> Result<Option<File>, String> {
+        let directory = self.owner_control().join("bindings");
+        ensure_private_dir(&directory)?;
+        let path = binding_path(&directory, checkout).with_extension("outputs-use.lock");
+        match probe_lock(&path, true)? {
+            Probe::Free(file) => Ok(Some(file)),
+            Probe::Held => Ok(None),
+            Probe::Missing => Err("the output-use lock is missing".to_owned()),
+        }
+    }
+
+    /// With the binding mutex held, starting commands and output transitions
+    /// cannot write. Check both recorded states for writers already started,
+    /// unknown custody, and clean children that may have outlived their parent.
+    /// This reads the atomically published states without an admission lock.
+    pub(crate) fn output_expiry_is_quiet(&self, checkout: &Path) -> Result<bool, String> {
+        let control = self.owner_control();
+        let removable = crate::removable::removable_control(control);
+        let internal = read_control_state_if_present(control)?;
+        let other = read_control_state_if_present(&removable)?;
+        if [&internal, &other]
+            .into_iter()
+            .flatten()
+            .any(|state| state.cleans.iter().any(|clean| clean.checkout == checkout))
+        {
+            return Ok(false);
+        }
+        Ok(custody_verdict(
+            &[
+                (internal.as_ref(), "internal", None),
+                (other.as_ref(), "removable", None),
+            ],
+            checkout,
+            boot_session(),
+        ) == CheckoutCustody::Clear)
     }
 
     /// One checkout's cooperative custody for an output transition or a clean.

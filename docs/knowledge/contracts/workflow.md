@@ -1193,16 +1193,33 @@ to the registered drive, and Oxide owns the links that point there.
   removal path. Links are never swapped mid-command, and neither root is copied or
   deleted. The next command transitions once the checkout is quiet. An unknown or
   contradictory state refuses.
-- **Pruning.** Output roots are Barge areas. Selected roots hold durable pins before
-  their links are published. An old pin is released only after the new receipt is
-  durable. `oxide outputs prune --dry-run` previews the candidates and prints a
-  SHA-256. `oxide outputs prune --plan <file> --plan-sha256 <hex>` applies that
-  exact plan, and Barge rechecks holds and pins before moving a root to
-  marker-checked trash. Unknown legacy roots are retained. A historical registry
-  with non-empty `intents` or `cancelled_overflow` refuses safely instead of
-  mutating roots. A root whose trash copy could not be
-  deleted is settled in the registry, frees no space, and makes `--plan` exit 1
-  with a count of roots not freed. So does a root Barge keeps.
+- **Pruning.** A checkout is gone only when its parent is readable on the
+  recorded checkout volume and looking up the checkout returns not found.
+  A surviving checkout's outputs expire after seven days without a Barge hold,
+  configurable through `[outputs] idle_ttl_days`. Age comes from Barge's last
+  activity timestamp or the root's creation time when no activity is recorded.
+  Unknown volume, ownership or writer custody keeps the root. A live hold,
+  pending transition or live reservation protects the root.
+- Leased commands hand expiry to a detached worker. The worker claims at most
+  one attempt per hour per internal pool and limits the number of roots it
+  processes and the time it spends starting new work. It inventories existing
+  Barge output areas for marked roots, including those missed by a full registry.
+  It takes the checkout's use and binding locks without waiting. The registry
+  compacts moved and positively absent roots and clears row-limit incompleteness
+  when space returns. Scanning, eviction and compaction run outside the admission
+  and pool locks. A later background attempt sweeps Barge trash left by an
+  interrupted eviction.
+- `oxide outputs prune --dry-run` previews the same candidates without writing
+  and prints a SHA-256. `oxide outputs prune --plan <file> --plan-sha256 <hex>`
+  applies that exact plan, with identity, activity and custody checks before
+  eviction. A historical registry with non-empty `intents` or
+  `cancelled_overflow` refuses. A kept root or a failed trash deletion makes
+  `--plan` exit 1. A root moved to trash is retired even if deletion fails.
+- Before a selected root moves, Oxide records which receipt selections can
+  recover. The next build rechecks the exact dangling links and relinks them
+  under checkout custody to a fresh owned root before keying its slot. Preparation
+  and running commands hold a shared checkout use lock so expiry cannot intervene
+  between planning and taking Barge's running holds.
 
 ## Clean
 

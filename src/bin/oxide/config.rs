@@ -537,6 +537,13 @@ pub struct ConfigFile {
 struct FileConfig {
     pool: Option<PoolSection>,
     compiler_cache: Option<CompilerCacheSection>,
+    outputs: Option<OutputsSection>,
+}
+
+#[derive(Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct OutputsSection {
+    idle_ttl_days: Option<std::num::NonZeroU32>,
 }
 
 #[derive(Debug, Default, Deserialize, Eq, PartialEq)]
@@ -585,6 +592,7 @@ enum Budget {
 pub struct Settings {
     pub pool: PathBuf,
     pub compiler_cache: CompilerCacheMode,
+    pub output_ttl_days: u32,
     pub pool_source: Source,
     pub budget: u64,
     pub budget_source: Source,
@@ -697,6 +705,10 @@ pub fn settings(facts: &Facts) -> Result<Settings, String> {
     Ok(Settings {
         pool,
         compiler_cache,
+        output_ttl_days: parsed
+            .outputs
+            .and_then(|section| section.idle_ttl_days)
+            .map_or(7, std::num::NonZeroU32::get),
         pool_source,
         budget,
         budget_source,
@@ -2098,6 +2110,21 @@ mod tests {
     impl Drop for Scratch {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn output_idle_ttl_defaults_and_requires_positive_whole_days() {
+        let scratch = Scratch::new("outputs-ttl");
+        let path = scratch.0.join("config.toml");
+        let mut chosen = facts(true);
+        chosen.oxide_config = Some(path.clone().into());
+        assert_eq!(settings(&chosen).unwrap().output_ttl_days, 7);
+        fs::write(&path, "[outputs]\nidle_ttl_days = 21\n").unwrap();
+        assert_eq!(settings(&chosen).unwrap().output_ttl_days, 21);
+        for invalid in ["idle_ttl_days = 0", "unknown = 7"] {
+            fs::write(&path, format!("[outputs]\n{invalid}\n")).unwrap();
+            assert!(settings(&chosen).is_err(), "{invalid}");
         }
     }
 

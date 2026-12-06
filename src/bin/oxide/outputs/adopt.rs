@@ -119,6 +119,7 @@ pub(in crate::outputs) fn adopt_at(
     let mut waits = WaitAccounting::default();
     let guard = barrier(internal, &context.workspace, &mut waits)?;
     let outcome = (|| {
+        let _binding = internal.lock_binding(&context.workspace)?;
         refuse_unknown_custody(internal, &context.workspace, "relink")?;
         // Fence a pre-feature Oxide out of both pools before any link, receipt
         // or registry row can be published: an existing receipt may need a
@@ -372,10 +373,7 @@ pub(in crate::outputs) fn adopt_profile_from(
         }
     };
     let spec = current_or_successor_spec(context, &receipt, spec)?;
-    let wanted = match &desired {
-        Some(desired) => Some(desired.clone()),
-        None => Some(spec.selected(receipt.generation.saturating_add(1))),
-    };
+    let wanted = spec.selected(receipt.generation.saturating_add(1));
     let mut committed = receipt;
     let mut converted = false;
     let mut kept = Vec::new();
@@ -394,12 +392,9 @@ pub(in crate::outputs) fn adopt_profile_from(
             TargetState::Missing => {}
             TargetState::OwnedLink(root)
                 if start == Start::Adopt
-                    && wanted.as_ref().is_some_and(|desired| {
-                        root == member_destination(&desired.root, member.name())
-                            && committed
-                                .selected_for(member.name())
-                                .is_some_and(|selected| selected.same_place(desired))
-                    }) =>
+                    && root == member_destination(&wanted.root, member.name())
+                    && committed.selected_for(member.name())
+                        .is_some_and(|selected| selected.same_place(&wanted)) =>
             {
                 // Already the desired destination this adoption would select:
                 // idempotent, nothing is written. A link that still matches an
@@ -610,6 +605,7 @@ pub(in crate::outputs) fn auto_adopt_fresh(
     let mut waits = WaitAccounting::default();
     let guard = barrier(store, checkout, &mut waits)?;
     let outcome: Result<Option<Selected>, String> = (|| {
+        let _binding = store.lock_binding(checkout)?;
         refuse_unknown_custody(store, checkout, "auto-adopt")?;
         // Fence a pre-feature Oxide out of both pools before any link can be
         // published, as an explicit adopt does for a missing target.
@@ -675,6 +671,7 @@ pub(in crate::outputs) fn detach_at(
     let mut waits = WaitAccounting::default();
     let guard = barrier(internal, &context.workspace, &mut waits)?;
     let outcome = (|| {
+        let _binding = internal.lock_binding(&context.workspace)?;
         refuse_unknown_custody(internal, &context.workspace, "detach")?;
         // One pre-lock read decides both questions below.
         let recorded = read_receipt_for_prune(&control, &context.workspace, &context.checkout_id)?;
@@ -687,7 +684,6 @@ pub(in crate::outputs) fn detach_at(
         // Detach selects nothing, so an unused reservation is cancelled
         // through its journal first, before the admission lock.
         if let Some(mut reserved) = recorded.filter(|receipt| receipt.reserved().is_some()) {
-            let _binding = internal.lock_binding(&context.workspace)?;
             cancel_reservation(internal, &control, context, &mut reserved)?;
         }
         let _admission = store::publication_guard(&control)?;
