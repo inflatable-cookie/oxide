@@ -66,13 +66,19 @@ enum Checkout {
     Unknown,
 }
 
+/// Already released, indexed Barge roots predate this retention policy.
+/// Older rows without a volume UUID can still be used when their checkout
+/// is present. They cannot establish that a checkout disappeared.
+pub(super) fn released_checkout_known(row: &Row) -> bool {
+    match row.checkout_volume_uuid.as_deref() {
+        Some(uuid) => checkout_state(&row.checkout, Some(uuid)) != Checkout::Unknown,
+        None => fs::symlink_metadata(&row.checkout).is_ok_and(|meta| meta.is_dir()),
+    }
+}
+
 /// An opened, readable parent on the recorded volume establishes the
 /// location for a not-found result. Recheck its identity around the lookup
 /// so a disconnected drive or replaced parent cannot look like absence.
-pub(super) fn known_gone(row: &Row) -> bool {
-    checkout_state(&row.checkout, row.checkout_volume_uuid.as_deref()) == Checkout::Gone
-}
-
 fn checkout_state(path: &Path, uuid: Option<&str>) -> Checkout {
     let (Some(parent), Some(uuid)) = (path.parent(), uuid) else {
         return Checkout::Unknown;
@@ -345,7 +351,7 @@ pub(super) fn preview(
                 && rows.iter().any(|row| {
                     row.barge_id.as_ref() == Some(&root.id)
                         && row.pruned_ms.is_none()
-                        && known_gone(row)
+                        && released_checkout_known(row)
                 });
             let proof = match ownership {
                 Some(owner) if owner.matches_area(control, &root.path, &area) => {

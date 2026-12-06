@@ -1619,8 +1619,8 @@ fn evict_indexed(
     let _binding = internal
         .try_lock_binding(&row.checkout)?
         .ok_or("the checkout is binding outputs")?;
-    if !expiry::known_gone(row) || !internal.output_expiry_is_quiet(&row.checkout)? {
-        return Err("checkout absence or writer closure is unknown".to_owned());
+    if !expiry::released_checkout_known(row) || !internal.output_expiry_is_quiet(&row.checkout)? {
+        return Err("checkout location or writer closure is unknown".to_owned());
     }
     let (account, config) = output_area_config(control, &row.to_selected())?;
     let area = Storage::open(&account)?
