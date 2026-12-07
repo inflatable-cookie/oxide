@@ -2064,6 +2064,44 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// A pass that stops at its deadline before it observes one unit writes no
+    /// record when no earlier pass left an observation. The CLI test tolerates that
+    /// outcome, because an atime-capable mount does not make the walk finish; this
+    /// pins it so the tolerance cannot hide a change.
+    #[test]
+    fn a_pass_that_stops_before_observing_a_unit_writes_no_record() {
+        let _seam = seam::scope();
+        let (root, store, key) = private_lease_fixture();
+        let held = warm_lease(&store, &key);
+        write_unit(
+            &held.build_dir,
+            "debug",
+            "curpkg",
+            "fedcba9876543210",
+            b"cur",
+        );
+
+        let session =
+            prepare_with(&held.build_dir, unbounded_walk_limits()).expect("pre-build session");
+        let mut spent = test_limits();
+        spent.max_elapsed = Duration::from_nanos(1);
+        let stopped = finish_with(&held, store.control(), Some(session), spent);
+
+        assert!(stopped.stopped_by_bound);
+        assert!(
+            read_activity_file(
+                &store.control().join(UNITS_DIR),
+                &held,
+                crate::process::effective_uid()
+            )
+            .is_none(),
+            "a pass that observed nothing leaves no record"
+        );
+
+        store.release(held, None).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn a_stale_unit_read_during_the_build_is_kept_while_its_sibling_is_pruned() {
         let _seam = seam::scope();
