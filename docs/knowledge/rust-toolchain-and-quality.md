@@ -35,12 +35,14 @@ persisted lease-token hashes. It pins `longhorn-storage-layout` to Longhorn tag
 including the configuration used by [`clean --cargo-cache`](contracts/workflow.md#cargo-home-hygiene).
 
 Since oxide#314 the package depends on Barge's lean storage core through `barge`
-and platform runs through `barge-machine`. Both are pinned to the same full
-40-hex `rev` in [`Cargo.toml`](../../Cargo.toml). The revision includes the lean
-core, adopted-root seam, under-lock eviction identity checks and read-only
-account opener (Barge PRs 65, 66, 68 and 67). `Cargo.lock` records Barge and its
-dependency closure. Offline builds use the locked Barge source in Cargo's cache,
-as they do for Longhorn.
+and platform runs through `barge-machine`. Both are pinned to
+`ef4af12d781a6dbd36f0ee9406f78e536e5ff697` in [`Cargo.toml`](../../Cargo.toml).
+The revision includes the lean core, adopted-root seam, under-lock eviction
+identity checks and read-only account opener (Barge PRs 65, 66, 68 and 67), plus
+support for the short RAM volume layout and warning-and-skip handling for
+unparseable volume entries. `Cargo.lock` records Barge and its dependency
+closure. Offline builds use the locked Barge source in Cargo's cache, as they do
+for Longhorn.
 
 Oxide's Cargo invocations set `CARGO_BUILD_BUILD_DIR` to the storage-owned build
 directory and keep `CARGO_TARGET_DIR` in the checkout. That setting is stable

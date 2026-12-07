@@ -20,6 +20,10 @@ The pinned Barge reads shared operator files with unknown fields without
 rejecting them, and preserves those fields on writes. Applied move and bind
 plans remain strict.
 
+It accepts both the previous and short RAM volume layouts. When reading
+`volumes.json`, it warns and skips an unparseable entry while retaining valid
+volume entries.
+
 [Platform runs](workflow.md#platform-runs) use Barge's own account
 (`BARGE_STATE_DIR`, else Barge's default) for targets, machines and leases,
 separate from the private pool accounts below.
