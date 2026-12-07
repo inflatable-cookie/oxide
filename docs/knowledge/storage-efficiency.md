@@ -109,6 +109,35 @@ task, and it does not reduce cold-build duplication. Oxide's size-limited owned
 storage remains the longer-term bound. No shared slot, cross-task reuse or
 production activation follows from this adoption.
 
+### Kache incremental comparison (2026-12-07)
+
+Kache 2.5 strips rustc's incremental directory argument on the normal
+artifact-cache path. After a compatible source or dependency edit, its adaptive
+path can compile with private state under `incremental.kache-auto`. That state
+can seed a compatible edited build in another worktree on supported Rust
+toolchains. Unchanged workspace artifacts can still hit the shared store with
+Cargo incremental enabled.
+[Kache incremental builds](https://github.com/kunobi-ninja/kache/blob/5a78a0c58fe395f2baed1a1aab9601f745b1bd1c/docs/getting-started/quick-start.mdx#executables-and-incremental-builds)
+and [worktree reuse](https://github.com/kunobi-ninja/kache/blob/5a78a0c58fe395f2baed1a1aab9601f745b1bd1c/docs/getting-started/worktrees.mdx#three-kinds-of-reuse).
+
+An isolated comparison at Oxide commit `a554b0244a22` used the quick recipe
+through the Barge in-slot path, Rust 1.100.0, and a dedicated APFS image. Cold
+build-and-test writes differed by less than 1% in each of two samples. With a
+fresh slot and a warm Kache store, both modes restored the workspace library,
+binary and test artifacts across worktrees. A one-line binary edit then
+produced private incremental state with Cargo's default and new shared-cache
+entries with `CARGO_INCREMENTAL=0`. Turning incremental off saved about
+44 MiB of APFS writes on the edit and test, and 1.8–3.4% across all three
+stages. The edited slot held 238–243 MiB less while the shared cache held
+159–165 MiB more.
+
+The comparison supports keeping Cargo's default for general use. A workload
+with tight per-slot space can opt out by setting `CARGO_INCREMENTAL=0`
+consistently across the task's commands. Oxide's
+[incremental slot discriminator](contracts/workflow.md#identity-and-compatibility-key)
+keeps the two modes in distinct slots, so switching between modes within one
+task can consume more slots.
+
 ## Disposable output and retention
 
 Queue Spec 028 keeps Cargo build outputs task-local and shares downloaded Cargo
@@ -150,4 +179,4 @@ The initial consumer assessments were read-only. They ran no builds, tests or
 Cargo metadata, scanned no target trees, and measured no allocated storage.
 Apparent target size is not allocated storage. A smaller retained target is not
 proof of fewer SSD writes, and no SSD-life estimate follows from these findings.
-Oxide's own measurements are single-host, single-sample and small-subject.
+Oxide's own measurements cover small workloads on one host.
