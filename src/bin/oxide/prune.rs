@@ -1639,16 +1639,36 @@ struct Resume {
 struct Coverage {
     /// Candidate roots whose ownership, activity and custody were checked.
     examined: usize,
-    /// Candidate roots the pass found but did not examine. A lower bound when
-    /// `inventory_truncated` is set.
+    /// Candidate roots the pass found but did not examine. A lower bound unless
+    /// `inventory` is unset.
     deferred: usize,
-    /// The pass stopped listing areas before it found every root.
-    inventory_truncated: bool,
+    /// Why the pass did not account for every output area, when it did not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inventory: Option<InventoryGap>,
+}
+
+/// Why a pass did not account for every output area. A pass can meet more than
+/// one; the most actionable cause is the one it reports.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum InventoryGap {
+    /// The pass's time budget ended before every declared area was listed.
+    Window,
+    /// The account cap ended the enumeration.
+    AccountCap,
+    /// An output account or area could not be read or listed.
+    Unreadable,
+}
+
+/// Record why a pass fell short, keeping the most actionable cause when it
+/// meets several.
+fn note_gap(current: Option<InventoryGap>, next: InventoryGap) -> InventoryGap {
+    current.map_or(next, |current| current.max(next))
 }
 
 impl Coverage {
     fn complete(&self) -> bool {
-        self.deferred == 0 && !self.inventory_truncated
+        self.deferred == 0 && self.inventory.is_none()
     }
 
     fn total(&self) -> usize {
@@ -1657,15 +1677,17 @@ impl Coverage {
 }
 
 /// The operator-facing coverage line. A plan cut short says so, with how many
-/// roots it examined and how many it left for a later pass.
+/// roots it examined, how many it left for a later pass and why it could not
+/// account for every area.
 fn coverage_line(coverage: &Coverage) -> String {
     if coverage.complete() {
         return format!("oxide: examined {} output root(s)", coverage.examined);
     }
-    let suffix = if coverage.inventory_truncated {
-        "; the area listing stopped before every root was counted"
-    } else {
-        ""
+    let suffix = match coverage.inventory {
+        Some(InventoryGap::Window) => "; the time budget ended before every output area was listed",
+        Some(InventoryGap::AccountCap) => "; the account limit ended the area listing",
+        Some(InventoryGap::Unreadable) => "; an output account or area could not be read",
+        None => "",
     };
     format!(
         "oxide: the plan is partial: examined {ex} of {total} output root(s); {deferred} deferred to a later pass{suffix}",

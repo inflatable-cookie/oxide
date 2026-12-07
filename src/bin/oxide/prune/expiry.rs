@@ -1,10 +1,10 @@
 //! Oxide's retention policy for roots already owned by Barge.
 
 use super::{
-    apply_plan, checkout_volume_uuid, evict_barge, hex64, output_account, output_area_config,
-    output_roots, pin_record_exists, registry_dir, require_ready, retired, sync_directory, Applied,
-    AreaKey, Coverage, Disposition, PlannedRoot, Preview, Registered, Registry, Resume, RootKey,
-    Row, REGISTRY_FILE,
+    apply_plan, checkout_volume_uuid, evict_barge, hex64, note_gap, output_account,
+    output_area_config, output_roots, pin_record_exists, registry_dir, require_ready, retired,
+    sync_directory, Applied, AreaKey, Coverage, Disposition, InventoryGap, PlannedRoot, Preview,
+    Registered, Registry, Resume, RootKey, Row, REGISTRY_FILE,
 };
 use crate::outputs::{self, Receipt, RootKind, Selected};
 use crate::process;
@@ -212,30 +212,33 @@ fn checkout_entry(parent: &File, path: &Path) -> std::io::Result<bool> {
 /// Every declared output area, in the stable order a pass walks them. Enumerating
 /// the accounts finds marker-owned roots even when the registry stopped growing.
 ///
-/// The second value is false when the deadline, the account cap or an unreadable
-/// account stopped the enumeration, so the pass cannot claim it saw every area.
-/// An area whose parent cannot be canonicalised — an absent volume — is left out
-/// without marking the enumeration short: its roots are not reachable at all, so
-/// there is no work to defer.
+/// The second value is the reason the enumeration fell short, so the pass cannot
+/// claim it saw every area. An area whose parent cannot be canonicalised — an
+/// absent volume — is left out without a gap: its roots are not reachable at all,
+/// so there is no work to defer.
 fn output_areas(
     control: &Path,
     deadline: Instant,
     now: &dyn Fn() -> Instant,
-) -> (Vec<(PathBuf, barge::Area)>, bool) {
+) -> (Vec<(PathBuf, barge::Area)>, Option<InventoryGap>) {
     let mut areas = Vec::new();
-    let mut complete = true;
+    let mut gap = None;
     let entries = match fs::read_dir(control.join("output-storage")) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == ErrorKind::NotFound => return (areas, complete),
-        Err(_) => return (areas, false),
+        Err(error) if error.kind() == ErrorKind::NotFound => return (areas, gap),
+        Err(_) => return (areas, Some(InventoryGap::Unreadable)),
     };
     for (seen, entry) in entries.enumerate() {
-        if seen >= MAX_ACCOUNTS || now() >= deadline {
-            complete = false;
+        if seen >= MAX_ACCOUNTS {
+            gap = Some(note_gap(gap, InventoryGap::AccountCap));
+            break;
+        }
+        if now() >= deadline {
+            gap = Some(note_gap(gap, InventoryGap::Window));
             break;
         }
         let Ok(entry) = entry else {
-            complete = false;
+            gap = Some(note_gap(gap, InventoryGap::Unreadable));
             continue;
         };
         if !entry.file_name().to_str().is_some_and(hex64)
@@ -246,7 +249,7 @@ fn output_areas(
         let account = entry.path();
         let Ok(declared) = Storage::open_read_only(&account).and_then(|storage| storage.areas())
         else {
-            complete = false;
+            gap = Some(note_gap(gap, InventoryGap::Unreadable));
             continue;
         };
         areas.extend(declared.into_iter().filter_map(|area| {
@@ -265,7 +268,7 @@ fn output_areas(
     areas.sort_by(|left, right| {
         AreaKey::new(&left.0, &left.1).cmp(&AreaKey::new(&right.0, &right.1))
     });
-    (areas, complete)
+    (areas, gap)
 }
 
 struct Owner {
@@ -510,11 +513,11 @@ pub(super) fn preview(
     let by_root = rows_by_root(registry);
     let lookups = Lookups::new(control);
     // Enumerating accounts and area records is cheap next to listing a window,
-    // so it gets the pass's whole listing allowance instead of being cut short
-    // by it. A shortfall here is still reported as a truncated inventory.
-    let (areas, areas_complete) = output_areas(control, pass.inventory_deadline, &|| pass.now());
+    // so it gets the pass's whole allowance instead of being cut short by the
+    // listing window. A shortfall here is still reported.
+    let (areas, enumeration) = output_areas(control, pass.inventory_deadline, &|| pass.now());
     let mut candidates = Vec::new();
-    let mut inventory_truncated = !areas_complete;
+    let mut inventory = enumeration;
     let mut listed = pass.resume.area.clone();
     let first_area = pass.resume.area.as_ref().map_or(0, |after| {
         areas.partition_point(|area| AreaKey::new(&area.0, &area.1) <= *after)
@@ -522,7 +525,7 @@ pub(super) fn preview(
     let mut listing = false;
     'listing: for offset in 0..areas.len() {
         if listing && pass.listing_spent() {
-            inventory_truncated = true;
+            inventory = Some(note_gap(inventory, InventoryGap::Window));
             break;
         }
         let index = (first_area + offset) % areas.len();
@@ -530,13 +533,15 @@ pub(super) fn preview(
         listing = true;
         listed = Some(AreaKey::new(parent, area));
         let Ok(roots) = output_roots(area) else {
-            // The area exists but could not be listed; another pass retries it.
-            inventory_truncated = true;
+            // The area exists but could not be listed. The window still moves on:
+            // a permanently unreadable area must not stall every later one, and
+            // the walk retries it on its next cycle.
+            inventory = Some(note_gap(inventory, InventoryGap::Unreadable));
             continue;
         };
         for listed_root in roots {
             if candidates.len() >= MAX_ROOTS {
-                inventory_truncated = true;
+                inventory = Some(note_gap(inventory, InventoryGap::Window));
                 break 'listing;
             }
             if listed_root.held || listed_root.path.parent() != Some(parent.as_path()) {
@@ -627,7 +632,7 @@ pub(super) fn preview(
         coverage: Coverage {
             examined,
             deferred,
-            inventory_truncated,
+            inventory,
         },
         resume: Resume {
             // Advance the listing window only when everything it offered was
@@ -985,12 +990,17 @@ fn auto_sweep(requested: &Path) -> Result<(), String> {
 /// The cursor a pass publishes. When the apply deadline cut the plan short, the
 /// roots nobody attempted must be offered again before the walk moves on, so the
 /// listing window is held back and the next pass resumes after the last planned
-/// root that was attempted. Roots Barge refused are not a reason to hold back.
+/// root that was attempted.
+///
+/// A cut before the first attempt — `absent_rows` can spend the whole apply
+/// window — has no attempted root to resume after, so the pass restarts where it
+/// began. Falling back to the last root the preview examined would skip every
+/// eligible root in between. Roots Barge refused are not a reason to hold back.
 fn next_resume(planned: &Preview, applied: &Applied, previous: &Resume) -> Resume {
     if applied.cut {
         Resume {
             area: previous.area.clone(),
-            root: applied.last.clone().or_else(|| planned.resume.root.clone()),
+            root: applied.last.clone().or_else(|| previous.root.clone()),
         }
     } else {
         planned.resume.clone()

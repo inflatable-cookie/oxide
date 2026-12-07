@@ -1,8 +1,8 @@
 use super::*;
 use crate::prune::{
     compact, coverage_line, mark_incomplete, note_reservation, output_area, ready_registry,
-    seed_test_registry, write_registry, Applied, Coverage, MAX_ROWS, REGISTRY_FILE, ROW_LIMIT,
-    SNAPSHOT_TIME,
+    seed_test_registry, write_registry, Applied, Coverage, InventoryGap, MAX_ROWS, REGISTRY_FILE,
+    ROW_LIMIT, SNAPSHOT_TIME,
 };
 use std::cell::Cell;
 use std::os::unix::fs::PermissionsExt;
@@ -437,7 +437,7 @@ fn a_spent_deadline_reports_partial_coverage() {
     // found and fewer than five were examined.
     assert!(partial.coverage.examined >= 1);
     assert!(partial.coverage.examined < 5);
-    assert!(!partial.coverage.inventory_truncated);
+    assert_eq!(partial.coverage.inventory, None);
     assert_eq!(partial.roots.len(), partial.coverage.examined);
     assert!(partial
         .roots
@@ -461,26 +461,46 @@ fn complete_coverage_states_what_was_examined() {
     let complete = Coverage {
         examined: 5,
         deferred: 0,
-        inventory_truncated: false,
+        inventory: None,
     };
     assert_eq!(coverage_line(&complete), "oxide: examined 5 output root(s)");
     let partial = Coverage {
         examined: 2,
         deferred: 3,
-        inventory_truncated: false,
+        inventory: None,
     };
     assert_eq!(
         coverage_line(&partial),
         "oxide: the plan is partial: examined 2 of 5 output root(s); 3 deferred to a later pass"
     );
+    // A gap names its cause, so a permanently unreadable account does not read
+    // like a deadline that stopped a scan.
     let truncated = Coverage {
         examined: 2,
         deferred: 0,
-        inventory_truncated: true,
+        inventory: Some(InventoryGap::Window),
     };
     assert_eq!(
         coverage_line(&truncated),
-        "oxide: the plan is partial: examined 2 of 2 output root(s); 0 deferred to a later pass; the area listing stopped before every root was counted"
+        "oxide: the plan is partial: examined 2 of 2 output root(s); 0 deferred to a later pass; the time budget ended before every output area was listed"
+    );
+    let unreadable = Coverage {
+        examined: 2,
+        deferred: 0,
+        inventory: Some(InventoryGap::Unreadable),
+    };
+    assert_eq!(
+        coverage_line(&unreadable),
+        "oxide: the plan is partial: examined 2 of 2 output root(s); 0 deferred to a later pass; an output account or area could not be read"
+    );
+    let capped = Coverage {
+        examined: 2,
+        deferred: 0,
+        inventory: Some(InventoryGap::AccountCap),
+    };
+    assert_eq!(
+        coverage_line(&capped),
+        "oxide: the plan is partial: examined 2 of 2 output root(s); 0 deferred to a later pass; the account limit ended the area listing"
     );
 }
 
@@ -547,7 +567,11 @@ fn a_spent_listing_window_still_reaches_the_next_area() {
         pass.clock = Some(&clock);
         pass.resume = resume.clone();
         let plan = fixture.preview_with(&registry, &pass);
-        assert!(plan.coverage.inventory_truncated, "one area was not listed");
+        assert_eq!(
+            plan.coverage.inventory,
+            Some(InventoryGap::Window),
+            "one area was not listed"
+        );
         assert_eq!(plan.coverage.deferred, 0, "everything listed was examined");
         planned.extend(plan.roots.iter().map(|root| root.path.clone()));
         resume = plan.resume;
@@ -577,7 +601,7 @@ fn a_cut_during_enumeration_is_never_a_complete_plan() {
     assert_eq!(plan.roots, [], "a cut during enumeration names no root");
     assert_eq!(plan.coverage.examined, 0);
     assert_eq!(plan.coverage.deferred, 0);
-    assert!(plan.coverage.inventory_truncated);
+    assert_eq!(plan.coverage.inventory, Some(InventoryGap::Window));
     assert!(!plan.coverage.complete());
     assert!(
         coverage_line(&plan.coverage).starts_with("oxide: the plan is partial"),
@@ -587,17 +611,29 @@ fn a_cut_during_enumeration_is_never_a_complete_plan() {
 }
 
 /// A plan cut short by the apply deadline holds the listing window and resumes
-/// after the last root it attempted; a plan that finished publishes its own.
+/// after the last root it attempted; a plan that finished publishes its own, and
+/// a cut before the first attempt restarts from the pass's own starting root.
 #[test]
 fn a_cut_application_holds_the_listing_window() {
     let fixture = Fixture::new();
     let registry = ready_registry(fixture.control()).unwrap();
-    let planned = fixture.preview(&registry);
-    let attempted = RootKey::of_root(&fixture.root.path, &fixture.root.id);
-    let previous = Resume {
-        area: None,
-        root: Some(attempted.clone()),
-    };
+    fixture.add_roots(3);
+    // A bounded pass starts where the last one stopped and examines past it, so
+    // the preview's own resume is beyond the cursor it began from.
+    let mut first = Pass::until(Instant::now() + Duration::from_secs(10));
+    first.root_limit = Some(1);
+    let previous = fixture.preview_with(&registry, &first).resume;
+    let mut second = Pass::until(Instant::now() + Duration::from_secs(10));
+    second.root_limit = Some(2);
+    second.resume = previous.clone();
+    let planned = fixture.preview_with(&registry, &second);
+    assert_ne!(planned.resume.root, previous.root, "the pass moved on");
+
+    let attempted = planned
+        .resume
+        .root
+        .clone()
+        .expect("the pass examined roots");
     let cut = next_resume(
         &planned,
         &Applied {
@@ -608,10 +644,27 @@ fn a_cut_application_holds_the_listing_window() {
         &previous,
     );
     assert_eq!(
-        cut.area, None,
+        cut.area, previous.area,
         "the window must not move past unattempted roots"
     );
     assert_eq!(cut.root, Some(attempted));
+
+    // absent_rows can spend the whole apply window, so the cut can land before
+    // the first attempt. Restarting from the pass's own starting root is the only
+    // choice that re-offers every root the preview examined.
+    let cut_before_anything = next_resume(
+        &planned,
+        &Applied {
+            not_freed: 1,
+            cut: true,
+            last: None,
+        },
+        &previous,
+    );
+    assert_eq!(cut_before_anything.area, previous.area);
+    assert_eq!(cut_before_anything.root, previous.root);
+    assert_ne!(cut_before_anything.root, planned.resume.root);
+
     let finished = next_resume(
         &planned,
         &Applied {
