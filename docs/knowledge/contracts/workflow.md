@@ -1193,8 +1193,10 @@ to the registered drive, and Oxide owns the links that point there.
   removal path. Links are never swapped mid-command, and neither root is copied or
   deleted. The next command transitions once the checkout is quiet. An unknown or
   contradictory state refuses.
-- **Pruning.** A checkout is gone only when its parent is readable on the
-  recorded checkout volume and looking up the checkout returns not found.
+- **Pruning.** A checkout is gone only when its nearest existing ancestor is readable on the
+  recorded checkout volume and looking up the next component returns not found.
+  Symlinks in the recorded checkout path, inaccessible ancestors and absent or
+  mismatched volumes remain unknown, including for idle-TTL expiry.
   A surviving checkout's outputs expire after seven days without a Barge hold,
   configurable through `[outputs] idle_ttl_days`. Age comes from Barge's last
   activity timestamp or the root's creation time when no activity is recorded.
