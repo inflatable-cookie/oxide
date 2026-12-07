@@ -1,7 +1,8 @@
 use super::*;
 use crate::prune::{
     compact, coverage_line, mark_incomplete, note_reservation, output_area, ready_registry,
-    seed_test_registry, write_registry, Coverage, MAX_ROWS, ROW_LIMIT, SNAPSHOT_TIME,
+    seed_test_registry, write_registry, Coverage, MAX_ROWS, REGISTRY_FILE, ROW_LIMIT,
+    SNAPSHOT_TIME,
 };
 use std::cell::Cell;
 use std::os::unix::fs::PermissionsExt;
@@ -488,6 +489,24 @@ fn successive_bounded_passes_cover_every_root() {
     // Three passes of two candidates each reach all six. Without the resume
     // point every pass would examine the first two and repeat their stop.
     assert_eq!(stops.len(), 3);
+}
+
+/// The registry seed reads every other `*.json` in its directory as a receipt
+/// stub. The cursor must not be mistaken for one when a registry is created.
+#[test]
+fn the_resume_cursor_is_not_read_as_a_receipt_stub() {
+    let fixture = Fixture::new();
+    write_cursor(
+        fixture.control(),
+        &RootKey {
+            path: PathBuf::from("/outputs/root-a"),
+            id: "a".repeat(32),
+        },
+    )
+    .unwrap();
+    fs::remove_file(registry_dir(fixture.control()).join(REGISTRY_FILE)).unwrap();
+    seed_test_registry(fixture.control()).unwrap();
+    assert!(read_cursor(fixture.control()).is_some());
 }
 
 #[test]

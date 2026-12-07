@@ -31,7 +31,9 @@ const AUTO_PREVIEW_TIME: Duration = Duration::from_secs(10);
 const AUTO_INTERVAL: Duration = Duration::from_hours(1);
 const WORKER: &str = "__oxide-expire-outputs";
 const STAMP: &str = ".expiry-attempt.lock";
-const CURSOR_FILE: &str = "prune-cursor.json";
+// Dot-prefixed like the attempt stamp and recovery records: the registry seed
+// reads every other `*.json` in this directory as a receipt stub.
+const CURSOR_FILE: &str = ".prune-cursor.json";
 const CURSOR_VERSION: &str = "oxide.outputs.prune-cursor/1";
 const CURSOR_BYTES: u64 = 4 * 1024;
 const RECOVERY_ROOTS: usize = 32;

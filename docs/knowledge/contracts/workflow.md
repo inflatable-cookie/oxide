@@ -1214,7 +1214,7 @@ to the registered drive, and Oxide owns the links that point there.
 - **Bounded passes resume.** A root preview is a snapshot of one pass. Candidate
   roots are walked in a stable `(path, id)` order. A pass that stops early, by
   its deadline or its eviction batch, publishes the last root it examined as a
-  cursor in `prune-cursor.json` under the internal pool's `outputs/` directory.
+  cursor in `.prune-cursor.json` under the internal pool's `outputs/` directory.
   The next bounded pass resumes after it and wraps at the end, so successive
   automatic passes reach different roots instead of re-examining the same
   prefix, and a full cycle examines every root the store holds. A missing or
