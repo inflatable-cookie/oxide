@@ -832,6 +832,16 @@ recorded origin differs from the current checkout:
    200,000 listed files. Each Git call runs with `submodule.recurse=0` and
    `core.fsmonitor=false`. Any bound refuses the slot without a partial fingerprint.
 
+Symlinks are covered as follows. A link to a file is digested by its target's
+content, and a refresh reaches the target, as Cargo does. A link to a directory
+inside the checkout is digested by its target text, since no Git blob holds the
+directory. Its files are covered as the Git-listed entries they are. Within one
+checkout, a link to a directory that changed refuses, because nothing in that
+checkout's listing names what it now reaches. Across checkouts, the path-change
+step refreshes those files. A link that resolves outside the checkout refuses.
+A tracked symlink that has become a real directory refuses with
+`<path> is tracked as a symlink but is a directory here`. Submodules are unchanged.
+
 Trust: an origin is trusted only while the slot's use counter still equals the
 value stamped when it was written. A command that dies after Cargo starts, a
 failed snapshot, a crash between re-stamp and state change, or a legacy slot makes
@@ -839,7 +849,8 @@ the slot untrusted. The next lease then releases and evicts it whole and builds
 cold. A checkout without Git content records an affine build, which only that
 checkout reuses.
 
-Limits: inputs outside Git or ignored by it are not checked. The summary says so
+Limits: inputs outside Git or ignored by it are not checked, and files a directory
+link reaches are checked only when Git lists them. The summary says so
 when another checkout's build was reconciled. Reused workspace units carry the
 compiling checkout's absolute paths in debug info. That is tolerable for `quick`,
 but wrong for `debug` sessions after that checkout is gone. Local workspace units
