@@ -177,6 +177,33 @@ fn unregistered_owned_root_expires_but_a_hold_protects_it() {
 }
 
 #[test]
+fn unknown_checkout_volume_keeps_the_owned_root() {
+    let fixture = Fixture::new();
+    let registry = ready_registry(fixture.control()).unwrap();
+    fixture.write_marker(Some("00000000-0000-0000-0000-000000000000"));
+    fs::remove_dir(&fixture.checkout).unwrap();
+    assert_eq!(fixture.preview(&registry).roots, []);
+    assert!(fixture.root.path.is_dir());
+}
+
+#[test]
+fn removed_checkout_ancestors_make_the_owned_root_eligible() {
+    let mut fixture = Fixture::new();
+    let registry = ready_registry(fixture.control()).unwrap();
+    let uuid = checkout_volume_uuid(&fixture.checkout).unwrap();
+    fixture.checkout = fixture.checkout.join("grandparent/parent/checkout");
+    fs::create_dir_all(&fixture.checkout).unwrap();
+    fixture.write_marker(Some(&uuid));
+    fs::remove_dir_all(fixture.checkout.ancestors().nth(2).unwrap()).unwrap();
+    let plan = fixture.preview(&registry);
+    assert_eq!(plan.roots.len(), 1);
+    assert_eq!(
+        plan.roots[0].expiry.as_ref().unwrap().reason,
+        Reason::CheckoutGone
+    );
+}
+
+#[test]
 fn missing_checkout_ancestors_are_proven_on_the_recorded_volume() {
     let temp = barge::testing::TempDir::new("oxide-expiry-ancestors").unwrap();
     let base = temp.path().canonicalize().unwrap();
@@ -207,15 +234,26 @@ fn symlinked_ancestor_is_unknown() {
 }
 
 #[test]
+#[allow(unsafe_code, reason = "Calls libc geteuid")]
 fn unreadable_ancestor_is_unknown() {
+    struct RestorePermissions(PathBuf);
+    impl Drop for RestorePermissions {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+    // SAFETY: geteuid has no preconditions; root can read mode 000.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
     let temp = barge::testing::TempDir::new("oxide-expiry-unreadable").unwrap();
     let base = temp.path().canonicalize().unwrap();
     let ancestor = base.join("ancestor");
     fs::create_dir(&ancestor).unwrap();
     let uuid = checkout_volume_uuid(&ancestor).unwrap();
     fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o000)).unwrap();
+    let _restore = RestorePermissions(ancestor.clone());
     let state = checkout_state(&ancestor.join("missing/checkout"), Some(&uuid));
-    fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(state == Checkout::Unknown);
 }
 
