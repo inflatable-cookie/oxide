@@ -96,11 +96,17 @@ impl<'a> Lookups<'a> {
         }
     }
 
-    fn registered(&self) -> Registered<'_> {
+    /// The pass's one read of the removable registration. An unreadable
+    /// registration stays an error, so a root it might have described is kept
+    /// instead of being judged against the default layout.
+    fn registered(&self) -> Result<Registered<'_>, String> {
         let registration = self
             .registration
             .get_or_init(|| crate::removable::read_registration(self.control));
-        Registered::Known(registration.as_ref().ok().and_then(Option::as_ref))
+        match registration {
+            Ok(registration) => Ok(Registered::Known(registration.as_ref())),
+            Err(error) => Err(error.clone()),
+        }
     }
 
     fn checkout(&self, path: &Path, uuid: Option<&str>) -> Checkout {
@@ -322,7 +328,10 @@ impl Owner {
             nonce: self.marker.nonce().map(str::to_owned),
             generation: self.marker.generation(),
         };
-        let Ok((_, config)) = output_area_config(control, &selected, lookups.registered()) else {
+        let Ok((_, config)) = lookups
+            .registered()
+            .and_then(|registered| output_area_config(control, &selected, registered))
+        else {
             return false;
         };
         let volume = area.volume().spec();
@@ -590,7 +599,7 @@ pub(super) fn evict(
         generation: owner.marker.generation(),
     };
     let lookups = Lookups::new(control);
-    let (account, config) = output_area_config(control, &selected, lookups.registered())?;
+    let (account, config) = output_area_config(control, &selected, lookups.registered()?)?;
     let area = Storage::open(&account)?
         .existing_area(&config)?
         .ok_or("the output area disappeared")?;
