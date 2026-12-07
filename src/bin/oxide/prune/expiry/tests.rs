@@ -677,6 +677,56 @@ fn a_cut_application_holds_the_listing_window() {
     assert_eq!(finished, planned.resume);
 }
 
+/// Two successive applications that each start with no time left still free two
+/// roots and move the root cursor twice. Before the first-root guarantee both
+/// passes cut at zero, re-offered the same prefix and freed nothing.
+#[test]
+fn repeated_cut_applications_advance_the_root_cursor() {
+    let fixture = Fixture::new();
+    fixture.add_roots(1);
+    fs::remove_dir(&fixture.checkout).unwrap();
+    let mut registry = ready_registry(fixture.control()).unwrap();
+    let mut resume = Resume::default();
+    let mut attempted = Vec::new();
+    for remaining in [2, 1] {
+        let mut pass = Pass::until(Instant::now() + Duration::from_secs(10));
+        pass.resume = resume.clone();
+        let plan = fixture.preview_with(&registry, &pass);
+        assert_eq!(
+            plan.roots.len(),
+            remaining,
+            "every remaining root is offered"
+        );
+        // The application starts with its window already spent, as a slow
+        // absent-root scan can leave it.
+        let applied = apply_plan(
+            &fixture.store,
+            &registry,
+            &plan,
+            Policy::current(7),
+            Instant::now(),
+            false,
+        )
+        .unwrap();
+        let last = applied
+            .last
+            .clone()
+            .expect("a pass that starts with no time left still attempts a root");
+        if remaining == 2 {
+            assert!(applied.cut, "the second planned root is deferred");
+        }
+        attempted.push(last);
+        resume = next_resume(&plan, &applied, &pass.resume);
+        registry = ready_registry(fixture.control()).unwrap();
+    }
+    assert_ne!(
+        attempted[0], attempted[1],
+        "each pass freed a different root"
+    );
+    assert_eq!(resume.root, Some(attempted[1].clone()));
+    assert_eq!(ready_registry(fixture.control()).unwrap().rows, []);
+}
+
 /// The registry seed reads every other `*.json` in its directory as a receipt
 /// stub. The cursor must not be mistaken for one when a registry is created.
 #[test]

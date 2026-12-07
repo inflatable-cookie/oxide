@@ -1230,11 +1230,16 @@ to the registered drive, and Oxide owns the links that point there.
   moves on, because a permanently unreadable area must not stall every later
   one; the walk retries it on its next cycle. A missing or unreadable cursor only
   restarts the walk; it never grants or removes authority.
-- When the apply deadline stops a plan part-way, the pass keeps the listing
-  window it had and resumes after the last planned root it attempted, so the
-  roots nobody offered are re-offered before the walk moves on. When the cut
-  lands before the first attempt — the absent-root scan can spend the whole apply
-  window — the pass restarts from the root position it began at, so the roots the
+- **Every application attempts at least one root.** The absent-root scan that
+  settles rows for roots removed outside Oxide runs first and has its own slice
+  of the application window, so a slow scan cannot take the time set aside for
+  eviction. Even with no time left, an application still attempts its first
+  planned root, the way a listing pass still lists one area: a pass that settles
+  nothing would re-offer the same prefix forever and free nothing. When the apply
+  deadline stops a plan part-way, the pass keeps the listing window it had and
+  resumes after the last planned root it attempted, so the roots nobody offered
+  are re-offered before the walk moves on. If a cut ever lands before the first
+  attempt, the pass restarts from the root position it began at, so the roots the
   preview examined are offered again rather than skipped.
 - **A preview states its coverage.** The plan document
   (`oxide.outputs.barge-prune/4`) carries `coverage.examined`,

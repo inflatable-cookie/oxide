@@ -39,6 +39,10 @@ const PLAN_VERSION: &str = "oxide.outputs.barge-prune/4";
 /// An explicit preview examines every candidate, so this bound only stops a
 /// pathologically stuck volume from wedging the command.
 const EXPLICIT_PRUNE_TIME: Duration = Duration::from_hours(24);
+/// The part of an application's window the absent-root scan may use. It settles
+/// rows for roots that vanished outside Oxide, and a slow scan must not consume
+/// the time set aside for evicting the roots the plan names.
+const ABSENT_SCAN_TIME: Duration = Duration::from_secs(10);
 const MAX_ROWS: usize = 4096;
 const ROW_LIMIT: &str = "the registry row limit was reached";
 const MAX_TEXT_BYTES: usize = 1024;
@@ -1639,8 +1643,9 @@ struct Resume {
 struct Coverage {
     /// Candidate roots whose ownership, activity and custody were checked.
     examined: usize,
-    /// Candidate roots the pass found but did not examine. A lower bound unless
-    /// `inventory` is unset.
+    /// Candidate roots the pass found but did not examine. A lower bound when
+    /// `inventory` is set, because areas the pass never reached hold roots it
+    /// could not count.
     deferred: usize,
     /// Why the pass did not account for every output area, when it did not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1899,13 +1904,19 @@ fn apply_plan(
     report: bool,
 ) -> Result<Applied, String> {
     let control = internal.owner_control();
-    let absent = expiry::absent_rows(registry, deadline);
+    // The absent-root scan gets its own slice of the window, so a slow one cannot
+    // leave the eviction loop with no time at all.
+    let absent = expiry::absent_rows(registry, deadline.min(Instant::now() + ABSENT_SCAN_TIME));
     let mut moved = HashMap::new();
     let mut not_freed = 0;
     let mut cut = false;
     let mut last = None;
     for (index, root) in plan.roots.iter().enumerate() {
-        if Instant::now() >= deadline {
+        // An application always attempts its first planned root, the way a
+        // listing pass always lists one area: a pass that begins with no time
+        // left must still settle a root and move the walk, or a store where the
+        // window is always spent before eviction would never free anything.
+        if index > 0 && Instant::now() >= deadline {
             not_freed += plan.roots.len() - index;
             cut = true;
             break;
@@ -2427,6 +2438,43 @@ mod plan_identity_tests {
         fs::write(&temp, b"keep").unwrap();
         write_registry(&fixture.control, &fixture.registry).unwrap();
         assert_eq!(fs::read(temp).unwrap(), b"keep");
+    }
+
+    /// An application that begins with no time left still settles one planned
+    /// root. Without that guarantee a slow absent-root scan could cut every pass
+    /// at zero and automatic expiry would never free anything.
+    #[test]
+    fn a_spent_apply_deadline_still_attempts_one_planned_root() {
+        let Fixture {
+            temp: _temp,
+            store,
+            control: _control,
+            area,
+            original,
+            registry,
+            plan,
+        } = fixture();
+        let spent = Instant::now();
+        let applied = apply_plan(
+            &store,
+            &registry,
+            &plan,
+            expiry::Policy::current(7),
+            spent,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            applied.last,
+            Some(RootKey::of_root(&original.path, &original.id)),
+            "the first planned root is still attempted"
+        );
+        assert!(
+            !applied.cut,
+            "the plan's only root was attempted, so nothing was deferred"
+        );
+        assert!(!original.path.exists(), "the attempted root was freed");
+        assert!(area.resolve(&original.id).is_err());
     }
 
     #[test]
