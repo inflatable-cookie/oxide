@@ -2,6 +2,31 @@
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-07
+
+### Added
+- Published release binaries name their source commit and tag in `oxide --version`, without claiming verified provenance.
+
+### Changed
+- Update Barge to accept forward-compatible operator files.
+- Owned outputs expire when their checkout disappears or after seven idle days by default. Builds repair expired output links, and Oxide reclaims stale roots in the background.
+- Move the Barge pin to `7bbecb67` and build `barge-machine` with `default-features = false`, dropping Tokio from Oxide's normal closure.
+- Bump Barge to the short RAM volume layout and skip unparseable volume entries with a warning.
+- Run the ordinary test suite in isolated parallel processes to shorten validation.
+- Document APFS write and cache reuse measurements for incremental agent builds.
+- Bump the Barge pin to `7aa7fe4c` so `maintain-config.json` tolerates the optional `budget_s` pass budget.
+
+### Fixed
+- Recognise removed checkout ancestor directories when expiring outputs.
+- Report partial output prune previews with examined and deferred root counts, and let bounded expiry passes resume from a persisted cursor so each pass reaches different roots instead of re-examining the same prefix.
+- Keep removable-volume output roots expirable after the volume remounts: identity is matched by volume UUID and inode, not the mount-session device number.
+- Test binaries can retain the caller's temporary directory when build temp moves into a slot.
+- Make the load-sensitive suite tests deterministic: assert auto-adoption's walked and measured output counts instead of a wall-clock bound, reduce the warm-pass closeout assertions to what holds for a partial or absent record while asserting the record's write, keys and recorded mtimes in process under unbounded walk limits, and prove the debug walk delay is one-shot from an executed-action count rather than from a second call's duration.
+- Warm cross-checkout reuse no longer refuses a tracked symlink to a directory.
+
+### Security
+- Update serde_json to 1.0.157 to fix RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
+
 ## [0.7.0] - 2026-12-06
 
 ### Added

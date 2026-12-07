@@ -1,1 +1,0 @@
-Report partial output prune previews with examined and deferred root counts, and let bounded expiry passes resume from a persisted cursor so each pass reaches different roots instead of re-examining the same prefix.
