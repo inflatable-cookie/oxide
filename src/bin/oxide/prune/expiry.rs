@@ -3,8 +3,8 @@
 use super::{
     apply_plan, checkout_volume_uuid, evict_barge, hex64, note_gap, output_account,
     output_area_config, output_roots, pin_record_exists, registry_dir, require_ready, retired,
-    sync_directory, Applied, AreaKey, Coverage, Disposition, InventoryGap, PlannedRoot, Preview,
-    Registered, Registry, Resume, RootKey, Row, REGISTRY_FILE,
+    sync_directory, Applied, AreaKey, Coverage, Disposition, InventoryGap, Observed, PlannedRoot,
+    Preview, Registered, Registry, Resume, RootKey, Row, REGISTRY_FILE,
 };
 use crate::outputs::{self, Receipt, RootKind, Selected};
 use crate::process;
@@ -69,6 +69,9 @@ pub(super) enum Reason {
 pub(super) struct Proof {
     pub reason: Reason,
     pub marker_sha256: String,
+    /// The device this preview observed. Eviction compares it exactly: a device
+    /// is only a mount-session fact, so a plan taken before a remount is refused
+    /// and must be previewed again.
     pub root_dev: u64,
     pub root_ino: u64,
 }
@@ -277,13 +280,13 @@ struct Owner {
     digest: String,
     dev: u64,
     ino: u64,
+    /// A row recorded an earlier mount session's device, and the root's
+    /// identity was re-established by volume UUID and inode.
+    remounted: bool,
 }
 
 fn owner(path: &Path, id: &str, rows: &[&Row]) -> Option<Owner> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if !meta.is_dir() {
-        return None;
-    }
+    let observed = Observed::of(path)?;
     // One read supplies both the parsed marker and the digest the plan carries.
     let read = outputs::read_prune_marker(path).ok()?;
     let marker = read.marker;
@@ -293,6 +296,7 @@ fn owner(path: &Path, id: &str, rows: &[&Row]) -> Option<Owner> {
         return None;
     }
     let mut checkout_uuid = marker.checkout_volume_uuid.clone();
+    let mut remounted = false;
     for row in rows {
         if !marker.is_owned_by(&row.checkout, &row.checkout_id)
             || row.root_kind != marker.kind()
@@ -305,8 +309,7 @@ fn owner(path: &Path, id: &str, rows: &[&Row]) -> Option<Owner> {
                 .barge_id
                 .as_deref()
                 .is_some_and(|recorded| recorded != id)
-            || row.root_dev.is_some_and(|dev| dev != meta.dev())
-            || row.root_ino.is_some_and(|ino| ino != meta.ino())
+            || !observed.names(row)
             || row
                 .marker_digest
                 .as_ref()
@@ -314,6 +317,7 @@ fn owner(path: &Path, id: &str, rows: &[&Row]) -> Option<Owner> {
         {
             return None;
         }
+        remounted |= row.root_dev.is_some_and(|dev| dev != observed.dev);
         if let Some(uuid) = &row.checkout_volume_uuid {
             if checkout_uuid
                 .as_ref()
@@ -328,8 +332,9 @@ fn owner(path: &Path, id: &str, rows: &[&Row]) -> Option<Owner> {
         marker,
         checkout_uuid,
         digest: read.digest,
-        dev: meta.dev(),
-        ino: meta.ino(),
+        dev: observed.dev,
+        ino: observed.ino,
+        remounted,
     })
 }
 
@@ -565,6 +570,7 @@ pub(super) fn preview(
     });
     let examine_until = pass.examining_until();
     let mut roots = Vec::new();
+    let mut remounted = Vec::new();
     let mut examined = 0;
     let mut last = None;
     for offset in 0..candidates.len() {
@@ -591,6 +597,9 @@ pub(super) fn preview(
             expires_unix_ms: listed_root.expires_unix_ms,
         };
         let ownership = owner(&root.path, &root.id, rows);
+        if ownership.as_ref().is_some_and(|owner| owner.remounted) {
+            remounted.push(root.path.clone());
+        }
         let historical = ownership.is_none()
             && fs::symlink_metadata(root.path.join(outputs::MARKER))
                 .is_err_and(|error| error.kind() == ErrorKind::NotFound)
@@ -626,6 +635,8 @@ pub(super) fn preview(
     let deferred = candidates.len() - examined;
     roots.sort_by(|left, right| left.path.cmp(&right.path).then(left.id.cmp(&right.id)));
     roots.dedup();
+    remounted.sort();
+    remounted.dedup();
     Preview {
         version: super::PLAN_VERSION.to_owned(),
         registry_revision: registry.revision,
@@ -645,6 +656,7 @@ pub(super) fn preview(
             root: last.or_else(|| pass.resume.root.clone()),
         },
         roots,
+        remounted,
     }
 }
 

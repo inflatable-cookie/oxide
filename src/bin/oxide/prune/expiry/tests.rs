@@ -5,7 +5,7 @@ use crate::prune::{
     ROW_LIMIT, SNAPSHOT_TIME,
 };
 use std::cell::Cell;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Write one Oxide owner marker for `checkout` into `root`.
@@ -773,4 +773,141 @@ fn the_resume_cursor_round_trips_and_ignores_a_foreign_document() {
     .unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     assert!(read_cursor(control).is_none());
+}
+
+/// The device and inode the fixture's root reports now.
+fn observed_identity(fixture: &Fixture) -> (u64, u64) {
+    let metadata = fs::symlink_metadata(&fixture.root.path).unwrap();
+    (metadata.dev(), metadata.ino())
+}
+
+/// The row a selection records for the fixture's root, carrying the device and
+/// inode the test injects, so a remount can be simulated without one.
+fn recorded_row(fixture: &Fixture, root_dev: u64, root_ino: u64, volume: &str) -> Row {
+    let owned = owner(&fixture.root.path, &fixture.root.id, &[]).unwrap();
+    let marker = owned.marker;
+    serde_json::from_value(serde_json::json!({
+        "checkout_id": marker.checkout_id,
+        "checkout": fixture.checkout,
+        "checkout_volume_uuid": owned.checkout_uuid,
+        "receipt": outputs::receipt_path_public(fixture.control(), &marker.checkout_id),
+        "member": "debug",
+        "root": fixture.root.path,
+        "barge_id": fixture.root.id,
+        "root_kind": "external",
+        "volume_uuid": volume,
+        "recipe": outputs::RECIPE_PUBLIC,
+        "nonce": marker.nonce(),
+        "generation": marker.generation(),
+        "root_dev": root_dev,
+        "root_ino": root_ino,
+        "marker_digest": owned.digest,
+        "selected": true,
+        "pending": false,
+    }))
+    .unwrap()
+}
+
+#[test]
+fn a_remounted_root_keeps_its_identity_by_volume_and_inode() {
+    let fixture = Fixture::new();
+    let (dev, ino) = observed_identity(&fixture);
+    let volume = fixture.area.volume().spec().uuid.clone();
+    let row = recorded_row(&fixture, dev + 1, ino, &volume);
+    let owned = owner(&fixture.root.path, &fixture.root.id, &[&row]).unwrap();
+    assert!(owned.remounted);
+    assert_eq!((owned.dev, owned.ino), (dev, ino));
+}
+
+#[test]
+fn a_remounted_root_on_a_different_volume_is_refused() {
+    let fixture = Fixture::new();
+    let (dev, ino) = observed_identity(&fixture);
+    let other = "11111111-2222-3333-4444-555555555555";
+    // The marker and the row both name another volume, while the root's inode
+    // still answers on the fixture's volume.
+    let uuid = checkout_volume_uuid(&fixture.checkout);
+    write_marker_at(
+        &fixture.root.path,
+        &fixture.checkout,
+        uuid.as_deref(),
+        other,
+    );
+    let row = recorded_row(&fixture, dev + 1, ino, other);
+    assert!(owner(&fixture.root.path, &fixture.root.id, &[&row]).is_none());
+}
+
+#[test]
+fn a_remounted_root_with_a_different_inode_is_refused() {
+    let fixture = Fixture::new();
+    let (dev, ino) = observed_identity(&fixture);
+    let volume = fixture.area.volume().spec().uuid.clone();
+    let row = recorded_row(&fixture, dev + 1, ino + 1, &volume);
+    assert!(owner(&fixture.root.path, &fixture.root.id, &[&row]).is_none());
+}
+
+#[test]
+fn a_vanished_checkout_recorded_under_an_earlier_device_is_an_expiry_candidate() {
+    let fixture = Fixture::new();
+    let (dev, ino) = observed_identity(&fixture);
+    let volume = fixture.area.volume().spec().uuid.clone();
+    let mut registry = ready_registry(fixture.control()).unwrap();
+    registry
+        .rows
+        .push(recorded_row(&fixture, dev + 1, ino, &volume));
+    write_registry(fixture.control(), &registry).unwrap();
+    fs::remove_dir(&fixture.checkout).unwrap();
+    let plan = fixture.preview(&registry);
+    assert_eq!(plan.roots.len(), 1);
+    assert_eq!(
+        plan.roots[0].expiry.as_ref().unwrap().reason,
+        Reason::CheckoutGone
+    );
+    assert_eq!(
+        apply_plan(
+            &fixture.store,
+            &registry,
+            &plan,
+            Policy::current(7),
+            Instant::now() + SNAPSHOT_TIME,
+            false
+        )
+        .unwrap()
+        .not_freed,
+        0
+    );
+    assert!(!fixture.root.path.exists());
+}
+
+#[test]
+fn a_remounted_identity_is_recorded_under_the_writer_lock() {
+    let fixture = Fixture::new();
+    let (dev, ino) = observed_identity(&fixture);
+    let volume = fixture.area.volume().spec().uuid.clone();
+    let mut registry = ready_registry(fixture.control()).unwrap();
+    registry
+        .rows
+        .push(recorded_row(&fixture, dev + 1, ino, &volume));
+    write_registry(fixture.control(), &registry).unwrap();
+    // The live root is kept, but its identity is re-established and listed.
+    let plan = fixture.preview(&registry);
+    assert_eq!(plan.roots, []);
+    assert_eq!(plan.remounted, vec![fixture.root.path.clone()]);
+    assert_eq!(
+        apply_plan(
+            &fixture.store,
+            &registry,
+            &plan,
+            Policy::current(7),
+            Instant::now() + SNAPSHOT_TIME,
+            false
+        )
+        .unwrap()
+        .not_freed,
+        0
+    );
+    let refreshed = ready_registry(fixture.control()).unwrap();
+    assert_eq!(refreshed.rows[0].root_dev, Some(dev));
+    // The recorded device matches now, so a later pass needs no remount.
+    assert_eq!(fixture.preview(&refreshed).remounted, Vec::<PathBuf>::new());
 }

@@ -15,6 +15,7 @@ use crate::store::{self, Store};
 use oxide_storage::storage::{AreaConfig, Storage};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -150,7 +151,9 @@ struct Row {
     /// instead; `judge_recorded_root` reconciles exactly that superseded shape
     /// from the recorded marker digest, and never a changed marker.
     generation: u64,
-    /// The root's device and inode when the selection was committed.
+    /// The root's device and inode when the selection was committed. A device
+    /// names one mount session, so a root on a remounted volume is matched by
+    /// its volume UUID and inode instead (see `names_same_root`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     root_dev: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1137,6 +1140,119 @@ pub fn checkout_volume_uuid(checkout: &Path) -> Option<String> {
     oxide_storage::storage::checkout_volume_uuid(checkout)
 }
 
+/// A root directory as observed now, through its own no-follow descriptor.
+pub(crate) struct Observed {
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+    directory: File,
+    volume: OnceCell<Option<String>>,
+}
+
+impl Observed {
+    /// Open the real directory at `path`. A symlink, a file or a missing entry
+    /// observes nothing.
+    pub(crate) fn of(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .ok()?;
+        let metadata = directory.metadata().ok()?;
+        Some(Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            directory,
+            volume: OnceCell::new(),
+        })
+    }
+
+    /// The volume UUID of the directory's filesystem, read at most once.
+    fn volume(&self) -> Option<&str> {
+        self.volume
+            .get_or_init(|| oxide_storage::storage::containing_volume_uuid(&self.directory))
+            .as_deref()
+    }
+
+    /// Whether the recorded identity in `row` still names this root.
+    fn names(&self, row: &Row) -> bool {
+        names_same_root(
+            row.root_dev,
+            row.root_ino,
+            row.volume_uuid.as_deref(),
+            self.dev,
+            self.ino,
+            || self.volume().map(str::to_owned),
+        )
+    }
+}
+
+/// Whether a recorded root identity still names the root observed now.
+///
+/// A device number names a mount session, not a volume: macOS assigns a new one
+/// each time a removable volume mounts. A recorded device therefore proves the
+/// root only within the session that recorded it. After a remount, a root is
+/// the same root when its recorded volume UUID and inode both still match. A
+/// different or unknown volume UUID refuses, and so does a different inode. The
+/// volume is read only when the device differs, so a same-session check stays
+/// two integer comparisons. A row that recorded no device does not constrain
+/// it, as before, and a remount needs a recorded inode to match.
+fn names_same_root(
+    recorded_dev: Option<u64>,
+    recorded_ino: Option<u64>,
+    recorded_volume: Option<&str>,
+    dev: u64,
+    ino: u64,
+    volume: impl FnOnce() -> Option<String>,
+) -> bool {
+    if recorded_ino.is_some_and(|recorded| recorded != ino) {
+        return false;
+    }
+    if recorded_dev.is_none_or(|recorded| recorded == dev) {
+        return true;
+    }
+    recorded_ino.is_some()
+        && recorded_volume.is_some_and(|recorded| {
+            volume().is_some_and(|actual| actual.eq_ignore_ascii_case(recorded))
+        })
+}
+
+/// Record the device each remounted root answers to now, under the registry
+/// writer lock. Each root is observed and judged again here: a row changes only
+/// when it still names that root by volume UUID and inode, and its marker digest
+/// matches the row. Nothing is written when no device changed.
+fn refresh_remounted(control: &Path, paths: &[PathBuf]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let _guard = lock_registry(control)?;
+    oxide_storage::lease::check_control_writer(control).map_err(|error| error.to_string())?;
+    let mut current = ready_registry(control)?;
+    let mut changed = false;
+    for path in paths {
+        let (Some(observed), Ok(read)) = (Observed::of(path), outputs::read_prune_marker(path))
+        else {
+            continue;
+        };
+        for row in current.rows.iter_mut().filter(|row| {
+            row.root == *path
+                && row.pruned_ms.is_none()
+                && row.marker_digest.as_deref() == Some(read.digest.as_str())
+        }) {
+            if row.root_dev.is_some_and(|dev| dev != observed.dev) && observed.names(row) {
+                row.root_dev = Some(observed.dev);
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        current.bump()?;
+        write_registry(control, &current)?;
+    }
+    Ok(())
+}
+
 fn write_registry(control: &Path, registry: &Registry) -> Result<(), String> {
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -1621,6 +1737,11 @@ struct Preview {
     /// Where a bounded pass stopped; the next one continues from here.
     #[serde(default)]
     resume: Resume,
+    /// Roots whose recorded device belonged to an earlier mount session, which
+    /// this pass re-established by volume UUID and inode. Applying the plan
+    /// records each one's current device under the registry writer lock.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    remounted: Vec<PathBuf>,
     roots: Vec<PlannedRoot>,
 }
 
@@ -1951,6 +2072,9 @@ fn apply_plan(
             }
         }
     }
+    refresh_remounted(control, &plan.remounted).map_err(|error| {
+        format!("the remounted output identities could not be recorded: {error}")
+    })?;
     compact(control, registry, &absent, &moved, deadline).map_err(|error| {
         format!("Barge moved {} output root(s), but the output registry could not be published: {error}", moved.len())
     })?;
@@ -2209,16 +2333,21 @@ fn legacy_identity_matches(registry: Option<&Registry>, selected: &Selected) -> 
         return false;
     };
     let current = root_identity(selected);
-    current.digest.is_some()
-        && current.dev.is_some()
-        && current.ino.is_some()
-        && registry.rows.iter().any(|row| {
-            row.root == selected.root()
-                && row.barge_id.is_none()
-                && row.pruned_ms.is_none()
-                && (row.root_dev, row.root_ino) == (current.dev, current.ino)
-                && row.marker_digest == current.digest
-        })
+    if current.digest.is_none() || current.dev.is_none() || current.ino.is_none() {
+        return false;
+    }
+    let Some(observed) = Observed::of(selected.root()) else {
+        return false;
+    };
+    registry.rows.iter().any(|row| {
+        row.root == selected.root()
+            && row.barge_id.is_none()
+            && row.pruned_ms.is_none()
+            && row.root_dev.is_some()
+            && row.root_ino.is_some()
+            && row.marker_digest == current.digest
+            && observed.names(row)
+    })
 }
 
 /// Whether an earlier owned generation needs a fresh path. Compaction can
@@ -3010,5 +3139,137 @@ mod output_area_tests {
         let error =
             output_area_location(&control, &selected, &parent, Registered::Fresh).unwrap_err();
         assert!(error.contains("registered outputs directory"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod remount_identity_tests {
+    use super::names_same_root;
+    use std::cell::Cell;
+
+    const VOLUME: &str = "A6AC3ED7-33EA-46B4-8082-7254CF291ED2";
+    const OTHER: &str = "11111111-2222-3333-4444-555555555555";
+    /// The device the volume answered to before it was remounted.
+    const EARLIER: u64 = 16_777_244;
+    /// The device after the remount.
+    const CURRENT: u64 = 16_777_240;
+
+    #[test]
+    fn the_same_volume_and_inode_on_a_new_device_name_the_same_root() {
+        assert!(names_same_root(
+            Some(EARLIER),
+            Some(42),
+            Some(VOLUME),
+            CURRENT,
+            42,
+            || Some(VOLUME.to_owned())
+        ));
+    }
+
+    #[test]
+    fn the_same_inode_on_a_different_volume_is_refused() {
+        assert!(!names_same_root(
+            Some(EARLIER),
+            Some(42),
+            Some(VOLUME),
+            CURRENT,
+            42,
+            || Some(OTHER.to_owned())
+        ));
+    }
+
+    #[test]
+    fn the_same_inode_on_an_unknown_volume_is_refused() {
+        assert!(!names_same_root(
+            Some(EARLIER),
+            Some(42),
+            Some(VOLUME),
+            CURRENT,
+            42,
+            || None
+        ));
+    }
+
+    #[test]
+    fn a_different_inode_on_a_new_device_is_refused() {
+        assert!(!names_same_root(
+            Some(EARLIER),
+            Some(42),
+            Some(VOLUME),
+            CURRENT,
+            43,
+            || Some(VOLUME.to_owned())
+        ));
+    }
+
+    #[test]
+    fn a_different_inode_on_the_same_device_is_refused() {
+        assert!(!names_same_root(
+            Some(EARLIER),
+            Some(42),
+            Some(VOLUME),
+            EARLIER,
+            43,
+            || Some(VOLUME.to_owned())
+        ));
+    }
+
+    #[test]
+    fn the_same_device_needs_no_volume_read() {
+        let read = Cell::new(false);
+        assert!(names_same_root(
+            Some(EARLIER),
+            Some(42),
+            Some(VOLUME),
+            EARLIER,
+            42,
+            || {
+                read.set(true);
+                None
+            }
+        ));
+        assert!(!read.get());
+    }
+
+    #[test]
+    fn volume_uuids_compare_without_regard_to_case() {
+        assert!(names_same_root(
+            Some(EARLIER),
+            Some(42),
+            Some(VOLUME),
+            CURRENT,
+            42,
+            || Some(VOLUME.to_ascii_lowercase())
+        ));
+    }
+
+    #[test]
+    fn a_remount_without_a_recorded_inode_is_refused() {
+        assert!(!names_same_root(
+            Some(EARLIER),
+            None,
+            Some(VOLUME),
+            CURRENT,
+            42,
+            || Some(VOLUME.to_owned())
+        ));
+    }
+
+    #[test]
+    fn a_root_without_a_recorded_volume_keeps_its_device() {
+        // Checkout-local roots record no volume UUID, so a changed device refuses.
+        assert!(!names_same_root(
+            Some(EARLIER),
+            Some(42),
+            None,
+            CURRENT,
+            42,
+            || Some(VOLUME.to_owned())
+        ));
+    }
+
+    #[test]
+    fn an_unrecorded_device_does_not_constrain_the_root() {
+        assert!(names_same_root(None, Some(42), None, CURRENT, 42, || None));
     }
 }
