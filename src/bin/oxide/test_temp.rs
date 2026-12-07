@@ -382,7 +382,16 @@ mod tests {
             "missing built oxide binary: {}",
             runner_exe.display()
         );
+        let commands = Command::new("cargo").arg("--list").output().unwrap();
+        assert!(commands.status.success(), "cargo --list failed");
+        let has_nextest = String::from_utf8_lossy(&commands.stdout)
+            .lines()
+            .any(|line| line.split_whitespace().next() == Some("nextest"));
         for mode in ["test", "nextest", "exec-test", "exec-nextest"] {
+            if mode.contains("nextest") && !has_nextest {
+                eprintln!("skipping {mode}: cargo-nextest is not installed");
+                continue;
+            }
             let fixture = Fixture::new("oxide-test-temp");
             let root = &fixture.0;
             let app = root.join("app");

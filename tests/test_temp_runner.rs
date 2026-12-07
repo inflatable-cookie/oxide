@@ -7,7 +7,16 @@ use std::process::Command;
 
 #[test]
 fn cargo_and_nextest_restore_test_temp_after_building() {
+    let commands = Command::new("cargo").arg("--list").output().unwrap();
+    assert!(commands.status.success(), "cargo --list failed");
+    let has_nextest = String::from_utf8_lossy(&commands.stdout)
+        .lines()
+        .any(|line| line.split_whitespace().next() == Some("nextest"));
     for mode in ["cargo", "doc", "nextest"] {
+        if mode == "nextest" && !has_nextest {
+            eprintln!("skipping nextest: cargo-nextest is not installed");
+            continue;
+        }
         let scratch = Scratch::new("test-temp-runner");
         let root = scratch.path();
         let build_temp = root.join("build-temp");
