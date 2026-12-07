@@ -2,16 +2,15 @@
 //! through the compiled `oxide` binary on a fresh `TMPDIR` fixture.
 //!
 //! This test asserts wiring only: the warm pass reaches Oxide's release closeout,
-//! the pruner writes a closeout record that names this run's units, and active
-//! units stay warm. It does not assert deletion of stale units, nor which mtimes
-//! one pass observed. Whether a unit is deleted depends on reads during the build
-//! window, and the host controls those reads. A pass may also stop at its own
-//! execution deadline, so the record is not evidence of what one specific pass
-//! saw: the test settles a record for every unit first and then asserts the key
-//! sets, which hold whether the aged pass finished its walk or stopped early.
-//! Deletion outcomes and the recorded mtimes are asserted deterministically by the
-//! in-process tests in `src/bin/oxide/cargo_prune.rs` and
-//! `src/bin/oxide/store/prune_layout_v2_tests.rs`, through a test-only atime seam.
+//! the closeout writes a record for this slot that names only units this run
+//! built, and active units stay warm. It does not assert deletion of stale units,
+//! which units a single pass reached, or which mtimes it observed. Whether a unit
+//! is deleted depends on reads during the build window, and every pass is bounded:
+//! one that reaches its deadline stops early and keeps an earlier pass's keys. The
+//! scheduling-independent guarantees are asserted here; deletion, per-unit
+//! coverage and the recorded mtimes are asserted in process, under walk limits no
+//! host scheduling can reach, by the tests in `src/bin/oxide/cargo_prune.rs` and
+//! `src/bin/oxide/store/prune_layout_v2_tests.rs` through a test-only atime seam.
 
 #![cfg(unix)]
 
@@ -267,35 +266,6 @@ fn oxide_cli_warm_pass_closes_out_and_keeps_active_units_warm() {
     assert_eq!(active_units.len(), 2);
     let supported = host_reports_atime(scratch.path());
 
-    // A closeout pass is bounded, and a pass that reaches its own deadline stops
-    // before it has observed every unit. Settle the fixture's record first, so
-    // every unit has a prior observation; the assertions after the aged pass
-    // below then hold whether that pass finished its walk or stopped early.
-    if supported {
-        let settled_record = |pool: &Path| {
-            read_activity_record(pool).is_some_and(|record| record.units.len() >= all_units.len())
-        };
-        let mut settled = settled_record(&pool);
-        for _ in 0..3 {
-            if settled {
-                break;
-            }
-            let warm = run_oxide(scratch.path(), &checkout, &pool, &["build", "--offline"]);
-            assert!(
-                warm.status.success(),
-                "{}",
-                String::from_utf8_lossy(&warm.stderr)
-            );
-            settled = settled_record(&pool);
-        }
-        assert!(
-            settled,
-            "no closeout pass recorded all {} units across 3 warm builds: the pass \
-             deadline leaves no room to observe this fixture on this host",
-            all_units.len()
-        );
-    }
-
     // 3. Age every unit and checkout source, then run the warm pass.
     let old = SystemTime::now() - Duration::from_hours(720);
     let old_ms = now_ms() - 30 * 86_400 * 1000;
@@ -332,10 +302,12 @@ fn oxide_cli_warm_pass_closes_out_and_keeps_active_units_warm() {
             )
         });
         // A record names a unit by the hash of its directory, and this run built
-        // every unit it names. Every surviving unit is named too: a unit observed
-        // earlier keeps its key across a pass that stopped at its deadline, and a
-        // completed pass names every unit it did not prune. Ageing the units and
-        // their sources does not change either set.
+        // every unit it names. Nothing here claims which units one pass reached:
+        // a pass is bounded, so it can stop before it observes them, and a stopped
+        // pass keeps the keys of an earlier one. Which units survive, which keys a
+        // completed pass keeps and what mtime it reports are asserted in process,
+        // under walk limits no host scheduling can reach
+        // (`src/bin/oxide/cargo_prune.rs`).
         let recorded: BTreeSet<&str> = record
             .units
             .keys()
@@ -350,13 +322,6 @@ fn oxide_cli_warm_pass_closes_out_and_keeps_active_units_warm() {
             assert!(
                 this_run.contains(*name),
                 "the record names a unit this run did not build ({name}):\n{record:?}\n{stderr3}"
-            );
-        }
-        for unit in all_units.iter().filter(|unit| unit.exists()) {
-            assert!(
-                recorded.contains(unit_hash(unit).as_str()),
-                "the pruner did not record the surviving unit {}:\n{record:?}\n{stderr3}",
-                unit.display()
             );
         }
         // Reported, never asserted: the aged mtime an observing pass records.

@@ -1921,12 +1921,13 @@ mod tests {
         .expect("the pass wrote its activity record")
     }
 
-    /// The pass reports the newest mtime it saw per unit, so a reader of the
-    /// record can age a unit from the record alone. This is deterministic in
-    /// process because the walk limit is unbounded here; the CLI test asserts the
-    /// keys instead, where the pass keeps its production deadline.
+    /// The pass reports the newest mtime it saw per unit and names exactly the
+    /// units it left behind, so a reader of the record can age a unit from the
+    /// record alone and a pruned unit is never claimed alive. This is the coverage
+    /// the CLI test cannot assert, because a production pass is bounded and may
+    /// stop before it reaches a unit; here the walk limit is unreachable.
     #[test]
-    fn a_completed_pass_records_the_newest_mtime_it_observed_per_unit() {
+    fn a_completed_pass_records_every_unit_it_kept_with_its_newest_mtime() {
         let _seam = seam::scope();
         let (root, store, key) = private_lease_fixture();
         let held = warm_lease(&store, &key);
@@ -1946,8 +1947,16 @@ mod tests {
             "fedcba9876543210",
             b"t",
         );
+        let pruned = write_unit(
+            &held.build_dir,
+            "debug",
+            "idlepkg",
+            "abcdef0123456789",
+            b"i",
+        );
         backdate_tree(&aged, old, old);
         backdate_tree(&touched, older, older);
+        backdate_tree(&pruned, old, old);
         // One entry is newer than the rest of its unit's tree, so the pass must
         // report that entry rather than the unit directory's own mtime.
         let recent = SystemTime::now() - Duration::from_secs(60);
@@ -1965,12 +1974,18 @@ mod tests {
             unbounded_walk_limits(),
         );
         assert!(!report.stopped_by_bound);
+        assert_eq!(report.pruned_units, 1, "the unread stale unit is pruned");
+        assert!(!pruned.exists(), "the unread stale unit must not survive");
 
         let record = activity_record(&store, &held);
+        let keys: BTreeSet<&str> = record.units.keys().map(String::as_str).collect();
         assert_eq!(
-            record.units.len(),
-            2,
-            "only this run's units: {:?}",
+            keys,
+            BTreeSet::from([
+                "debug/agedpkg/0123456789abcdef",
+                "debug/touchedpkg/fedcba9876543210"
+            ]),
+            "the record names every unit it kept and no unit it pruned: {:?}",
             observations(&record)
         );
         let aged_ms = record.units["debug/agedpkg/0123456789abcdef"].observed_mtime_ms;

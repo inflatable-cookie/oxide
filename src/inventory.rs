@@ -876,6 +876,7 @@ mod walk_observer {
 
     pub(crate) struct WalkHook {
         mutations: Vec<Mutation>,
+        executed: usize,
     }
 
     impl WalkHook {
@@ -926,7 +927,10 @@ mod walk_observer {
                     fired: false,
                 });
             }
-            Some(Self { mutations })
+            Some(Self {
+                mutations,
+                executed: 0,
+            })
         }
 
         pub(crate) fn before(&mut self, path: &Path, point: WalkPoint) -> Option<std::io::Error> {
@@ -949,6 +953,7 @@ mod walk_observer {
                     )
             })?;
             mutation.fired = true;
+            self.executed += 1;
             match mutation.action {
                 Action::PermissionDeniedBeforeReadDir
                 | Action::PermissionDeniedBeforeSymlinkMetadata => Some(std::io::Error::new(
@@ -975,14 +980,12 @@ mod walk_observer {
             }
         }
 
-        /// How many of this scope's one-shot mutations have still to fire. A
-        /// test asserts one-shot behaviour from this state, never from how long
-        /// a second call took: a descheduled process would fail that.
-        pub(crate) fn pending(&self) -> usize {
-            self.mutations
-                .iter()
-                .filter(|mutation| !mutation.fired)
-                .count()
+        /// How many mutations this hook has executed, counted where each action
+        /// actually runs. A test asserts one-shot behaviour from this count, so
+        /// removing the one-shot guard fails even while the scope's specifications
+        /// all read as fired: a descheduled process could not fail it.
+        pub(crate) fn executed(&self) -> usize {
+            self.executed
         }
 
         pub(super) fn after_root_open(&mut self, path: &Path) {
@@ -994,6 +997,7 @@ mod walk_observer {
                 return;
             };
             mutation.fired = true;
+            self.executed += 1;
             if let Err(error) = remove_fixture_path(path) {
                 eprintln!("oxide: debug walk fixture could not remove its scratch path: {error}");
             }
@@ -1275,20 +1279,29 @@ mod tests {
         });
         assert!(accepted, "a bounded delay injection was refused");
 
-        // One-shot: the first matching call waits, a second does not. The fired
-        // state proves the second call fired nothing, without depending on how
-        // quickly this process is scheduled.
+        // One-shot: the first matching call executes, a second does not. The
+        // executed count is taken where each action runs, so a hook that lost its
+        // one-shot guard fails here even though every specification reads as
+        // fired; no assertion measures how long a call took.
         let mut hook = with_walk_mutations(&root, &spec(&delayed, 60), || {
             walk_observer::WalkHook::from_scope()
         })
         .expect("an accepted hook");
-        assert_eq!(hook.pending(), 1);
+        assert_eq!(hook.executed(), 0, "no action has run yet");
         let first = std::time::Instant::now();
         assert!(hook.before(&delayed, super::WalkPoint::ReadDir).is_none());
         let waited = first.elapsed();
-        assert_eq!(hook.pending(), 0, "the injection must fire exactly once");
+        assert_eq!(
+            hook.executed(),
+            1,
+            "the injection must execute exactly once"
+        );
         assert!(hook.before(&delayed, super::WalkPoint::ReadDir).is_none());
-        assert_eq!(hook.pending(), 0, "a fired injection must not fire again");
+        assert_eq!(
+            hook.executed(),
+            1,
+            "a fired injection must not execute again"
+        );
         // A lower bound: a slow host only makes the injected delay easier to see.
         assert!(waited >= std::time::Duration::from_millis(40), "{waited:?}");
 
