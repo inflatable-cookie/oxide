@@ -2,7 +2,7 @@ use super::*;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// S4b: the automatic first conversion creates the profile layout through
 /// the same creator an explicit adoption uses, so both publish one receipt
@@ -254,16 +254,14 @@ fn fresh_auto_adoption_does_not_measure_neighboring_outputs() {
     });
     let elapsed = started.elapsed();
     result.unwrap();
+    // "Does not measure neighbouring outputs" is these two counters: nothing in
+    // the area is measured, and the area is listed a bounded number of times.
+    // No wall-clock bound: the conversion's duration is host load, not behaviour,
+    // and a hung conversion is caught by the harness's own test timeout instead.
     assert_eq!(measured, 0, "auto-adoption measured output payloads");
     assert!(
         listings <= 8,
         "auto-adoption listed the area {listings} times"
-    );
-    // A generous upper bound for the whole conversion, which includes
-    // every admission-lock hold as well as work outside the lock.
-    assert!(
-        elapsed < Duration::from_secs(10),
-        "auto-adoption took {elapsed:?}"
     );
 
     let receipt = context.receipt().unwrap().unwrap();

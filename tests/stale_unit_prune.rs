@@ -2,17 +2,20 @@
 //! through the compiled `oxide` binary on a fresh `TMPDIR` fixture.
 //!
 //! This test asserts wiring only: the warm pass reaches Oxide's release closeout,
-//! the pruner visits this run's units and writes its closeout record, and active
-//! units stay warm. It does not assert deletion of stale units. Whether a unit is
-//! deleted depends on reads during the build window, and the host controls those
-//! reads. Deletion outcomes are asserted deterministically by the in-process
-//! tests in `src/bin/oxide/cargo_prune.rs` and
+//! the pruner writes a closeout record that names this run's units, and active
+//! units stay warm. It does not assert deletion of stale units, nor which mtimes
+//! one pass observed. Whether a unit is deleted depends on reads during the build
+//! window, and the host controls those reads. A pass may also stop at its own
+//! execution deadline, and then keeps the previous pass's observations; a loaded
+//! host reaches that state, so the record is not evidence of what this pass saw.
+//! Deletion outcomes and the recorded mtimes are asserted deterministically by the
+//! in-process tests in `src/bin/oxide/cargo_prune.rs` and
 //! `src/bin/oxide/store/prune_layout_v2_tests.rs`, through a test-only atime seam.
 
 #![cfg(unix)]
 
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -140,6 +143,15 @@ fn probe_units(build_dir: &Path) -> Vec<PathBuf> {
         .collect();
     units.sort();
     units
+}
+
+/// The hash Cargo names one layout v2 unit directory with, which is also the
+/// last component of the pruner's record key for that unit.
+fn unit_hash(unit: &Path) -> String {
+    unit.file_name()
+        .and_then(|name| name.to_str())
+        .expect("a unit directory is named by a UTF-8 hash")
+        .to_owned()
 }
 
 fn now_ms() -> u64 {
@@ -282,19 +294,46 @@ fn oxide_cli_warm_pass_closes_out_and_keeps_active_units_warm() {
     );
     let record = read_activity_record(&pool).filter(|record| record.updated_ms >= pass_started);
     if supported {
-        // A mount that reports atime must close out and visit this run's units.
+        // A mount that reports atime must close out and write this pass's record.
         let record = record.unwrap_or_else(|| {
             panic!(
                 "this mount reports atime, so the warm pass must close out and write \
                  its record, but none was written:\n{stderr3}"
             )
         });
-        assert!(
-            record
-                .units
-                .values()
-                .any(|unit| unit.observed_mtime_ms <= old_ms + 1000),
-            "the pruner recorded none of this run's units:\n{record:?}\n{stderr3}"
+        // Every record key ends in the hash that names the unit's directory, and
+        // this run built every unit it names. Units this run did not build are
+        // never named, and every surviving unit is: a pass that stopped at its
+        // deadline keeps the previous pass's keys, which are these same units.
+        let recorded: BTreeSet<&str> = record
+            .units
+            .keys()
+            .map(|key| key.rsplit('/').next().unwrap_or_default())
+            .collect();
+        let this_run: BTreeSet<String> = all_units.iter().map(|unit| unit_hash(unit)).collect();
+        for name in &recorded {
+            assert!(
+                this_run.contains(*name),
+                "the record names a unit this run did not build ({name}):\n{record:?}\n{stderr3}"
+            );
+        }
+        for unit in all_units.iter().filter(|unit| unit.exists()) {
+            assert!(
+                recorded.contains(unit_hash(unit).as_str()),
+                "the pruner did not record the surviving unit {}:\n{record:?}\n{stderr3}",
+                unit.display()
+            );
+        }
+        // Reported, never asserted: the aged mtime an observing pass records.
+        let aged = record
+            .units
+            .values()
+            .filter(|unit| unit.observed_mtime_ms <= old_ms + 1000)
+            .count();
+        println!(
+            "warm pass named {} of this run's {} unit(s); {aged} carry the aged mtime",
+            recorded.len(),
+            this_run.len()
         );
     } else {
         // A mount that does not report atime is skipped by contract: no record,

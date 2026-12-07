@@ -1,0 +1,1 @@
+Make the two load-sensitive suite tests deterministic: assert auto-adoption's walked and measured output counts instead of a wall-clock bound, and assert the warm pass's closeout record by unit keys, with the recorded mtimes asserted in process where no pass deadline intervenes.

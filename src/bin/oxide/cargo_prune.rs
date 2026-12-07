@@ -1892,6 +1892,139 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// The record's unit keys with the mtime each reports, for failure messages.
+    fn observations(record: &UnitActivityFile) -> BTreeMap<&str, u64> {
+        record
+            .units
+            .iter()
+            .map(|(key, entry)| (key.as_str(), entry.observed_mtime_ms))
+            .collect()
+    }
+
+    fn activity_record(store: &Store, held: &Lease) -> UnitActivityFile {
+        read_activity_file(
+            &store.control().join(UNITS_DIR),
+            held,
+            crate::process::effective_uid(),
+        )
+        .expect("the pass wrote its activity record")
+    }
+
+    /// The pass reports the newest mtime it saw per unit, so a reader of the
+    /// record can age a unit from the record alone. This is deterministic only
+    /// in process, where no pass deadline intervenes; the CLI test asserts the
+    /// keys instead (see `tests/stale_unit_prune.rs`).
+    #[test]
+    fn a_completed_pass_records_the_newest_mtime_it_observed_per_unit() {
+        let _seam = seam::scope();
+        let (root, store, key) = private_lease_fixture();
+        let held = warm_lease(&store, &key);
+        let old = SystemTime::now() - Duration::from_hours(720);
+        let older = SystemTime::now() - Duration::from_hours(960);
+        let aged = write_unit(
+            &held.build_dir,
+            "debug",
+            "agedpkg",
+            "0123456789abcdef",
+            b"a",
+        );
+        let touched = write_unit(
+            &held.build_dir,
+            "debug",
+            "touchedpkg",
+            "fedcba9876543210",
+            b"t",
+        );
+        backdate_tree(&aged, old, old);
+        backdate_tree(&touched, older, older);
+        // One entry is newer than the rest of its unit's tree, so the pass must
+        // report that entry rather than the unit directory's own mtime.
+        let recent = SystemTime::now() - Duration::from_secs(60);
+        let recent_fp = touched.join("fingerprint/lib-touchedpkg");
+        set_times(&recent_fp, recent, recent);
+
+        let session = prepare_with(&held.build_dir, test_limits()).expect("pre-build session");
+        seam::simulate_read(&aged.join("fingerprint/lib-agedpkg"), SystemTime::now());
+        seam::simulate_read(&recent_fp, SystemTime::now());
+        let report = finish_with(&held, store.control(), Some(session), test_limits());
+        assert!(!report.stopped_by_bound);
+
+        let record = activity_record(&store, &held);
+        assert_eq!(
+            record.units.len(),
+            2,
+            "only this run's units: {:?}",
+            observations(&record)
+        );
+        let aged_ms = record.units["debug/agedpkg/0123456789abcdef"].observed_mtime_ms;
+        assert!(
+            aged_ms.abs_diff(system_time_ms(old)) <= 1000,
+            "the record must report the aged stamp, not the pass time: {:?}",
+            observations(&record)
+        );
+        assert_eq!(
+            record.units["debug/touchedpkg/fedcba9876543210"].observed_mtime_ms,
+            system_time_ms(
+                fs::symlink_metadata(&recent_fp)
+                    .unwrap()
+                    .modified()
+                    .unwrap()
+            ),
+            "the record must report the newest entry in the unit: {:?}",
+            observations(&record)
+        );
+
+        store.release(held, None).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A pass that reaches its own execution deadline observes nothing, so it
+    /// keeps the previous pass's observations while stamping the record with
+    /// this pass. A loaded host reaches that state, which is why no reader may
+    /// treat a record as what one specific pass saw.
+    #[test]
+    fn a_pass_that_stops_at_its_deadline_keeps_the_prior_observations() {
+        let _seam = seam::scope();
+        let (root, store, key) = private_lease_fixture();
+        let held = warm_lease(&store, &key);
+        let unit = write_unit(
+            &held.build_dir,
+            "debug",
+            "curpkg",
+            "fedcba9876543210",
+            b"cur",
+        );
+        let fingerprint = unit.join("fingerprint/lib-curpkg");
+
+        let session = prepare_with(&held.build_dir, test_limits()).expect("pre-build session");
+        seam::simulate_read(&fingerprint, SystemTime::now());
+        let completed = finish_with(&held, store.control(), Some(session), test_limits());
+        assert!(!completed.stopped_by_bound);
+        let observed =
+            activity_record(&store, &held).units["debug/curpkg/fedcba9876543210"].observed_mtime_ms;
+
+        let old = SystemTime::now() - Duration::from_hours(720);
+        backdate_tree(&unit, old, old);
+        let session = prepare_with(&held.build_dir, test_limits()).expect("pre-build session");
+        seam::simulate_read(&fingerprint, SystemTime::now());
+        let mut spent = test_limits();
+        spent.max_elapsed = Duration::from_nanos(1);
+        let stopped = finish_with(&held, store.control(), Some(session), spent);
+
+        assert!(stopped.stopped_by_bound);
+        assert!(unit.exists(), "a stopped pass prunes nothing");
+        let record = activity_record(&store, &held);
+        assert_eq!(
+            record.units["debug/curpkg/fedcba9876543210"].observed_mtime_ms,
+            observed,
+            "a stopped pass must keep the prior observation: {:?}",
+            observations(&record)
+        );
+
+        store.release(held, None).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn a_stale_unit_read_during_the_build_is_kept_while_its_sibling_is_pruned() {
         let _seam = seam::scope();
