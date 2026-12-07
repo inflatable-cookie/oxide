@@ -1722,6 +1722,17 @@ mod tests {
         }
     }
 
+    /// A walk limit no host scheduling can reach, so a pass in process finishes
+    /// by construction instead of finishing because the host was fast enough.
+    /// `WalkBudget` compares real elapsed time against this limit, so a bounded
+    /// test limit is still a quiet-host dependency.
+    fn unbounded_walk_limits() -> Limits {
+        Limits {
+            max_elapsed: Duration::MAX,
+            ..test_limits()
+        }
+    }
+
     fn acquire_slot(store: &Store, key: &SlotKey) -> Lease {
         let mut waits = WaitAccounting::default();
         match store
@@ -1887,6 +1898,205 @@ mod tests {
         assert!(!held.build_dir.join("debug/build/oldpkg").exists());
         assert!(active.exists(), "unit read during build must stay");
         assert!(recent.exists(), "recent unit must stay");
+
+        store.release(held, None).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The record's unit keys with the mtime each reports, for failure messages.
+    fn observations(record: &UnitActivityFile) -> BTreeMap<&str, u64> {
+        record
+            .units
+            .iter()
+            .map(|(key, entry)| (key.as_str(), entry.observed_mtime_ms))
+            .collect()
+    }
+
+    fn activity_record(store: &Store, held: &Lease) -> UnitActivityFile {
+        read_activity_file(
+            &store.control().join(UNITS_DIR),
+            held,
+            crate::process::effective_uid(),
+        )
+        .expect("the pass wrote its activity record")
+    }
+
+    /// The pass reports the newest mtime it saw per unit and names exactly the
+    /// units it left behind, so a reader of the record can age a unit from the
+    /// record alone and a pruned unit is never claimed alive. This is the coverage
+    /// the CLI test cannot assert, because a production pass is bounded and may
+    /// stop before it reaches a unit; here the walk limit is unreachable.
+    #[test]
+    fn a_completed_pass_records_every_unit_it_kept_with_its_newest_mtime() {
+        let _seam = seam::scope();
+        let (root, store, key) = private_lease_fixture();
+        let held = warm_lease(&store, &key);
+        let old = SystemTime::now() - Duration::from_hours(720);
+        let older = SystemTime::now() - Duration::from_hours(960);
+        let aged = write_unit(
+            &held.build_dir,
+            "debug",
+            "agedpkg",
+            "0123456789abcdef",
+            b"a",
+        );
+        let touched = write_unit(
+            &held.build_dir,
+            "debug",
+            "touchedpkg",
+            "fedcba9876543210",
+            b"t",
+        );
+        let pruned = write_unit(
+            &held.build_dir,
+            "debug",
+            "idlepkg",
+            "abcdef0123456789",
+            b"i",
+        );
+        backdate_tree(&aged, old, old);
+        backdate_tree(&touched, older, older);
+        backdate_tree(&pruned, old, old);
+        // One entry is newer than the rest of its unit's tree, so the pass must
+        // report that entry rather than the unit directory's own mtime.
+        let recent = SystemTime::now() - Duration::from_secs(60);
+        let recent_fp = touched.join("fingerprint/lib-touchedpkg");
+        set_times(&recent_fp, recent, recent);
+
+        let session =
+            prepare_with(&held.build_dir, unbounded_walk_limits()).expect("pre-build session");
+        seam::simulate_read(&aged.join("fingerprint/lib-agedpkg"), SystemTime::now());
+        seam::simulate_read(&recent_fp, SystemTime::now());
+        let report = finish_with(
+            &held,
+            store.control(),
+            Some(session),
+            unbounded_walk_limits(),
+        );
+        assert!(!report.stopped_by_bound);
+        assert_eq!(report.pruned_units, 1, "the unread stale unit is pruned");
+        assert!(!pruned.exists(), "the unread stale unit must not survive");
+
+        let record = activity_record(&store, &held);
+        let keys: BTreeSet<&str> = record.units.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            BTreeSet::from([
+                "debug/agedpkg/0123456789abcdef",
+                "debug/touchedpkg/fedcba9876543210"
+            ]),
+            "the record names every unit it kept and no unit it pruned: {:?}",
+            observations(&record)
+        );
+        let aged_ms = record.units["debug/agedpkg/0123456789abcdef"].observed_mtime_ms;
+        assert!(
+            aged_ms.abs_diff(system_time_ms(old)) <= 1000,
+            "the record must report the aged stamp, not the pass time: {:?}",
+            observations(&record)
+        );
+        assert_eq!(
+            record.units["debug/touchedpkg/fedcba9876543210"].observed_mtime_ms,
+            system_time_ms(
+                fs::symlink_metadata(&recent_fp)
+                    .unwrap()
+                    .modified()
+                    .unwrap()
+            ),
+            "the record must report the newest entry in the unit: {:?}",
+            observations(&record)
+        );
+
+        store.release(held, None).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A pass that reaches its own execution deadline observes nothing, so it
+    /// keeps the previous pass's observations while stamping the record with
+    /// this pass. A loaded host reaches that state, which is why no reader may
+    /// treat a record as what one specific pass saw.
+    #[test]
+    fn a_pass_that_stops_at_its_deadline_keeps_the_prior_observations() {
+        let _seam = seam::scope();
+        let (root, store, key) = private_lease_fixture();
+        let held = warm_lease(&store, &key);
+        let unit = write_unit(
+            &held.build_dir,
+            "debug",
+            "curpkg",
+            "fedcba9876543210",
+            b"cur",
+        );
+        let fingerprint = unit.join("fingerprint/lib-curpkg");
+
+        let session =
+            prepare_with(&held.build_dir, unbounded_walk_limits()).expect("pre-build session");
+        seam::simulate_read(&fingerprint, SystemTime::now());
+        let completed = finish_with(
+            &held,
+            store.control(),
+            Some(session),
+            unbounded_walk_limits(),
+        );
+        assert!(!completed.stopped_by_bound);
+        let observed =
+            activity_record(&store, &held).units["debug/curpkg/fedcba9876543210"].observed_mtime_ms;
+
+        let old = SystemTime::now() - Duration::from_hours(720);
+        backdate_tree(&unit, old, old);
+        let session =
+            prepare_with(&held.build_dir, unbounded_walk_limits()).expect("pre-build session");
+        seam::simulate_read(&fingerprint, SystemTime::now());
+        let mut spent = test_limits();
+        spent.max_elapsed = Duration::from_nanos(1);
+        let stopped = finish_with(&held, store.control(), Some(session), spent);
+
+        assert!(stopped.stopped_by_bound);
+        assert!(unit.exists(), "a stopped pass prunes nothing");
+        let record = activity_record(&store, &held);
+        assert_eq!(
+            record.units["debug/curpkg/fedcba9876543210"].observed_mtime_ms,
+            observed,
+            "a stopped pass must keep the prior observation: {:?}",
+            observations(&record)
+        );
+
+        store.release(held, None).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A pass that stops at its deadline before it observes one unit writes no
+    /// record when no earlier pass left an observation. The CLI test tolerates that
+    /// outcome, because an atime-capable mount does not make the walk finish; this
+    /// pins it so the tolerance cannot hide a change.
+    #[test]
+    fn a_pass_that_stops_before_observing_a_unit_writes_no_record() {
+        let _seam = seam::scope();
+        let (root, store, key) = private_lease_fixture();
+        let held = warm_lease(&store, &key);
+        write_unit(
+            &held.build_dir,
+            "debug",
+            "curpkg",
+            "fedcba9876543210",
+            b"cur",
+        );
+
+        let session =
+            prepare_with(&held.build_dir, unbounded_walk_limits()).expect("pre-build session");
+        let mut spent = test_limits();
+        spent.max_elapsed = Duration::from_nanos(1);
+        let stopped = finish_with(&held, store.control(), Some(session), spent);
+
+        assert!(stopped.stopped_by_bound);
+        assert!(
+            read_activity_file(
+                &store.control().join(UNITS_DIR),
+                &held,
+                crate::process::effective_uid()
+            )
+            .is_none(),
+            "a pass that observed nothing leaves no record"
+        );
 
         store.release(held, None).unwrap();
         fs::remove_dir_all(root).unwrap();
