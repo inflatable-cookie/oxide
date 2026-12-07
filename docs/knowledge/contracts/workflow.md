@@ -991,7 +991,14 @@ own directory is refused before spawning when its path is over 91 bytes, because
 a Unix-domain socket inside it needs a short path. An inherited `TMPDIR` is kept
 at any length. A [session broker](session-broker.md#socket-path-length) then binds
 in a short private fallback when its socket path would be too long. The summary
-says `temp: inherited <path>` or `temp: oxide <path>`.
+says `temp: inherited <path>` or `temp: oxide <path>`. For `test`,
+`nextest run` and their direct Cargo forms under `exec`, when Oxide moves build
+temp to the slot, it restores each usable caller temp variable for test binaries
+through a target runner. If any Cargo runner is configured or a configuration
+layer cannot be inspected, tests keep slot temp and the summary explains why;
+Oxide does not replace or chain that runner. Doc-test execution also uses the
+caller temp when the runner is injected. Doc-test compilation, build scripts,
+proc macros and `oxide run` programs keep the selected build temp.
 
 ## Storage and space management
 

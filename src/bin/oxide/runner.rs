@@ -860,7 +860,7 @@ fn prepare_primary_command(
     } else {
         &[]
     };
-    let wrapper_note = if let Some(kache) = &prepared.kache {
+    let mut wrapper_note = if let Some(kache) = &prepared.kache {
         Some(format!(
             "compiler cache: kache ({}, store {})",
             kache.program.display(),
@@ -928,6 +928,10 @@ fn prepare_primary_command(
         }
     };
     chosen_temp.apply(&mut cargo);
+    if let Some(note) = crate::test_temp::apply(invocation, &chosen_temp, &mut cargo) {
+        wrapper_note =
+            Some(wrapper_note.map_or_else(|| note.clone(), |prior| format!("{prior}, {note}")));
+    }
     // This command's result record is its own: a nested Oxide call must not
     // write to the same file.
     if cli::verifies(&invocation.command, &invocation.cargo_args) {
