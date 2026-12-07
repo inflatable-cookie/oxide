@@ -1,12 +1,32 @@
 use super::*;
 use crate::prune::{
     compact, coverage_line, mark_incomplete, note_reservation, output_area, ready_registry,
-    seed_test_registry, write_registry, Coverage, MAX_ROWS, REGISTRY_FILE, ROW_LIMIT,
+    seed_test_registry, write_registry, Applied, Coverage, MAX_ROWS, REGISTRY_FILE, ROW_LIMIT,
     SNAPSHOT_TIME,
 };
 use std::cell::Cell;
 use std::os::unix::fs::PermissionsExt;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Write one Oxide owner marker for `checkout` into `root`.
+fn write_marker_at(root: &Path, checkout: &Path, checkout_uuid: Option<&str>, volume_uuid: &str) {
+    let marker = serde_json::json!({
+        "version": "oxide.outputs.root/2",
+        "checkout": checkout,
+        "checkout_id": crate::identity::digest(&checkout.to_string_lossy()),
+        "label": "checkout",
+        "recipe": outputs::RECIPE_PUBLIC,
+        "kind": "external",
+        "volume_uuid": volume_uuid,
+        "nonce": "a".repeat(32),
+        "checkout_volume_uuid": checkout_uuid,
+        "generation": 1,
+        "created_ms": 1,
+    });
+    let path = root.join(outputs::MARKER);
+    fs::write(&path, serde_json::to_vec(&marker).unwrap()).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+}
 
 struct Fixture {
     _temp: barge::testing::TempDir,
@@ -47,38 +67,41 @@ impl Fixture {
     }
 
     fn write_marker(&self, checkout_uuid: Option<&str>) {
-        self.write_marker_at(&self.root.path, &self.checkout, checkout_uuid);
-    }
-
-    fn write_marker_at(&self, root: &Path, checkout: &Path, checkout_uuid: Option<&str>) {
-        let marker = serde_json::json!({
-            "version": "oxide.outputs.root/2",
-            "checkout": checkout,
-            "checkout_id": crate::identity::digest(&checkout.to_string_lossy()),
-            "label": "checkout",
-            "recipe": outputs::RECIPE_PUBLIC,
-            "kind": "external",
-            "volume_uuid": self.area.volume().spec().uuid,
-            "nonce": "a".repeat(32),
-            "checkout_volume_uuid": checkout_uuid,
-            "generation": 1,
-            "created_ms": 1,
-        });
-        let path = root.join(outputs::MARKER);
-        fs::write(&path, serde_json::to_vec(&marker).unwrap()).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let volume = self.area.volume().spec().uuid.clone();
+        write_marker_at(&self.root.path, &self.checkout, checkout_uuid, &volume);
     }
 
     /// More roots in the same area, each claiming the fixture's checkout.
     fn add_roots(&self, count: usize) -> Vec<barge::Root> {
         let uuid = checkout_volume_uuid(&self.checkout);
+        let volume = self.area.volume().spec().uuid.clone();
         (0..count)
             .map(|_| {
                 let root = self.area.create_root("outputs").unwrap();
-                self.write_marker_at(&root.path, &self.checkout, uuid.as_deref());
+                write_marker_at(&root.path, &self.checkout, uuid.as_deref(), &volume);
                 root
             })
             .collect()
+    }
+
+    /// A second output area, under its own mount, whose single root claims the
+    /// fixture's checkout. Listing one area is the unit that cannot be split.
+    fn add_area_root(&self) -> barge::Root {
+        let mount = self.checkout.parent().unwrap().join("second");
+        fs::create_dir_all(mount.join("oxide-outputs")).unwrap();
+        let selected = Selected {
+            kind: RootKind::External,
+            root: mount.join("oxide-outputs/placeholder"),
+            volume_uuid: checkout_volume_uuid(&mount),
+            nonce: None,
+            generation: 1,
+        };
+        let area = output_area(self.control(), &selected).unwrap();
+        let root = area.create_root("outputs").unwrap();
+        let volume = area.volume().spec().uuid.clone();
+        let uuid = checkout_volume_uuid(&self.checkout);
+        write_marker_at(&root.path, &self.checkout, uuid.as_deref(), &volume);
+        root
     }
 
     fn control(&self) -> &Path {
@@ -140,7 +163,8 @@ fn gone_checkout_releases_a_recorded_pin() {
             Instant::now() + SNAPSHOT_TIME,
             false
         )
-        .unwrap(),
+        .unwrap()
+        .not_freed,
         0
     );
     assert!(!fixture.root.path.exists());
@@ -168,7 +192,8 @@ fn unregistered_owned_root_expires_but_a_hold_protects_it() {
             Instant::now() + SNAPSHOT_TIME,
             false
         )
-        .unwrap(),
+        .unwrap()
+        .not_freed,
         1
     );
     assert!(
@@ -190,7 +215,8 @@ fn unregistered_owned_root_expires_but_a_hold_protects_it() {
             Instant::now() + SNAPSHOT_TIME,
             false
         )
-        .unwrap(),
+        .unwrap()
+        .not_freed,
         0
     );
     assert!(!fixture.root.path.exists());
@@ -400,7 +426,9 @@ fn a_spent_deadline_reports_partial_coverage() {
         ticks.set(ticks.get() + 1);
         now
     };
-    let mut pass = Pass::until(start + Duration::from_secs(3));
+    // Listing stays open; the examination window is two seconds.
+    let mut pass = Pass::until(start + Duration::from_secs(600));
+    pass.examine_window = Duration::from_secs(2);
     pass.clock = Some(&clock);
     let partial = fixture.preview_with(&registry, &pass);
     assert!(!partial.coverage.complete());
@@ -464,31 +492,136 @@ fn successive_bounded_passes_cover_every_root() {
     let fixture = Fixture::new();
     let registry = ready_registry(fixture.control()).unwrap();
     fixture.add_roots(5);
-    let mut cursor = None;
+    let mut resume = Resume::default();
     let mut stops = Vec::new();
     for _ in 0..3 {
         let mut pass = Pass::until(Instant::now() + Duration::from_secs(10));
         pass.root_limit = Some(2);
-        pass.resume_after = cursor.clone();
+        pass.resume = resume.clone();
         let plan = fixture.preview_with(&registry, &pass);
         assert!(plan.roots.is_empty(), "nothing here may expire");
         assert_eq!(plan.coverage.total(), 6);
         assert_eq!(plan.coverage.examined, 2);
         assert_eq!(plan.coverage.deferred, 4);
         let stop = plan
-            .resume_after
+            .resume
+            .root
             .clone()
-            .expect("a bounded pass names its stop");
+            .expect("a bounded pass names the root it stopped after");
         assert!(
             !stops.contains(&stop),
             "a bounded pass repeated a window instead of advancing"
         );
         stops.push(stop);
-        cursor = plan.resume_after;
+        resume = plan.resume;
     }
     // Three passes of two candidates each reach all six. Without the resume
     // point every pass would examine the first two and repeat their stop.
     assert_eq!(stops.len(), 3);
+}
+
+/// Listing an area is per-root work on the storage volume, so one listing can
+/// spend a pass's whole listing window. The pass still examines what it listed,
+/// and the next pass lists the next area: an area past the cut is reachable.
+#[test]
+fn a_spent_listing_window_still_reaches_the_next_area() {
+    let fixture = Fixture::new();
+    let registry = ready_registry(fixture.control()).unwrap();
+    let second = fixture.add_area_root();
+    fs::remove_dir(&fixture.checkout).unwrap();
+    assert_eq!(fixture.preview(&registry).roots.len(), 2);
+
+    let start = Instant::now();
+    let ticks = Cell::new(0_u64);
+    let clock = || {
+        let now = start + Duration::from_secs(ticks.get());
+        ticks.set(ticks.get() + 1);
+        now
+    };
+    let mut resume = Resume::default();
+    let mut planned = Vec::new();
+    for _ in 0..2 {
+        let mut pass = Pass::until(start + Duration::from_secs(600));
+        // One second of listing, while enumeration and examination stay open.
+        pass.listing_deadline = start + Duration::from_secs(1);
+        pass.clock = Some(&clock);
+        pass.resume = resume.clone();
+        let plan = fixture.preview_with(&registry, &pass);
+        assert!(plan.coverage.inventory_truncated, "one area was not listed");
+        assert_eq!(plan.coverage.deferred, 0, "everything listed was examined");
+        planned.extend(plan.roots.iter().map(|root| root.path.clone()));
+        resume = plan.resume;
+    }
+    // Each pass listed exactly one area and moved the window on.
+    assert!(
+        planned.contains(&fixture.root.path),
+        "the first area was missed"
+    );
+    assert!(
+        planned.contains(&second.path),
+        "the next area was never reached"
+    );
+}
+
+/// A pass cut during enumeration found no candidate, but it must not claim it
+/// saw every area: the plan is partial, not empty.
+#[test]
+fn a_cut_during_enumeration_is_never_a_complete_plan() {
+    let fixture = Fixture::new();
+    let registry = ready_registry(fixture.control()).unwrap();
+    let spent = Instant::now();
+    let clock = || spent;
+    let mut pass = Pass::until(spent);
+    pass.clock = Some(&clock);
+    let plan = fixture.preview_with(&registry, &pass);
+    assert_eq!(plan.roots, [], "a cut during enumeration names no root");
+    assert_eq!(plan.coverage.examined, 0);
+    assert_eq!(plan.coverage.deferred, 0);
+    assert!(plan.coverage.inventory_truncated);
+    assert!(!plan.coverage.complete());
+    assert!(
+        coverage_line(&plan.coverage).starts_with("oxide: the plan is partial"),
+        "{}",
+        coverage_line(&plan.coverage)
+    );
+}
+
+/// A plan cut short by the apply deadline holds the listing window and resumes
+/// after the last root it attempted; a plan that finished publishes its own.
+#[test]
+fn a_cut_application_holds_the_listing_window() {
+    let fixture = Fixture::new();
+    let registry = ready_registry(fixture.control()).unwrap();
+    let planned = fixture.preview(&registry);
+    let attempted = RootKey::of_root(&fixture.root.path, &fixture.root.id);
+    let previous = Resume {
+        area: None,
+        root: Some(attempted.clone()),
+    };
+    let cut = next_resume(
+        &planned,
+        &Applied {
+            not_freed: 1,
+            cut: true,
+            last: Some(attempted.clone()),
+        },
+        &previous,
+    );
+    assert_eq!(
+        cut.area, None,
+        "the window must not move past unattempted roots"
+    );
+    assert_eq!(cut.root, Some(attempted));
+    let finished = next_resume(
+        &planned,
+        &Applied {
+            not_freed: 0,
+            cut: false,
+            last: None,
+        },
+        &previous,
+    );
+    assert_eq!(finished, planned.resume);
 }
 
 /// The registry seed reads every other `*.json` in its directory as a receipt
@@ -498,9 +631,12 @@ fn the_resume_cursor_is_not_read_as_a_receipt_stub() {
     let fixture = Fixture::new();
     write_cursor(
         fixture.control(),
-        &RootKey {
-            path: PathBuf::from("/outputs/root-a"),
-            id: "a".repeat(32),
+        &Resume {
+            area: None,
+            root: Some(RootKey {
+                path: PathBuf::from("/outputs/root-a"),
+                id: "a".repeat(32),
+            }),
         },
     )
     .unwrap();
@@ -514,16 +650,22 @@ fn the_resume_cursor_round_trips_and_ignores_a_foreign_document() {
     let fixture = Fixture::new();
     let control = fixture.control();
     assert!(read_cursor(control).is_none());
-    let after = RootKey {
-        path: PathBuf::from("/outputs/root-a"),
-        id: "a".repeat(32),
+    let after = Resume {
+        area: Some(AreaKey {
+            parent: PathBuf::from("/Volumes/drive/oxide-outputs"),
+            label: "oxide/outputs".to_owned(),
+        }),
+        root: Some(RootKey {
+            path: PathBuf::from("/Volumes/drive/oxide-outputs/outputs-a"),
+            id: "a".repeat(32),
+        }),
     };
     write_cursor(control, &after).unwrap();
     assert_eq!(read_cursor(control), Some(after));
     let path = registry_dir(control).join(CURSOR_FILE);
     fs::write(
         &path,
-        br#"{"version":"oxide.outputs.prune-cursor/0","after":{"path":"/a","id":"b"}}"#,
+        br#"{"version":"oxide.outputs.prune-cursor/1","resume":{"area":null,"root":null}}"#,
     )
     .unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();

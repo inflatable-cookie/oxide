@@ -1614,10 +1614,22 @@ struct Preview {
     /// plan still deserializes and is refused by its version alone.
     #[serde(default)]
     coverage: Coverage,
-    /// The candidate the pass stopped after; the next bounded pass resumes here.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    resume_after: Option<RootKey>,
+    /// Where a bounded pass stopped; the next one continues from here.
+    #[serde(default)]
+    resume: Resume,
     roots: Vec<PlannedRoot>,
+}
+
+/// A bounded pass's stopping point. The area names the last area it finished
+/// listing, and the root the last candidate it examined; the next pass continues
+/// after both instead of repeating the same prefix.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Resume {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    area: Option<AreaKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    root: Option<RootKey>,
 }
 
 /// One preview pass's reach into the candidate roots. A plan is complete only
@@ -1673,9 +1685,31 @@ struct RootKey {
 
 impl RootKey {
     fn of(listed: &barge::RootInfo) -> Self {
+        Self::of_root(&listed.path, &listed.id)
+    }
+
+    fn of_root(path: &Path, id: &str) -> Self {
         Self {
-            path: listed.path.clone(),
-            id: listed.id.clone(),
+            path: path.to_path_buf(),
+            id: id.to_owned(),
+        }
+    }
+}
+
+/// A declared output area's position in a pass's stable walk order. An area marks
+/// its parent because every Oxide output area shares one label.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AreaKey {
+    parent: PathBuf,
+    label: String,
+}
+
+impl AreaKey {
+    fn new(parent: &Path, area: &barge::Area) -> Self {
+        Self {
+            parent: parent.to_path_buf(),
+            label: area.key().label(),
         }
     }
 }
@@ -1822,6 +1856,18 @@ fn compact(
     Ok(())
 }
 
+/// What one application of a plan did.
+#[derive(Debug)]
+struct Applied {
+    /// Planned roots this pass did not free: kept, or moved to trash.
+    not_freed: usize,
+    /// The deadline stopped the pass before the plan's last root, so the roots
+    /// after `last` were never attempted.
+    cut: bool,
+    /// The last planned root this pass attempted.
+    last: Option<RootKey>,
+}
+
 fn apply_plan(
     internal: &Store,
     registry: &Registry,
@@ -1829,16 +1875,20 @@ fn apply_plan(
     policy: expiry::Policy,
     deadline: Instant,
     report: bool,
-) -> Result<usize, String> {
+) -> Result<Applied, String> {
     let control = internal.owner_control();
     let absent = expiry::absent_rows(registry, deadline);
     let mut moved = HashMap::new();
     let mut not_freed = 0;
+    let mut cut = false;
+    let mut last = None;
     for (index, root) in plan.roots.iter().enumerate() {
         if Instant::now() >= deadline {
             not_freed += plan.roots.len() - index;
+            cut = true;
             break;
         }
+        last = Some(RootKey::of_root(&root.path, &root.id));
         let result = match &root.expiry {
             Some(proof) => expiry::evict(internal, registry, root, proof, policy),
             None => evict_indexed(internal, registry, root),
@@ -1871,7 +1921,11 @@ fn apply_plan(
     compact(control, registry, &absent, &moved, deadline).map_err(|error| {
         format!("Barge moved {} output root(s), but the output registry could not be published: {error}", moved.len())
     })?;
-    Ok(not_freed)
+    Ok(Applied {
+        not_freed,
+        cut,
+        last,
+    })
 }
 
 #[cfg(test)]
@@ -1885,7 +1939,9 @@ pub(crate) fn expire_for_test(internal: &Store, now_ms: u64) -> usize {
     let deadline = Instant::now() + SNAPSHOT_TIME;
     let plan = expiry::preview(control, &registry, policy, &expiry::Pass::until(deadline));
     assert_eq!(
-        apply_plan(internal, &registry, &plan, policy, deadline, false).unwrap(),
+        apply_plan(internal, &registry, &plan, policy, deadline, false)
+            .unwrap()
+            .not_freed,
         0
     );
     plan.roots.len()
@@ -1972,7 +2028,7 @@ pub fn run(args: &[std::ffi::OsString]) -> Result<u8, String> {
             }
             // Each named root is re-verified under its checkout locks, so a
             // plan taken earlier still cannot release a root that changed.
-            let not_freed = apply_plan(
+            let applied = apply_plan(
                 &internal,
                 &registry,
                 &planned,
@@ -1980,10 +2036,18 @@ pub fn run(args: &[std::ffi::OsString]) -> Result<u8, String> {
                 Instant::now() + EXPLICIT_PRUNE_TIME,
                 true,
             )?;
-            if not_freed == 0 {
+            if applied.not_freed == 0 {
                 return Ok(0);
             }
-            eprintln!("oxide: {not_freed} planned root(s) were not freed");
+            eprintln!(
+                "oxide: {} planned root(s) were not freed{}",
+                applied.not_freed,
+                if applied.cut {
+                    "; the run reached its time budget"
+                } else {
+                    ""
+                }
+            );
             Ok(1)
         }
     }
@@ -2481,7 +2545,8 @@ mod plan_identity_tests {
                 Instant::now() + SNAPSHOT_TIME,
                 false,
             )
-            .unwrap();
+            .unwrap()
+            .not_freed;
             let retained_path = if original.path.exists() {
                 original.path.clone()
             } else {
@@ -2532,7 +2597,8 @@ mod plan_identity_tests {
             Instant::now() + SNAPSHOT_TIME,
             false,
         )
-        .unwrap();
+        .unwrap()
+        .not_freed;
 
         assert_eq!(not_freed, 1);
         assert!(original.path.is_dir());

@@ -1203,30 +1203,46 @@ to the registered drive, and Oxide owns the links that point there.
   Unknown volume, ownership or writer custody keeps the root. A live hold,
   pending transition or live reservation protects the root.
 - Leased commands hand expiry to a detached worker. The worker claims at most
-  one attempt per hour per internal pool, examines a bounded number of candidate
-  roots within a ten-second preview window and starts at most 64 evictions. It
-  inventories existing Barge output areas for marked roots, including those
-  missed by a full registry. It takes the checkout's use and binding locks
-  without waiting. The registry compacts moved and positively absent roots and
-  clears row-limit incompleteness when space returns. Scanning, eviction and
-  compaction run outside the admission and pool locks. A later background
-  attempt sweeps Barge trash left by an interrupted eviction.
-- **Bounded passes resume.** A root preview is a snapshot of one pass. Candidate
-  roots are walked in a stable `(path, id)` order. A pass that stops early, by
-  its deadline or its eviction batch, publishes the last root it examined as a
-  cursor in `.prune-cursor.json` under the internal pool's `outputs/` directory.
-  The next bounded pass resumes after it and wraps at the end, so successive
-  automatic passes reach different roots instead of re-examining the same
-  prefix, and a full cycle examines every root the store holds. A missing or
+  one attempt per hour per internal pool and starts at most 64 evictions. A pass
+  has two separate windows: ten seconds to list output areas and ten seconds to
+  examine the roots they listed, with the examination window starting when
+  listing ends. Area listing is per-root work on the storage volume, so the two
+  phases never share one window; a slow listing cannot consume the time set
+  aside for examining roots, and a pass always lists at least one area so its
+  listing position still moves. It inventories existing Barge output areas for
+  marked roots, including those missed by a full registry. It takes the
+  checkout's use and binding locks without waiting. The registry compacts moved
+  and positively absent roots and clears row-limit incompleteness when space
+  returns. Scanning, eviction and compaction run outside the admission and pool
+  locks. A later background attempt sweeps Barge trash left by an interrupted
+  eviction.
+- **Bounded passes resume at two positions.** A root preview is a snapshot of one
+  pass. A pass lists a window of areas, then examines their candidate roots in a
+  stable `(path, id)` order, wrapping once. It publishes both positions as a
+  cursor in `.prune-cursor.json` under the internal pool's `outputs/` directory:
+  the last root it examined, and the last area whose window it finished. The
+  next pass resumes after both. The window advances only once every candidate it
+  offered was examined, so a root can never be skipped: while anything is
+  deferred, the same window is listed again and the root position continues
+  through it. Roots Barge refused do not hold the window back. A missing or
   unreadable cursor only restarts the walk; it never grants or removes
   authority.
+- When the apply deadline stops a plan part-way, the pass keeps the listing
+  window it had and resumes after the last planned root it attempted, so the
+  roots nobody offered are re-offered before the walk moves on.
 - **A preview states its coverage.** The plan document
   (`oxide.outputs.barge-prune/4`) carries `coverage.examined`,
   `coverage.deferred` and `coverage.inventory_truncated`, and
   `oxide outputs prune --dry-run` prints the same on stderr: either `examined N
   output root(s)`, or that the plan is partial with how many roots it examined,
-  how many it deferred, and whether the area listing stopped early. A partial
-  plan stays valid for the roots it names; it never claims to be the whole set.
+  how many it deferred, and whether the area listing stopped early.
+  `inventory_truncated` is set by the listing or examination deadline, the
+  account cap, an account or area that could not be read, and by a listing
+  window that did not cover every declared area, so a cut during enumeration is
+  never reported as a complete plan. An area whose parent cannot be
+  canonicalised — an absent volume — is left out without marking the enumeration
+  short, because its roots are not reachable at all. A partial plan stays valid
+  for the roots it names; it never claims to be the whole set.
 - **Cost.** Each area is listed once through Barge's byte-free listing, which
   already reads markers, pins, holds and activity. Examination then reads each
   root's marker once for both identity and digest, reads the removable

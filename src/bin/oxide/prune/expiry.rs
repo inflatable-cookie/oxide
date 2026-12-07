@@ -2,8 +2,9 @@
 
 use super::{
     apply_plan, checkout_volume_uuid, evict_barge, hex64, output_account, output_area_config,
-    output_roots, pin_record_exists, registry_dir, require_ready, retired, sync_directory,
-    Coverage, Disposition, PlannedRoot, Preview, Registered, Registry, RootKey, Row, REGISTRY_FILE,
+    output_roots, pin_record_exists, registry_dir, require_ready, retired, sync_directory, Applied,
+    AreaKey, Coverage, Disposition, PlannedRoot, Preview, Registered, Registry, Resume, RootKey,
+    Row, REGISTRY_FILE,
 };
 use crate::outputs::{self, Receipt, RootKind, Selected};
 use crate::process;
@@ -25,16 +26,18 @@ const MAX_ROOTS: usize = 32_768;
 /// Roots one automatic pass may plan, and therefore roots it may evict.
 const AUTO_BATCH: usize = 64;
 const AUTO_TIME: Duration = Duration::from_secs(30);
-/// The automatic pass's preview window. Explicit previews run until they have
-/// examined every candidate instead of sharing this bound.
-const AUTO_PREVIEW_TIME: Duration = Duration::from_secs(10);
+/// The automatic pass's listing window. It has its own budget, so a slow listing
+/// can never consume the time set aside for examining roots.
+const AUTO_LIST_TIME: Duration = Duration::from_secs(10);
+/// The automatic pass's examination window, after its listing window.
+const AUTO_EXAMINE_TIME: Duration = Duration::from_secs(10);
 const AUTO_INTERVAL: Duration = Duration::from_hours(1);
 const WORKER: &str = "__oxide-expire-outputs";
 const STAMP: &str = ".expiry-attempt.lock";
 // Dot-prefixed like the attempt stamp and recovery records: the registry seed
 // reads every other `*.json` in this directory as a receipt stub.
 const CURSOR_FILE: &str = ".prune-cursor.json";
-const CURSOR_VERSION: &str = "oxide.outputs.prune-cursor/1";
+const CURSOR_VERSION: &str = "oxide.outputs.prune-cursor/2";
 const CURSOR_BYTES: u64 = 4 * 1024;
 const RECOVERY_ROOTS: usize = 32;
 const RECOVERY_BYTES: u64 = 128 * 1024;
@@ -206,41 +209,63 @@ fn checkout_entry(parent: &File, path: &Path) -> std::io::Result<bool> {
     Ok(unsafe { info.assume_init() }.st_mode & libc::S_IFMT == libc::S_IFDIR)
 }
 
-/// Each private output account belongs to one area parent. Enumerating those
-/// accounts finds marker-owned roots even when the registry stopped growing.
-fn areas<'a>(
-    control: &'a Path,
-    pass: &'a Pass<'_>,
-) -> impl Iterator<Item = (PathBuf, barge::Area)> + 'a {
-    fs::read_dir(control.join("output-storage"))
-        .into_iter()
-        .flatten()
-        .take(MAX_ACCOUNTS)
-        .flatten()
-        .take_while(move |_| !pass.spent())
-        .filter(|entry| {
-            entry.file_name().to_str().is_some_and(hex64)
-                && entry.file_type().is_ok_and(|kind| kind.is_dir())
-        })
-        .flat_map(move |entry| {
-            let account = entry.path();
-            Storage::open_read_only(&account)
-                .and_then(|storage| storage.areas())
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(move |area| {
-                    let volume = area.volume().spec();
-                    let folder = area.record().folder.as_deref()?;
-                    let parent = volume.mount.join(folder);
-                    (area.key().label() == "oxide/outputs"
-                        && volume.root_dir.is_empty()
-                        && area.record().absent == barge::Absent::Fail
-                        && oxide_storage::volume::relative_components(folder).is_ok()
-                        && output_account(control, &parent) == account
-                        && fs::canonicalize(&parent).is_ok_and(|actual| actual == parent))
-                    .then_some((parent, area))
-                })
-        })
+/// Every declared output area, in the stable order a pass walks them. Enumerating
+/// the accounts finds marker-owned roots even when the registry stopped growing.
+///
+/// The second value is false when the deadline, the account cap or an unreadable
+/// account stopped the enumeration, so the pass cannot claim it saw every area.
+/// An area whose parent cannot be canonicalised — an absent volume — is left out
+/// without marking the enumeration short: its roots are not reachable at all, so
+/// there is no work to defer.
+fn output_areas(
+    control: &Path,
+    deadline: Instant,
+    now: &dyn Fn() -> Instant,
+) -> (Vec<(PathBuf, barge::Area)>, bool) {
+    let mut areas = Vec::new();
+    let mut complete = true;
+    let entries = match fs::read_dir(control.join("output-storage")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return (areas, complete),
+        Err(_) => return (areas, false),
+    };
+    for (seen, entry) in entries.enumerate() {
+        if seen >= MAX_ACCOUNTS || now() >= deadline {
+            complete = false;
+            break;
+        }
+        let Ok(entry) = entry else {
+            complete = false;
+            continue;
+        };
+        if !entry.file_name().to_str().is_some_and(hex64)
+            || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+        {
+            continue;
+        }
+        let account = entry.path();
+        let Ok(declared) = Storage::open_read_only(&account).and_then(|storage| storage.areas())
+        else {
+            complete = false;
+            continue;
+        };
+        areas.extend(declared.into_iter().filter_map(|area| {
+            let volume = area.volume().spec();
+            let folder = area.record().folder.as_deref()?;
+            let parent = volume.mount.join(folder);
+            (area.key().label() == "oxide/outputs"
+                && volume.root_dir.is_empty()
+                && area.record().absent == barge::Absent::Fail
+                && oxide_storage::volume::relative_components(folder).is_ok()
+                && output_account(control, &parent) == account
+                && fs::canonicalize(&parent).is_ok_and(|actual| actual == parent))
+            .then_some((parent, area))
+        }));
+    }
+    areas.sort_by(|left, right| {
+        AreaKey::new(&left.0, &left.1).cmp(&AreaKey::new(&right.0, &right.1))
+    });
+    (areas, complete)
 }
 
 struct Owner {
@@ -389,32 +414,60 @@ fn rows_by_root(registry: &Registry) -> HashMap<&Path, Vec<&Row>> {
     by_root
 }
 
-/// One preview pass: where it resumes, how long it may run and how many roots it
-/// may examine. Production measures the wall clock; tests supply a clock they
-/// control, so a pass cut short by its deadline is reproducible.
+/// One preview pass: where it resumes, how long it may list and examine, and how
+/// many roots it may plan. Production measures the wall clock; tests supply a
+/// clock they control, so a pass cut short by a deadline is reproducible.
+///
+/// Listing and examination have separate windows. Area listing is per-root work
+/// on the storage volume, and sharing one window let it consume all of it: the
+/// pass then examined nothing and the next pass repeated the same listing. The
+/// examination window starts when listing ends, so it is always available.
 pub(super) struct Pass<'a> {
-    /// Stop examining once this instant is reached.
-    deadline: Instant,
+    /// Stop enumerating accounts and area records at this instant. It is the
+    /// pass's whole allowance: this step is cheap, so it must not share the
+    /// listing window and inherit its stall.
+    inventory_deadline: Instant,
+    /// Stop listing further areas at this instant. A pass always lists at least
+    /// one area, so its listing position still moves when listing is this slow.
+    listing_deadline: Instant,
+    /// How long to examine candidates once listing has finished.
+    examine_window: Duration,
     /// Stop examining after this many candidates. `None` examines every one.
     root_limit: Option<usize>,
     /// Stop once this many roots are planned, which bounds the evictions a pass
     /// may start. `None` plans every eligible root it examines.
     plan_limit: Option<usize>,
-    /// Resume after this position in the scan order; `None` starts at the top.
-    resume_after: Option<RootKey>,
+    /// Continue from where a bounded pass stopped.
+    resume: Resume,
     /// A test clock; production uses [`Instant::now`].
     clock: Option<&'a dyn Fn() -> Instant>,
 }
 
 impl Pass<'_> {
-    /// A pass bounded only by its deadline, starting at the first candidate. An
-    /// explicit preview uses it so an operator always sees every candidate.
+    /// A pass bounded only by its safety deadline: the explicit preview, which
+    /// lists and examines everything so an operator always sees every candidate.
     pub(super) fn until(deadline: Instant) -> Self {
         Self {
-            deadline,
+            inventory_deadline: deadline,
+            listing_deadline: deadline,
+            examine_window: deadline.saturating_duration_since(Instant::now()),
             root_limit: None,
             plan_limit: None,
-            resume_after: None,
+            resume: Resume::default(),
+            clock: None,
+        }
+    }
+
+    /// The automatic pass: a bounded listing window, then a bounded examination
+    /// window with its own time, so slow listing cannot starve examination.
+    fn automatic(start: Instant) -> Self {
+        Self {
+            inventory_deadline: start + AUTO_LIST_TIME + AUTO_EXAMINE_TIME,
+            listing_deadline: start + AUTO_LIST_TIME,
+            examine_window: AUTO_EXAMINE_TIME,
+            root_limit: None,
+            plan_limit: Some(AUTO_BATCH),
+            resume: Resume::default(),
             clock: None,
         }
     }
@@ -423,8 +476,14 @@ impl Pass<'_> {
         self.clock.map_or_else(Instant::now, |clock| clock())
     }
 
-    fn spent(&self) -> bool {
-        self.now() >= self.deadline
+    fn listing_spent(&self) -> bool {
+        self.now() >= self.listing_deadline
+    }
+
+    /// The instant examination stops. Evaluated once listing finishes, so a
+    /// listing that overran its window cannot consume the examination time.
+    fn examining_until(&self) -> Instant {
+        self.now() + self.examine_window
     }
 }
 
@@ -434,10 +493,14 @@ struct Candidate {
     listed: barge::RootInfo,
 }
 
-/// Preview the roots this pass may expire. The pass lists every output area
-/// first, then examines candidates from its resume point in a stable
-/// `(path, id)` order, wrapping once, so bounded passes cover different roots and
-/// a full cycle reaches every one.
+/// Preview the roots this pass may expire. The pass lists a window of output
+/// areas, then examines candidates from its resume point in a stable
+/// `(path, id)` order, wrapping once.
+///
+/// The window advances only after every candidate it found was examined, so a
+/// root can never be skipped: while anything is deferred the same window is
+/// listed again and the root cursor continues through it. Listing always takes
+/// at least one area, so a pass whose listing window is spent still moves on.
 pub(super) fn preview(
     control: &Path,
     registry: &Registry,
@@ -446,30 +509,42 @@ pub(super) fn preview(
 ) -> Preview {
     let by_root = rows_by_root(registry);
     let lookups = Lookups::new(control);
-    let mut inventory = Vec::new();
+    // Enumerating accounts and area records is cheap next to listing a window,
+    // so it gets the pass's whole listing allowance instead of being cut short
+    // by it. A shortfall here is still reported as a truncated inventory.
+    let (areas, areas_complete) = output_areas(control, pass.inventory_deadline, &|| pass.now());
     let mut candidates = Vec::new();
-    let mut inventory_complete = true;
-    'areas: for (parent, area) in areas(control, pass) {
-        if pass.spent() {
-            inventory_complete = false;
+    let mut inventory_truncated = !areas_complete;
+    let mut listed = pass.resume.area.clone();
+    let first_area = pass.resume.area.as_ref().map_or(0, |after| {
+        areas.partition_point(|area| AreaKey::new(&area.0, &area.1) <= *after)
+    });
+    let mut listing = false;
+    'listing: for offset in 0..areas.len() {
+        if listing && pass.listing_spent() {
+            inventory_truncated = true;
             break;
         }
-        let index = inventory.len();
-        inventory.push((parent, area));
-        let Ok(listed) = output_roots(&inventory[index].1) else {
+        let index = (first_area + offset) % areas.len();
+        let (parent, area) = &areas[index];
+        listing = true;
+        listed = Some(AreaKey::new(parent, area));
+        let Ok(roots) = output_roots(area) else {
+            // The area exists but could not be listed; another pass retries it.
+            inventory_truncated = true;
             continue;
         };
-        for listed in listed {
+        for listed_root in roots {
             if candidates.len() >= MAX_ROOTS {
-                inventory_complete = false;
-                break 'areas;
+                inventory_truncated = true;
+                break 'listing;
             }
-            if listed.held || listed.path.parent() != Some(inventory[index].0.as_path()) {
+            if listed_root.held || listed_root.path.parent() != Some(parent.as_path()) {
                 continue;
             }
             candidates.push(Candidate {
                 area: index,
-                listed,
+                listed: listed_root,
             });
         }
     }
@@ -480,40 +555,41 @@ pub(super) fn preview(
             .then(left.listed.id.cmp(&right.listed.id))
     });
 
-    let start = pass.resume_after.as_ref().map_or(0, |after| {
+    let first_root = pass.resume.root.as_ref().map_or(0, |after| {
         candidates.partition_point(|candidate| RootKey::of(&candidate.listed) <= *after)
     });
+    let examine_until = pass.examining_until();
     let mut roots = Vec::new();
     let mut examined = 0;
     let mut last = None;
     for offset in 0..candidates.len() {
-        if pass.spent()
+        if pass.now() >= examine_until
             || pass.root_limit.is_some_and(|limit| examined >= limit)
             || pass.plan_limit.is_some_and(|limit| roots.len() >= limit)
         {
             break;
         }
-        let candidate = &candidates[(start + offset) % candidates.len()];
-        let (_, area) = &inventory[candidate.area];
-        let listed = &candidate.listed;
+        let candidate = &candidates[(first_root + offset) % candidates.len()];
+        let (_, area) = &areas[candidate.area];
+        let listed_root = &candidate.listed;
         examined += 1;
-        last = Some(RootKey::of(listed));
+        last = Some(RootKey::of(listed_root));
         let rows = by_root
-            .get(listed.path.as_path())
+            .get(listed_root.path.as_path())
             .map_or(&[][..], Vec::as_slice);
         let root = barge::Root {
-            id: listed.id.clone(),
-            path: listed.path.clone(),
-            label: listed.label.clone(),
+            id: listed_root.id.clone(),
+            path: listed_root.path.clone(),
+            label: listed_root.label.clone(),
             folder: String::new(),
-            created_unix_ms: listed.created_unix_ms,
-            expires_unix_ms: listed.expires_unix_ms,
+            created_unix_ms: listed_root.created_unix_ms,
+            expires_unix_ms: listed_root.expires_unix_ms,
         };
         let ownership = owner(&root.path, &root.id, rows);
         let historical = ownership.is_none()
             && fs::symlink_metadata(root.path.join(outputs::MARKER))
                 .is_err_and(|error| error.kind() == ErrorKind::NotFound)
-            && !listed.pinned
+            && !listed_root.pinned
             && rows
                 .iter()
                 .all(|row| !row.live() && row.barge_id.as_ref().is_none_or(|id| id == &root.id))
@@ -542,6 +618,7 @@ pub(super) fn preview(
             });
         }
     }
+    let deferred = candidates.len() - examined;
     roots.sort_by(|left, right| left.path.cmp(&right.path).then(left.id.cmp(&right.id)));
     roots.dedup();
     Preview {
@@ -549,10 +626,19 @@ pub(super) fn preview(
         registry_revision: registry.revision,
         coverage: Coverage {
             examined,
-            deferred: candidates.len() - examined,
-            inventory_truncated: !inventory_complete,
+            deferred,
+            inventory_truncated,
         },
-        resume_after: last.or_else(|| pass.resume_after.clone()),
+        resume: Resume {
+            // Advance the listing window only when everything it offered was
+            // examined; otherwise the next pass continues inside this window.
+            area: if deferred == 0 {
+                listed
+            } else {
+                pass.resume.area.clone()
+            },
+            root: last.or_else(|| pass.resume.root.clone()),
+        },
         roots,
     }
 }
@@ -756,10 +842,10 @@ fn due(metadata: &fs::Metadata) -> bool {
 #[serde(deny_unknown_fields)]
 struct CursorDoc {
     version: String,
-    after: RootKey,
+    resume: Resume,
 }
 
-fn read_cursor(control: &Path) -> Option<RootKey> {
+fn read_cursor(control: &Path) -> Option<Resume> {
     let path = registry_dir(control).join(CURSOR_FILE);
     let file = store::private_file(&path, false).ok().flatten()?;
     let mut bytes = Vec::new();
@@ -768,13 +854,13 @@ fn read_cursor(control: &Path) -> Option<RootKey> {
         return None;
     }
     let doc: CursorDoc = serde_json::from_slice(&bytes).ok()?;
-    (doc.version == CURSOR_VERSION).then_some(doc.after)
+    (doc.version == CURSOR_VERSION).then_some(doc.resume)
 }
 
-fn write_cursor(control: &Path, after: &RootKey) -> Result<(), String> {
+fn write_cursor(control: &Path, resume: &Resume) -> Result<(), String> {
     let doc = CursorDoc {
         version: CURSOR_VERSION.to_owned(),
-        after: after.clone(),
+        resume: resume.clone(),
     };
     let bytes = serde_json::to_vec(&doc).map_err(|error| error.to_string())?;
     store::atomic_write_private(&registry_dir(control), CURSOR_FILE, &bytes)
@@ -842,9 +928,11 @@ pub(crate) fn hidden() -> Option<u8> {
     Some(u8::from(auto_sweep(&requested).is_err()))
 }
 
-fn settle_trash(control: &Path, pass: &Pass<'_>) {
-    for (parent, area) in areas(control, pass) {
-        if pass.spent() {
+fn settle_trash(control: &Path, deadline: Instant) {
+    let now = Instant::now;
+    let (areas, _) = output_areas(control, deadline, &now);
+    for (parent, area) in areas {
+        if Instant::now() >= deadline {
             break;
         }
         let trash = parent.join(".trash");
@@ -881,20 +969,32 @@ fn auto_sweep(requested: &Path) -> Result<(), String> {
         return Ok(());
     };
     let policy = Policy::current(settings.output_ttl_days);
-    let mut pass = Pass::until(Instant::now() + AUTO_PREVIEW_TIME);
-    pass.plan_limit = Some(AUTO_BATCH);
-    pass.resume_after = read_cursor(control);
+    let started = Instant::now();
+    let mut pass = Pass::automatic(started);
+    pass.resume = read_cursor(control).unwrap_or_default();
     let planned = preview(control, &registry, policy, &pass);
+    // The application gets its own window after the preview, so a slow preview
+    // can never leave it with no time to free what it found.
     let deadline = Instant::now() + AUTO_TIME;
-    apply_plan(&internal, &registry, &planned, policy, deadline, false)?;
-    settle_trash(control, &Pass::until(deadline));
-    // Advance only after the plan settled, so a failed pass retries the same
-    // window. The next pass resumes past every root this one examined, which is
-    // what makes successive passes reach the rest of the store.
-    if let Some(after) = planned.resume_after.as_ref() {
-        write_cursor(control, after)?;
-    }
+    let applied = apply_plan(&internal, &registry, &planned, policy, deadline, false)?;
+    settle_trash(control, deadline);
+    write_cursor(control, &next_resume(&planned, &applied, &pass.resume))?;
     Ok(())
+}
+
+/// The cursor a pass publishes. When the apply deadline cut the plan short, the
+/// roots nobody attempted must be offered again before the walk moves on, so the
+/// listing window is held back and the next pass resumes after the last planned
+/// root that was attempted. Roots Barge refused are not a reason to hold back.
+fn next_resume(planned: &Preview, applied: &Applied, previous: &Resume) -> Resume {
+    if applied.cut {
+        Resume {
+            area: previous.area.clone(),
+            root: applied.last.clone().or_else(|| planned.resume.root.clone()),
+        }
+    } else {
+        planned.resume.clone()
+    }
 }
 
 #[cfg(test)]
