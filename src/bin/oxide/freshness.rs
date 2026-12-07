@@ -11,8 +11,10 @@
 //! effect-free metadata names them under the guarded command's own lock,
 //! network and config arguments. File contents, Cargo fingerprints
 //! and the slot are never touched. Inputs outside Git or ignored by it are
-//! not covered. Only a [verified Cargo release](VERIFIED_CARGO) shares a
-//! slot; any other keeps it with one checkout.
+//! not covered. A symlink to a directory is an entry keyed by its target text,
+//! and the files it reaches are entries of their own. Only a
+//! [verified Cargo release](VERIFIED_CARGO) shares a slot; any other keeps it
+//! with one checkout.
 
 use crate::cli::Resolution;
 use crate::MIB;
@@ -341,6 +343,18 @@ pub fn prepare(checkout: &Path, prior: &Prior, request: &Resolution) -> Result<G
             compatible(origin, &current.content)?;
             let changed = differing(&mut git, &current.top, &origin.content, &current.content)?;
             let cross = origin.checkout != checkout;
+            // Within one checkout no listing refreshes what a changed link now
+            // reaches, so a link to a directory that changed refuses here.
+            if !cross {
+                for path in &changed {
+                    if links_to_directory(&current.top, path)? {
+                        return Err(format!(
+                            "{path} is a symlink to a directory that changed; the gate does not cover what it reaches"
+                        )
+                        .into());
+                    }
+                }
+            }
             // Refreshing relies on Cargo's rules; an unchanged repeat does not.
             if cross || !changed.is_empty() {
                 verified_cargo()?;
@@ -726,6 +740,11 @@ fn snapshot_with(path: &Path, git: &mut Git) -> Result<Snapshot, String> {
     let index = nul_separated(git.run(&top, &["ls-files", "-z", "-v", "--stage"], None)?)?;
     let listing = nul_separated(git.run(&top, &["ls-tree", "-r", "-z", "HEAD"], None)?)?;
     let declared = declared_gitlinks(&index, &listing)?;
+    let symlinks: BTreeSet<String> = parse_index(&index)?
+        .into_iter()
+        .filter(|entry| entry.mode == "120000")
+        .map(|entry| entry.path)
+        .collect();
     let mut submodules = BTreeMap::new();
     let mut children = BTreeMap::new();
     let mut listed = 0usize;
@@ -754,9 +773,30 @@ fn snapshot_with(path: &Path, git: &mut Git) -> Result<Snapshot, String> {
                         "{path} is a submodule with content the gate does not cover"
                     ));
                 }
+                if symlinks.contains(&path) {
+                    return Err(format!(
+                        "{path} is tracked as a symlink but is a directory here"
+                    ));
+                }
                 return Err(format!(
                     "{path} is a submodule or directory the gate does not cover"
                 ));
+            }
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                // A link to a file is digested by the file's content, as before.
+                // A link to a directory has no blob, so it is digested by its
+                // target text, and its files are covered as their own entries.
+                match fs::canonicalize(top.join(&path)) {
+                    Ok(target) if target.is_dir() => {
+                        if !target.starts_with(&top) {
+                            return Err(format!("{path} links outside the checkout"));
+                        }
+                        let text = fs::read_link(top.join(&path))
+                            .map_err(|error| format!("cannot read {path}: {error}"))?;
+                        dirty.insert(path, link_digest(&text));
+                    }
+                    _ => present.push(path),
+                }
             }
             Ok(_) => present.push(path),
         }
@@ -1153,6 +1193,27 @@ fn status_paths(entries: &[String]) -> Result<Vec<String>, String> {
         .collect()
 }
 
+/// A symlink to a directory's digest: SHA-256 of its target text. Git's own
+/// blob digest would follow the link into the directory and fail. The `link:`
+/// prefix keeps it apart from every blob digest.
+fn link_digest(target: &Path) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"oxide-symlink-v1\0");
+    hasher.update(target.as_os_str().as_bytes());
+    format!("link:{}", oxide_storage::lower_hex(&hasher.finalize()))
+}
+
+/// Whether `path` is a symlink that resolves to a directory.
+fn links_to_directory(top: &Path, path: &str) -> Result<bool, String> {
+    let full = top.join(path);
+    match fs::symlink_metadata(&full) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("cannot read {path}: {error}")),
+        Ok(metadata) if !metadata.file_type().is_symlink() => Ok(false),
+        Ok(_) => Ok(fs::metadata(&full).is_ok_and(|target| target.is_dir())),
+    }
+}
+
 /// Git blob digests of the raw file bytes, in order.
 fn hash_objects(git: &mut Git, dir: &Path, paths: &[String]) -> Result<Vec<String>, String> {
     if paths.is_empty() {
@@ -1233,9 +1294,11 @@ fn submodule_differences(a: &Content, b: &Content) -> BTreeSet<String> {
 
 /// Set mtime to now on each listed checkout file that is not newer than the
 /// anchor. Missing files are skipped: Cargo rebuilds a unit whose input is
-/// gone. A symlink is followed only inside the checkout. A directory is
-/// skipped only when this snapshot classified it as a declared submodule; any
-/// other directory still refuses, and no gitlink directory is ever touched.
+/// gone. A symlink is followed only inside the checkout, and one to a
+/// directory is skipped: the files it reaches are listed inputs of their own.
+/// A directory is skipped only when this snapshot classified it as a declared
+/// submodule; any other directory still refuses, and no gitlink directory is
+/// ever touched.
 fn refresh<'a>(
     top: &Path,
     paths: impl IntoIterator<Item = &'a String>,
@@ -1254,8 +1317,13 @@ fn refresh<'a>(
             Ok(metadata) if metadata.file_type().is_symlink() => match fs::canonicalize(&full) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(format!("cannot resolve {path}: {error}")),
-                Ok(target) if target.starts_with(top) => target,
-                Ok(_) => return Err(format!("{path} links outside the checkout")),
+                Ok(target) if !target.starts_with(top) => {
+                    return Err(format!("{path} links outside the checkout"));
+                }
+                // The files a directory link reaches are listed inputs of their
+                // own, refreshed as their own paths by the caller.
+                Ok(target) if target.is_dir() => continue,
+                Ok(target) => target,
             },
             Ok(_) => full,
         };
@@ -2761,5 +2829,231 @@ mod tests {
         assert_eq!(error, "Cargo did not finish in time", "{error}");
         assert_gone(read_pid(&pidfile));
         fs::remove_dir_all(&dir).expect("remove own fixture");
+    }
+
+    use crate::cargo_layout::support::Fixture;
+
+    const LINK: &str = ".agents/skills/v";
+    const SKILL_V: &str = "../../.cursor/skills/v";
+    const SKILL_W: &str = "../../.cursor/skills/w";
+
+    fn git_in(dir: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .args([
+                "-c",
+                "user.name=gate",
+                "-c",
+                "user.email=gate@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {args:?}");
+    }
+
+    /// Two clones of one repository under `root`. Its tracked files are a
+    /// package with a committed lock, two skill directories and `links`, each
+    /// a (path, target) pair committed as a symlink.
+    fn symlink_checkouts(root: &Path, links: &[(&str, &str)]) -> (PathBuf, PathBuf) {
+        let origin = root.join("origin");
+        fs::create_dir_all(origin.join("src")).expect("source directory");
+        fs::write(
+            origin.join("Cargo.toml"),
+            "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .expect("manifest");
+        fs::write(origin.join("src/lib.rs"), "pub fn f() -> u32 { 1 }\n").expect("library");
+        for skill in ["v", "w"] {
+            let dir = origin.join(".cursor/skills").join(skill);
+            fs::create_dir_all(&dir).expect("skill directory");
+            fs::write(dir.join("SKILL.md"), format!("{skill}\n")).expect("skill");
+        }
+        fs::create_dir_all(origin.join(".agents/skills")).expect("agent skills");
+        for (link, target) in links {
+            std::os::unix::fs::symlink(target, origin.join(link)).expect("link");
+        }
+        let lock = Command::new(crate::CARGO)
+            .arg("generate-lockfile")
+            .current_dir(&origin)
+            .status()
+            .expect("cargo generate-lockfile");
+        assert!(lock.success());
+        git_in(&origin, &["init", "-q"]);
+        git_in(&origin, &["add", "-A"]);
+        git_in(&origin, &["commit", "-q", "-m", "fixture"]);
+        let mut checkouts = Vec::new();
+        for name in ["first", "second"] {
+            let path = root.join(name);
+            let clone = Command::new("git")
+                .args(["clone", "-q"])
+                .arg(&origin)
+                .arg(&path)
+                .status()
+                .expect("git clone");
+            assert!(clone.success());
+            checkouts.push(fs::canonicalize(&path).expect("checkout"));
+        }
+        let second = checkouts.pop().expect("second checkout");
+        let first = checkouts.pop().expect("first checkout");
+        (first, second)
+    }
+
+    /// Record `checkout`'s content as a new slot's origin, as a finished command does.
+    fn record(checkout: &Path) -> Origin {
+        let gate =
+            prepare(checkout, &Prior::Fresh, &Resolution::default()).expect("a new slot prepares");
+        match gate.finish(checkout) {
+            Some(Built::Content(origin)) => origin,
+            other => panic!("expected a content origin, got {other:?}"),
+        }
+    }
+
+    fn retarget(checkout: &Path, target: &str) {
+        let link = checkout.join(LINK);
+        fs::remove_file(&link).expect("remove link");
+        std::os::unix::fs::symlink(target, &link).expect("retarget link");
+    }
+
+    /// Mtime far older than any anchor, as an old copy would carry.
+    fn set_old_mtime(path: &Path) {
+        let status = Command::new("touch")
+            .args(["-t", "202001010000"])
+            .arg(path)
+            .status()
+            .expect("touch");
+        assert!(status.success());
+    }
+
+    fn mtime_of(path: &Path) -> u64 {
+        mtime_ns(&fs::metadata(path).expect("metadata"))
+    }
+
+    /// A tracked symlink to a directory inside the checkout, unchanged, across
+    /// two checkouts. Its directory's files reached through it are refreshed, so
+    /// the second checkout's copies rebuild, and the slot is shared.
+    #[test]
+    fn unchanged_tracked_symlink_to_a_directory_reuses_across_checkouts() {
+        let root = Fixture::new("link-unchanged");
+        let (first, second) = symlink_checkouts(&root.0, &[(LINK, SKILL_V)]);
+        let origin = record(&first);
+        let skill = second.join(".cursor/skills/v/SKILL.md");
+        set_old_mtime(&skill);
+        let gate = prepare(
+            &second,
+            &Prior::Known(Built::Content(origin.clone())),
+            &Resolution::default(),
+        )
+        .expect("an unchanged link to a directory reuses the slot");
+        assert!(gate.cross);
+        assert!(
+            mtime_of(&skill) > origin.anchor_ns,
+            "the directory's files are refreshed through the link"
+        );
+    }
+
+    /// Retargeted to another directory in the same checkout: the gate cannot
+    /// see what the link now reaches, so it refuses rather than trust the slot.
+    #[test]
+    fn retargeted_symlink_to_a_directory_refuses_within_one_checkout() {
+        let root = Fixture::new("link-retarget-same");
+        let (first, _second) = symlink_checkouts(&root.0, &[(LINK, SKILL_V)]);
+        let origin = record(&first);
+        retarget(&first, SKILL_W);
+        let refusal = prepare(
+            &first,
+            &Prior::Known(Built::Content(origin)),
+            &Resolution::default(),
+        )
+        .err()
+        .expect("a same-checkout retarget to a directory refuses");
+        let Refusal::Unvouched(message) = refusal else {
+            panic!("expected an unvouched refusal");
+        };
+        assert!(message.contains("is a symlink to a directory"), "{message}");
+    }
+
+    /// Retargeted in another checkout: the new directory's listed files are
+    /// refreshed by the path-change step, so the slot is shared.
+    #[test]
+    fn retargeted_symlink_to_a_directory_refreshes_its_files_across_checkouts() {
+        let root = Fixture::new("link-retarget-cross");
+        let (first, second) = symlink_checkouts(&root.0, &[(LINK, SKILL_V)]);
+        let origin = record(&first);
+        retarget(&second, SKILL_W);
+        let reached = second.join(".cursor/skills/w/SKILL.md");
+        set_old_mtime(&reached);
+        let gate = prepare(
+            &second,
+            &Prior::Known(Built::Content(origin.clone())),
+            &Resolution::default(),
+        )
+        .expect("a retarget across checkouts reuses the slot");
+        assert!(gate.cross);
+        assert!(
+            mtime_of(&reached) > origin.anchor_ns,
+            "the retargeted directory's files are refreshed"
+        );
+    }
+
+    /// A tracked symlink leaving the checkout stays a refusal.
+    #[test]
+    fn symlink_escaping_the_checkout_refuses() {
+        let root = Fixture::new("link-escape");
+        let outside = root.0.join("outside");
+        fs::create_dir_all(&outside).expect("outside directory");
+        fs::write(outside.join("SKILL.md"), "outside\n").expect("outside file");
+        let outside_text = outside.to_str().expect("UTF-8 path");
+        let (first, second) = symlink_checkouts(&root.0, &[("escape", outside_text)]);
+        let origin = record(&first);
+        let refusal = prepare(
+            &second,
+            &Prior::Known(Built::Content(origin)),
+            &Resolution::default(),
+        )
+        .err()
+        .expect("a link out of the checkout refuses");
+        let Refusal::Unvouched(message) = refusal else {
+            panic!("expected an unvouched refusal");
+        };
+        assert!(message.contains("links outside the checkout"), "{message}");
+        // Retargeted outside while dirty: the snapshot refuses it too.
+        let elsewhere = root.0.join("elsewhere");
+        fs::create_dir_all(&elsewhere).expect("second outside directory");
+        fs::remove_file(first.join("escape")).expect("remove link");
+        std::os::unix::fs::symlink(&elsewhere, first.join("escape")).expect("retarget");
+        let message = snapshot(&first)
+            .err()
+            .expect("a dirty link out of the checkout refuses");
+        assert!(message.contains("links outside the checkout"), "{message}");
+    }
+
+    /// A tracked symlink replaced by a real directory is refused with the
+    /// precise reason, whether or not the directory holds files.
+    #[test]
+    fn symlink_replaced_by_a_directory_refuses_precisely() {
+        let root = Fixture::new("link-typechange");
+        let (first, _second) = symlink_checkouts(&root.0, &[(LINK, SKILL_V)]);
+        let link = first.join(LINK);
+        fs::remove_file(&link).expect("remove link");
+        fs::create_dir(&link).expect("directory");
+        fs::write(link.join("SKILL.md"), "copy\n").expect("copied file");
+        let message = snapshot(&first)
+            .err()
+            .expect("a typechange to a directory refuses");
+        assert!(
+            message.contains(&format!(
+                "{LINK} is tracked as a symlink but is a directory here"
+            )),
+            "{message}"
+        );
+        fs::remove_dir_all(&link).expect("remove copied directory");
+        fs::create_dir(&link).expect("empty directory");
+        let message = snapshot(&first)
+            .err()
+            .expect("an empty replacement refuses too");
+        assert!(message.contains("is tracked as a symlink"), "{message}");
     }
 }
