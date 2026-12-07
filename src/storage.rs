@@ -1839,6 +1839,21 @@ mod tests {
     }
 
     #[test]
+    fn volume_read_skips_unparseable_entries_and_keeps_valid_volumes() {
+        let fixture = Fixture::new("storage-unparseable-volume-entry");
+        fixture.storage.declare(&fixture.pool()).unwrap();
+        let path = fixture.temp.path().join("state/volumes.json");
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let volumes = document["volumes"].as_array_mut().unwrap();
+        volumes.insert(0, serde_json::json!("unparseable volume entry"));
+        std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+
+        let volume = fixture.storage.volume("Builds").expect("read valid volume");
+        assert_eq!(volume.name(), "Builds");
+    }
+
+    #[test]
     fn area_declarations_accept_unknown_operator_fields() {
         let fixture = Fixture::new("storage-forward-compatible-area");
         fixture.storage.declare(&fixture.pool()).unwrap();
