@@ -56,7 +56,7 @@ pub use exec::{
 pub use git::gitignore_diagnostic;
 pub use plan::status_lines_for;
 pub(crate) use receipt::{
-    marker_digest, read_marker_for_prune, read_receipt_for_prune, receipt_path_public,
+    read_marker_for_prune, read_prune_marker, read_receipt_for_prune, receipt_path_public,
     safe_absolute, stage_private_file, LayoutKind, LinkPlacement, Marker, Receipt, Reservation,
 };
 pub use receipt::{RootKind, Selected};

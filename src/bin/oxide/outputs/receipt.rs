@@ -1095,25 +1095,20 @@ pub(in crate::outputs) fn open_marker_file(path: &Path) -> Result<File, String> 
 }
 
 /// The SHA-256 of the exact marker bytes, for the recorded root identity.
+#[cfg(test)]
 pub(crate) fn marker_digest(root: &Path) -> Result<String, String> {
-    let path = root.join(MARKER);
-    let file = open_marker_file(&path)?;
-    let mut bytes = Vec::new();
-    file.take(MAX_MARKER_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-    if bytes.len() as u64 > MAX_MARKER_BYTES {
-        return Err(format!("{} exceeds its byte limit", path.display()));
-    }
-    Ok(sha256_hex(&bytes))
+    read_prune_marker(root).map(|read| read.digest)
 }
 
-/// A marker read for prune discovery of a listed receiptless root.
-pub(crate) fn read_marker_for_prune(root: &Path) -> Result<Marker, String> {
-    read_marker(root)
+/// A marker read once for prune discovery: the parsed marker and the digest of
+/// the exact bytes it was parsed from. Reading the file twice per root was
+/// measurable per-root cost on a slow volume.
+pub(crate) struct PruneMarker {
+    pub(crate) marker: Marker,
+    pub(crate) digest: String,
 }
 
-pub(in crate::outputs) fn read_marker(root: &Path) -> Result<Marker, String> {
+pub(crate) fn read_prune_marker(root: &Path) -> Result<PruneMarker, String> {
     let path = root.join(MARKER);
     // O_NOFOLLOW, and the regular-file and byte-limit checks, all apply to the
     // opened descriptor: a symlink that appears after any earlier inspection
@@ -1132,7 +1127,19 @@ pub(in crate::outputs) fn read_marker(root: &Path) -> Result<Marker, String> {
     marker
         .validate()
         .map_err(|reason| format!("{} is invalid ({reason})", path.display()))?;
-    Ok(marker)
+    Ok(PruneMarker {
+        marker,
+        digest: sha256_hex(&bytes),
+    })
+}
+
+/// A marker read for prune discovery of a listed receiptless root.
+pub(crate) fn read_marker_for_prune(root: &Path) -> Result<Marker, String> {
+    read_prune_marker(root).map(|read| read.marker)
+}
+
+pub(in crate::outputs) fn read_marker(root: &Path) -> Result<Marker, String> {
+    read_marker_for_prune(root)
 }
 
 pub(in crate::outputs) fn sync_directory(path: &Path) -> Result<(), String> {

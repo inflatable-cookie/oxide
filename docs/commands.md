@@ -140,7 +140,7 @@ oxide outputs prune --dry-run   # preview removal of old output roots
 oxide outputs prune --plan <file> --plan-sha256 <hex>
 ```
 
-`prune` reclaims idle owned roots after the checkout disappears or the [output retention period](configuration.md#owned-outputs) passes. Held roots and roots with uncertain ownership are kept.
+`prune` reclaims idle owned roots after the checkout disappears or the [output retention period](configuration.md#owned-outputs) passes. Held roots and roots with uncertain ownership are kept. `--dry-run` examines every candidate and reports on stderr how many roots it examined and how many it deferred, so a partial plan never looks complete.
 
 ## `oxide clean`
 

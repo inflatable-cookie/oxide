@@ -1203,16 +1203,70 @@ to the registered drive, and Oxide owns the links that point there.
   Unknown volume, ownership or writer custody keeps the root. A live hold,
   pending transition or live reservation protects the root.
 - Leased commands hand expiry to a detached worker. The worker claims at most
-  one attempt per hour per internal pool and limits the number of roots it
-  processes and the time it spends starting new work. It inventories existing
-  Barge output areas for marked roots, including those missed by a full registry.
-  It takes the checkout's use and binding locks without waiting. The registry
-  compacts moved and positively absent roots and clears row-limit incompleteness
-  when space returns. Scanning, eviction and compaction run outside the admission
-  and pool locks. A later background attempt sweeps Barge trash left by an
-  interrupted eviction.
+  one attempt per hour per internal pool and starts at most 64 evictions. A pass
+  runs three steps. It enumerates accounts and area records first; that step is
+  cheap, so it is bounded by the pass's whole allowance and never inherits the
+  listing window's stall. It then lists areas within a ten-second window, always
+  at least one, so its listing position moves even when that window is already
+  spent. Finally it examines roots within a further ten seconds that start when
+  listing ends. Area listing is per-root work on the storage volume, so a slow
+  listing cannot consume the time set aside for examining roots. It inventories
+  existing Barge output areas for marked roots, including those missed by a full
+  registry. It takes the checkout's use and binding locks without waiting. The
+  registry compacts moved and positively absent roots and clears row-limit
+  incompleteness when space returns. Scanning, eviction and compaction run
+  outside the admission and pool locks. A later background attempt sweeps Barge
+  trash left by an interrupted eviction.
+- **Bounded passes resume at two positions.** A root preview is a snapshot of one
+  pass. A pass lists a window of areas, then examines their candidate roots in a
+  stable `(path, id)` order, wrapping once. It publishes both positions as a
+  cursor in `.prune-cursor.json` under the internal pool's `outputs/` directory:
+  the last root it examined, and the last area whose window it finished. The
+  next pass resumes after both. The window advances only once every candidate it
+  offered was examined, so a root can never be skipped: while anything is
+  deferred, the same window is listed again and the root position continues
+  through it. Roots Barge refused do not hold the window back. An area that
+  cannot be listed is reported as an unreadable inventory and the window still
+  moves on, because a permanently unreadable area must not stall every later
+  one; the walk retries it on its next cycle. A missing or unreadable cursor only
+  restarts the walk; it never grants or removes authority.
+- **Every application attempts at least one root.** The absent-root scan that
+  settles rows for roots removed outside Oxide runs first and has its own slice
+  of the application window, so a slow scan cannot take the time set aside for
+  eviction. Even with no time left, an application still attempts its first
+  planned root, the way a listing pass still lists one area: a pass that settles
+  nothing would re-offer the same prefix forever and free nothing. When the apply
+  deadline stops a plan part-way, the pass keeps the listing window it had and
+  resumes after the last planned root it attempted, so the roots nobody offered
+  are re-offered before the walk moves on. If a cut ever lands before the first
+  attempt, the pass restarts from the root position it began at, so the roots the
+  preview examined are offered again rather than skipped.
+- **A preview states its coverage.** The plan document
+  (`oxide.outputs.barge-prune/4`) carries `coverage.examined`,
+  `coverage.deferred` and `coverage.inventory`, and `oxide outputs prune
+  --dry-run` prints the same on stderr: either `examined N output root(s)`, or
+  that the plan is partial with how many roots it examined, how many it deferred,
+  and why it could not account for every area. `coverage.inventory` names that
+  cause: `window` when the time budget ended the listing, `account-cap` when the
+  account limit did, and `unreadable` when an account or area could not be read
+  or listed. It is set by a cut during enumeration as well as by a listing
+  window that did not cover every declared area, so a cut can never be reported
+  as a complete plan. An area whose parent cannot be canonicalised — an absent
+  volume — is left out without a gap, because its roots are not reachable at
+  all. A partial plan stays valid for the roots it names; it never claims to be
+  the whole set.
+- **Cost.** Each area is listed once through Barge's byte-free listing, which
+  already reads markers, pins, holds and activity. Examination then reads each
+  root's marker once for both identity and digest, reads the removable
+  registration once per pass instead of once per root, and memoises checkout
+  states for the pass so roots sharing a checkout do not repeat the volume and
+  ancestor lookups. `--plan` does not re-scan: it re-verifies each named root's
+  marker, area, activity, checkout location and writer custody under the
+  checkout locks before evicting it.
 - `oxide outputs prune --dry-run` previews the same candidates without writing
-  and prints a SHA-256. `oxide outputs prune --plan <file> --plan-sha256 <hex>`
+  and prints a SHA-256. It examines every candidate, so it never reports a
+  complete plan from a partial walk; its explicit budget only stops a wedged
+  volume. `oxide outputs prune --plan <file> --plan-sha256 <hex>`
   applies that exact plan, with identity, activity and custody checks before
   eviction. A historical registry with non-empty `intents` or
   `cancelled_overflow` refuses. A kept root or a failed trash deletion makes
