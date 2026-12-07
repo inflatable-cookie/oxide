@@ -52,6 +52,7 @@ mod session_broker;
 mod status;
 mod stdout;
 mod store;
+mod test_temp;
 mod version;
 mod watchdog;
 mod wrapper;
@@ -146,6 +147,9 @@ GiB or TiB; default 100 GB); an existing pool keeps its recorded budget.
 ";
 
 fn main() -> ExitCode {
+    if let Some(code) = test_temp::hidden() {
+        return ExitCode::from(code);
+    }
     // The installer's effect-free capability probe, before any other work.
     if let Some(code) = handoff::hidden() {
         return ExitCode::from(code);

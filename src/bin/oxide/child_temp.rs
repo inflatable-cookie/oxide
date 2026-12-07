@@ -13,10 +13,9 @@
 //!   command refuses before spawning: it never falls back to the machine
 //!   default this decision rejected.
 //!
-//! `TMPDIR`, `TMP` and `TEMP` are all set to the chosen value on every child
-//! Oxide launches for a leased command, so descendants (test and `run`
-//! programs, build scripts, tools under `oxide exec`) inherit it and no
-//! conflicting alias survives. Oxide never writes management data into, or
+//! `TMPDIR`, `TMP` and `TEMP` are set to the chosen value on the leased
+//! build process. When no Cargo runner is configured, a test-only runner may
+//! restore usable caller values to test binaries after compilation. Oxide never writes management data into, or
 //! removes, an inherited directory: it is not Oxide's, and the owning tool
 //! keeps its own retention rules. Effect-free commands (plain passthrough,
 //! probes, `status`) create nothing.
@@ -198,13 +197,20 @@ pub(crate) fn inheritable(value: &OsStr, pool_dev: u64) -> Option<PathBuf> {
     (meta.is_dir() && meta.dev() == pool_dev && writable(&canonical)).then_some(canonical)
 }
 #[allow(unsafe_code, reason = "Calls libc faccessat")]
-fn writable(path: &std::path::Path) -> bool {
+pub(crate) fn writable(path: &std::path::Path) -> bool {
     let Ok(text) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
         return false;
     };
     // SAFETY: `text` is a valid NUL-terminated path and the call only asks
     // the kernel about access.
-    unsafe { libc::faccessat(libc::AT_FDCWD, text.as_ptr(), libc::W_OK, libc::AT_EACCESS) == 0 }
+    unsafe {
+        libc::faccessat(
+            libc::AT_FDCWD,
+            text.as_ptr(),
+            libc::W_OK | libc::X_OK,
+            libc::AT_EACCESS,
+        ) == 0
+    }
 }
 
 fn reported(path: &std::path::Path) -> String {

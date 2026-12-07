@@ -352,7 +352,7 @@ const VERSION_CAP: u64 = 4096;
 /// Run `command` with its own process group, capture at most `cap` bytes of
 /// stdout and wait at most `timeout`. A timeout or an overrun stops the whole
 /// group; nothing is waited on without a bound.
-fn bounded_stdout(
+pub(crate) fn bounded_stdout(
     mut command: Command,
     timeout: std::time::Duration,
     cap: u64,
