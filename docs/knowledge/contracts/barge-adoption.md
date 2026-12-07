@@ -78,7 +78,10 @@ Each output location has its own account under
 `oxide/outputs` declaration. Selections are pinned before link publication and
 unpinned after the receipt's durable rename, or when Oxide positively
 establishes that the output expired. A root's Barge identity is
-recorded with its selection. Expiry preserves that identity by path before
+recorded with its selection. Its device number is recorded too, but it names
+only one mount session; after a remount a removable-volume root is matched by
+volume UUID and inode (see [workflow](workflow.md#final-outputs)
+for the pruning rule). Expiry preserves that identity by path before
 unpinning, and compaction retains identity evidence outside the bounded
 registry. Adoption allocates a fresh path when the old Barge identity is
 missing, including when a stray carries a copy of the Oxide marker.

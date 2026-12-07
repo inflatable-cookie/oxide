@@ -1202,6 +1202,16 @@ to the registered drive, and Oxide owns the links that point there.
   activity timestamp or the root's creation time when no activity is recorded.
   Unknown volume, ownership or writer custody keeps the root. A live hold,
   pending transition or live reservation protects the root.
+- **Root identity across remounts.** A recorded device number (`st_dev`) names
+  one mount session: macOS assigns a new one each time a removable volume is
+  mounted. A root on a removable or external volume therefore stays the same
+  root after a remount when its recorded volume UUID, inode, Barge ID and marker
+  digest still match. An inode match on another or unknown volume UUID refuses.
+  A checkout-local root records no volume UUID, so its device still must match.
+  A pass that re-establishes a root this way lists it, and applying the plan
+  records the root's current device under the registry writer lock. Eviction
+  compares the device exactly within one pass, so a plan taken before a remount
+  is refused and must be previewed again.
 - Leased commands hand expiry to a detached worker. The worker claims at most
   one attempt per hour per internal pool and starts at most 64 evictions. A pass
   runs three steps. It enumerates accounts and area records first; that step is

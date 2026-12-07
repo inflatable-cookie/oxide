@@ -32,6 +32,8 @@ not a storage custody certificate.
 
 Only positively absent volumes use a warned fallback. Wrong or unreadable
 volume identities refuse; space pressure never silently switches volumes.
+A device number is only a mount-session fact, so output-root identity on a
+removable volume is its volume UUID plus inode after a remount.
 Legacy root import validates Oxide ownership before `Area::adopt_root`; an
 unknown or still-held legacy generation remains retained. Evicted roots get
 fresh successor IDs and paths, never blind adoption of an unmarked stray.
