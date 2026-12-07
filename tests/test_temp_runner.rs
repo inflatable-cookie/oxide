@@ -7,7 +7,7 @@ use std::process::Command;
 
 #[test]
 fn cargo_and_nextest_restore_test_temp_after_building() {
-    for nextest in [false, true] {
+    for mode in ["cargo", "doc", "nextest"] {
         let scratch = Scratch::new("test-temp-runner");
         let root = scratch.path();
         let build_temp = root.join("build-temp");
@@ -21,7 +21,10 @@ fn cargo_and_nextest_restore_test_temp_after_building() {
         )
         .unwrap();
         fs::write(root.join("build.rs"), r#"fn main() { assert_eq!(std::env::var_os("TMPDIR"), std::env::var_os("EXPECTED_BUILD_TEMP")); }"#).unwrap();
-        fs::write(root.join("src/lib.rs"), r#"#[test] fn check_temp() { for key in ["TMPDIR", "TMP", "TEMP"] { assert_eq!(std::env::var_os(key), std::env::var_os("EXPECTED_TEST_TEMP")); } }"#).unwrap();
+        fs::write(root.join("src/lib.rs"), r#"//! ```
+//! assert_eq!(std::env::var_os("TMPDIR"), std::env::var_os("EXPECTED_TEST_TEMP"));
+//! ```
+#[test] fn check_temp() { for key in ["TMPDIR", "TMP", "TEMP"] { assert_eq!(std::env::var_os(key), std::env::var_os("EXPECTED_TEST_TEMP")); } }"#).unwrap();
         let rustc = Command::new("rustc").arg("-vV").output().unwrap();
         assert!(rustc.status.success());
         let output = String::from_utf8(rustc.stdout).unwrap();
@@ -50,10 +53,16 @@ fn cargo_and_nextest_restore_test_temp_after_building() {
                 ),
                 runner,
             );
-        if nextest {
-            command.args(["nextest", "run", "--lib"]);
-        } else {
-            command.args(["test", "--lib"]);
+        match mode {
+            "nextest" => {
+                command.args(["nextest", "run", "--lib"]);
+            }
+            "doc" => {
+                command.args(["test", "--doc"]);
+            }
+            _ => {
+                command.args(["test", "--lib"]);
+            }
         }
         let output = command.output().unwrap();
         assert!(

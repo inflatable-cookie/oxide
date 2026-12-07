@@ -14,8 +14,9 @@
 //!   default this decision rejected.
 //!
 //! `TMPDIR`, `TMP` and `TEMP` are set to the chosen value on the leased
-//! build process. When no Cargo runner is configured, a test-only runner may
-//! restore usable caller values to test binaries after compilation. Oxide never writes management data into, or
+//! build process and inherited by its descendants. When no Cargo runner is
+//! configured, a test-only runner may restore usable caller values to test
+//! binaries after compilation. Oxide never writes management data into, or
 //! removes, an inherited directory: it is not Oxide's, and the owning tool
 //! keeps its own retention rules. Effect-free commands (plain passthrough,
 //! probes, `status`) create nothing.
@@ -159,6 +160,12 @@ pub(crate) fn choose(
     slot: &std::path::Path,
     identity: &Identity,
 ) -> Result<Chosen, String> {
+    #[cfg(test)]
+    if std::env::var_os("OXIDE_TEST_TEMP_OTHER_DEVICE").is_some() {
+        // Only this test build models a different device; all filesystem
+        // operations still use the real pool device under task scratch.
+        return choose_for_device(inherited, pool, slot, identity, 4096, true);
+    }
     choose_with(inherited, pool, slot, identity, MAX_SCRATCH_PATH_BYTES)
 }
 
@@ -172,12 +179,25 @@ pub(crate) fn choose_with(
     identity: &Identity,
     bound: usize,
 ) -> Result<Chosen, String> {
+    choose_for_device(inherited, pool, slot, identity, bound, false)
+}
+
+fn choose_for_device(
+    inherited: Option<OsString>,
+    pool: &std::path::Path,
+    slot: &std::path::Path,
+    identity: &Identity,
+    bound: usize,
+    different_device: bool,
+) -> Result<Chosen, String> {
     let pool_dev = fs::metadata(pool)
         .map_err(|error| format!("cannot read the selected pool {}: {error}", pool.display()))?
         .dev();
-    if let Some(value) = inherited {
-        if let Some(canonical) = inheritable(&value, pool_dev) {
-            return Ok(Chosen::Inherited(canonical));
+    if !different_device {
+        if let Some(value) = inherited {
+            if let Some(canonical) = inheritable(&value, pool_dev) {
+                return Ok(Chosen::Inherited(canonical));
+            }
         }
     }
     prepare(slot, pool_dev, identity, bound).map(Chosen::Oxide)
@@ -203,14 +223,7 @@ pub(crate) fn writable(path: &std::path::Path) -> bool {
     };
     // SAFETY: `text` is a valid NUL-terminated path and the call only asks
     // the kernel about access.
-    unsafe {
-        libc::faccessat(
-            libc::AT_FDCWD,
-            text.as_ptr(),
-            libc::W_OK | libc::X_OK,
-            libc::AT_EACCESS,
-        ) == 0
-    }
+    unsafe { libc::faccessat(libc::AT_FDCWD, text.as_ptr(), libc::W_OK, libc::AT_EACCESS) == 0 }
 }
 
 fn reported(path: &std::path::Path) -> String {
@@ -929,6 +942,18 @@ mod tests {
             }
             other @ Chosen::Oxide(_) => panic!("expected the inherited directory, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn writable_same_device_directory_needs_no_search_permission_to_be_kept() {
+        let fixture = Fixture::new("write-only");
+        let pool = fixture.pool();
+        let path = pool.join("write-only");
+        fs::create_dir(&path).expect("directory");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o200)).expect("chmod");
+        let result = inheritable(path.as_os_str(), device(&pool));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("restore");
+        assert_eq!(result, Some(fs::canonicalize(path).unwrap()));
     }
 
     #[test]

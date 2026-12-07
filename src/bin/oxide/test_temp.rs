@@ -46,7 +46,24 @@ fn usable(value: &OsStr) -> Option<std::path::PathBuf> {
         return None;
     }
     let path = std::fs::canonicalize(value).ok()?;
-    (std::fs::metadata(&path).ok()?.is_dir() && child_temp::writable(&path)).then_some(path)
+    (std::fs::metadata(&path).ok()?.is_dir() && searchable_and_writable(&path)).then_some(path)
+}
+
+#[allow(unsafe_code, reason = "Calls libc faccessat")]
+fn searchable_and_writable(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: path is a NUL-terminated string and faccessat only checks access.
+    unsafe {
+        libc::faccessat(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            libc::W_OK | libc::X_OK,
+            libc::AT_EACCESS,
+        ) == 0
+    }
 }
 
 fn is_test(invocation: &cli::Invocation) -> bool {
@@ -141,7 +158,28 @@ pub(crate) fn apply(
         return None;
     }
     let values = child_temp::VARIABLES.map(std::env::var_os);
-    let Some(temp) = values[0].as_deref().and_then(usable) else {
+    let args = if invocation.command == "exec" {
+        &invocation.tool[..]
+    } else {
+        &invocation.cargo_args[..]
+    };
+    apply_with(invocation, chosen, command, values, configured(args))
+}
+
+fn apply_with(
+    invocation: &cli::Invocation,
+    chosen: &child_temp::Chosen,
+    command: &mut Command,
+    values: [Option<OsString>; 3],
+    runner_configured: bool,
+) -> Option<String> {
+    if !is_test(invocation) || !matches!(chosen, child_temp::Chosen::Oxide(_)) {
+        return None;
+    }
+    let Some(value) = values[0].as_deref() else {
+        return Some("tests keep slot temp: caller TMPDIR is unset".into());
+    };
+    let Some(temp) = usable(value) else {
         return Some("tests keep slot temp: caller TMPDIR is unusable".into());
     };
     let args = if invocation.command == "exec" {
@@ -149,7 +187,7 @@ pub(crate) fn apply(
     } else {
         &invocation.cargo_args[..]
     };
-    if configured(args) {
+    if runner_configured {
         return Some(
             "tests keep slot temp: a Cargo runner is configured or cannot be ruled out".into(),
         );
@@ -166,7 +204,13 @@ pub(crate) fn apply(
     let Some(host) = text.lines().find_map(|line| line.strip_prefix("host: ")) else {
         return Some("tests keep slot temp: cannot determine the Rust host".into());
     };
-    let Ok(exe) = std::env::current_exe() else {
+    #[cfg(test)]
+    let exe = std::env::var_os("OXIDE_TEST_TEMP_RUNNER_EXE")
+        .map(std::path::PathBuf::from)
+        .map_or_else(std::env::current_exe, Ok);
+    #[cfg(not(test))]
+    let exe = std::env::current_exe();
+    let Ok(exe) = exe else {
         return Some("tests keep slot temp: cannot find Oxide runner".into());
     };
     let Some(exe) = exe.to_str().filter(|v| !v.chars().any(char::is_whitespace)) else {
@@ -318,10 +362,161 @@ mod tests {
         let chosen = child_temp::choose_with(None, &pool, &slot, &identity, usize::MAX).unwrap();
         let invocation = cli::parse_leased("test", &[]).unwrap();
         let mut command = Command::new("cargo");
-        let note = apply(&invocation, &chosen, &mut command).unwrap();
+        let values = [Some(fixture.0.clone().into_os_string()), None, None];
+        let note = apply_with(&invocation, &chosen, &mut command, values, false).unwrap();
         assert!(note.starts_with("tests inherit "), "{note}");
         assert!(command.get_envs().any(|(name, value)| runner_env(name)
             && value.is_some_and(|v| v.to_string_lossy().contains(RUNNER_ARG))));
+    }
+
+    // The subprocess runs the real Oxide command path with a test-only device
+    // decision. Filesystem operations remain on the fixture's actual device.
+    #[test]
+    fn oxide_test_and_nextest_restore_temp_after_build() {
+        use crate::cargo_layout::support::Fixture;
+        let exe = std::env::current_exe().unwrap();
+        let runner_exe =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/debug/oxide");
+        assert!(
+            runner_exe.is_file(),
+            "missing built oxide binary: {}",
+            runner_exe.display()
+        );
+        for mode in ["test", "nextest", "exec-test", "exec-nextest"] {
+            let fixture = Fixture::new("oxide-test-temp");
+            let root = &fixture.0;
+            let app = root.join("app");
+            let caller = root.join("caller");
+            std::fs::create_dir_all(app.join("src")).unwrap();
+            std::fs::create_dir(&caller).unwrap();
+            std::fs::create_dir(root.join("home")).unwrap();
+            std::fs::write(
+                app.join("Cargo.toml"),
+                "[package]\nname='temp-probe'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .unwrap();
+            std::fs::write(app.join("build.rs"), r#"fn main() { let tmp = std::env::var_os("TMPDIR").unwrap(); assert!(std::path::Path::new(&tmp).ends_with("scratch"), "build temp: {:?}", tmp); assert_ne!(Some(tmp), std::env::var_os("EXPECTED_CALLER")); }"#).unwrap();
+            std::fs::write(app.join("src/lib.rs"), r#"#[test] fn temp() { for name in ["TMPDIR", "TMP", "TEMP"] { assert_eq!(std::env::var_os(name), std::env::var_os("EXPECTED_CALLER")); } }"#).unwrap();
+            let mut child = Command::new(&exe);
+            child
+                .args([
+                    "--exact",
+                    "test_temp::tests::oxide_fixture_child",
+                    "--nocapture",
+                ])
+                .current_dir(&app)
+                .env("OXIDE_TEST_TEMP_CHILD", mode)
+                .env("OXIDE_TEST_TEMP_OTHER_DEVICE", "1")
+                .env("OXIDE_TEST_TEMP_RUNNER_EXE", &runner_exe)
+                .env("OXIDE_TEST_HOME_FROM_ENV", "1")
+                .env("HOME", root.join("home"))
+                .env("OXIDE_CONFIG", root.join("config.toml"))
+                .env("OXIDE_POOL", root.join("pool"))
+                .env("OXIDE_POOL_CREATE", "1")
+                .env("OXIDE_POOL_CAP", "512MiB")
+                .env("OXIDE_TEST_INTERNAL_ROOT", root)
+                .env("TMPDIR", &caller)
+                .env("TMP", &caller)
+                .env("TEMP", &caller)
+                .env("EXPECTED_CALLER", &caller)
+                .env_remove("CARGO_TARGET_DIR")
+                .env_remove("CARGO_BUILD_BUILD_DIR")
+                .env_remove("CARGO_BUILD_TARGET")
+                .env_remove("RUSTC_WRAPPER")
+                .env_remove("RUSTC_WORKSPACE_WRAPPER")
+                .env_remove("BARGE_WORK_DIR")
+                .env_remove("BARGE_CACHE_DIR");
+            let output = child.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{mode}: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("tests inherit"), "{mode}: {stderr}");
+        }
+    }
+
+    #[test]
+    fn oxide_fixture_child() {
+        let Ok(mode) = std::env::var("OXIDE_TEST_TEMP_CHILD") else {
+            return;
+        };
+        let args: &[&str] = match mode.as_str() {
+            "test" => &["test", "--lib", "--offline"],
+            "nextest" => &["nextest", "run", "--lib", "--offline"],
+            "exec-test" => &["exec", "--", "cargo", "test", "--lib", "--offline"],
+            "exec-nextest" => &[
+                "exec",
+                "--",
+                "cargo",
+                "nextest",
+                "run",
+                "--lib",
+                "--offline",
+            ],
+            _ => panic!("unknown fixture mode {mode}"),
+        };
+        let args = args.iter().map(OsString::from).collect::<Vec<_>>();
+        let _internal = crate::config::internal_fixture_scope();
+        assert_eq!(crate::run(&args).unwrap(), 0);
+    }
+
+    #[test]
+    fn invalid_and_same_device_keep_slot_or_inherited_temp() {
+        use crate::cargo_layout::support::Fixture;
+        let fixture = Fixture::new("test-temp-fallback");
+        let pool = fixture.0.join("pool");
+        let slot = pool.join("slot");
+        std::fs::create_dir_all(&slot).unwrap();
+        let identity = child_temp::Identity {
+            store_id: "store".into(),
+            slot_id: "slot".into(),
+            incarnation: "1".into(),
+            lease_id: "lease".into(),
+        };
+        let owned = child_temp::choose_with(None, &pool, &slot, &identity, usize::MAX).unwrap();
+        let inherited = child_temp::choose_with(
+            Some(fixture.0.clone().into_os_string()),
+            &pool,
+            &slot,
+            &identity,
+            usize::MAX,
+        )
+        .unwrap();
+        let invocation = cli::parse_leased("test", &[]).unwrap();
+        let mut command = Command::new("cargo");
+        let missing = fixture.0.join("missing").into_os_string();
+        let note = apply_with(
+            &invocation,
+            &owned,
+            &mut command,
+            [Some(missing), None, None],
+            false,
+        )
+        .unwrap();
+        assert!(note.contains("caller TMPDIR is unusable"), "{note}");
+        assert!(!command.get_envs().any(|(name, _)| runner_env(name)));
+        let note = apply_with(
+            &invocation,
+            &owned,
+            &mut command,
+            [Some(fixture.0.clone().into_os_string()), None, None],
+            true,
+        )
+        .unwrap();
+        assert!(note.contains("Cargo runner is configured"), "{note}");
+        assert!(!command.get_envs().any(|(name, _)| runner_env(name)));
+        let note = apply_with(
+            &invocation,
+            &inherited,
+            &mut command,
+            [Some(fixture.0.clone().into_os_string()), None, None],
+            false,
+        );
+        assert!(note.is_none());
+        assert!(!command.get_envs().any(|(name, _)| runner_env(name)));
     }
 
     #[test]

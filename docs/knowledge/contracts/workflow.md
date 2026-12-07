@@ -996,8 +996,9 @@ says `temp: inherited <path>` or `temp: oxide <path>`. For `test`,
 temp to the slot, it restores each usable caller temp variable for test binaries
 through a target runner. If any Cargo runner is configured or a configuration
 layer cannot be inspected, tests keep slot temp and the summary explains why;
-Oxide does not replace or chain that runner. Doc-test compilation and execution,
-build scripts, proc macros and `oxide run` programs keep the selected build temp.
+Oxide does not replace or chain that runner. Doc-test execution also uses the
+caller temp when the runner is injected. Doc-test compilation, build scripts,
+proc macros and `oxide run` programs keep the selected build temp.
 
 ## Storage and space management
 
