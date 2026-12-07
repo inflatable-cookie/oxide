@@ -3,13 +3,15 @@
 use super::{
     apply_plan, checkout_volume_uuid, evict_barge, hex64, output_account, output_area_config,
     output_roots, pin_record_exists, registry_dir, require_ready, retired, sync_directory,
-    Disposition, PlannedRoot, Preview, Registry, Row, REGISTRY_FILE, SNAPSHOT_TIME,
+    Coverage, Disposition, PlannedRoot, Preview, Registered, Registry, RootKey, Row, REGISTRY_FILE,
 };
 use crate::outputs::{self, Receipt, RootKind, Selected};
 use crate::process;
+use crate::removable::Registration;
 use crate::store::{self, Store};
 use oxide_storage::storage::Storage;
 use serde::{Deserialize, Serialize};
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -20,11 +22,18 @@ use std::time::{Duration, Instant};
 const DAY_MS: u64 = 86_400_000;
 const MAX_ACCOUNTS: usize = 16_384;
 const MAX_ROOTS: usize = 32_768;
+/// Roots one automatic pass may plan, and therefore roots it may evict.
 const AUTO_BATCH: usize = 64;
 const AUTO_TIME: Duration = Duration::from_secs(30);
+/// The automatic pass's preview window. Explicit previews run until they have
+/// examined every candidate instead of sharing this bound.
+const AUTO_PREVIEW_TIME: Duration = Duration::from_secs(10);
 const AUTO_INTERVAL: Duration = Duration::from_hours(1);
 const WORKER: &str = "__oxide-expire-outputs";
 const STAMP: &str = ".expiry-attempt.lock";
+const CURSOR_FILE: &str = "prune-cursor.json";
+const CURSOR_VERSION: &str = "oxide.outputs.prune-cursor/1";
+const CURSOR_BYTES: u64 = 4 * 1024;
 const RECOVERY_ROOTS: usize = 32;
 const RECOVERY_BYTES: u64 = 128 * 1024;
 
@@ -66,12 +75,49 @@ enum Checkout {
     Unknown,
 }
 
+/// A preview pass's memory of facts that belong to a location rather than a
+/// root: the removable registration and each checkout's state. Both were read
+/// once per root before; on a slow volume that dominated a pass. `evict` reads
+/// its own, so a decision taken under the locks never reuses a pass's answer.
+pub(super) struct Lookups<'a> {
+    control: &'a Path,
+    registration: OnceCell<Result<Option<Registration>, String>>,
+    checkouts: RefCell<HashMap<(PathBuf, Option<String>), Checkout>>,
+}
+
+impl<'a> Lookups<'a> {
+    pub(super) fn new(control: &'a Path) -> Self {
+        Self {
+            control,
+            registration: OnceCell::new(),
+            checkouts: RefCell::new(HashMap::new()),
+        }
+    }
+
+    fn registered(&self) -> Registered<'_> {
+        let registration = self
+            .registration
+            .get_or_init(|| crate::removable::read_registration(self.control));
+        Registered::Known(registration.as_ref().ok().and_then(Option::as_ref))
+    }
+
+    fn checkout(&self, path: &Path, uuid: Option<&str>) -> Checkout {
+        let key = (path.to_path_buf(), uuid.map(str::to_owned));
+        if let Some(state) = self.checkouts.borrow().get(&key) {
+            return *state;
+        }
+        let state = checkout_state(path, uuid);
+        self.checkouts.borrow_mut().insert(key, state);
+        state
+    }
+}
+
 /// Already released, indexed Barge roots predate this retention policy.
 /// Older rows without a volume UUID can still be used when their checkout
 /// is present. They cannot establish that a checkout disappeared.
-pub(super) fn released_checkout_known(row: &Row) -> bool {
+pub(super) fn released_checkout_known(row: &Row, lookups: &Lookups<'_>) -> bool {
     match row.checkout_volume_uuid.as_deref() {
-        Some(uuid) => checkout_state(&row.checkout, Some(uuid)) != Checkout::Unknown,
+        Some(uuid) => lookups.checkout(&row.checkout, Some(uuid)) != Checkout::Unknown,
         None => fs::symlink_metadata(&row.checkout).is_ok_and(|meta| meta.is_dir()),
     }
 }
@@ -154,13 +200,16 @@ fn checkout_entry(parent: &File, path: &Path) -> std::io::Result<bool> {
 
 /// Each private output account belongs to one area parent. Enumerating those
 /// accounts finds marker-owned roots even when the registry stopped growing.
-fn areas(control: &Path, deadline: Instant) -> impl Iterator<Item = (PathBuf, barge::Area)> + '_ {
+fn areas<'a>(
+    control: &'a Path,
+    pass: &'a Pass<'_>,
+) -> impl Iterator<Item = (PathBuf, barge::Area)> + 'a {
     fs::read_dir(control.join("output-storage"))
         .into_iter()
         .flatten()
         .take(MAX_ACCOUNTS)
         .flatten()
-        .take_while(move |_| Instant::now() < deadline)
+        .take_while(move |_| !pass.spent())
         .filter(|entry| {
             entry.file_name().to_str().is_some_and(hex64)
                 && entry.file_type().is_ok_and(|kind| kind.is_dir())
@@ -199,13 +248,14 @@ fn owner(path: &Path, id: &str, rows: &[&Row]) -> Option<Owner> {
     if !meta.is_dir() {
         return None;
     }
-    let marker = outputs::read_marker_for_prune(path).ok()?;
+    // One read supplies both the parsed marker and the digest the plan carries.
+    let read = outputs::read_prune_marker(path).ok()?;
+    let marker = read.marker;
     if !outputs::safe_absolute(&marker.checkout)
         || crate::identity::digest(&marker.checkout.to_string_lossy()) != marker.checkout_id
     {
         return None;
     }
-    let digest = outputs::marker_digest(path).ok()?;
     let mut checkout_uuid = marker.checkout_volume_uuid.clone();
     for row in rows {
         if !marker.is_owned_by(&row.checkout, &row.checkout_id)
@@ -224,7 +274,7 @@ fn owner(path: &Path, id: &str, rows: &[&Row]) -> Option<Owner> {
             || row
                 .marker_digest
                 .as_ref()
-                .is_some_and(|recorded| recorded != &digest)
+                .is_some_and(|recorded| recorded != &read.digest)
         {
             return None;
         }
@@ -241,22 +291,28 @@ fn owner(path: &Path, id: &str, rows: &[&Row]) -> Option<Owner> {
     Some(Owner {
         marker,
         checkout_uuid,
-        digest,
+        digest: read.digest,
         dev: meta.dev(),
         ino: meta.ino(),
     })
 }
 
 impl Owner {
-    fn state(&self) -> Checkout {
-        checkout_state(&self.marker.checkout, self.checkout_uuid.as_deref())
+    fn state(&self, lookups: &Lookups<'_>) -> Checkout {
+        lookups.checkout(&self.marker.checkout, self.checkout_uuid.as_deref())
     }
 
     fn receipt(&self, control: &Path) -> Result<Option<Receipt>, String> {
         outputs::read_receipt_for_prune(control, &self.marker.checkout, &self.marker.checkout_id)
     }
 
-    fn matches_area(&self, control: &Path, root: &Path, area: &barge::Area) -> bool {
+    fn matches_area(
+        &self,
+        control: &Path,
+        root: &Path,
+        area: &barge::Area,
+        lookups: &Lookups<'_>,
+    ) -> bool {
         let selected = Selected {
             kind: self.marker.kind(),
             root: root.to_path_buf(),
@@ -264,7 +320,7 @@ impl Owner {
             nonce: self.marker.nonce().map(str::to_owned),
             generation: self.marker.generation(),
         };
-        let Ok((_, config)) = output_area_config(control, &selected) else {
+        let Ok((_, config)) = output_area_config(control, &selected, lookups.registered()) else {
             return false;
         };
         let volume = area.volume().spec();
@@ -293,8 +349,14 @@ fn receipt_allows_expiry(receipt: Option<&Receipt>, path: &Path) -> bool {
     })
 }
 
-fn reason(control: &Path, owner: &Owner, root: &barge::Root, policy: Policy) -> Option<Reason> {
-    match owner.state() {
+fn reason(
+    control: &Path,
+    owner: &Owner,
+    root: &barge::Root,
+    policy: Policy,
+    lookups: &Lookups<'_>,
+) -> Option<Reason> {
+    match owner.state(lookups) {
         Checkout::Gone => Some(Reason::CheckoutGone),
         Checkout::Present => {
             if !receipt_allows_expiry(owner.receipt(control).ok()?.as_ref(), &root.path) {
@@ -316,83 +378,170 @@ fn rows_by_root(registry: &Registry) -> HashMap<&Path, Vec<&Row>> {
     by_root
 }
 
+/// One preview pass: where it resumes, how long it may run and how many roots it
+/// may examine. Production measures the wall clock; tests supply a clock they
+/// control, so a pass cut short by its deadline is reproducible.
+pub(super) struct Pass<'a> {
+    /// Stop examining once this instant is reached.
+    deadline: Instant,
+    /// Stop examining after this many candidates. `None` examines every one.
+    root_limit: Option<usize>,
+    /// Stop once this many roots are planned, which bounds the evictions a pass
+    /// may start. `None` plans every eligible root it examines.
+    plan_limit: Option<usize>,
+    /// Resume after this position in the scan order; `None` starts at the top.
+    resume_after: Option<RootKey>,
+    /// A test clock; production uses [`Instant::now`].
+    clock: Option<&'a dyn Fn() -> Instant>,
+}
+
+impl Pass<'_> {
+    /// A pass bounded only by its deadline, starting at the first candidate. An
+    /// explicit preview uses it so an operator always sees every candidate.
+    pub(super) fn until(deadline: Instant) -> Self {
+        Self {
+            deadline,
+            root_limit: None,
+            plan_limit: None,
+            resume_after: None,
+            clock: None,
+        }
+    }
+
+    fn now(&self) -> Instant {
+        self.clock.map_or_else(Instant::now, |clock| clock())
+    }
+
+    fn spent(&self) -> bool {
+        self.now() >= self.deadline
+    }
+}
+
+/// A listed root that needs examination, and which area listed it.
+struct Candidate {
+    area: usize,
+    listed: barge::RootInfo,
+}
+
+/// Preview the roots this pass may expire. The pass lists every output area
+/// first, then examines candidates from its resume point in a stable
+/// `(path, id)` order, wrapping once, so bounded passes cover different roots and
+/// a full cycle reaches every one.
 pub(super) fn preview(
     control: &Path,
     registry: &Registry,
     policy: Policy,
-    deadline: Instant,
+    pass: &Pass<'_>,
 ) -> Preview {
     let by_root = rows_by_root(registry);
-    let mut roots = Vec::new();
-    let mut seen = 0;
-    for (parent, area) in areas(control, deadline) {
-        if Instant::now() >= deadline || seen >= MAX_ROOTS {
+    let lookups = Lookups::new(control);
+    let mut inventory = Vec::new();
+    let mut candidates = Vec::new();
+    let mut inventory_complete = true;
+    'areas: for (parent, area) in areas(control, pass) {
+        if pass.spent() {
+            inventory_complete = false;
             break;
         }
-        let Ok(listed) = output_roots(&area) else {
+        let index = inventory.len();
+        inventory.push((parent, area));
+        let Ok(listed) = output_roots(&inventory[index].1) else {
             continue;
         };
-        for listed in listed.into_iter().take(MAX_ROOTS - seen) {
-            seen += 1;
-            if Instant::now() >= deadline {
-                break;
+        for listed in listed {
+            if candidates.len() >= MAX_ROOTS {
+                inventory_complete = false;
+                break 'areas;
             }
-            if listed.path.parent() != Some(&parent) {
+            if listed.held || listed.path.parent() != Some(inventory[index].0.as_path()) {
                 continue;
             }
-            let rows = by_root
-                .get(listed.path.as_path())
-                .map_or(&[][..], Vec::as_slice);
-            if listed.held {
-                continue;
-            }
-            let root = barge::Root {
-                id: listed.id,
-                path: listed.path,
-                label: listed.label,
-                folder: String::new(),
-                created_unix_ms: listed.created_unix_ms,
-                expires_unix_ms: listed.expires_unix_ms,
-            };
-            let ownership = owner(&root.path, &root.id, rows);
-            let historical = ownership.is_none()
-                && fs::symlink_metadata(root.path.join(outputs::MARKER))
-                    .is_err_and(|error| error.kind() == ErrorKind::NotFound)
-                && !listed.pinned
-                && rows.iter().all(|row| {
-                    !row.live() && row.barge_id.as_ref().is_none_or(|id| id == &root.id)
+            candidates.push(Candidate {
+                area: index,
+                listed,
+            });
+        }
+    }
+    candidates.sort_by(|left, right| {
+        left.listed
+            .path
+            .cmp(&right.listed.path)
+            .then(left.listed.id.cmp(&right.listed.id))
+    });
+
+    let start = pass.resume_after.as_ref().map_or(0, |after| {
+        candidates.partition_point(|candidate| RootKey::of(&candidate.listed) <= *after)
+    });
+    let mut roots = Vec::new();
+    let mut examined = 0;
+    let mut last = None;
+    for offset in 0..candidates.len() {
+        if pass.spent()
+            || pass.root_limit.is_some_and(|limit| examined >= limit)
+            || pass.plan_limit.is_some_and(|limit| roots.len() >= limit)
+        {
+            break;
+        }
+        let candidate = &candidates[(start + offset) % candidates.len()];
+        let (_, area) = &inventory[candidate.area];
+        let listed = &candidate.listed;
+        examined += 1;
+        last = Some(RootKey::of(listed));
+        let rows = by_root
+            .get(listed.path.as_path())
+            .map_or(&[][..], Vec::as_slice);
+        let root = barge::Root {
+            id: listed.id.clone(),
+            path: listed.path.clone(),
+            label: listed.label.clone(),
+            folder: String::new(),
+            created_unix_ms: listed.created_unix_ms,
+            expires_unix_ms: listed.expires_unix_ms,
+        };
+        let ownership = owner(&root.path, &root.id, rows);
+        let historical = ownership.is_none()
+            && fs::symlink_metadata(root.path.join(outputs::MARKER))
+                .is_err_and(|error| error.kind() == ErrorKind::NotFound)
+            && !listed.pinned
+            && rows
+                .iter()
+                .all(|row| !row.live() && row.barge_id.as_ref().is_none_or(|id| id == &root.id))
+            && rows.iter().any(|row| {
+                row.barge_id.as_ref() == Some(&root.id)
+                    && row.pruned_ms.is_none()
+                    && released_checkout_known(row, &lookups)
+            });
+        let proof = match ownership {
+            Some(owner) if owner.matches_area(control, &root.path, area, &lookups) => {
+                reason(control, &owner, &root, policy, &lookups).map(|reason| Proof {
+                    reason,
+                    marker_sha256: owner.digest,
+                    root_dev: owner.dev,
+                    root_ino: owner.ino,
                 })
-                && rows.iter().any(|row| {
-                    row.barge_id.as_ref() == Some(&root.id)
-                        && row.pruned_ms.is_none()
-                        && released_checkout_known(row)
-                });
-            let proof = match ownership {
-                Some(owner) if owner.matches_area(control, &root.path, &area) => {
-                    reason(control, &owner, &root, policy).map(|reason| Proof {
-                        reason,
-                        marker_sha256: owner.digest,
-                        root_dev: owner.dev,
-                        root_ino: owner.ino,
-                    })
-                }
-                _ => None,
-            };
-            if proof.is_some() || historical {
-                roots.push(PlannedRoot {
-                    area: area.key().label(),
-                    id: root.id,
-                    path: root.path,
-                    expiry: proof,
-                });
             }
+            _ => None,
+        };
+        if proof.is_some() || historical {
+            roots.push(PlannedRoot {
+                area: area.key().label(),
+                id: root.id,
+                path: root.path,
+                expiry: proof,
+            });
         }
     }
     roots.sort_by(|left, right| left.path.cmp(&right.path).then(left.id.cmp(&right.id)));
     roots.dedup();
     Preview {
-        version: "oxide.outputs.barge-prune/3".to_owned(),
+        version: super::PLAN_VERSION.to_owned(),
         registry_revision: registry.revision,
+        coverage: Coverage {
+            examined,
+            deferred: candidates.len() - examined,
+            inventory_truncated: !inventory_complete,
+        },
+        resume_after: last.or_else(|| pass.resume_after.clone()),
         roots,
     }
 }
@@ -438,7 +587,8 @@ pub(super) fn evict(
         nonce: owner.marker.nonce().map(str::to_owned),
         generation: owner.marker.generation(),
     };
-    let (account, config) = output_area_config(control, &selected)?;
+    let lookups = Lookups::new(control);
+    let (account, config) = output_area_config(control, &selected, lookups.registered())?;
     let area = Storage::open(&account)?
         .existing_area(&config)?
         .ok_or("the output area disappeared")?;
@@ -447,7 +597,7 @@ pub(super) fn evict(
         .map_err(|error| error.to_string())?;
     if root.path != planned.path
         || area.key().label() != planned.area
-        || reason(control, &owner, &root, policy) != Some(proof.reason)
+        || reason(control, &owner, &root, policy, &lookups) != Some(proof.reason)
     {
         return Err("the output identity or expiry changed".to_owned());
     }
@@ -588,6 +738,38 @@ fn due(metadata: &fs::Metadata) -> bool {
         .is_some_and(|age| age >= AUTO_INTERVAL)
 }
 
+/// The resume point a bounded pass publishes for the next one. A missing or
+/// unreadable cursor simply starts the pass at the first candidate: every pass
+/// is a snapshot and re-verifies each root it plans.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CursorDoc {
+    version: String,
+    after: RootKey,
+}
+
+fn read_cursor(control: &Path) -> Option<RootKey> {
+    let path = registry_dir(control).join(CURSOR_FILE);
+    let file = store::private_file(&path, false).ok().flatten()?;
+    let mut bytes = Vec::new();
+    file.take(CURSOR_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > CURSOR_BYTES {
+        return None;
+    }
+    let doc: CursorDoc = serde_json::from_slice(&bytes).ok()?;
+    (doc.version == CURSOR_VERSION).then_some(doc.after)
+}
+
+fn write_cursor(control: &Path, after: &RootKey) -> Result<(), String> {
+    let doc = CursorDoc {
+        version: CURSOR_VERSION.to_owned(),
+        after: after.clone(),
+    };
+    let bytes = serde_json::to_vec(&doc).map_err(|error| error.to_string())?;
+    store::atomic_write_private(&registry_dir(control), CURSOR_FILE, &bytes)
+        .map_err(|error| format!("cannot publish the output expiry cursor: {error}"))
+}
+
 /// The leased invocation hands off maintenance after releasing its own use
 /// guard, even if it found a registry too full to make a reservation.
 pub(crate) struct ExpiryHandoff(pub(crate) PathBuf);
@@ -649,9 +831,9 @@ pub(crate) fn hidden() -> Option<u8> {
     Some(u8::from(auto_sweep(&requested).is_err()))
 }
 
-fn settle_trash(control: &Path, deadline: Instant) {
-    for (parent, area) in areas(control, deadline) {
-        if Instant::now() >= deadline {
+fn settle_trash(control: &Path, pass: &Pass<'_>) {
+    for (parent, area) in areas(control, pass) {
+        if pass.spent() {
             break;
         }
         let trash = parent.join(".trash");
@@ -687,12 +869,20 @@ fn auto_sweep(requested: &Path) -> Result<(), String> {
     let Some(_attempt) = claim_attempt(&directory)? else {
         return Ok(());
     };
-    let deadline = Instant::now() + AUTO_TIME;
     let policy = Policy::current(settings.output_ttl_days);
-    let mut planned = preview(control, &registry, policy, Instant::now() + SNAPSHOT_TIME);
-    planned.roots.truncate(AUTO_BATCH);
+    let mut pass = Pass::until(Instant::now() + AUTO_PREVIEW_TIME);
+    pass.plan_limit = Some(AUTO_BATCH);
+    pass.resume_after = read_cursor(control);
+    let planned = preview(control, &registry, policy, &pass);
+    let deadline = Instant::now() + AUTO_TIME;
     apply_plan(&internal, &registry, &planned, policy, deadline, false)?;
-    settle_trash(control, deadline);
+    settle_trash(control, &Pass::until(deadline));
+    // Advance only after the plan settled, so a failed pass retries the same
+    // window. The next pass resumes past every root this one examined, which is
+    // what makes successive passes reach the rest of the store.
+    if let Some(after) = planned.resume_after.as_ref() {
+        write_cursor(control, after)?;
+    }
     Ok(())
 }
 

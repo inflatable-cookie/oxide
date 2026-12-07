@@ -1,8 +1,9 @@
 use super::*;
 use crate::prune::{
-    compact, mark_incomplete, note_reservation, output_area, ready_registry, seed_test_registry,
-    write_registry, MAX_ROWS, ROW_LIMIT,
+    compact, coverage_line, mark_incomplete, note_reservation, output_area, ready_registry,
+    seed_test_registry, write_registry, Coverage, MAX_ROWS, ROW_LIMIT, SNAPSHOT_TIME,
 };
+use std::cell::Cell;
 use std::os::unix::fs::PermissionsExt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -45,10 +46,14 @@ impl Fixture {
     }
 
     fn write_marker(&self, checkout_uuid: Option<&str>) {
+        self.write_marker_at(&self.root.path, &self.checkout, checkout_uuid);
+    }
+
+    fn write_marker_at(&self, root: &Path, checkout: &Path, checkout_uuid: Option<&str>) {
         let marker = serde_json::json!({
             "version": "oxide.outputs.root/2",
-            "checkout": self.checkout,
-            "checkout_id": crate::identity::digest(&self.checkout.to_string_lossy()),
+            "checkout": checkout,
+            "checkout_id": crate::identity::digest(&checkout.to_string_lossy()),
             "label": "checkout",
             "recipe": outputs::RECIPE_PUBLIC,
             "kind": "external",
@@ -58,9 +63,21 @@ impl Fixture {
             "generation": 1,
             "created_ms": 1,
         });
-        let path = self.root.path.join(outputs::MARKER);
+        let path = root.join(outputs::MARKER);
         fs::write(&path, serde_json::to_vec(&marker).unwrap()).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    /// More roots in the same area, each claiming the fixture's checkout.
+    fn add_roots(&self, count: usize) -> Vec<barge::Root> {
+        let uuid = checkout_volume_uuid(&self.checkout);
+        (0..count)
+            .map(|_| {
+                let root = self.area.create_root("outputs").unwrap();
+                self.write_marker_at(&root.path, &self.checkout, uuid.as_deref());
+                root
+            })
+            .collect()
     }
 
     fn control(&self) -> &Path {
@@ -68,12 +85,14 @@ impl Fixture {
     }
 
     fn preview(&self, registry: &Registry) -> Preview {
-        preview(
-            self.control(),
+        self.preview_with(
             registry,
-            Policy::current(7),
-            Instant::now() + SNAPSHOT_TIME,
+            &Pass::until(Instant::now() + Duration::from_secs(10)),
         )
+    }
+
+    fn preview_with(&self, registry: &Registry, pass: &Pass<'_>) -> Preview {
+        preview(self.control(), registry, Policy::current(7), pass)
     }
 }
 
@@ -355,4 +374,139 @@ fn hourly_attempt_is_persistent_and_exclusive() {
         .unwrap();
     assert!(claim_attempt(&directory).unwrap().is_some());
     assert!(claim_attempt(&directory).unwrap().is_none());
+}
+
+/// A pass whose deadline expires says how far it got, and the plan it returns
+/// names only roots it actually examined. Every candidate here is eligible, so
+/// the plan's length is the number of roots the pass reached.
+#[test]
+fn a_spent_deadline_reports_partial_coverage() {
+    let fixture = Fixture::new();
+    let registry = ready_registry(fixture.control()).unwrap();
+    fixture.add_roots(4);
+    fs::remove_dir(&fixture.checkout).unwrap();
+    let complete = fixture.preview(&registry);
+    assert_eq!(complete.coverage.examined, 5);
+    assert!(complete.coverage.complete());
+    assert_eq!(complete.roots.len(), 5);
+
+    // A clock that advances one second per observation, against a three-second
+    // budget: the pass stops after its first root instead of at wall time.
+    let start = Instant::now();
+    let ticks = Cell::new(0_u64);
+    let clock = || {
+        let now = start + Duration::from_secs(ticks.get());
+        ticks.set(ticks.get() + 1);
+        now
+    };
+    let mut pass = Pass::until(start + Duration::from_secs(3));
+    pass.clock = Some(&clock);
+    let partial = fixture.preview_with(&registry, &pass);
+    assert!(!partial.coverage.complete());
+    assert_eq!(partial.coverage.total(), 5);
+    // The deadline cut the walk short, not the inventory: five candidates were
+    // found and fewer than five were examined.
+    assert!(partial.coverage.examined >= 1);
+    assert!(partial.coverage.examined < 5);
+    assert!(!partial.coverage.inventory_truncated);
+    assert_eq!(partial.roots.len(), partial.coverage.examined);
+    assert!(partial
+        .roots
+        .iter()
+        .all(|root| complete.roots.contains(root)));
+    assert!(coverage_line(&partial.coverage).contains("the plan is partial"));
+
+    // The automatic pass bounds how many roots it starts evicting, not how far
+    // it looks, and stops after the root that filled the batch.
+    let mut pass = Pass::until(Instant::now() + Duration::from_secs(10));
+    pass.plan_limit = Some(2);
+    let bounded = fixture.preview_with(&registry, &pass);
+    assert_eq!(bounded.roots.len(), 2);
+    assert_eq!(bounded.coverage.examined, 2);
+    assert_eq!(bounded.coverage.deferred, 3);
+    assert!(!bounded.coverage.complete());
+}
+
+#[test]
+fn complete_coverage_states_what_was_examined() {
+    let complete = Coverage {
+        examined: 5,
+        deferred: 0,
+        inventory_truncated: false,
+    };
+    assert_eq!(coverage_line(&complete), "oxide: examined 5 output root(s)");
+    let partial = Coverage {
+        examined: 2,
+        deferred: 3,
+        inventory_truncated: false,
+    };
+    assert_eq!(
+        coverage_line(&partial),
+        "oxide: the plan is partial: examined 2 of 5 output root(s); 3 deferred to a later pass"
+    );
+    let truncated = Coverage {
+        examined: 2,
+        deferred: 0,
+        inventory_truncated: true,
+    };
+    assert_eq!(
+        coverage_line(&truncated),
+        "oxide: the plan is partial: examined 2 of 2 output root(s); 0 deferred to a later pass; the area listing stopped before every root was counted"
+    );
+}
+
+/// Bounded passes resume after the previous pass's last candidate, so a full
+/// cycle examines every root. Nothing here is eligible, so only the resume
+/// position can move a pass past the same prefix.
+#[test]
+fn successive_bounded_passes_cover_every_root() {
+    let fixture = Fixture::new();
+    let registry = ready_registry(fixture.control()).unwrap();
+    fixture.add_roots(5);
+    let mut cursor = None;
+    let mut stops = Vec::new();
+    for _ in 0..3 {
+        let mut pass = Pass::until(Instant::now() + Duration::from_secs(10));
+        pass.root_limit = Some(2);
+        pass.resume_after = cursor.clone();
+        let plan = fixture.preview_with(&registry, &pass);
+        assert!(plan.roots.is_empty(), "nothing here may expire");
+        assert_eq!(plan.coverage.total(), 6);
+        assert_eq!(plan.coverage.examined, 2);
+        assert_eq!(plan.coverage.deferred, 4);
+        let stop = plan
+            .resume_after
+            .clone()
+            .expect("a bounded pass names its stop");
+        assert!(
+            !stops.contains(&stop),
+            "a bounded pass repeated a window instead of advancing"
+        );
+        stops.push(stop);
+        cursor = plan.resume_after;
+    }
+    // Three passes of two candidates each reach all six. Without the resume
+    // point every pass would examine the first two and repeat their stop.
+    assert_eq!(stops.len(), 3);
+}
+
+#[test]
+fn the_resume_cursor_round_trips_and_ignores_a_foreign_document() {
+    let fixture = Fixture::new();
+    let control = fixture.control();
+    assert!(read_cursor(control).is_none());
+    let after = RootKey {
+        path: PathBuf::from("/outputs/root-a"),
+        id: "a".repeat(32),
+    };
+    write_cursor(control, &after).unwrap();
+    assert_eq!(read_cursor(control), Some(after));
+    let path = registry_dir(control).join(CURSOR_FILE);
+    fs::write(
+        &path,
+        br#"{"version":"oxide.outputs.prune-cursor/0","after":{"path":"/a","id":"b"}}"#,
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(read_cursor(control).is_none());
 }

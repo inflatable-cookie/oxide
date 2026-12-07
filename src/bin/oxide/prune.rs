@@ -34,6 +34,10 @@ const LEGACY_REGISTRY_SCHEMA: u32 = 1;
 const OBSERVATIONS_FILE: &str = "prune-observations.json";
 const MAX_REGISTRY_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PLAN_BYTES: u64 = 32 * 1024 * 1024;
+/// The plan document these commands write and read.
+const PLAN_VERSION: &str = "oxide.outputs.barge-prune/4";
+/// An explicit preview examines every candidate, so this bound only stops a
+/// pathologically stuck volume from wedging the command.
 const EXPLICIT_PRUNE_TIME: Duration = Duration::from_hours(24);
 const MAX_ROWS: usize = 4096;
 const ROW_LIMIT: &str = "the registry row limit was reached";
@@ -690,7 +694,7 @@ pub fn note_receipt(control: &Path, receipt: &Receipt) -> Result<(), String> {
             continue;
         }
         let selected = row.to_selected();
-        let (account, config) = output_area_config(control, &selected)?;
+        let (account, config) = output_area_config(control, &selected, Registered::Fresh)?;
         let roots = match roots_by_area.entry((account, config.uuid.clone())) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
@@ -1108,10 +1112,14 @@ fn root_identity(selected: &Selected) -> RecordedRoot {
             marker: None,
         };
     }
-    let digest = outputs::marker_digest(selected.root()).ok();
-    let marker = outputs::read_marker_for_prune(selected.root())
-        .ok()
-        .map(|marker| (marker.nonce().map(str::to_owned), marker.generation()));
+    let read = outputs::read_prune_marker(selected.root()).ok();
+    let digest = read.as_ref().map(|read| read.digest.clone());
+    let marker = read.map(|read| {
+        (
+            read.marker.nonce().map(str::to_owned),
+            read.marker.generation(),
+        )
+    });
     RecordedRoot {
         dev: Some(metadata.dev()),
         ino: Some(metadata.ino()),
@@ -1191,18 +1199,29 @@ pub(crate) fn test_rows(control: &Path) -> Result<Vec<(PathBuf, bool, bool)>, St
         .collect())
 }
 
+/// The removable registration a caller already read, if the caller read one.
+/// Re-reading it for every root was most of a preview's per-root cost.
+#[derive(Clone, Copy)]
+enum Registered<'a> {
+    /// Read it now.
+    Fresh,
+    /// A pass read it already, possibly finding none registered.
+    Known(Option<&'a crate::removable::Registration>),
+}
+
 /// A separate account per physical output location keeps the declaration
 /// literally `oxide/outputs`, including checkout-local roots. The identity is
 /// the location's stable path, not whether a removable drive is present today.
 fn output_area_config(
     control: &Path,
     selected: &Selected,
+    registered: Registered<'_>,
 ) -> Result<(PathBuf, AreaConfig), String> {
     let parent = selected
         .root()
         .parent()
         .ok_or("an output root has no parent")?;
-    let (mount, folder) = output_area_location(control, selected, parent)?;
+    let (mount, folder) = output_area_location(control, selected, parent, registered)?;
     let account = output_account(control, parent);
     let uuid = if oxide_storage::storage::is_drive_mount_point(&mount) {
         selected.volume_uuid.clone()
@@ -1232,9 +1251,18 @@ fn output_area_location(
     control: &Path,
     selected: &Selected,
     parent: &Path,
+    registered: Registered<'_>,
 ) -> Result<(PathBuf, String), String> {
     if selected.kind == RootKind::External {
-        if let Some(registration) = crate::removable::read_registration(control)? {
+        let read;
+        let registration: Option<&crate::removable::Registration> = match registered {
+            Registered::Fresh => {
+                read = crate::removable::read_registration(control)?;
+                read.as_ref()
+            }
+            Registered::Known(registration) => registration,
+        };
+        if let Some(registration) = registration {
             let outputs = registration.mount_point.join(registration.outputs_dir());
             if parent == outputs {
                 return Ok((
@@ -1259,7 +1287,7 @@ fn output_area_location(
 }
 
 fn output_area(control: &Path, selected: &Selected) -> Result<barge::Area, String> {
-    let (account, config) = output_area_config(control, selected)?;
+    let (account, config) = output_area_config(control, selected, Registered::Fresh)?;
     Storage::open(&account)?.declare(&config)
 }
 
@@ -1582,7 +1610,74 @@ struct PlannedRoot {
 struct Preview {
     version: String,
     registry_revision: u64,
+    /// How much of the candidate set this pass reached. Defaulted so an older
+    /// plan still deserializes and is refused by its version alone.
+    #[serde(default)]
+    coverage: Coverage,
+    /// The candidate the pass stopped after; the next bounded pass resumes here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resume_after: Option<RootKey>,
     roots: Vec<PlannedRoot>,
+}
+
+/// One preview pass's reach into the candidate roots. A plan is complete only
+/// when the pass examined every candidate it found.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Coverage {
+    /// Candidate roots whose ownership, activity and custody were checked.
+    examined: usize,
+    /// Candidate roots the pass found but did not examine. A lower bound when
+    /// `inventory_truncated` is set.
+    deferred: usize,
+    /// The pass stopped listing areas before it found every root.
+    inventory_truncated: bool,
+}
+
+impl Coverage {
+    fn complete(&self) -> bool {
+        self.deferred == 0 && !self.inventory_truncated
+    }
+
+    fn total(&self) -> usize {
+        self.examined + self.deferred
+    }
+}
+
+/// The operator-facing coverage line. A plan cut short says so, with how many
+/// roots it examined and how many it left for a later pass.
+fn coverage_line(coverage: &Coverage) -> String {
+    if coverage.complete() {
+        return format!("oxide: examined {} output root(s)", coverage.examined);
+    }
+    let suffix = if coverage.inventory_truncated {
+        "; the area listing stopped before every root was counted"
+    } else {
+        ""
+    };
+    format!(
+        "oxide: the plan is partial: examined {ex} of {total} output root(s); {deferred} deferred to a later pass{suffix}",
+        ex = coverage.examined,
+        total = coverage.total(),
+        deferred = coverage.deferred,
+    )
+}
+
+/// A candidate root's position in a pass's stable `(path, id)` scan order.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RootKey {
+    path: PathBuf,
+    id: String,
+}
+
+impl RootKey {
+    fn of(listed: &barge::RootInfo) -> Self {
+        Self {
+            path: listed.path.clone(),
+            id: listed.id.clone(),
+        }
+    }
 }
 
 /// What Barge did with one planned root.
@@ -1618,10 +1713,11 @@ fn evict_indexed(
     let _binding = internal
         .try_lock_binding(&row.checkout)?
         .ok_or("the checkout is binding outputs")?;
-    if !expiry::released_checkout_known(row) || !internal.output_expiry_is_quiet(&row.checkout)? {
+    let known = expiry::released_checkout_known(row, &expiry::Lookups::new(control));
+    if !known || !internal.output_expiry_is_quiet(&row.checkout)? {
         return Err("checkout location or writer closure is unknown".to_owned());
     }
-    let (account, config) = output_area_config(control, &row.to_selected())?;
+    let (account, config) = output_area_config(control, &row.to_selected(), Registered::Fresh)?;
     let area = Storage::open(&account)?
         .existing_area(&config)?
         .ok_or("the output area disappeared")?;
@@ -1787,7 +1883,7 @@ pub(crate) fn expire_for_test(internal: &Store, now_ms: u64) -> usize {
         ttl_days: 7,
     };
     let deadline = Instant::now() + SNAPSHOT_TIME;
-    let plan = expiry::preview(control, &registry, policy, deadline);
+    let plan = expiry::preview(control, &registry, policy, &expiry::Pass::until(deadline));
     assert_eq!(
         apply_plan(internal, &registry, &plan, policy, deadline, false).unwrap(),
         0
@@ -1828,16 +1924,19 @@ pub fn run(args: &[std::ffi::OsString]) -> Result<u8, String> {
     let control = internal.owner_control();
     let registry = require_ready(&internal, control)?;
     let policy = expiry::Policy::current(settings.output_ttl_days);
-    let planned = expiry::preview(
-        control,
-        &registry,
-        policy,
-        Instant::now() + EXPLICIT_PRUNE_TIME,
-    );
-    let bytes = serde_json::to_vec_pretty(&planned).map_err(|error| error.to_string())?;
     match command {
         Command::DryRun => {
+            // An operator command examines every candidate, then says how far it
+            // got. A bounded pass that stopped early must never look complete.
+            let planned = expiry::preview(
+                control,
+                &registry,
+                policy,
+                &expiry::Pass::until(Instant::now() + EXPLICIT_PRUNE_TIME),
+            );
+            let bytes = serde_json::to_vec_pretty(&planned).map_err(|error| error.to_string())?;
             println!("{}", String::from_utf8_lossy(&bytes));
+            eprintln!("{}", coverage_line(&planned.coverage));
             eprintln!("plan-sha256: {}", sha256_hex(&bytes));
             Ok(0)
         }
@@ -1850,9 +1949,29 @@ pub fn run(args: &[std::ffi::OsString]) -> Result<u8, String> {
                 return Err("the output prune plan exceeds its byte limit".to_owned());
             }
             let given = given.strip_suffix(b"\n").unwrap_or(&given);
-            if sha256_hex(given) != sha256 || given != bytes {
-                return Err("the output prune plan changed; take a new preview".to_owned());
+            if sha256_hex(given) != sha256 {
+                return Err(
+                    "the output prune plan does not match its SHA-256; take a new preview"
+                        .to_owned(),
+                );
             }
+            let planned: Preview = serde_json::from_slice(given)
+                .map_err(|error| format!("the output prune plan is invalid: {error}"))?;
+            if planned.version != PLAN_VERSION {
+                return Err(format!(
+                    "the output prune plan is {}; this Oxide writes {PLAN_VERSION} and cannot apply it",
+                    planned.version
+                ));
+            }
+            if !planned.coverage.complete() {
+                eprintln!(
+                    "oxide: applying a partial plan: it examined {} of {} output root(s) when it was taken",
+                    planned.coverage.examined,
+                    planned.coverage.total()
+                );
+            }
+            // Each named root is re-verified under its checkout locks, so a
+            // plan taken earlier still cannot release a root that changed.
             let not_freed = apply_plan(
                 &internal,
                 &registry,
@@ -2154,7 +2273,7 @@ mod plan_identity_tests {
             &control,
             &registry,
             expiry::Policy::current(7),
-            Instant::now() + SNAPSHOT_TIME,
+            &expiry::Pass::until(Instant::now() + SNAPSHOT_TIME),
         );
         assert_eq!(plan.roots.len(), 1);
         assert_eq!(plan.roots[0].id, original.id);
@@ -2285,7 +2404,7 @@ mod plan_identity_tests {
                 &control,
                 &registry,
                 expiry::Policy::current(7),
-                Instant::now() + SNAPSHOT_TIME
+                &expiry::Pass::until(Instant::now() + SNAPSHOT_TIME)
             )
             .roots,
             []
@@ -2725,7 +2844,8 @@ mod output_area_tests {
         register(&control, &mount, "builds/oxide/outputs");
         let selected = external(mount.join("builds/oxide/outputs/app-0000"));
         let parent = selected.root().parent().unwrap().to_path_buf();
-        let (found_mount, folder) = output_area_location(&control, &selected, &parent).unwrap();
+        let (found_mount, folder) =
+            output_area_location(&control, &selected, &parent, Registered::Fresh).unwrap();
         assert_eq!(found_mount, mount);
         assert_eq!(folder, "builds/oxide/outputs");
     }
@@ -2737,7 +2857,8 @@ mod output_area_tests {
         let mount = temp.path().join("drive");
         let selected = external(mount.join("oxide-outputs/app-0000"));
         let parent = selected.root().parent().unwrap().to_path_buf();
-        let (found_mount, folder) = output_area_location(&control, &selected, &parent).unwrap();
+        let (found_mount, folder) =
+            output_area_location(&control, &selected, &parent, Registered::Fresh).unwrap();
         assert_eq!(found_mount, mount);
         assert_eq!(folder, "oxide-outputs");
     }
@@ -2750,7 +2871,8 @@ mod output_area_tests {
         register(&control, &mount, "builds/oxide/outputs");
         let selected = external(mount.join("elsewhere/nested/app-0000"));
         let parent = selected.root().parent().unwrap().to_path_buf();
-        let error = output_area_location(&control, &selected, &parent).unwrap_err();
+        let error =
+            output_area_location(&control, &selected, &parent, Registered::Fresh).unwrap_err();
         assert!(error.contains("registered outputs directory"), "{error}");
     }
 }

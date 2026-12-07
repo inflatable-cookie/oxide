@@ -1203,16 +1203,42 @@ to the registered drive, and Oxide owns the links that point there.
   Unknown volume, ownership or writer custody keeps the root. A live hold,
   pending transition or live reservation protects the root.
 - Leased commands hand expiry to a detached worker. The worker claims at most
-  one attempt per hour per internal pool and limits the number of roots it
-  processes and the time it spends starting new work. It inventories existing
-  Barge output areas for marked roots, including those missed by a full registry.
-  It takes the checkout's use and binding locks without waiting. The registry
-  compacts moved and positively absent roots and clears row-limit incompleteness
-  when space returns. Scanning, eviction and compaction run outside the admission
-  and pool locks. A later background attempt sweeps Barge trash left by an
-  interrupted eviction.
+  one attempt per hour per internal pool, examines a bounded number of candidate
+  roots within a ten-second preview window and starts at most 64 evictions. It
+  inventories existing Barge output areas for marked roots, including those
+  missed by a full registry. It takes the checkout's use and binding locks
+  without waiting. The registry compacts moved and positively absent roots and
+  clears row-limit incompleteness when space returns. Scanning, eviction and
+  compaction run outside the admission and pool locks. A later background
+  attempt sweeps Barge trash left by an interrupted eviction.
+- **Bounded passes resume.** A root preview is a snapshot of one pass. Candidate
+  roots are walked in a stable `(path, id)` order. A pass that stops early, by
+  its deadline or its eviction batch, publishes the last root it examined as a
+  cursor in `prune-cursor.json` under the internal pool's `outputs/` directory.
+  The next bounded pass resumes after it and wraps at the end, so successive
+  automatic passes reach different roots instead of re-examining the same
+  prefix, and a full cycle examines every root the store holds. A missing or
+  unreadable cursor only restarts the walk; it never grants or removes
+  authority.
+- **A preview states its coverage.** The plan document
+  (`oxide.outputs.barge-prune/4`) carries `coverage.examined`,
+  `coverage.deferred` and `coverage.inventory_truncated`, and
+  `oxide outputs prune --dry-run` prints the same on stderr: either `examined N
+  output root(s)`, or that the plan is partial with how many roots it examined,
+  how many it deferred, and whether the area listing stopped early. A partial
+  plan stays valid for the roots it names; it never claims to be the whole set.
+- **Cost.** Each area is listed once through Barge's byte-free listing, which
+  already reads markers, pins, holds and activity. Examination then reads each
+  root's marker once for both identity and digest, reads the removable
+  registration once per pass instead of once per root, and memoises checkout
+  states for the pass so roots sharing a checkout do not repeat the volume and
+  ancestor lookups. `--plan` does not re-scan: it re-verifies each named root's
+  marker, area, activity, checkout location and writer custody under the
+  checkout locks before evicting it.
 - `oxide outputs prune --dry-run` previews the same candidates without writing
-  and prints a SHA-256. `oxide outputs prune --plan <file> --plan-sha256 <hex>`
+  and prints a SHA-256. It examines every candidate, so it never reports a
+  complete plan from a partial walk; its explicit budget only stops a wedged
+  volume. `oxide outputs prune --plan <file> --plan-sha256 <hex>`
   applies that exact plan, with identity, activity and custody checks before
   eviction. A historical registry with non-empty `intents` or
   `cancelled_overflow` refuses. A kept root or a failed trash deletion makes
