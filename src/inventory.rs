@@ -975,6 +975,16 @@ mod walk_observer {
             }
         }
 
+        /// How many of this scope's one-shot mutations have still to fire. A
+        /// test asserts one-shot behaviour from this state, never from how long
+        /// a second call took: a descheduled process would fail that.
+        pub(crate) fn pending(&self) -> usize {
+            self.mutations
+                .iter()
+                .filter(|mutation| !mutation.fired)
+                .count()
+        }
+
         pub(super) fn after_root_open(&mut self, path: &Path) {
             let Some(mutation) = self.mutations.iter_mut().find(|mutation| {
                 !mutation.fired
@@ -1265,22 +1275,22 @@ mod tests {
         });
         assert!(accepted, "a bounded delay injection was refused");
 
-        // One-shot: the first matching call waits, a second does not.
+        // One-shot: the first matching call waits, a second does not. The fired
+        // state proves the second call fired nothing, without depending on how
+        // quickly this process is scheduled.
         let mut hook = with_walk_mutations(&root, &spec(&delayed, 60), || {
             walk_observer::WalkHook::from_scope()
         })
         .expect("an accepted hook");
+        assert_eq!(hook.pending(), 1);
         let first = std::time::Instant::now();
         assert!(hook.before(&delayed, super::WalkPoint::ReadDir).is_none());
         let waited = first.elapsed();
-        let second = std::time::Instant::now();
+        assert_eq!(hook.pending(), 0, "the injection must fire exactly once");
         assert!(hook.before(&delayed, super::WalkPoint::ReadDir).is_none());
+        assert_eq!(hook.pending(), 0, "a fired injection must not fire again");
+        // A lower bound: a slow host only makes the injected delay easier to see.
         assert!(waited >= std::time::Duration::from_millis(40), "{waited:?}");
-        assert!(
-            second.elapsed() < std::time::Duration::from_millis(40),
-            "the injection fired twice: {:?}",
-            second.elapsed()
-        );
 
         // A delay longer than the walk's own bound produces a real
         // elapsed-deadline gap, not a fabricated one.

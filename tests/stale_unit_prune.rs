@@ -6,8 +6,9 @@
 //! units stay warm. It does not assert deletion of stale units, nor which mtimes
 //! one pass observed. Whether a unit is deleted depends on reads during the build
 //! window, and the host controls those reads. A pass may also stop at its own
-//! execution deadline, and then keeps the previous pass's observations; a loaded
-//! host reaches that state, so the record is not evidence of what this pass saw.
+//! execution deadline, so the record is not evidence of what one specific pass
+//! saw: the test settles a record for every unit first and then asserts the key
+//! sets, which hold whether the aged pass finished its walk or stopped early.
 //! Deletion outcomes and the recorded mtimes are asserted deterministically by the
 //! in-process tests in `src/bin/oxide/cargo_prune.rs` and
 //! `src/bin/oxide/store/prune_layout_v2_tests.rs`, through a test-only atime seam.
@@ -266,6 +267,35 @@ fn oxide_cli_warm_pass_closes_out_and_keeps_active_units_warm() {
     assert_eq!(active_units.len(), 2);
     let supported = host_reports_atime(scratch.path());
 
+    // A closeout pass is bounded, and a pass that reaches its own deadline stops
+    // before it has observed every unit. Settle the fixture's record first, so
+    // every unit has a prior observation; the assertions after the aged pass
+    // below then hold whether that pass finished its walk or stopped early.
+    if supported {
+        let settled_record = |pool: &Path| {
+            read_activity_record(pool).is_some_and(|record| record.units.len() >= all_units.len())
+        };
+        let mut settled = settled_record(&pool);
+        for _ in 0..3 {
+            if settled {
+                break;
+            }
+            let warm = run_oxide(scratch.path(), &checkout, &pool, &["build", "--offline"]);
+            assert!(
+                warm.status.success(),
+                "{}",
+                String::from_utf8_lossy(&warm.stderr)
+            );
+            settled = settled_record(&pool);
+        }
+        assert!(
+            settled,
+            "no closeout pass recorded all {} units across 3 warm builds: the pass \
+             deadline leaves no room to observe this fixture on this host",
+            all_units.len()
+        );
+    }
+
     // 3. Age every unit and checkout source, then run the warm pass.
     let old = SystemTime::now() - Duration::from_hours(720);
     let old_ms = now_ms() - 30 * 86_400 * 1000;
@@ -301,16 +331,21 @@ fn oxide_cli_warm_pass_closes_out_and_keeps_active_units_warm() {
                  its record, but none was written:\n{stderr3}"
             )
         });
-        // Every record key ends in the hash that names the unit's directory, and
-        // this run built every unit it names. Units this run did not build are
-        // never named, and every surviving unit is: a pass that stopped at its
-        // deadline keeps the previous pass's keys, which are these same units.
+        // A record names a unit by the hash of its directory, and this run built
+        // every unit it names. Every surviving unit is named too: a unit observed
+        // earlier keeps its key across a pass that stopped at its deadline, and a
+        // completed pass names every unit it did not prune. Ageing the units and
+        // their sources does not change either set.
         let recorded: BTreeSet<&str> = record
             .units
             .keys()
             .map(|key| key.rsplit('/').next().unwrap_or_default())
             .collect();
         let this_run: BTreeSet<String> = all_units.iter().map(|unit| unit_hash(unit)).collect();
+        assert!(
+            !recorded.is_empty(),
+            "the record names none of this run's units:\n{record:?}\n{stderr3}"
+        );
         for name in &recorded {
             assert!(
                 this_run.contains(*name),

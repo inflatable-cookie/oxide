@@ -1722,6 +1722,17 @@ mod tests {
         }
     }
 
+    /// A walk limit no host scheduling can reach, so a pass in process finishes
+    /// by construction instead of finishing because the host was fast enough.
+    /// `WalkBudget` compares real elapsed time against this limit, so a bounded
+    /// test limit is still a quiet-host dependency.
+    fn unbounded_walk_limits() -> Limits {
+        Limits {
+            max_elapsed: Duration::MAX,
+            ..test_limits()
+        }
+    }
+
     fn acquire_slot(store: &Store, key: &SlotKey) -> Lease {
         let mut waits = WaitAccounting::default();
         match store
@@ -1911,9 +1922,9 @@ mod tests {
     }
 
     /// The pass reports the newest mtime it saw per unit, so a reader of the
-    /// record can age a unit from the record alone. This is deterministic only
-    /// in process, where no pass deadline intervenes; the CLI test asserts the
-    /// keys instead (see `tests/stale_unit_prune.rs`).
+    /// record can age a unit from the record alone. This is deterministic in
+    /// process because the walk limit is unbounded here; the CLI test asserts the
+    /// keys instead, where the pass keeps its production deadline.
     #[test]
     fn a_completed_pass_records_the_newest_mtime_it_observed_per_unit() {
         let _seam = seam::scope();
@@ -1943,10 +1954,16 @@ mod tests {
         let recent_fp = touched.join("fingerprint/lib-touchedpkg");
         set_times(&recent_fp, recent, recent);
 
-        let session = prepare_with(&held.build_dir, test_limits()).expect("pre-build session");
+        let session =
+            prepare_with(&held.build_dir, unbounded_walk_limits()).expect("pre-build session");
         seam::simulate_read(&aged.join("fingerprint/lib-agedpkg"), SystemTime::now());
         seam::simulate_read(&recent_fp, SystemTime::now());
-        let report = finish_with(&held, store.control(), Some(session), test_limits());
+        let report = finish_with(
+            &held,
+            store.control(),
+            Some(session),
+            unbounded_walk_limits(),
+        );
         assert!(!report.stopped_by_bound);
 
         let record = activity_record(&store, &held);
@@ -1996,16 +2013,23 @@ mod tests {
         );
         let fingerprint = unit.join("fingerprint/lib-curpkg");
 
-        let session = prepare_with(&held.build_dir, test_limits()).expect("pre-build session");
+        let session =
+            prepare_with(&held.build_dir, unbounded_walk_limits()).expect("pre-build session");
         seam::simulate_read(&fingerprint, SystemTime::now());
-        let completed = finish_with(&held, store.control(), Some(session), test_limits());
+        let completed = finish_with(
+            &held,
+            store.control(),
+            Some(session),
+            unbounded_walk_limits(),
+        );
         assert!(!completed.stopped_by_bound);
         let observed =
             activity_record(&store, &held).units["debug/curpkg/fedcba9876543210"].observed_mtime_ms;
 
         let old = SystemTime::now() - Duration::from_hours(720);
         backdate_tree(&unit, old, old);
-        let session = prepare_with(&held.build_dir, test_limits()).expect("pre-build session");
+        let session =
+            prepare_with(&held.build_dir, unbounded_walk_limits()).expect("pre-build session");
         seam::simulate_read(&fingerprint, SystemTime::now());
         let mut spent = test_limits();
         spent.max_elapsed = Duration::from_nanos(1);
