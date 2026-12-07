@@ -1839,6 +1839,37 @@ mod tests {
     }
 
     #[test]
+    fn maintain_config_with_a_pass_budget_reads_through_the_storage_wrapper() {
+        // Barge PR #291 adds `budget_s` to `maintain-config.json`. Oxide never
+        // writes that file, but it opens the same account state, so a budgeted
+        // file written by a newer Barge must still read back through this
+        // wrapper. The old pin refused it as an unknown field.
+        let fixture = Fixture::new("storage-maintain-budget");
+        let path = fixture.storage.state_dir().join("maintain-config.json");
+        std::fs::write(
+            &path,
+            format!(
+                "{{\"schema\":{:?},\"budget_s\":300}}",
+                barge::maintain::MAINTAIN_CONFIG_SCHEMA
+            ),
+        )
+        .expect("maintain config");
+        let config = fixture.storage.barge().maintain_config().expect("config");
+        assert_eq!(config.budget_s, Some(300));
+        // Barge keeps `deny_unknown_fields`, so a genuinely unknown field is
+        // still refused rather than silently accepted.
+        std::fs::write(
+            &path,
+            format!(
+                "{{\"schema\":{:?},\"budget_s\":300,\"future_field\":true}}",
+                barge::maintain::MAINTAIN_CONFIG_SCHEMA
+            ),
+        )
+        .expect("maintain config");
+        assert!(fixture.storage.barge().maintain_config().is_err());
+    }
+
+    #[test]
     fn volume_read_skips_unparseable_entries_and_keeps_valid_volumes() {
         let fixture = Fixture::new("storage-unparseable-volume-entry");
         fixture.storage.declare(&fixture.pool()).unwrap();
