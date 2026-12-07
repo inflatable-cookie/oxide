@@ -371,6 +371,15 @@ fn bounded_plist(args: &[&str]) -> Result<serde_json::Value, String> {
 /// stdout. A timeout kills the child; output over the cap, a failure to
 /// read, or a non-zero exit is an error.
 fn bounded(program: &str, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    bounded_with_timeout(program, args, input, READ_TIMEOUT)
+}
+
+fn bounded_with_timeout(
+    program: &str,
+    args: &[&str],
+    input: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
     let mut child = Command::new(program)
         .args(args)
         .stdin(if input.is_some() {
@@ -403,7 +412,7 @@ fn bounded(program: &str, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>
             let _ = stdin.write_all(&input);
         });
     }
-    let deadline = Instant::now() + READ_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -498,7 +507,10 @@ mod tests {
         fs::create_dir_all(&dir).expect("fixture");
         let pidfile = dir.join("pid");
         let script = format!("sleep 30 & echo $! > {}; wait", pidfile.display());
-        assert!(bounded("/bin/sh", &["-c", &script], None).is_err());
+        assert!(
+            bounded_with_timeout("/bin/sh", &["-c", &script], None, Duration::from_secs(1))
+                .is_err()
+        );
         let pid: i32 = fs::read_to_string(&pidfile)
             .expect("the grandchild's pid")
             .trim()
@@ -523,10 +535,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("oxide-describe-held-{}", std::process::id()));
         fs::create_dir(&dir).expect("fresh fixture");
         let pidfile = dir.join("pid");
-        // The shell exits after about 3 s, while a background sleep keeps the pipe open.
-        let script = "sleep 20 & echo $! > \"$1\"; sleep 3";
+        // The shell exits after most of the deadline, while a grandchild holds the pipe.
+        let script = "sleep 20 & echo $! > \"$1\"; sleep 0.6";
         let started = Instant::now();
-        let result = bounded(
+        let result = bounded_with_timeout(
             "/bin/sh",
             &[
                 "-c",
@@ -535,11 +547,12 @@ mod tests {
                 pidfile.to_str().expect("UTF-8 path"),
             ],
             None,
+            Duration::from_secs(1),
         );
         let elapsed = started.elapsed();
         assert!(result.is_err(), "the held pipe must be refused");
         assert!(
-            elapsed < Duration::from_secs(7),
+            elapsed < Duration::from_millis(1400),
             "the output wait ran past the one deadline: {elapsed:?}"
         );
         let pid: i32 = fs::read_to_string(&pidfile)

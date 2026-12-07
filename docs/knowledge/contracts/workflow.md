@@ -1594,9 +1594,11 @@ proof ladders, reviewer-native sessions or qualification selectors exist.
 - The author runs `rust:compile`, `rust:compile-release` (with `-D warnings`),
   `rust:format` (`rust:format-write` while authoring), `docs:check` when docs
   change, and the covering unit and integration suite, `rust:barge-adoption`.
-- `rust:barge-adoption` runs serially in one private per-run directory under the
-  invoking `TMPDIR`. That directory is passed as `TMPDIR`, `TMP`, `TEMP` and the
-  fixture roots. It is removed only after success. A failed run keeps it. Effigy
+- `rust:barge-adoption` requires `cargo-nextest` and runs up to eight tests in
+  parallel, each in a separate process. This isolates process-wide environment,
+  umask and signal changes as well as fixtures keyed by process ID. One private
+  per-run directory under the invoking `TMPDIR` is passed as `TMPDIR`, `TMP`,
+  `TEMP` and the fixture roots. It is removed only after success. A failed run keeps it. Effigy
   owns the heavy-admission and 600-second deadline. Unit tests inject only the
   platform inputs that otherwise need boot-volume paths. Their file operations stay
   in the private fixture. Crash recovery, deletion and removable-media behaviour are
