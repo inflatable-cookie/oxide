@@ -358,62 +358,98 @@ mod tests {
             && value.is_some_and(|v| v.to_string_lossy().contains(RUNNER_ARG))));
     }
 
-    fn resolve_runner_exe(
-        exe: &Path,
-        cargo_target_dir: Option<&OsStr>,
-    ) -> Result<std::path::PathBuf, String> {
-        let candidate = if exe
+    fn test_profile_dir(exe: &Path) -> Option<&Path> {
+        if exe
             .parent()
             .is_some_and(|parent| parent.file_name() == Some(OsStr::new("deps")))
         {
-            exe.parent()
-                .and_then(Path::parent)
-                .map(|dir| dir.join("oxide"))
-        } else {
-            // Cargo 1.100 layout v2 places unit-test binaries under
-            // `<root>/<rel>/build/<pkg>/<hash>/out/<bin>`. In monolithic builds
-            // `<root>` is `<target>`, so `oxide` sits in `<dir>/oxide`; when Oxide
-            // separates `CARGO_BUILD_BUILD_DIR=<slot>/build`, `<root>` is `build/`
-            // and final binaries sit in `<target>/<rel>/oxide` (`<slot>/test-target`).
-            let profile_dir = exe
-                .parent()
-                .filter(|dir| dir.file_name() == Some(OsStr::new("out")))
-                .and_then(Path::parent)
-                .and_then(Path::parent)
-                .and_then(Path::parent)
-                .filter(|dir| dir.file_name() == Some(OsStr::new("build")))
-                .and_then(Path::parent);
-            profile_dir.and_then(|dir| {
-                let nearest_root = dir.ancestors().skip(1).find(|ancestor| {
-                    matches!(
-                        ancestor.file_name().and_then(OsStr::to_str),
-                        Some("target" | "build")
-                    )
-                });
-                let separated_build = nearest_root
-                    .filter(|root| root.file_name() == Some(OsStr::new("build")))
-                    .filter(|_| !cargo_target_dir.is_some_and(|td| dir.starts_with(td)));
-                if let Some(outer_build) = separated_build {
-                    let rel = dir.strip_prefix(outer_build).ok()?;
-                    if let Some(target_dir) = cargo_target_dir {
-                        Some(Path::new(target_dir).join(rel).join("oxide"))
-                    } else {
-                        outer_build
-                            .parent()
-                            .map(|slot| slot.join("test-target").join(rel).join("oxide"))
-                    }
-                } else {
-                    Some(dir.join("oxide"))
-                }
-            })
-        };
+            return exe.parent().and_then(Path::parent);
+        }
+        // Cargo 1.100 layout v2 places test binaries under `<root>/<rel>/build/<pkg>/<hash>/out/<bin>`.
+        exe.parent()
+            .filter(|dir| dir.file_name() == Some(OsStr::new("out")))
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .filter(|dir| dir.file_name() == Some(OsStr::new("build")))
+            .and_then(Path::parent)
+    }
 
-        let Some(runner_exe) = candidate else {
+    fn barge_slot_build_rel(profile_dir: &Path) -> Option<(&Path, &Path)> {
+        for depth in [1usize, 2] {
+            let mut root = profile_dir;
+            for _ in 0..depth {
+                root = root.parent()?;
+            }
+            let Some(slot) = root.parent() else {
+                continue;
+            };
+            let is_barge_slot = slot.join(oxide_storage::storage::ROOT_MARKER).is_file();
+            let has_target_markers =
+                root.join("CACHEDIR.TAG").is_file() || profile_dir.join(".cargo-lock").is_file();
+            if is_barge_slot && !has_target_markers {
+                let rel = profile_dir.strip_prefix(root).ok()?;
+                return Some((slot, rel));
+            }
+        }
+        None
+    }
+
+    fn resolve_runner_exe(
+        exe: &Path,
+        cargo_build_build_dir: Option<&OsStr>,
+        cargo_target_dir: Option<&OsStr>,
+    ) -> Result<std::path::PathBuf, String> {
+        let Some(profile_dir) = test_profile_dir(exe) else {
             return Err(format!(
                 "cannot resolve built oxide binary from test executable {}",
                 exe.display()
             ));
         };
+        let runner_exe = if let Some(build_dir) = cargo_build_build_dir
+            .map(Path::new)
+            .filter(|bd| profile_dir.starts_with(bd))
+        {
+            let rel = profile_dir.strip_prefix(build_dir).map_err(|_| {
+                format!(
+                    "cannot derive profile path from {} beneath {}",
+                    profile_dir.display(),
+                    build_dir.display()
+                )
+            })?;
+            if rel.as_os_str().is_empty() {
+                return Err(format!(
+                    "test executable {} has no profile subdirectory beneath {}",
+                    exe.display(),
+                    build_dir.display()
+                ));
+            }
+            if let Some(target_dir) = cargo_target_dir {
+                if profile_dir.starts_with(target_dir) {
+                    profile_dir.join("oxide")
+                } else {
+                    Path::new(target_dir).join(rel).join("oxide")
+                }
+            } else if let Some(slot) = build_dir
+                .parent()
+                .filter(|slot| slot.join(oxide_storage::storage::ROOT_MARKER).is_file())
+            {
+                slot.join("test-target").join(rel).join("oxide")
+            } else {
+                return Err(format!(
+                    "missing CARGO_TARGET_DIR for separated build directory {}",
+                    build_dir.display()
+                ));
+            }
+        } else if let Some((slot, rel)) = barge_slot_build_rel(profile_dir) {
+            cargo_target_dir
+                .map_or_else(|| slot.join("test-target"), std::path::PathBuf::from)
+                .join(rel)
+                .join("oxide")
+        } else {
+            profile_dir.join("oxide")
+        };
+
         if runner_exe.is_file() {
             Ok(runner_exe)
         } else {
@@ -437,56 +473,68 @@ mod tests {
         std::fs::create_dir_all(stale_checkout.parent().unwrap()).unwrap();
         std::fs::write(&stale_checkout, b"stale").unwrap();
 
-        // 1. Monolithic checkout/custom target layouts (both v1 `deps/` and v2 `build/.../out/`)
-        //    resolve `<target>/<profile>/oxide` only, even under an ancestor named `build`.
+        // 1. Monolithic checkout target layouts (both v1 `deps/` and v2 `build/.../out/`).
         let std_target_bin = root.join("checkout/target/debug/oxide");
         let std_deps_exe = root.join("checkout/target/debug/deps/oxide-1234");
         let std_v2_exe = root.join("checkout/target/debug/build/oxide-storage/abcd/out/oxide-abcd");
         assert_eq!(
-            resolve_runner_exe(&std_deps_exe, None).unwrap(),
+            resolve_runner_exe(&std_deps_exe, None, None).unwrap(),
             std_target_bin
         );
         assert_eq!(
-            resolve_runner_exe(&std_v2_exe, None).unwrap(),
+            resolve_runner_exe(&std_v2_exe, None, None).unwrap(),
             std_target_bin
         );
 
-        let repo_under_build_bin = root.join("build/repo/target/debug/oxide");
-        let repo_under_build_exe =
-            root.join("build/repo/target/debug/build/oxide-storage/abcd/out/oxide-abcd");
-        std::fs::create_dir_all(repo_under_build_bin.parent().unwrap()).unwrap();
-        std::fs::write(&repo_under_build_bin, b"repo-under-build").unwrap();
-        assert_eq!(
-            resolve_runner_exe(&repo_under_build_exe, None).unwrap(),
-            repo_under_build_bin
-        );
-
-        let missing_custom_exe =
-            root.join("custom/out/debug/build/oxide-storage/abcd/out/oxide-abcd");
-        let err = resolve_runner_exe(&missing_custom_exe, None).unwrap_err();
+        // 2. Monolithic target literally named `build` (`cargo test --target-dir build`)
+        //    with CARGO_TARGET_DIR unset must resolve `<checkout>/build/debug/oxide`
+        //    and reject missing binaries rather than looking in `test-target/`.
+        let mistaken_test_target = root.join("checkout/test-target/debug/oxide");
+        std::fs::create_dir_all(mistaken_test_target.parent().unwrap()).unwrap();
+        std::fs::write(&mistaken_test_target, b"unrelated").unwrap();
+        let build_target_exe =
+            root.join("checkout/build/debug/build/oxide-storage/abcd/out/oxide-abcd");
+        let err = resolve_runner_exe(&build_target_exe, None, None).unwrap_err();
         assert!(
-            err.contains("custom/out/debug/oxide"),
-            "expected missing custom target error, got: {err}"
+            err.contains("checkout/build/debug/oxide"),
+            "expected missing build-named target error, got: {err}"
+        );
+        let build_target_bin = root.join("checkout/build/debug/oxide");
+        std::fs::create_dir_all(build_target_bin.parent().unwrap()).unwrap();
+        std::fs::write(&build_target_bin, b"monolithic-build").unwrap();
+        assert_eq!(
+            resolve_runner_exe(&build_target_exe, None, None).unwrap(),
+            build_target_bin
         );
 
-        // 2. Leased <slot>/build/.../out layout fails when <slot>/test-target/.../oxide
-        //    is absent even though a stale checkout binary exists, and succeeds once present.
-        let slot_exe = root.join("slot/build/debug/build/oxide-storage/abcd/out/oxide-abcd");
-        let slot_bin = root.join("slot/test-target/debug/oxide");
-        let err = resolve_runner_exe(&slot_exe, None).unwrap_err();
+        // 3. Leased Barge slot (`slot/.barge-root.json`) without env vars fails when
+        //    `<slot>/test-target/.../oxide` is missing and ignores stale checkout binaries.
+        let slot_dir = root.join("slot");
+        std::fs::create_dir_all(&slot_dir).unwrap();
+        std::fs::write(slot_dir.join(oxide_storage::storage::ROOT_MARKER), b"{}").unwrap();
+        let slot_exe = slot_dir.join("build/debug/build/oxide-storage/abcd/out/oxide-abcd");
+        let slot_bin = slot_dir.join("test-target/debug/oxide");
+        let err = resolve_runner_exe(&slot_exe, None, None).unwrap_err();
         assert!(
             err.contains("slot/test-target/debug/oxide"),
             "expected missing slot test-target error, got: {err}"
         );
         std::fs::create_dir_all(slot_bin.parent().unwrap()).unwrap();
         std::fs::write(&slot_bin, b"current").unwrap();
-        assert_eq!(resolve_runner_exe(&slot_exe, None).unwrap(), slot_bin);
+        assert_eq!(resolve_runner_exe(&slot_exe, None, None).unwrap(), slot_bin);
 
-        // 3. Explicit CARGO_TARGET_DIR with separated build dir ignores both stale checkout
-        //    and stale <slot>/test-target when its own oxide binary is missing.
+        // 4. Explicit CARGO_BUILD_BUILD_DIR + CARGO_TARGET_DIR (even with arbitrary
+        //    names) ignores both stale checkout and stale `<slot>/test-target` when missing.
+        let separated_build = root.join("custom-intermediates");
+        let separated_exe = separated_build.join("debug/build/oxide-storage/abcd/out/oxide-abcd");
         let custom_target = root.join("custom-target");
         let custom_bin = custom_target.join("debug/oxide");
-        let err = resolve_runner_exe(&slot_exe, Some(custom_target.as_os_str())).unwrap_err();
+        let err = resolve_runner_exe(
+            &separated_exe,
+            Some(separated_build.as_os_str()),
+            Some(custom_target.as_os_str()),
+        )
+        .unwrap_err();
         assert!(
             err.contains("custom-target/debug/oxide"),
             "expected missing explicit CARGO_TARGET_DIR error, got: {err}"
@@ -494,7 +542,12 @@ mod tests {
         std::fs::create_dir_all(custom_bin.parent().unwrap()).unwrap();
         std::fs::write(&custom_bin, b"custom").unwrap();
         assert_eq!(
-            resolve_runner_exe(&slot_exe, Some(custom_target.as_os_str())).unwrap(),
+            resolve_runner_exe(
+                &separated_exe,
+                Some(separated_build.as_os_str()),
+                Some(custom_target.as_os_str()),
+            )
+            .unwrap(),
             custom_bin
         );
     }
@@ -505,9 +558,14 @@ mod tests {
     fn oxide_test_and_nextest_restore_temp_after_build() {
         use crate::cargo_layout::support::Fixture;
         let exe = std::env::current_exe().unwrap();
+        let cargo_build_dir = std::env::var_os("CARGO_BUILD_BUILD_DIR");
         let cargo_target_dir = std::env::var_os("CARGO_TARGET_DIR");
-        let runner_exe = resolve_runner_exe(&exe, cargo_target_dir.as_deref())
-            .unwrap_or_else(|error| panic!("{error}"));
+        let runner_exe = resolve_runner_exe(
+            &exe,
+            cargo_build_dir.as_deref(),
+            cargo_target_dir.as_deref(),
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
         let commands = Command::new("cargo").arg("--list").output().unwrap();
         assert!(commands.status.success(), "cargo --list failed");
         let has_nextest = String::from_utf8_lossy(&commands.stdout)
