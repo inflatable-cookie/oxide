@@ -29,6 +29,8 @@ const CLOSE_BOUND: Duration = Duration::from_secs(10);
 
 enum Source {
     Statfs(PathBuf),
+    #[cfg(all(debug_assertions, feature = "test-fixture-pools"))]
+    Fixture,
     /// A removable pool's mount root and the uuid bound when the build
     /// started (`None`: it did not bind, so the first poll stops).
     Volume {
@@ -68,6 +70,13 @@ impl Watchdog {
                 GRACE,
                 CLOSE_BOUND,
             );
+        }
+        #[cfg(all(debug_assertions, feature = "test-fixture-pools"))]
+        if payload
+            .parent()
+            .is_some_and(crate::store::fixture_pool_parent)
+        {
+            return Self::new(Source::Fixture, GRACE, CLOSE_BOUND);
         }
         Self::new(Source::Statfs(payload.to_path_buf()), GRACE, CLOSE_BOUND)
     }
@@ -195,6 +204,8 @@ impl Watchdog {
         );
         let source = match self.source {
             Source::Statfs(_) | Source::Volume { .. } => "",
+            #[cfg(all(debug_assertions, feature = "test-fixture-pools"))]
+            Source::Fixture => " (fixture pool)",
             #[cfg(debug_assertions)]
             Source::Injected(_) => " (injected test readings)",
         };
@@ -208,6 +219,8 @@ impl Watchdog {
     fn sample(&self) -> Option<u64> {
         match &self.source {
             Source::Statfs(path) => available_bytes(path),
+            #[cfg(all(debug_assertions, feature = "test-fixture-pools"))]
+            Source::Fixture => Some(HOST_RESERVE_BYTES + MARGIN_BYTES),
             Source::Volume { mount, uuid } => oxide_storage::storage::OxideOs
                 .volume_identity(mount)
                 .ok()

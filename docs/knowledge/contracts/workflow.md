@@ -1030,8 +1030,14 @@ proc macros and `oxide run` programs keep the selected build temp.
   size walk. Fresh-slot admission prepares missing idle sizes and custody
   outside both locks, then verifies the observations against the current ledger.
   See [admission observations](local-lease.md#admission-observations-oxide317).
-- **Host reserve:** no pool is created below 20 GiB of free space. A supervised
-  build samples the pool filesystem about once a second. At 22 GiB free (the 20 GiB
+- **Host reserve:** no real pool is created below 20 GiB of free space. The ordinary
+  test suite enables a debug-only `test-fixture-pools` feature that substitutes
+  the creation and watchdog thresholds only when the pool resolves inside the
+  validated `OXIDE_TEST_INTERNAL_ROOT`. The root must be canonical, absolute,
+  outside the checkout, and not a filesystem root; symlink escapes are excluded.
+  Ordinary builds do not enable the feature, and release builds exclude the seam
+  even if enabled. Explicit free-space and watchdog injections for reserve tests take precedence.
+  A supervised build samples the pool filesystem about once a second. At 22 GiB free (the 20 GiB
   reserve plus a 2 GiB margin) it stops the owned process group. The stop is an
   ordinary failed command: TERM, a grace period, then KILL, applied only to the
   owned group. The lease is released only after positive closure. The margin is a

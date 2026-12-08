@@ -36,6 +36,10 @@ pub(super) fn free_bytes_for_creation(parent: &Path) -> Option<u64> {
     {
         return Some(injected);
     }
+    #[cfg(all(debug_assertions, feature = "test-fixture-pools"))]
+    if fixture_pool_parent(parent) {
+        return Some(HOST_RESERVE_BYTES);
+    }
     statfs(parent).and_then(|sample| {
         #[cfg(target_os = "macos")]
         let block = u64::from(sample.f_bsize);
@@ -43,6 +47,37 @@ pub(super) fn free_bytes_for_creation(parent: &Path) -> Option<u64> {
         let block = u64::try_from(sample.f_bsize).ok()?;
         sample.f_bavail.checked_mul(block)
     })
+}
+
+// This code is absent from ordinary builds. The test-only feature is enabled
+// by the suite, and the root is supplied by its isolated fixture harness.
+#[cfg(all(debug_assertions, feature = "test-fixture-pools"))]
+pub(crate) fn fixture_pool_parent(parent: &Path) -> bool {
+    let Some(root) = std::env::var_os("OXIDE_TEST_INTERNAL_ROOT") else {
+        return false;
+    };
+    fixture_parent_is_scoped(parent, Path::new(&root))
+}
+
+#[cfg(all(debug_assertions, feature = "test-fixture-pools"))]
+fn fixture_parent_is_scoped(parent: &Path, root: &Path) -> bool {
+    if !root.is_absolute() {
+        return false;
+    }
+    let Ok(canonical_root) = fs::canonicalize(root) else {
+        return false;
+    };
+    let Ok(checkout) = fs::canonicalize(env!("CARGO_MANIFEST_DIR")) else {
+        return false;
+    };
+    if root != canonical_root
+        || !canonical_root.is_dir()
+        || canonical_root.parent().is_none()
+        || canonical_root.starts_with(checkout)
+    {
+        return false;
+    }
+    fs::canonicalize(parent).is_ok_and(|parent| parent.starts_with(canonical_root))
 }
 
 pub(super) fn create_pool(path: &Path, budget: u64) -> Result<(), String> {
@@ -902,6 +937,33 @@ mod tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::PathBuf;
+
+    #[cfg(all(debug_assertions, feature = "test-fixture-pools"))]
+    #[test]
+    fn fixture_pool_scope_rejects_escape_and_invalid_roots() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = fixture("reserve-scope");
+        let root = fixture.path().join("root");
+        let nested = root.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        symlink(fixture.path(), root.join("escape")).unwrap();
+        symlink(&root, fixture.path().join("alias")).unwrap();
+        assert!(fixture_parent_is_scoped(&root, &root));
+        assert!(fixture_parent_is_scoped(&nested, &root));
+        assert!(!fixture_parent_is_scoped(fixture.path(), &root));
+        assert!(!fixture_parent_is_scoped(&root.join("escape"), &root));
+        assert!(!fixture_parent_is_scoped(
+            &root,
+            &fixture.path().join("alias")
+        ));
+        assert!(!fixture_parent_is_scoped(&root, Path::new("/")));
+        assert!(!fixture_parent_is_scoped(&root, Path::new("relative")));
+        assert!(!fixture_parent_is_scoped(
+            &root,
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+        ));
+    }
 
     struct Fixture(PathBuf);
 
