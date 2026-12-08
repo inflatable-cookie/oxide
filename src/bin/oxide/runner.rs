@@ -48,7 +48,7 @@ pub(crate) fn run_invocation(invocation: Invocation) -> Result<u8, String> {
     let front_door = timing::span(Phase::FrontDoor);
     if let Some(cache) = barge_slot()? {
         drop(front_door);
-        return run_barge_slot(invocation, &cache);
+        return run_barge_slot(invocation, &cache, None);
     }
     // A malformed platform request is refused before any effect.
     let platform = platform::select(&invocation, |name| std::env::var_os(name))?;
@@ -84,7 +84,7 @@ fn slot_vars(work: Option<OsString>, cache: Option<OsString>) -> Option<PathBuf>
     cache.filter(|value| !value.is_empty()).map(PathBuf::from)
 }
 
-fn barge_slot() -> Result<Option<PathBuf>, String> {
+pub(crate) fn barge_slot() -> Result<Option<PathBuf>, String> {
     let cache = slot_vars(
         std::env::var_os("BARGE_WORK_DIR"),
         std::env::var_os("BARGE_CACHE_DIR"),
@@ -95,7 +95,11 @@ fn barge_slot() -> Result<Option<PathBuf>, String> {
     Ok(cache)
 }
 
-fn run_barge_slot(mut invocation: Invocation, cache: &Path) -> Result<u8, String> {
+pub(crate) fn run_barge_slot(
+    mut invocation: Invocation,
+    cache: &Path,
+    final_target: Option<&Path>,
+) -> Result<u8, String> {
     if let Some(platform) = invocation
         .platform
         .as_deref()
@@ -152,14 +156,25 @@ fn run_barge_slot(mut invocation: Invocation, cache: &Path) -> Result<u8, String
         }
         cargo_build_command(&invocation)
     };
-    command
-        .env("CARGO_TARGET_DIR", cache.join("target"))
-        .env_remove("CARGO_BUILD_BUILD_DIR")
-        .env_remove("CARGO_BUILD_TARGET_DIR");
-    if let Some(shared) =
-        std::env::var_os("BARGE_SHARED_CACHE_DIR").filter(|value| !value.is_empty())
-    {
-        command.env("CARGO_HOME", PathBuf::from(shared).join("cargo"));
+    command.env_remove("CARGO_BUILD_TARGET_DIR");
+    if let Some(target) = final_target {
+        // Keep fresh final files separate from the Barge-owned intermediate
+        // cache. A zigbuild can never reuse a plain build or another floor's
+        // intermediates, even when Barge puts them in the same slot.
+        let build = zigbuild.as_ref().map_or_else(
+            || "oxide-build".to_owned(),
+            |recipe| format!("oxide-build-{}", identity::digest(&recipe.identity())),
+        );
+        command
+            .env("CARGO_TARGET_DIR", target)
+            .env("CARGO_BUILD_BUILD_DIR", cache.join(build));
+    } else {
+        command
+            .env("CARGO_TARGET_DIR", cache.join("target"))
+            .env_remove("CARGO_BUILD_BUILD_DIR");
+    }
+    if let Some(home) = barge_cargo_home() {
+        command.env("CARGO_HOME", home);
     }
     apply_recipe(&mut command, invocation.profile);
     let kache_candidate = crate::config::compiler_cache_mode_from_env(
@@ -239,6 +254,11 @@ fn run_barge_slot(mut invocation: Invocation, cache: &Path) -> Result<u8, String
         budget::report_stop(origin);
     }
     let code = status.map_or(1, process::exit_code);
+    let code = if closed || final_target.is_none() {
+        code
+    } else {
+        1
+    };
     let code = process::received_signal().map_or(code, process::signal_exit_code);
     let code = budget::exit_code(code);
     let outcome = if !closed {
@@ -265,6 +285,12 @@ fn run_barge_slot(mut invocation: Invocation, cache: &Path) -> Result<u8, String
         code,
     );
     Ok(code)
+}
+
+pub(crate) fn barge_cargo_home() -> Option<PathBuf> {
+    std::env::var_os("BARGE_SHARED_CACHE_DIR")
+        .filter(|value| !value.is_empty())
+        .map(|shared| PathBuf::from(shared).join("cargo"))
 }
 
 fn run_session(
@@ -1559,6 +1585,7 @@ fn pick_run_target(invocation: &mut Invocation) -> Result<Option<u8>, String> {
     }
     match identity::run_pick(
         CARGO,
+        None,
         invocation.manifest_path.as_deref(),
         invocation.package.as_deref(),
     )? {
@@ -3136,6 +3163,7 @@ mod tests {
             platform: None,
             run_result: None,
             glibc: None,
+            artifacts: Vec::new(),
         }
     }
 

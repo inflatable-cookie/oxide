@@ -321,3 +321,49 @@ fn help_drops_the_glibc_option_before_asking_cargo() {
         "build --help\n"
     );
 }
+
+#[test]
+fn remote_prepare_checks_the_synced_toolchain_before_cargo_fetch() {
+    let fixture = Fixture::new();
+    let cache = fixture.root().join("cache");
+    fs::create_dir(&cache).unwrap();
+    let data = json!({
+        "workspace": "",
+        "paths": [format!("target/{LINUX}/release/app")],
+        "args": ["--target", LINUX, "--release", "--glibc", "2.35", "--bin", "app"]
+    })
+    .to_string();
+    let prepare = |workspace: &str| {
+        let mut command = fixture.oxide(
+            workspace,
+            &[
+                "__oxide-barge-build-prepare",
+                &data,
+                "cargo",
+                "fetch",
+                "--locked",
+            ],
+        );
+        command
+            .env("BARGE_WORK_DIR", fixture.root().join(workspace))
+            .env("BARGE_CACHE_DIR", &cache);
+        command
+    };
+
+    let refused = prepare("pinned").output().unwrap();
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(86), "{stderr}");
+    assert!(
+        stderr.contains(&format!("rustup target add --toolchain {PINNED} {LINUX}")),
+        "{stderr}"
+    );
+    assert!(!fixture.root().join("cargo.log").exists());
+    assert!(!fixture.pool().exists());
+
+    succeed(prepare("default"));
+    assert_eq!(
+        fs::read_to_string(fixture.root().join("cargo.log")).unwrap(),
+        "fetch --locked\n"
+    );
+    assert!(!fixture.pool().exists());
+}

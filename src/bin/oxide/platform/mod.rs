@@ -1,10 +1,11 @@
-//! Platform runs (oxide#384): a command that only verifies may run on a
-//! machine Barge resolves, and may record its result.
+//! Platform runs: build or verify on a machine Barge resolves, and record
+//! the result or return declared build artifacts.
 //!
 //! Barge resolves placement and executes remote runs; Oxide builds the request
 //! and maps the result. A remote run takes no local slot or build permit.
 //! Owning contract: `docs/knowledge/contracts/workflow.md`, "Platform runs".
 
+mod artifacts;
 mod command;
 pub(crate) mod constraint;
 mod paths;
@@ -16,6 +17,7 @@ mod submodule;
 mod tests;
 mod workspace;
 
+pub(crate) use artifacts::{execute_build, prepare_build, BUILD_COMMAND, BUILD_PREPARE};
 pub(crate) use record::LocalRecord;
 
 use crate::cli::{self, Invocation};
@@ -129,7 +131,7 @@ pub(crate) fn select(
 ) -> Result<Option<Selection>, String> {
     let set = |name: &str| variable(name).filter(|value| !value.is_empty());
     let requested = invocation.platform.as_deref();
-    let modelled = cli::verifies(&invocation.command, &invocation.cargo_args);
+    let modelled = cli::takes_platform(&invocation.command, &invocation.cargo_args);
     let remote_requested = requested.is_some_and(|value| value != "local");
     let exec = if invocation.command == "exec" && remote_requested {
         command::ExecCargo::parse(&invocation.tool, &variable)
@@ -213,9 +215,11 @@ struct Host<'a> {
     interrupted: &'a (dyn Fn() -> Option<i32> + Sync),
     /// Whether the outer session this command joined has ended.
     outer_ended: &'a (dyn Fn() -> bool + Sync),
+    nested: bool,
     /// Open the local pool only if Barge first tries to reserve host capacity.
     /// Joined sessions use the outer session's permit route instead.
     open_pool: Option<&'a dyn Fn() -> Result<Selected, String>>,
+    output_store: &'a dyn Fn() -> Result<Option<Store>, String>,
     transport: &'a dyn remote::Transport,
     /// The local release a remote run names on the machine, or why none can be named.
     local_release: &'a dyn Fn() -> Result<String, String>,
@@ -263,7 +267,9 @@ pub(crate) fn run(
         windows: Windows::current(),
         interrupted: &process::received_signal,
         outer_ended: &outer_ended,
+        nested: joined.is_some(),
         open_pool: joined.is_none().then_some(&open_pool),
+        output_store: &crate::outputs::output_store,
         transport: &remote::Machines,
         local_release: &local_release,
         #[cfg(test)]
@@ -304,7 +310,12 @@ fn dispatch(
     account: impl FnOnce() -> Result<Barge, String>,
 ) -> Result<Dispatch, String> {
     let started = Instant::now();
-    if let Some(path) = &selection.run_result {
+    let can_place_build = invocation.command == "build"
+        && selection
+            .platform
+            .as_ref()
+            .is_some_and(|(_, requirement)| requirement.platform != PlatformConstraint::Local);
+    if let Some(path) = selection.run_result.as_ref().filter(|_| !can_place_build) {
         record::clear(path)?;
     }
     let run_result = selection.run_result;
@@ -372,7 +383,7 @@ fn dispatch(
         // Set from the snapshot below, once the tree is known.
         submodules: None,
     };
-    let snapshot = match source::snapshot(&root, source::Purpose::Platform) {
+    let mut snapshot = match source::snapshot(&root, source::Purpose::Platform) {
         Ok(snapshot) => snapshot,
         Err(source::SnapshotError::Refused(reason)) => {
             let refusal = refused_platform(&text, &reason, "run without a platform");
@@ -385,6 +396,11 @@ fn dispatch(
                 LocalFallback::Eligible(display) => {
                     let _ = writeln!(host.stderr, "oxide: {reason}; running locally instead");
                     let display = display.map(|lease| HeldDisplay::new(barge, lease));
+                    if can_place_build {
+                        if let Some(path) = &run_result {
+                            record::clear(path)?;
+                        }
+                    }
                     return finish_local_dispatch(
                         run_result, invocation, &directory, text, None, display,
                     );
@@ -394,6 +410,26 @@ fn dispatch(
         }
         Err(source::SnapshotError::Failed(error)) => admitted!(Err(error)),
     };
+    let artifacts = if can_place_build {
+        Some(admitted!(artifacts::Plan::select(
+            invocation,
+            &root,
+            &host.cwd,
+            &host.environment,
+            &source::Tree::new(&root, &snapshot.tree),
+        )))
+    } else {
+        None
+    };
+    if let (Some(artifacts), Some(path)) = (&artifacts, &run_result) {
+        artifacts.check_record(path)?;
+        if record::clear(path)? && paths::resolve(path).starts_with(&root) {
+            // The first snapshot located the workspace for the collision
+            // check. Do not send a previous result as a source change.
+            snapshot = admitted!(source::snapshot(&root, source::Purpose::Platform)
+                .map_err(|error| error.to_string()));
+        }
+    }
     request.source = RunSource {
         repo: snapshot.repo.clone(),
         base: snapshot.base.clone(),
@@ -467,6 +503,7 @@ fn dispatch(
                 requested_platform: &text,
                 started,
                 waited,
+                artifacts: artifacts.as_ref(),
             };
             match remote::run(host, &barge, lease, &mut request, &run)? {
                 remote::Ended::Exit(code) => Ok(Dispatch::Exit(code)),

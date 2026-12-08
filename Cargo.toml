@@ -33,6 +33,7 @@ longhorn-storage-layout = { version = "0.7.0", git = "https://github.com/inflata
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.157"
 sha2 = "=0.11.3"
+tempfile = "=3.27.0"
 
 [dev-dependencies]
 barge = { version = "0.1.0", git = "https://github.com/inflatable-cookie/barge", rev = "6e5c48c3d4384edb8992313d9d22e005ebd87fcf", features = ["testing"] }

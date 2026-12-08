@@ -96,9 +96,9 @@ These surfaces were deliberately kept in the 2026-12-04 red-pen pass:
   debug information in the quick profile.
 - Legacy whole-target output links remain supported provisionally until existing
   checkouts, including Acowtancy, migrate to profile member links.
-- Direct `oxide --platform` stays as the verification interface; remote runs
-  invoke in-slot `oxide`, keeping the same Oxide command policy on either
-  placement.
+- Direct `oxide --platform` places builds and verification through Barge.
+  Remote runs invoke in-slot Oxide. The workflow contract covers returned
+  artifacts.
 
 ## Storage invariants
 

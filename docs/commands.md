@@ -74,13 +74,15 @@ oxide build --release --target aarch64-unknown-linux-gnu --glibc 2.35
 
 ## Platform runs
 
-`check`, `clippy`, `test` and `nextest run` can run on another platform or machine through [Barge](https://github.com/inflatable-cookie/barge):
+`build`, `check`, `clippy`, `test` and `nextest run` can run on another platform or machine through [Barge](https://github.com/inflatable-cookie/barge).
 
 ```sh
 oxide check --workspace --platform linux-x86_64
 oxide test --platform linux-any
 oxide exec --platform linux-any -- cargo nextest run --workspace
 oxide test --platform any --run-result result.json
+oxide build --release --bin effigy --target aarch64-unknown-linux-gnu --glibc 2.35 \
+  --platform linux+label=cross-aarch64-gnu
 ```
 
 - Platform constraints include `os-arch` (`linux-x86_64`, `darwin-arm64`),
@@ -92,9 +94,10 @@ oxide test --platform any --run-result result.json
 - Path options such as `--manifest-path` and nextest's `--config-file` are rewritten for the machine. Any other absolute or outside-the-checkout path refuses, and most environment variables are never sent.
 - `--admission-budget` covers placement and preparation, including the wait for a machine or a host build permit. `--execution-budget` bounds the run.
 - **75** means the machine failed and this host cannot stand in. **76** means the result is unknown: check `barge run status` before running it again.
-- `--run-result <path>`, or `OXIDE_RUN_RESULT`, writes the result as JSON for direct `oxide check`, `clippy`, `test` and `nextest run`, for local runs too.
+- `--run-result <path>`, or `OXIDE_RUN_RESULT`, writes the result as JSON for direct builds and verification commands, for local runs too.
 - `exec` can place direct Cargo verification commands. Other wrapped commands stay here. On a machine, wrapper variables such as `CARGO_TARGET_DIR` stay behind, and the machine places the build and target directories.
-- `build`, `run` and other commands that need their outputs here refuse `--platform`.
+- Remote builds return verified files to the workspace. Name binaries with `--bin` or examples with `--example`. A single binary or the package's `default-run` can be inferred. Use repeatable `--artifact <workspace-relative-file>` to name the full set of files to return for other builds. Files outside `target/` must be Git-ignored.
+- `run` and other commands that need their outputs here refuse `--platform`.
 
 The full rules are in the [workflow contract](knowledge/contracts/workflow.md#platform-runs).
 

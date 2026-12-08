@@ -338,6 +338,9 @@ pub(super) fn build(
         if invocation.no_dep_debug {
             command_line.push(cli::NO_DEP_DEBUG.to_owned());
         }
+        if let Some(glibc) = &invocation.glibc {
+            command_line.extend([crate::cross::GLIBC.to_owned(), glibc.clone()]);
+        }
         command_line.extend(cargo_options.into_iter().skip(1).filter(|argument| {
             !(invocation.profile == Profile::Release && argument == "--release")
         }));
@@ -572,7 +575,10 @@ fn refuse_local_path(what: &str, name: &str, value: &str) -> Result<(), String> 
 
 /// The nearest `Cargo.toml` from `nested` up to the root, as the upload holds
 /// it, relative to the root.
-fn nearest_manifest(uploaded: &source::Tree<'_>, nested: &Path) -> Result<Option<PathBuf>, String> {
+pub(super) fn nearest_manifest(
+    uploaded: &source::Tree<'_>,
+    nested: &Path,
+) -> Result<Option<PathBuf>, String> {
     for directory in nested.ancestors() {
         let manifest = directory.join("Cargo.toml");
         let name = manifest

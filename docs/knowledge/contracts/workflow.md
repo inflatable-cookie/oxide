@@ -508,8 +508,9 @@ other threads counts only while the command waits for it.
 
 ## Cross builds
 
-`oxide build --target <triple>` is a leased local build. Outputs are at
-`target/<triple>/<profile>`.
+`oxide build --target <triple>` uses a local lease by default. Outputs are at
+`target/<triple>/<profile>`. A [platform build](#returning-build-artifacts) can
+return those files from a Barge machine.
 
 ### The `--glibc` recipe
 
@@ -596,8 +597,8 @@ ignore fields they do not know.
 
 ## Platform runs
 
-`check`, `clippy`, `test` and `nextest run` can verify on another platform or
-machine. `--platform <constraint>` asks for it. With no flag, behaviour is
+`build`, `check`, `clippy`, `test` and `nextest run` can run on another
+platform or machine. `--platform <constraint>` asks for it. With no flag, behaviour is
 unchanged. Barge resolves the placement
 and executes a remote run; Oxide builds the request and maps the result
 ([`platform/`](../../../src/bin/oxide/platform/mod.rs)).
@@ -717,6 +718,9 @@ capability.
     with rewritten Cargo options and any trailing `--` arguments.
   - External `nextest run` invokes `oxide nextest run ... [--no-dep-debug]`
     with rewritten options and any trailing `--` arguments.
+  - Builds use Oxide's in-slot build entry point with the rewritten Cargo
+    options and declared files. Both sides need an Oxide version that supports
+    remote builds.
   - Remote `exec` invokes
     `oxide exec --profile <quick|debug|release> [--manifest-path <path>] -- cargo [+toolchain] ...`
     with the wrapped Cargo options checked and rewritten. Put any Cargo
@@ -725,12 +729,12 @@ capability.
     `--execution-budget`, `--budget-events`) are stripped from the remote argv;
     `RunRequest.budget` bounds the remote run.
   - Remote in-slot `oxide` owns `CARGO_TARGET_DIR`, `CARGO_HOME`,
-    `CARGO_BUILD_BUILD_DIR` clearing, the `CARGO_PROFILE_DEV_*` recipe and
+    `CARGO_BUILD_BUILD_DIR`, the `CARGO_PROFILE_DEV_*` recipe and
     `RUSTC_WRAPPER`/Kache policy, so the host does not inject `--config` profile
     recipes or `RUSTC_WRAPPER=""` on the remote command.
-- `RunRequest.command` runs `oxide` directly without a `sh -c` launcher; Barge
-  applies `RunRequest.cwd` directly to both phases. The `prepare` phase runs
-  through `sh -c` with an explicit launcher that exports Barge's places as
+- Barge applies `RunRequest.cwd` directly to both phases. The verification
+  `prepare` phase uses a shell launcher and build preparation uses the
+  in-slot Oxide entry point. Both set Barge's places as
   Cargo's variables (`CARGO_TARGET_DIR=$BARGE_CACHE_DIR/target`,
   `CARGO_HOME=$BARGE_SHARED_CACHE_DIR/cargo` and
   `CARGO_NET_GIT_FETCH_WITH_CLI=true`), so Barge's Git URL rewrite and
@@ -750,8 +754,9 @@ capability.
   directory. Globs match whole path components (`*`, `?`, `[...]`, `**`). A
   pattern that uses other syntax, such as braces or escapes, matches only its
   literal text, so a package it was meant to list is refused unless another rule
-  places it. No local Cargo runs, so the requested toolchain need not be installed
-  here, and an ignored manifest neither joins nor blocks a workspace. A package
+  places it. An ignored manifest neither joins nor blocks a workspace. Only
+  automatic default-binary inference for a build runs local Cargo metadata.
+  Explicit selections can use a toolchain installed only on the machine. A package
   the upload's manifests place in no workspace is refused before the run, as the
   command would refuse it.
   The machine's rustup and Cargo tools come from operator-mounted, read-only
@@ -829,7 +834,8 @@ platform and every requested capability need (acquiring a host display lease
 when needed). A qualifying host runs the command locally, and any other host
 exits 75 with the stage and reason. Barge reports a prepare that exits
 non-zero with that phase's own exit status, so Oxide reads `failed_stage`
-rather than the exit status, which is never returned as the command's.
+rather than treating the exit status as the command's. The build readiness
+refusal is an ordinary Oxide error.
 Output from prepare does not count as the command having started, so an
 admission window that closes during prepare still ends the wait.
 
@@ -861,6 +867,7 @@ the call ends.
 | `Cancelled` | 130 |
 | `BudgetExpired` | 125 (execution budget) |
 | Capacity wait or preparation outlasting admission | 124 (admission budget) |
+| Build readiness refusal or artifact return failure | 1 |
 | `Infrastructure`, host matches platform and needs | runs here instead (holding a host display lease when needed) |
 | `Infrastructure` otherwise | 75, with the stage and reason |
 | Unconfirmed after start | 76 |
@@ -883,11 +890,44 @@ concrete `os-arch`, and the wake time and any capacity wait appear only when
 there were some. A platform-placed local run also records `platform <requested>`
 in the local summary note and `requested_platform` in `--run-result`.
 
+### Returning build artifacts
+
+- Each `--bin` or `--example` names a file under the workspace's target
+  profile. Quick and debug use `debug`, release uses `release`, and an
+  explicit target adds its triple before the profile. Without a selector,
+  Oxide asks local Cargo metadata for the single binary or `default-run`, as
+  for `oxide run`. Ambiguous selections refuse before placement. A repeatable
+  `--artifact <path>` gives the complete set instead, including for target
+  layouts that need an explicit filename. Paths name final regular files
+  relative to the workspace. Git must ignore generated files outside `target/`.
+  An explicit local placement uses the original Cargo build options.
+- Readiness runs before Cargo runs on the placed machine, as the first step
+  of Barge's prepare phase. It uses the synced workspace's toolchain and
+  the same [target and glibc checks](#readiness-before-a-lease) as a local
+  build. A refusal names the machine and prints the fix, returns Barge's
+  lease and exits 1 without a fetch, a build or a fallback.
+- On the machine, Cargo puts final target files in a fresh directory inside
+  Barge's synced checkout. Its intermediates stay in the slot cache, with
+  separate zigbuild recipe identities. Barge collects the requested files and
+  their executable flags after the build. Each file is limited to 256 MiB and
+  the collection to 768 MiB for up to 32 requested files. See the pinned
+  [Barge output contract](https://github.com/inflatable-cookie/barge/blob/6e5c48c3d4384edb8992313d9d22e005ebd87fcf/docs/knowledge/runs.md#declared-outputs).
+- Every requested file must be collected and pass Barge's size and digest
+  verification before Oxide publishes any of them. Oxide restores executable
+  permissions and atomically renames each verified file into place. Publication
+  uses checkout custody and verifies existing owned roots and their links.
+  A placement that would need a new or changed link refuses. Bind that member
+  with a local Oxide command before retrying.
+
 ### Run result
 
 `--run-result <path>`, or `OXIDE_RUN_RESULT`, writes Barge's `RunResult` JSON,
 including `source_mode` for a seed, bundle or archive and `image` when the
 machine used an operator-configured image.
+A remote build includes Barge's `outputs` records and an `artifact_paths`
+map from Barge's collection paths to workspace-relative filenames. These
+records describe collection on the machine. A return or publication failure
+is reported in the caller's diagnostic and exit code.
 A local run records machine `local`, its source tree, an empty log and
 `image: None`. Only a confirmed outcome is recorded: an earlier record at the
 path is removed at the start, and any other file there refuses. It needs a Git

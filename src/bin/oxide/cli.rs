@@ -163,7 +163,12 @@ impl Profile {
 
 pub(crate) const PLATFORM: &str = "--platform";
 pub(crate) const RUN_RESULT: &str = "--run-result";
-pub(crate) const PLATFORM_COMMANDS: &str = "check, clippy, test and nextest run";
+pub(crate) const ARTIFACT: &str = "--artifact";
+pub(crate) const PLATFORM_COMMANDS: &str = "build, check, clippy, test and nextest run";
+
+pub(crate) fn takes_platform(command: &str, cargo_args: &[OsString]) -> bool {
+    command == "build" || verifies(command, cargo_args)
+}
 
 /// Whether a leased command only verifies, so it may run on another platform
 /// and record a run result. Everything else produces artifacts needed here.
@@ -216,9 +221,20 @@ pub(crate) fn take_value_flag(
     args: &mut Vec<OsString>,
     flag: &str,
 ) -> Result<Option<OsString>, String> {
+    let mut values = take_value_flags(args, flag)?;
+    if values.len() > 1 {
+        return Err(format!("{flag} may be given only once"));
+    }
+    Ok(values.pop())
+}
+
+pub(crate) fn take_value_flags(
+    args: &mut Vec<OsString>,
+    flag: &str,
+) -> Result<Vec<OsString>, String> {
     use std::os::unix::ffi::OsStrExt;
     let prefix = format!("{flag}=");
-    let mut value = None;
+    let mut values = Vec::new();
     let mut index = 0;
     while index < args.len() && args[index] != "--" {
         let found = if args[index] == flag {
@@ -242,11 +258,9 @@ pub(crate) fn take_value_flag(
         if found.is_empty() {
             return Err(format!("{flag} requires a value"));
         }
-        if value.replace(found).is_some() {
-            return Err(format!("{flag} may be given only once"));
-        }
+        values.push(found);
     }
-    Ok(value)
+    Ok(values)
 }
 
 fn take_platform(args: &mut Vec<OsString>) -> Result<Option<String>, String> {
@@ -289,12 +303,14 @@ pub struct Invocation {
     pub tool: Vec<OsString>,
     /// Opt-in per-command admission and execution budgets (oxide#140).
     pub budget: budget::Options,
-    /// `--platform` as given, on a command that only verifies (oxide#384).
+    /// `--platform` as given, on a build or verification command.
     pub platform: Option<String>,
     /// `--run-result` as given, on the same commands.
     pub run_result: Option<PathBuf>,
     /// `build` only: the validated `--glibc` floor, which selects zigbuild.
     pub glibc: Option<String>,
+    /// `build --platform` only: explicit workspace-relative output files.
+    pub artifacts: Vec<String>,
     /// `run` only: the caller's `-p`/`--package` selection, used to pick a
     /// binary once the budget clock exists.
     pub package: Option<String>,
@@ -507,6 +523,7 @@ pub fn parse_exec(args: &[OsString]) -> Result<Option<Invocation>, String> {
         platform,
         run_result: None,
         glibc: None,
+        artifacts: Vec::new(),
     }))
 }
 
@@ -525,6 +542,22 @@ pub fn parse_leased(command: &str, args: &[OsString]) -> Result<Invocation, Stri
         (None, take_value_flag(&mut args, RUN_RESULT)?)
     };
     let run_result = run_result.map(PathBuf::from);
+    let artifacts = if command == "build" {
+        let artifacts = take_value_flags(&mut args, ARTIFACT)?;
+        if !artifacts.is_empty() && platform.is_none() {
+            return Err(format!("{ARTIFACT} requires build --platform"));
+        }
+        artifacts
+            .into_iter()
+            .map(|value| {
+                value
+                    .into_string()
+                    .map_err(|_| format!("{ARTIFACT} must be valid UTF-8"))
+            })
+            .collect::<Result<_, _>>()?
+    } else {
+        Vec::new()
+    };
     // An external subcommand owns its own `--glibc`.
     let glibc = if known {
         take_value_flag(&mut args, cross::GLIBC)?
@@ -588,6 +621,7 @@ pub fn parse_leased(command: &str, args: &[OsString]) -> Result<Invocation, Stri
             platform,
             run_result,
             glibc,
+            artifacts,
         });
     }
 
@@ -717,6 +751,7 @@ pub fn parse_leased(command: &str, args: &[OsString]) -> Result<Invocation, Stri
         platform,
         run_result,
         glibc,
+        artifacts,
     })
 }
 
@@ -726,7 +761,7 @@ fn refuse_artifact_commands(
     platform_given: bool,
     run_result_given: bool,
 ) -> Result<(), String> {
-    if verifies(command, cargo_args) {
+    if takes_platform(command, cargo_args) {
         return Ok(());
     }
     for (flag, given) in [(PLATFORM, platform_given), (RUN_RESULT, run_result_given)] {
@@ -828,7 +863,7 @@ fn flag_value(args: &[OsString], flag: &str) -> Option<String> {
 /// Every value of `--flag value` and `--flag=value` before any `--`, in the
 /// caller's order. Repeated `--target` values each select a profile output
 /// member.
-fn flag_values(args: &[OsString], flag: &str) -> Vec<String> {
+pub(crate) fn flag_values(args: &[OsString], flag: &str) -> Vec<String> {
     let mut values = Vec::new();
     let mut iter = args.iter();
     let prefix = format!("{flag}=");

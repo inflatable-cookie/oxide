@@ -193,10 +193,12 @@ pub fn check(invocation: &Invocation) -> Result<Option<Zigbuild>, String> {
 }
 
 fn refusal(problems: &[String]) -> String {
-    format!(
-        "cannot cross-build, so no slot was taken: {}",
-        problems.join(". Also: ")
-    )
+    let message = if crate::runner::in_barge_slot_env() {
+        "cannot cross-build on this machine"
+    } else {
+        "cannot cross-build, so no slot was taken"
+    };
+    format!("{message}: {}", problems.join(". Also: "))
 }
 
 /// cargo-zigbuild keeps a linker the caller already set, which would drop the
@@ -391,7 +393,11 @@ fn zig() -> Result<Tool, Missing> {
 /// `$CARGO_HOME/bin` first when `PATH` does not already name it.
 fn cargo_zigbuild() -> Result<Tool, Missing> {
     let mut directories = path_directories();
-    if let Ok(home) = cargo_home::resolve() {
+    let home = crate::runner::in_barge_slot_env()
+        .then(crate::runner::barge_cargo_home)
+        .flatten()
+        .map_or_else(cargo_home::resolve, Ok);
+    if let Ok(home) = home {
         let bin = home.join("bin");
         if !directories.contains(&bin) {
             directories.insert(0, bin);

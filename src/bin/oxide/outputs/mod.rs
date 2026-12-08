@@ -39,6 +39,7 @@ mod exec;
 mod git;
 mod plan;
 mod receipt;
+mod returned;
 mod root;
 mod transition;
 
@@ -60,6 +61,7 @@ pub(crate) use receipt::{
     safe_absolute, stage_private_file, LayoutKind, LinkPlacement, Marker, Receipt, Reservation,
 };
 pub use receipt::{RootKind, Selected};
+pub(crate) use returned::{publish_returned, ReturnedArtifact};
 pub(crate) use root::is_real_dir_path;
 
 use crate::identity;
@@ -358,7 +360,7 @@ pub(in crate::outputs) fn require_clear_custody(
 /// The internal pool paired with a registered removable pool, so the clean
 /// barrier an output transition takes spans a checkout's builds in either
 /// pool (the same pairing `oxide clean` uses).
-pub(in crate::outputs) fn output_store() -> Result<Option<Store>, String> {
+pub(crate) fn output_store() -> Result<Option<Store>, String> {
     let settings = store::settings()?;
     removable::coordinate(Store::open_existing_with(&settings)?)
 }

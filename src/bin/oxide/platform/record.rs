@@ -16,7 +16,7 @@ const LOCAL: &str = "local";
 
 /// Remove an earlier run's record, so a run that ends without one leaves none.
 /// Any other file at the path is refused, never replaced.
-pub(super) fn clear(path: &Path) -> Result<(), String> {
+pub(super) fn clear(path: &Path) -> Result<bool, String> {
     let shown = path.display();
     match std::fs::read(path) {
         Ok(bytes) => {
@@ -26,11 +26,12 @@ pub(super) fn clear(path: &Path) -> Result<(), String> {
                 ));
             }
             std::fs::remove_file(path)
+                .map(|()| true)
                 .map_err(|error| format!("cannot replace --run-result {shown}: {error}"))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             if path.parent().is_some_and(Path::is_dir) {
-                Ok(())
+                Ok(false)
             } else {
                 Err(format!(
                     "--run-result {shown}: its directory does not exist"
@@ -51,6 +52,7 @@ fn write_with_extras(
     result: &RunResult,
     requested_toolchain: Option<Option<&str>>,
     requested_platform: Option<&str>,
+    artifacts: Option<&super::artifacts::Plan>,
 ) -> Result<(), String> {
     let mut value = serde_json::to_value(result).map_err(|error| failed(path, &error))?;
     if let Some(object) = value.as_object_mut() {
@@ -62,6 +64,13 @@ fn write_with_extras(
             object.insert(
                 "requested_platform".to_owned(),
                 serde_json::Value::from(platform),
+            );
+        }
+        if let Some(artifacts) = artifacts {
+            object.insert(
+                "artifact_paths".to_owned(),
+                serde_json::to_value(artifacts.artifact_paths())
+                    .map_err(|error| failed(path, &error))?,
             );
         }
     }
@@ -79,8 +88,15 @@ pub(super) fn write_remote(
     result: &RunResult,
     requested: Option<&str>,
     requested_platform: &str,
+    artifacts: Option<&super::artifacts::Plan>,
 ) -> Result<(), String> {
-    write_with_extras(path, result, Some(requested), Some(requested_platform))
+    write_with_extras(
+        path,
+        result,
+        Some(requested),
+        Some(requested_platform),
+        artifacts,
+    )
 }
 
 fn failed(path: &Path, error: &dyn std::fmt::Display) -> String {
@@ -173,6 +189,7 @@ impl LocalRecord {
             &self.result,
             None,
             self.requested_platform.as_deref(),
+            None,
         )
     }
 }
