@@ -358,18 +358,129 @@ mod tests {
             && value.is_some_and(|v| v.to_string_lossy().contains(RUNNER_ARG))));
     }
 
+    fn push_unique(candidates: &mut Vec<std::path::PathBuf>, path: std::path::PathBuf) {
+        if !candidates.contains(&path) {
+            candidates.push(path);
+        }
+    }
+
+    fn runner_exe_candidates(
+        exe: &Path,
+        cargo_target_dir: Option<&OsStr>,
+        manifest_dir: &Path,
+    ) -> Vec<std::path::PathBuf> {
+        let mut candidates = Vec::new();
+        let mut profile_dir = exe.parent().and_then(|parent| {
+            (parent.file_name() == Some(OsStr::new("deps")))
+                .then(|| parent.parent())
+                .flatten()
+        });
+        if let Some(dir) = profile_dir {
+            push_unique(&mut candidates, dir.join("oxide"));
+        } else {
+            // Leased Oxide runs set `CARGO_BUILD_BUILD_DIR=<slot>/build`, so the unit-test
+            // executable lives under `<slot>/build/<profile>/build/<pkg>/<hash>/out/<bin>`.
+            profile_dir = exe
+                .parent()
+                .filter(|dir| dir.file_name() == Some(OsStr::new("out")))
+                .and_then(Path::parent)
+                .and_then(Path::parent)
+                .and_then(Path::parent)
+                .filter(|dir| dir.file_name() == Some(OsStr::new("build")))
+                .and_then(Path::parent);
+        }
+        if let Some(dir) = profile_dir {
+            if let Some(outer_build) = dir
+                .ancestors()
+                .skip(1)
+                .find(|ancestor| ancestor.file_name() == Some(OsStr::new("build")))
+            {
+                if let (Some(slot), Ok(rel)) = (outer_build.parent(), dir.strip_prefix(outer_build))
+                {
+                    push_unique(
+                        &mut candidates,
+                        slot.join("test-target").join(rel).join("oxide"),
+                    );
+                    if let Some(target_dir) = cargo_target_dir {
+                        push_unique(
+                            &mut candidates,
+                            Path::new(target_dir).join(rel).join("oxide"),
+                        );
+                    }
+                    push_unique(
+                        &mut candidates,
+                        manifest_dir.join("target").join(rel).join("oxide"),
+                    );
+                }
+            } else if let (Some(target_dir), Some(name)) = (cargo_target_dir, dir.file_name()) {
+                push_unique(
+                    &mut candidates,
+                    Path::new(target_dir).join(name).join("oxide"),
+                );
+            }
+        }
+        push_unique(&mut candidates, manifest_dir.join("target/debug/oxide"));
+        candidates
+    }
+
+    fn locate_runner_exe(
+        exe: &Path,
+        cargo_target_dir: Option<&OsStr>,
+        manifest_dir: &Path,
+    ) -> std::path::PathBuf {
+        let candidates = runner_exe_candidates(exe, cargo_target_dir, manifest_dir);
+        candidates
+            .iter()
+            .find(|path| path.is_file())
+            .cloned()
+            .unwrap_or_else(|| {
+                let checked = candidates
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                panic!(
+                    "missing built oxide binary for {}; checked: {checked}",
+                    exe.display()
+                );
+            })
+    }
+
+    #[test]
+    fn runner_exe_candidates_cover_checkout_and_leased_slot_layouts() {
+        let manifest = Path::new("/work/oxide");
+        assert_eq!(
+            runner_exe_candidates(
+                Path::new("/work/oxide/target/debug/deps/oxide-1234"),
+                None,
+                manifest,
+            ),
+            vec![std::path::PathBuf::from("/work/oxide/target/debug/oxide")]
+        );
+        assert_eq!(
+            runner_exe_candidates(
+                Path::new("/pool/slots/s1/build/debug/build/oxide-storage/abcd/out/oxide-abcd"),
+                None,
+                manifest,
+            ),
+            vec![
+                std::path::PathBuf::from("/pool/slots/s1/test-target/debug/oxide"),
+                std::path::PathBuf::from("/work/oxide/target/debug/oxide"),
+            ]
+        );
+    }
+
     // The subprocess runs the real Oxide command path with a test-only device
     // decision. Filesystem operations remain on the fixture's actual device.
     #[test]
     fn oxide_test_and_nextest_restore_temp_after_build() {
         use crate::cargo_layout::support::Fixture;
         let exe = std::env::current_exe().unwrap();
-        let runner_exe =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/debug/oxide");
-        assert!(
-            runner_exe.is_file(),
-            "missing built oxide binary: {}",
-            runner_exe.display()
+        let cargo_target_dir = std::env::var_os("CARGO_TARGET_DIR");
+        let runner_exe = locate_runner_exe(
+            &exe,
+            cargo_target_dir.as_deref(),
+            Path::new(env!("CARGO_MANIFEST_DIR")),
         );
         let commands = Command::new("cargo").arg("--list").output().unwrap();
         assert!(commands.status.success(), "cargo --list failed");
