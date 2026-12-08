@@ -66,36 +66,6 @@ fn searchable_and_writable(path: &Path) -> bool {
     }
 }
 
-fn is_test(invocation: &cli::Invocation) -> bool {
-    if invocation.command == "test" {
-        return true;
-    }
-    let args = if invocation.command == "nextest" {
-        &invocation.cargo_args[..]
-    } else if invocation.command == "exec" {
-        let Some((program, args)) = invocation.tool.split_first() else {
-            return false;
-        };
-        if Path::new(program).file_name() != Some(OsStr::new("cargo")) {
-            return false;
-        }
-        let args = if args
-            .first()
-            .is_some_and(|arg| arg.to_string_lossy().starts_with('+'))
-        {
-            &args[1..]
-        } else {
-            args
-        };
-        args
-    } else {
-        return false;
-    };
-    matches!(args.first().and_then(|v| v.to_str()), Some("test"))
-        || (args.first().is_some_and(|v| v == "nextest")
-            && args.get(1).is_some_and(|v| v == "run" || v == "r"))
-}
-
 fn has_runner(document: &serde_json::Value) -> bool {
     document.get("include").is_some()
         || document.pointer("/build/target").is_some()
@@ -154,7 +124,7 @@ pub(crate) fn apply(
     chosen: &child_temp::Chosen,
     command: &mut Command,
 ) -> Option<String> {
-    if !is_test(invocation) || !matches!(chosen, child_temp::Chosen::Oxide(_)) {
+    if invocation.test_args().is_none() || !matches!(chosen, child_temp::Chosen::Oxide(_)) {
         return None;
     }
     let values = child_temp::VARIABLES.map(std::env::var_os);
@@ -173,7 +143,7 @@ fn apply_with(
     values: [Option<OsString>; 3],
     runner_configured: bool,
 ) -> Option<String> {
-    if !is_test(invocation) || !matches!(chosen, child_temp::Chosen::Oxide(_)) {
+    if invocation.test_args().is_none() || !matches!(chosen, child_temp::Chosen::Oxide(_)) {
         return None;
     }
     let Some(value) = values[0].as_deref() else {
@@ -339,11 +309,30 @@ mod tests {
             } else {
                 cli::parse_leased(command, &args(&options)).unwrap()
             };
-            assert!(is_test(&invocation), "{command} {options:?}");
+            assert!(invocation.test_args().is_some(), "{command} {options:?}");
+            assert!(invocation.uses_slot_test_target(), "{command} {options:?}");
         }
-        assert!(!is_test(
-            &cli::parse_leased("nextest", &args(&["list"])).unwrap()
-        ));
+        assert!(cli::parse_leased("nextest", &args(&["list"]))
+            .unwrap()
+            .test_args()
+            .is_none());
+        for (command, options) in [
+            ("test", vec!["--no-run"]),
+            ("nextest", vec!["run", "--no-run"]),
+            ("exec", vec!["--output", "debug", "--", "cargo", "test"]),
+            (
+                "exec",
+                vec!["--", "cargo", "test", "--target-dir=elsewhere"],
+            ),
+        ] {
+            let invocation = if command == "exec" {
+                cli::parse_exec(&args(&options)).unwrap().unwrap()
+            } else {
+                cli::parse_leased(command, &args(&options)).unwrap()
+            };
+            assert!(invocation.test_args().is_some(), "{command} {options:?}");
+            assert!(!invocation.uses_slot_test_target(), "{command} {options:?}");
+        }
     }
 
     #[test]

@@ -100,47 +100,7 @@ fn resolve(checkout: &Path, invocation: &cli::Invocation) -> Result<bool, String
 /// Anything else (another command, another tool, or a nextest subcommand
 /// other than `run`) is `None` and keeps the existing slot behaviour.
 fn nextest_args(invocation: &cli::Invocation) -> Option<&[OsString]> {
-    if invocation.command == "nextest" {
-        let (name, rest) = invocation.cargo_args.split_first()?;
-        if name != "nextest" {
-            return None;
-        }
-        if !rest
-            .first()
-            .and_then(|argument| argument.to_str())
-            .is_some_and(|subcommand| matches!(subcommand, "run" | "r"))
-        {
-            return None;
-        }
-        return Some(&invocation.cargo_args[..]);
-    }
-    if invocation.command == "exec" {
-        let (program, mut args) = invocation.tool.split_first()?;
-        if Path::new(program).file_name()?.to_str()? != "cargo" {
-            return None;
-        }
-        if let Some(toolchain) = args.first().and_then(|argument| argument.to_str()) {
-            if let Some(name) = toolchain.strip_prefix('+') {
-                if name.is_empty() {
-                    return None;
-                }
-                args = &args[1..];
-            }
-        }
-        let (name, rest) = args.split_first()?;
-        if name != "nextest" {
-            return None;
-        }
-        if !rest
-            .first()
-            .and_then(|argument| argument.to_str())
-            .is_some_and(|subcommand| matches!(subcommand, "run" | "r"))
-        {
-            return None;
-        }
-        return Some(args);
-    }
-    None
+    invocation.test_args().filter(|args| args[0] == "nextest")
 }
 
 /// The Cargo profile a modelable `nextest run` builds (oxide#439): the

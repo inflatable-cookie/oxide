@@ -26,6 +26,10 @@ mod platform_runs;
 #[path = "cli_papercuts/timing.rs"]
 mod timing;
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "cli_papercuts/test_outputs.rs"]
+mod test_outputs;
+
 #[path = "cli_papercuts/trash_wait.rs"]
 mod trash_wait;
 

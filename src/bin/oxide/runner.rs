@@ -475,7 +475,11 @@ fn run_invocation_inner(
     for warning in &session.binding.outcome.warnings {
         eprintln!("oxide: WARNING: {warning}");
     }
-    let output_note = session.binding.outcome.note.clone();
+    let output_note = if invocation.uses_slot_test_target() {
+        Some("test outputs: leased slot".to_owned())
+    } else {
+        session.binding.outcome.note.clone()
+    };
     let output_root = session.binding.outcome.root.clone();
     let (held, mut primary) =
         match prepare_primary_command(&prepared, &invocation, session.held, &waits)? {
@@ -712,7 +716,12 @@ fn prepare_invocation(
         &declaration,
         pool_fallback.as_deref(),
     ));
-    let destination = outputs::destination_facts(planned.as_ref());
+    let mut destination = outputs::destination_facts(planned.as_ref());
+    if invocation.uses_slot_test_target() {
+        // Test executables in older slots can have the shared checkout
+        // CARGO_BIN_EXE paths compiled into them.
+        destination.insert_str(0, "slot-test-target-v1\n");
+    }
     drop(outputs_span);
     let _timing = timing::span(Phase::Workspace);
     let incremental_key = incremental::key_component(&checkout, invocation);
@@ -891,6 +900,15 @@ fn prepare_primary_command(
         &prepared.key.checkout,
         invocation.profile,
     );
+    if invocation.uses_slot_test_target() {
+        // Cargo unlinks an existing final binary before uplifting its
+        // replacement. A test may still be spawning its binary while a peer
+        // publishes in the checkout, so keep the test's copy under its lease.
+        cargo.env(
+            "CARGO_TARGET_DIR",
+            held.build_dir.with_file_name("test-target"),
+        );
+    }
     if let Some(kache) = &prepared.kache {
         kache.apply(&mut cargo);
     }
