@@ -896,11 +896,16 @@ in the local summary note and `requested_platform` in `--run-result`.
   profile. Quick and debug use `debug`, release uses `release`, and an
   explicit target adds its triple before the profile. Without a selector,
   Oxide asks local Cargo metadata for the single binary or `default-run`, as
-  for `oxide run`. Ambiguous selections refuse before placement. A repeatable
-  `--artifact <path>` gives the complete set instead, including for target
-  layouts that need an explicit filename. Paths name final regular files
-  relative to the workspace. Git must ignore generated files outside `target/`.
-  An explicit local placement uses the original Cargo build options.
+  for `oxide run`. Ambiguous selections refuse before a remote lease. If
+  Barge's preview selects this host, the original build can still run locally.
+  If Cargo config can choose a target, pass `--target` or name the files
+  directly. Oxide checks the synced config layers and checks again in the
+  machine's Cargo environment before Cargo runs.
+  [Cargo configuration](https://doc.rust-lang.org/cargo/reference/config.html#buildtarget)
+- A repeatable `--artifact <path>` gives the complete file set, including for
+  target layouts that need an explicit filename. Paths name final regular
+  files relative to the workspace. Git must ignore generated files outside
+  `target/`. Local placements use the original Cargo build options.
 - Readiness runs before Cargo runs on the placed machine, as the first step
   of Barge's prepare phase. It uses the synced workspace's toolchain and
   the same [target and glibc checks](#readiness-before-a-lease) as a local

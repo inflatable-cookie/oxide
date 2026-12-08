@@ -4820,6 +4820,78 @@ fn ambiguous_binaries_and_unsafe_artifact_paths_refuse_before_placement() {
         assert!(ran.stderr.is_empty(), "{}", ran.stderr);
         assert_eq!(fixture.leases(), 0);
     }
+    fixture.machine(&host_platform());
+    let ran = Setup::new(&fake).run(&fixture, &invocation("build", &["--platform", "any"]));
+    assert!(ran
+        .result
+        .unwrap_err()
+        .contains("Available binaries: alpha, beta"));
+    assert!(fake.requests.borrow().is_empty());
+    assert!(ran.stderr.is_empty(), "{}", ran.stderr);
+    assert_eq!(fixture.leases(), 0);
+}
+
+#[test]
+fn configured_targets_require_a_remote_artifact_layout_before_placement() {
+    use barge::run::OutputStatus::Collected;
+
+    let fixture = Fixture::new();
+    fixture.machine(FOREIGN);
+    let mut fake = Fake::exits(0);
+    fake.artifacts = vec![(Collected, b"binary"), (Collected, b"1")];
+    let ran = Setup::new(&fake).run(
+        &fixture,
+        &invocation(
+            "build",
+            &[
+                "--platform",
+                FOREIGN,
+                "--bin",
+                "app",
+                "--config",
+                "build.target='wasm32-unknown-unknown'",
+            ],
+        ),
+    );
+    let reason = ran.result.unwrap_err();
+    assert!(reason.contains("--config sets build.target"), "{reason}");
+
+    fixture.write(
+        ".cargo/config.toml",
+        "[build]\ntarget = ['wasm32-unknown-unknown']\n",
+    );
+    let ran = Setup::new(&fake).run(
+        &fixture,
+        &invocation("build", &["--platform", FOREIGN, "--bin", "app"]),
+    );
+    let reason = ran.result.unwrap_err();
+    assert!(
+        reason.contains(".cargo/config.toml sets build.target"),
+        "{reason}"
+    );
+    assert!(reason.contains("--target explicitly"), "{reason}");
+    assert!(fake.requests.borrow().is_empty());
+    assert_eq!(fixture.leases(), 0);
+
+    let ran = Setup::new(&fake).run(
+        &fixture,
+        &invocation(
+            "build",
+            &[
+                "--platform",
+                FOREIGN,
+                "--bin",
+                "app",
+                "--target",
+                "aarch64-unknown-linux-gnu",
+            ],
+        ),
+    );
+    assert_eq!(ran.code(), 0, "{}", ran.stderr);
+    assert_eq!(
+        fake.requests.borrow()[0].0.outputs[0].path,
+        ".oxide-build-outputs/target/aarch64-unknown-linux-gnu/debug/app",
+    );
 }
 
 #[test]

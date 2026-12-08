@@ -96,7 +96,7 @@ oxide build --release --bin effigy --target aarch64-unknown-linux-gnu --glibc 2.
 - **75** means the machine failed and this host cannot stand in. **76** means the result is unknown: check `barge run status` before running it again.
 - `--run-result <path>`, or `OXIDE_RUN_RESULT`, writes the result as JSON for direct builds and verification commands, for local runs too.
 - `exec` can place direct Cargo verification commands. Other wrapped commands stay here. On a machine, wrapper variables such as `CARGO_TARGET_DIR` stay behind, and the machine places the build and target directories.
-- Remote builds return verified files to the workspace. Name binaries with `--bin` or examples with `--example`. A single binary or the package's `default-run` can be inferred. Use repeatable `--artifact <workspace-relative-file>` to name the full set of files to return for other builds. Files outside `target/` must be Git-ignored.
+- Remote builds return verified files to the workspace. Name binaries with `--bin` or examples with `--example`. A single binary or the package's `default-run` can be inferred. Use repeatable `--artifact <workspace-relative-file>` to name the full set of files to return for other builds. Files outside `target/` must be Git-ignored. If Cargo config sets `build.target`, pass `--target` or name the files with `--artifact`.
 - `run` and other commands that need their outputs here refuse `--platform`.
 
 The full rules are in the [workflow contract](knowledge/contracts/workflow.md#platform-runs).

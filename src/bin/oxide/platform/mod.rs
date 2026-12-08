@@ -410,16 +410,31 @@ fn dispatch(
         }
         Err(source::SnapshotError::Failed(error)) => admitted!(Err(error)),
     };
-    let artifacts = if can_place_build {
-        Some(admitted!(artifacts::Plan::select(
+    let artifact_plan = if can_place_build {
+        Some(artifacts::Plan::select(
             invocation,
             &root,
             &host.cwd,
             &host.environment,
             &source::Tree::new(&root, &snapshot.tree),
-        )))
+        ))
     } else {
         None
+    };
+    // An invalid artifact plan rules out sending the build to a machine.
+    // Ask Barge for a lease-free preview so a host placement can still
+    // run the original build, including commands with no binary output.
+    let barge = account()?;
+    request.source.repo.clone_from(&snapshot.repo);
+    request.submodules = snapshot.submodules.then_some(SubmoduleMode::Checkout);
+    let artifacts = match artifact_plan {
+        Some(Ok(plan)) => Some(plan),
+        Some(Err(reason)) => {
+            admitted!(local_build_placement(host, &barge, &request, reason));
+            request.fallback = Fallback::LocalOnly;
+            None
+        }
+        None => None,
     };
     if let (Some(artifacts), Some(path)) = (&artifacts, &run_result) {
         artifacts.check_record(path)?;
@@ -428,6 +443,10 @@ fn dispatch(
             // check. Do not send a previous result as a source change.
             snapshot = admitted!(source::snapshot(&root, source::Purpose::Platform)
                 .map_err(|error| error.to_string()));
+        }
+    } else if can_place_build {
+        if let Some(path) = &run_result {
+            record::clear(path)?;
         }
     }
     request.source = RunSource {
@@ -439,7 +458,6 @@ fn dispatch(
         patch: snapshot.patch.as_ref().map(|patch| patch.path.clone()),
     };
     request.submodules = snapshot.submodules.then_some(SubmoduleMode::Checkout);
-    let barge = account()?;
     let mut waited = None;
     let (resolution, reserved) = match resolve(host, &barge, &request, &mut waited)? {
         Resolved::Placed(resolution, reserved) => (resolution, reserved),
@@ -537,6 +555,48 @@ fn dispatch(
             "--platform {text} resolved to a placement this Oxide does not know"
         )),
     }
+}
+
+fn local_build_placement(
+    host: &Host<'_>,
+    barge: &Barge,
+    request: &RunRequest,
+    refusal: String,
+) -> Result<(), String> {
+    use barge::run::RunPreview;
+
+    if request.fallback == Fallback::RemoteOnly || !request.platform.matches(&constraint::host()) {
+        return Err(refusal);
+    }
+    let placement = preview(host, barge, request)
+        .map_err(|error| format!("Barge could not preview the platform: {error}"))?;
+    match placement {
+        RunPreview::LocalNative { .. } | RunPreview::LocalDisplay { .. } => Ok(()),
+        _ => Err(refusal),
+    }
+}
+
+fn preview(
+    host: &Host<'_>,
+    barge: &Barge,
+    request: &RunRequest,
+) -> barge::Result<barge::run::RunPreview> {
+    #[cfg(test)]
+    {
+        if let Some(lock) = host.display_lock {
+            return barge.run_preview_with(
+                request,
+                lock,
+                host.probe.unwrap_or(&barge::run::NoRemoteStateProbe),
+            );
+        }
+        if let Some(probe) = host.probe {
+            return barge.run_preview_with_probe(request, probe);
+        }
+    }
+    #[cfg(not(test))]
+    let _ = host;
+    barge_machine::run_preview(barge, request)
 }
 
 fn finish_local_dispatch(

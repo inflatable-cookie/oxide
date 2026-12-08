@@ -243,7 +243,6 @@ fn a_local_placement_runs_here_and_records_the_result() {
     )
     .unwrap();
     fs::write(app.join("src/lib.rs"), "pub fn value() -> u8 { 42 }\n").unwrap();
-    fs::write(app.join("src/main.rs"), "fn main() {}\n").unwrap();
     fs::write(app.join(".gitignore"), "target\nCargo.lock\n").unwrap();
     git(&app, &["init", "--quiet"]);
     git(&app, &["add", "-A"]);
@@ -308,8 +307,29 @@ fn a_local_placement_runs_here_and_records_the_result() {
         "{result}"
     );
 
+    let library = invoke(
+        &[
+            "build",
+            "--lib",
+            "--offline",
+            "--platform",
+            "any",
+            "--run-result",
+            record.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        library.status.success(),
+        "{}",
+        String::from_utf8_lossy(&library.stderr)
+    );
+    assert!(app.join("target/debug/libplatform_app.rlib").is_file());
+    assert_eq!(read()["machine"], "local");
+
     // Both explicit local and Barge's eligible host placement use ordinary
     // build admission and publish to the same target directory.
+    fs::write(app.join("src/main.rs"), "fn main() {}\n").unwrap();
     for args in [
         &["check", "--offline", "--platform", "local"][..],
         &["build", "--offline", "--platform", "local"],

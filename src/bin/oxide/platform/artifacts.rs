@@ -1,6 +1,8 @@
 //! The files a platform build returns. Cargo publishes fresh final outputs in
 //! Barge's synced tree; its intermediates stay in the machine's own slot.
 
+mod target;
+
 use super::{command, paths, source, workspace};
 use crate::cli::{self, Invocation, Profile};
 use crate::identity::{self, RunPick};
@@ -32,6 +34,7 @@ pub(super) struct Plan {
     /// When Cargo would otherwise build all binaries, select the same one
     /// as `oxide run`. A placement back here keeps the original Cargo args.
     default_bin: Option<String>,
+    inferred_target: Option<target::Inferred>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -39,6 +42,8 @@ struct Build {
     workspace: String,
     paths: Vec<String>,
     args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inferred_target: Option<target::Inferred>,
 }
 
 impl Plan {
@@ -69,12 +74,21 @@ impl Plan {
         };
         let workspace = workspace::root_of(uploaded, &selected)?;
         let checkout = root.join(&workspace);
+        let inferred_target = if invocation.artifacts.is_empty() && invocation.targets.is_empty() {
+            let nested = cwd
+                .strip_prefix(root)
+                .map_err(|_| "build working directory is outside the checkout")?;
+            Some(target::for_plan(
+                &invocation.cargo_args,
+                nested,
+                env,
+                uploaded,
+            )?)
+        } else {
+            None
+        };
         let (paths, default_bin) = if invocation.artifacts.is_empty() {
-            let target = env.iter().find_map(|(name, value)| {
-                (name == "CARGO_BUILD_TARGET")
-                    .then(|| value.to_str())
-                    .flatten()
-            });
+            let target = inferred_target.as_ref().and_then(target::Inferred::triple);
             derive(invocation, cwd, manifest.as_deref(), target)?
         } else {
             (invocation.artifacts.clone(), None)
@@ -90,6 +104,7 @@ impl Plan {
             workspace,
             paths,
             default_bin,
+            inferred_target,
         })
     }
 
@@ -107,6 +122,7 @@ impl Plan {
             workspace: self.workspace.clone(),
             paths: self.paths.clone(),
             args: command.argv.split_off(2),
+            inferred_target: self.inferred_target.clone(),
         })
         .map_err(|error| format!("cannot send build outputs: {error}"))?;
 
@@ -455,8 +471,12 @@ fn parse_build(args: &[OsString]) -> Result<(PathBuf, PathBuf, Build, Invocation
 /// Run #472's probe in the very directory and environment Cargo will use.
 /// The private exit distinguishes a readiness refusal from Barge and fetch failures.
 pub(crate) fn prepare_build(args: &[OsString]) -> Result<u8, String> {
-    let (cache, _, _, invocation) = parse_build(args)?;
-    if let Err(reason) = crate::cross::check(&invocation) {
+    let (cache, _, build, invocation) = parse_build(args)?;
+    let target = build
+        .inferred_target
+        .as_ref()
+        .map_or(Ok(()), target::Inferred::check_machine);
+    if let Err(reason) = target.and_then(|()| crate::cross::check(&invocation)) {
         eprintln!("oxide: {reason}");
         return Ok(NOT_READY);
     }
