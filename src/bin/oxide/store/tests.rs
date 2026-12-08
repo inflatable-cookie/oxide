@@ -377,6 +377,74 @@ fn post_build_release_succeeds_under_contention_after_expired_admission_budget()
     fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn ordinary_release_still_errors_on_a_pool_lock_timeout() {
+    assert_pool_lock_release_error(|_| {}, |store, held| store.release(held, None));
+}
+
+#[test]
+fn finished_release_with_no_recorded_group_still_errors_on_a_pool_lock_timeout() {
+    assert_pool_lock_release_error(
+        |record| record.process_group = None,
+        |store, held| store.release_finished(held, None),
+    );
+}
+
+#[test]
+fn finished_release_with_a_different_holder_still_errors_on_a_pool_lock_timeout() {
+    assert_pool_lock_release_error(
+        |record| record.holder.as_mut().unwrap().pid = 1,
+        |store, held| store.release_finished(held, None),
+    );
+}
+
+#[test]
+fn finished_release_with_a_different_lease_still_errors_on_a_pool_lock_timeout() {
+    assert_pool_lock_release_error(
+        |record| record.lease_id = Some("different-lease".to_owned()),
+        |store, held| store.release_finished(held, None),
+    );
+}
+
+fn assert_pool_lock_release_error(
+    change: impl FnOnce(&mut Record),
+    release: impl FnOnce(&Store, Lease) -> Result<ReleaseDisposition, String>,
+) {
+    use oxide_storage::lease::{managed::snapshot, set_admission_deadline};
+
+    let (root, store, key) = private_lease_fixture();
+    let held = acquire_fixture_lease(&store, &key);
+    let slot_id = held.slot_id.clone();
+    store.mark_spawning(&held).unwrap();
+    let mut child = std::process::Command::new("/bin/sh");
+    child.args(["-c", "exit 0"]);
+    let mut group = process::start_group(&mut child).unwrap();
+    store.mark_running(&held, group.id).unwrap();
+    assert!(process::wait_leader(&mut group).unwrap().success());
+    assert!(process::group_empty(group.id));
+    store.update_record(held.record, change).unwrap();
+
+    let pool_lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(store.pool.join("lock"))
+        .unwrap();
+    pool_lock.try_lock().unwrap();
+    set_admission_deadline(Some(Instant::now() + Duration::from_secs(1)));
+    let result = release(&store, held);
+    set_admission_deadline(None);
+    let error = result.expect_err("a pool-lock timeout must fail this release");
+    assert!(
+        error.starts_with("could not release the slot: io (gave up waiting for the pool lock"),
+        "{error}"
+    );
+    let view = snapshot(&store.pool).unwrap();
+    assert_eq!(view.slots[0].slot_id, slot_id);
+    assert_eq!(view.slots[0].state, SlotOccupancy::Held);
+    drop(pool_lock);
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// A ledger as an earlier Oxide wrote it reads back, keeps its stored
 /// digests and serializes to the same bytes (oxide#103 sha2 0.11.0).
 #[test]
@@ -2374,12 +2442,13 @@ fn the_return_flush_runs_outside_admission() {
     store.backend = Backend::ApfsVolume;
     let control = store.control.clone();
     let admitted_during_flush = std::cell::Cell::new(None);
-    let disposition = store.release_with_flush(leased, None, |_| {
-        admitted_during_flush.set(Some(admission_is_free(&control)));
-        // A slow flush: the slot stays held and fenced until the release.
-        std::thread::sleep(Duration::from_millis(50));
-        Ok(Duration::from_millis(50))
-    });
+    let disposition =
+        store.release_with_flush(leased, None, super::release::ReleaseKind::Ordinary, |_| {
+            admitted_during_flush.set(Some(admission_is_free(&control)));
+            // A slow flush: the slot stays held and fenced until the release.
+            std::thread::sleep(Duration::from_millis(50));
+            Ok(Duration::from_millis(50))
+        });
     assert_eq!(
         disposition,
         Ok(ReleaseDisposition::Released),
@@ -2415,9 +2484,10 @@ fn a_failed_return_flush_still_retires_the_slot() {
     let leased = lease(&store, &key, None).expect("a slot");
     let (record_id, slot_id) = (leased.record_id(), leased.slot_id.clone());
     store.backend = Backend::ApfsVolume;
-    let disposition = store.release_with_flush(leased, None, |_| {
-        Err(LeaseError::Io("fsync_volume_np failed".to_owned()))
-    });
+    let disposition =
+        store.release_with_flush(leased, None, super::release::ReleaseKind::Ordinary, |_| {
+            Err(LeaseError::Io("fsync_volume_np failed".to_owned()))
+        });
     assert_eq!(
         disposition,
         Ok(ReleaseDisposition::Deferred),

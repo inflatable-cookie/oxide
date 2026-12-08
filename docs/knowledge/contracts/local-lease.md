@@ -34,6 +34,16 @@ account. Compatible idle reuse keeps both root path and bytes. A new generation,
 after retirement or eviction, gets a fresh ID and path. An unrecorded stray at an
 old path never becomes its successor.
 
+The pool lock is a close-on-exec flock on the existing `lock` file. Oxide opens
+it with `O_NONBLOCK` to avoid stalling if a FIFO replaces the path before the
+descriptor checks. After acquiring the lock, Oxide records its PID, operation
+phase, acquisition time and embedded binary pin when available, then clears
+the record before unlocking. Wait notices and timeouts read this bounded,
+advisory record. A vanished PID makes the record stale and the current holder
+unknown. Empty, unreadable or malformed records also leave the holder unknown.
+Older binaries can keep using the same lock. The record needs no disk flush
+and carries no admission or recovery authority.
+
 Pool preparation adopts an idle legacy row only when the kernel confirms its
 recorded Oxide holder PID is absent. A live or unverifiable holder keeps the row
 unavailable. Adoption creates no pin. A Barge error while resolving or adopting
@@ -63,6 +73,11 @@ can retain legacy `oxide-managed/seeds/` sidecars. Oxide ignores them.
   the slot back. A failed or unconfirmed flush retires the record and keeps the
   lease held. A crash after the flush and before the release leaves the slot held,
   and the next recovery flushes again before the slot can go idle.
+  After a child exits and Oxide confirms its writer group has closed, a timeout
+  taking the pool lock preserves the child's result if the running record
+  still identifies the exact lease and group. Oxide warns once and reports the
+  lease as held. Normal admission recovers it under the same custody and flush
+  checks as an abandoned lease.
 - **Release measurement** records a bounded measurement of the closing slot and updates the
   Rust lease state before the caller drops its hold. That one walk is bounded well
   below the pool-lock wait, so no other command waits behind it.

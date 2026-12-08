@@ -400,6 +400,7 @@ impl ProgramCustody<'_> {
     fn finish_and_release(
         self,
         prune_successful: bool,
+        status: Option<ExitStatus>,
     ) -> Result<store::ReleaseDisposition, String> {
         oxide_storage::release_trace::phase("stale unit pruning", || {
             let _timing = timing::span(Phase::Prune);
@@ -410,7 +411,11 @@ impl ProgramCustody<'_> {
                 prune_successful,
             );
         });
-        self.store.release(self.held, self.origin)
+        if status.is_some() {
+            self.store.release_finished(self.held, self.origin)
+        } else {
+            self.store.release(self.held, self.origin)
+        }
     }
 }
 
@@ -1361,7 +1366,12 @@ fn finish_released_invocation(
     // The release happens here, but its failure never ends the invocation
     // before the terminal event: the event is emitted below with the code this
     // command returns, and the release error travels after it.
-    let release = custody.finish_and_release(successful);
+    let finished_status = execution
+        .outcome
+        .as_ref()
+        .ok()
+        .and_then(|(status, _, _)| *status);
+    let release = custody.finish_and_release(successful, finished_status);
     // The slot and its permit are back before non-blocking trash closeout,
     // which concerns another root and never delays this command or other
     // builds (oxide#390, oxide#438).
@@ -1582,8 +1592,7 @@ fn exec_stdin() -> Stdio {
 }
 
 /// The lease state a finished release reports: `Released` only when the
-/// release proved the slot went back, `Held` for a deferred one (owned scratch
-/// cleanup could not confirm closure, so a later command keeps it).
+/// release proved the slot went back, `Held` for a deferred one.
 fn release_lease_state(disposition: store::ReleaseDisposition) -> budget::Lease {
     match disposition {
         store::ReleaseDisposition::Released => budget::Lease::Released,
@@ -1857,7 +1866,7 @@ fn run_owned_program(
     if budget::origin().is_none() {
         if let Err(error) = budget_stop.check_session() {
             return Err(release_error_after(
-                custody.finish_and_release(false),
+                custody.finish_and_release(false, None),
                 error,
             ));
         }
@@ -1870,7 +1879,7 @@ fn run_owned_program(
     // The release runs before the code is settled, but its failure never
     // suppresses the terminal event: the code this command returns and the
     // event always agree, and the release's own error is preserved.
-    let release = custody.finish_and_release(prune_successful);
+    let release = custody.finish_and_release(prune_successful, status);
     // As for any other command, non-blocking trash closeout follows the
     // release.
     trash.finish();
@@ -3229,6 +3238,85 @@ mod tests {
             if let Some(path) = owned_path {
                 assert!(path.is_dir(), "a deferred scratch is kept");
             }
+            budget::clear();
+            std::fs::remove_dir_all(root).expect("remove own fixture");
+        }
+    }
+
+    #[test]
+    fn finished_child_keeps_its_status_when_release_times_out_and_admission_recovers() {
+        use oxide_storage::lease::{managed::snapshot, set_admission_deadline, SlotOccupancy};
+
+        for code in [0, 23] {
+            let (mut reader, _writer) = install_event_sink();
+            let (root, store, key) = store::tests::private_lease_fixture();
+            let held = store::tests::acquire_fixture_lease(&store, &key);
+            let slot = held.slot_id.clone();
+            store.mark_spawning(&held).unwrap();
+            let mut cargo = Command::new("/bin/sh");
+            cargo.args(["-c", &format!("exit {code}")]);
+            let mut group = process::start_group(&mut cargo).unwrap();
+            store.mark_running(&held, group.id).unwrap();
+            let status = process::wait_leader(&mut group).unwrap();
+            assert!(process::group_empty(group.id));
+
+            let pool_lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(store.pool.join("lock"))
+                .unwrap();
+            pool_lock.try_lock().unwrap();
+            let chosen = child_temp::Chosen::Inherited(crate::test_fixture::temp_dir());
+            let mut invocation = budget_invocation();
+            invocation.command = "check".to_owned();
+            let waits = store::WaitAccounting::default();
+            let summary = SummaryContext {
+                store: &store,
+                invocation: &invocation,
+                slot: &slot,
+                warm: false,
+                measured: None,
+                started: Instant::now(),
+                note: None,
+                waits: &waits,
+            };
+            let custody = ProgramCustody {
+                store: &store,
+                held,
+                origin: None,
+                execution_started: None,
+                child_temp: &chosen,
+                prune_session: None,
+            };
+            let execution = PrimaryExecution {
+                outcome: Ok((Some(status), None, true)),
+                execution_started: None,
+                budget_stop: process::Stop::new(),
+                watchdog: None,
+                target_entries_before: None,
+            };
+            set_admission_deadline(Some(Instant::now() + Duration::from_secs(1)));
+            let result =
+                finish_released_invocation(custody, &summary, execution, None, &mut idle_settler());
+            set_admission_deadline(None);
+            assert_eq!(result.unwrap(), code);
+            let records = drain_event_records(&mut reader);
+            let finished = records
+                .iter()
+                .filter(|record| record["event"] == "finished")
+                .collect::<Vec<_>>();
+            assert_eq!(finished.len(), 1, "{records:?}");
+            assert_eq!(finished[0]["exit_code"], code);
+            assert_eq!(finished[0]["lease"], "held");
+            let view = snapshot(&store.pool).unwrap();
+            assert_eq!(view.slots[0].slot_id, slot);
+            assert_eq!(view.slots[0].state, SlotOccupancy::Held);
+
+            drop(pool_lock);
+            let recovered = store::tests::acquire_fixture_lease(&store, &key);
+            assert_eq!(recovered.slot_id, slot);
+            assert!(recovered.reused);
+            store.release(recovered, None).unwrap();
             budget::clear();
             std::fs::remove_dir_all(root).expect("remove own fixture");
         }

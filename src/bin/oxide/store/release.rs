@@ -9,7 +9,7 @@
 //! admission lock. Admission is taken only for the control writes that hand the
 //! slot back, so a slow flush never blocks other commands' admission.
 
-use super::{Lease, Store};
+use super::{Lease, Phase, Record, Store};
 use crate::freshness::Built;
 use oxide_storage::lease::admission_cost::front;
 use oxide_storage::lease::managed::{evict_idle_slot, release};
@@ -26,10 +26,32 @@ use super::control_io::lease_error;
 pub enum ReleaseDisposition {
     /// The slot was handed back and its record marked idle.
     Released,
-    /// The release was deliberately deferred (the owned child temporary
-    /// directory could not be removed, or a removable flush could not
-    /// complete). The lease stays held for a later command to recover.
+    /// The release was deliberately deferred. The lease stays held.
     Deferred,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReleaseKind {
+    Ordinary,
+    FinishedChild,
+}
+
+/// A finished child can use normal recovery if its exact running record is
+/// still present. Read control state only for a pool-lock timeout.
+fn can_defer_release(
+    held: &Lease,
+    error: &LeaseError,
+    load_record: impl FnOnce() -> Option<Record>,
+) -> bool {
+    matches!(error, LeaseError::PoolLockTimeout(_))
+        && load_record().is_some_and(|record| {
+            record.lease_id.as_deref() == Some(held.lease_id())
+                && record.phase == Phase::Running
+                && record.process_group.is_some_and(|group| group > 1)
+                && record
+                    .holder
+                    .is_some_and(|holder| holder.pid == std::process::id())
+        })
 }
 
 impl Store {
@@ -44,7 +66,27 @@ impl Store {
         held: Lease,
         origin: Option<Built>,
     ) -> Result<ReleaseDisposition, String> {
-        self.release_with_flush(held, origin, Self::sample_return_flush)
+        self.release_with_flush(
+            held,
+            origin,
+            ReleaseKind::Ordinary,
+            Self::sample_return_flush,
+        )
+    }
+
+    /// Release after a finished child and positive writer-group closure.
+    /// A pool-lock timeout can leave the exact lease for automatic recovery.
+    pub(crate) fn release_finished(
+        &self,
+        held: Lease,
+        origin: Option<Built>,
+    ) -> Result<ReleaseDisposition, String> {
+        self.release_with_flush(
+            held,
+            origin,
+            ReleaseKind::FinishedChild,
+            Self::sample_return_flush,
+        )
     }
 
     /// [`Store::release`] with its removable flush supplied, so a test can
@@ -57,6 +99,7 @@ impl Store {
         &self,
         held: Lease,
         origin: Option<Built>,
+        kind: ReleaseKind,
         flush: impl FnOnce(&Self) -> Result<std::time::Duration, LeaseError>,
     ) -> Result<ReleaseDisposition, String> {
         let _cost = front::track();
@@ -74,8 +117,27 @@ impl Store {
         if !self.record_flush(&held.slot_id, held.record, outcome)? {
             return Ok(ReleaseDisposition::Deferred);
         }
-        release(&self.pool, &held.lease_id)
-            .map_err(|error| lease_error("could not release the slot", &error))?;
+        if let Err(error) = release(&self.pool, &held.lease_id) {
+            if kind == ReleaseKind::FinishedChild
+                && can_defer_release(&held, &error, || {
+                    self.load()
+                        .ok()?
+                        .records
+                        .into_iter()
+                        .find(|record| record.id == held.record)
+                })
+            {
+                // Keep the running record and its exact lease/group binding.
+                // Dropping the guard lets ordinary recovery verify closure
+                // and custody before it settles the record and ledger.
+                eprintln!(
+                    "oxide: warning: slot {} release deferred: {error}; a later oxide command will recover it once its writers are confirmed closed",
+                    held.slot_id
+                );
+                return Ok(ReleaseDisposition::Deferred);
+            }
+            return Err(lease_error("could not release the slot", &error));
+        }
         oxide_storage::release_trace::phase("origin and control write", || {
             let mut state = self.load()?;
             if let Some(index) = state

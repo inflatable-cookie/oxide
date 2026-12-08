@@ -14,7 +14,9 @@
 //! a recorded root that is still present is left to Barge's own checks, and one
 //! whose path is absent is only dropped because the rename already happened.
 
-use super::{lock_pool, pool_backing, read_config, require_deleted, LeaseError, MANAGED_NAME};
+use super::{
+    lock_pool, pool_backing, read_config, require_deleted, LeaseError, LockPhase, MANAGED_NAME,
+};
 use crate::lease::{check_control_writer, io_error, random_hex};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -423,7 +425,7 @@ pub fn settle(pool: &Path) -> Result<Vec<String>, LeaseError> {
     super::refuse_retired_image_pool(pool)?;
     let config = read_config(pool)?;
     let records = {
-        let _lock = lock_pool(pool)?;
+        let _lock = lock_pool(pool, LockPhase::TrashSettlement)?;
         // The decision was committed at one writer generation; a later binary
         // must not act on it. This is the same fence every other mutating
         // open checks, and it runs in the first pool-lock window.
@@ -508,7 +510,7 @@ pub fn settle(pool: &Path) -> Result<Vec<String>, LeaseError> {
         }
     }
     if !settled.is_empty() {
-        let _lock = lock_pool(pool)?;
+        let _lock = lock_pool(pool, LockPhase::TrashSettlement)?;
         // The first window's writer check is stale: another binary may have
         // published a newer writer generation while the evictions ran. Refuse
         // before removing any record rather than acting on the old decision.
