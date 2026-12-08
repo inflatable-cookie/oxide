@@ -38,8 +38,7 @@ fn artifact_commands_refuse_a_platform_before_any_effect() {
     let (bin, log) = fake_cargo(scratch.path(), &scratch.path().join("Cargo.toml"));
     let pool = scratch.path().join("pool");
     for args in [
-        &["build", "--platform", "linux-any"][..],
-        &["run", "--platform=linux-any"],
+        &["run", "--platform=linux-any"][..],
         &["exec", "--run-result", "result.json", "--", "make"],
         &["nextest", "list", "--platform", "linux-any"],
         &["fmt", "--platform", "linux-any"],
@@ -308,17 +307,40 @@ fn a_local_placement_runs_here_and_records_the_result() {
         "{result}"
     );
 
-    // `--platform local` follows the ordinary path; builds stay local because
-    // their output is needed here.
+    let library = invoke(
+        &[
+            "build",
+            "--lib",
+            "--offline",
+            "--platform",
+            "any",
+            "--run-result",
+            record.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        library.status.success(),
+        "{}",
+        String::from_utf8_lossy(&library.stderr)
+    );
+    assert!(app.join("target/debug/libplatform_app.rlib").is_file());
+    assert_eq!(read()["machine"], "local");
+
+    // Both explicit local and Barge's eligible host placement use ordinary
+    // build admission and publish to the same target directory.
+    fs::write(app.join("src/main.rs"), "fn main() {}\n").unwrap();
     for args in [
         &["check", "--offline", "--platform", "local"][..],
-        &["build", "--offline"],
+        &["build", "--offline", "--platform", "local"],
+        &["build", "--offline", "--platform", "any"],
     ] {
         let output = invoke(args, &[]);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{args:?}: {stderr}");
         assert!(!stderr.contains("--platform applies"), "{stderr}");
     }
+    assert!(app.join("target/debug/platform-app").is_file());
     let output = invoke(
         &[
             "check",
@@ -425,4 +447,59 @@ fn a_local_placement_runs_here_and_records_the_result() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("unmet capability"), "{stderr}");
+}
+
+#[test]
+fn a_real_in_slot_build_publishes_fresh_final_outputs_for_barge_to_collect() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::new("cli-papercuts");
+    let root = scratch.path();
+    let app = root.join("app");
+    let cache = root.join("cache");
+    let pool = root.join("pool");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::create_dir(&cache).unwrap();
+    fs::write(
+        app.join("Cargo.toml"),
+        "[package]\nname = 'placed-app'\nversion = '0.0.0'\nedition = '2024'\n",
+    )
+    .unwrap();
+    fs::write(app.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let rustup_home = std::env::var_os("RUSTUP_HOME").map_or_else(
+        || PathBuf::from(std::env::var_os("HOME").unwrap()).join(".rustup"),
+        PathBuf::from,
+    );
+    let data = serde_json::json!({
+        "workspace": "",
+        "paths": ["target/debug/placed-app"],
+        "args": ["--offline", "--bin", "placed-app"]
+    })
+    .to_string();
+    let mut command = private_env(root, &root.join("bin"), &pool);
+    let output = command
+        .current_dir(&app)
+        .env("RUSTUP_HOME", rustup_home)
+        .env("RUSTUP_TOOLCHAIN", "1.100.0")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .env("BARGE_WORK_DIR", &app)
+        .env("BARGE_CACHE_DIR", &cache)
+        .env("OXIDE_COMPILER_CACHE", "off")
+        .args(["__oxide-barge-build", &data])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let final_dir = app.join(".oxide-build-outputs");
+    let binary = final_dir.join("target/debug/placed-app");
+    assert_ne!(
+        fs::metadata(binary).unwrap().permissions().mode() & 0o111,
+        0
+    );
+    assert_eq!(fs::read(final_dir.join("executable")).unwrap(), b"1");
+    assert!(!app.join("target").exists());
+    assert!(cache.join("oxide-build/debug").is_dir());
+    assert!(!pool.exists());
 }

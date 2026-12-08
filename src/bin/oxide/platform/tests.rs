@@ -237,6 +237,15 @@ struct Fake {
     image: Option<&'static str>,
     /// Barge's stage that ended the run before its command, when one did.
     failed_stage: Option<RunStage>,
+    artifacts: Vec<(barge::run::OutputStatus, &'static [u8])>,
+    fetch_fault: Option<FetchFault>,
+}
+
+#[derive(Clone, Copy)]
+enum FetchFault {
+    Digest,
+    Size,
+    Transport,
 }
 
 impl Fake {
@@ -253,6 +262,8 @@ impl Fake {
             toolchain: Some("rustc 1.100.0"),
             image: None,
             failed_stage: None,
+            artifacts: Vec::new(),
+            fetch_fault: None,
         }
     }
 
@@ -345,7 +356,20 @@ impl Transport for Fake {
                 location: LOG.to_owned(),
             },
             area: None,
-            outputs: Vec::new(),
+            outputs: request
+                .outputs
+                .iter()
+                .zip(&self.artifacts)
+                .map(|(spec, (status, bytes))| {
+                    let collected = *status == barge::run::OutputStatus::Collected;
+                    barge::run::OutputRecord {
+                        path: spec.path.clone(),
+                        status: *status,
+                        sha256: collected.then(|| digest(bytes)),
+                        bytes: collected.then_some(bytes.len() as u64),
+                    }
+                })
+                .collect(),
             source_mode: self.source_mode,
             image: self.image.map(str::to_owned),
             mode: None,
@@ -357,6 +381,39 @@ impl Transport for Fake {
         assert_eq!(log.location, LOG);
         self.fetched.set(self.fetched.get() + 1);
         Ok(self.retained())
+    }
+
+    fn fetch_output(
+        &self,
+        log: &LogRef,
+        path: &str,
+        destination: &Path,
+    ) -> Result<barge_machine::FetchedOutput, String> {
+        assert_eq!(log.location, LOG);
+        let requests = self.requests.borrow();
+        let index = requests
+            .last()
+            .unwrap()
+            .0
+            .outputs
+            .iter()
+            .position(|item| item.path == path)
+            .unwrap();
+        let (status, bytes) = self.artifacts[index];
+        assert_eq!(status, barge::run::OutputStatus::Collected);
+        std::fs::write(destination, bytes).unwrap();
+        let mut fetched = barge_machine::FetchedOutput {
+            index,
+            bytes: bytes.len() as u64,
+            sha256: digest(bytes),
+        };
+        match self.fetch_fault.filter(|_| index == 1) {
+            Some(FetchFault::Digest) => fetched.sha256 = digest(b"other"),
+            Some(FetchFault::Size) => fetched.bytes += 1,
+            Some(FetchFault::Transport) => return Err("transfer failed".to_owned()),
+            None => {}
+        }
+        Ok(fetched)
     }
 }
 
@@ -438,7 +495,9 @@ impl<'a> Setup<'a> {
                 windows: self.windows,
                 interrupted: self.interrupted,
                 outer_ended: self.outer_ended,
+                nested: false,
                 open_pool: self.open_pool,
+                output_store: &|| Ok(None),
                 probe: Some(self.probe),
                 display_lock: self.display_lock,
                 clock: self.clock,
@@ -874,9 +933,10 @@ fn a_live_state_denial_keeps_the_filter_detail() {
 }
 
 #[test]
-fn only_verification_commands_take_the_platform_flags() {
+fn only_build_and_verification_commands_take_the_platform_flags() {
     for (command, rest) in [
         ("check", &["--platform", "linux-any"][..]),
+        ("build", &["--platform", "linux-any"]),
         ("clippy", &["--platform=linux-any"]),
         ("test", &["--lib", "--platform", "linux-any"]),
         ("nextest", &["run", "--platform", "linux-any"]),
@@ -895,8 +955,7 @@ fn only_verification_commands_take_the_platform_flags() {
     }
     for flag in ["--platform=linux-any", "--run-result=r.json"] {
         for (command, rest) in [
-            ("build", &[][..]),
-            ("run", &[]),
+            ("run", &[][..]),
             ("doc", &[]),
             ("bench", &[]),
             ("fix", &[]),
@@ -994,8 +1053,15 @@ fn platform_flag_and_run_result_environment_are_independent() {
         chosen.run_result.unwrap(),
         PathBuf::from("/records/flag.json")
     );
-    // Commands whose output is needed here ignore the variables.
-    for ineligible in [invocation("build", &[]), invocation("nextest", &["list"])] {
+    let build = select(&invocation("build", &[]), variables)
+        .unwrap()
+        .unwrap();
+    assert!(build.platform.is_none());
+    assert_eq!(
+        build.run_result,
+        Some(PathBuf::from("/records/from-env.json"))
+    );
+    for ineligible in [invocation("run", &[]), invocation("nextest", &["list"])] {
         assert!(select(&ineligible, variables).unwrap().is_none());
     }
 }
@@ -4608,4 +4674,340 @@ fn nested_launchers_keep_caller_directory_and_toolchain_selection() {
     assert!(!fixture.repo.join("injected").exists());
     let root = build_in(&fixture, "", &invocation("check", &[]), &[]).unwrap();
     assert_eq!(root.env["RUSTUP_TOOLCHAIN"], LOCAL_RELEASE);
+}
+
+#[test]
+fn a_platform_build_derives_a_cross_binary_and_publishes_it_executable() {
+    use barge::run::OutputStatus::Collected;
+    use std::os::unix::fs::PermissionsExt;
+
+    const TARGET: &str = "aarch64-unknown-linux-gnu";
+    let fixture = Fixture::new();
+    fixture.machine(FOREIGN);
+    let output = format!("target/{TARGET}/release/app");
+    let result_path = fixture.root.join("build.json");
+    let mut fake = Fake::exits(0);
+    fake.artifacts = vec![(Collected, b"binary"), (Collected, b"1")];
+    fixture.write("src/main.rs", "fn main() {}");
+    let ran = Setup::new(&fake).run(
+        &fixture,
+        &invocation(
+            "build",
+            &[
+                "--platform",
+                FOREIGN,
+                "--release",
+                "--target",
+                TARGET,
+                "--glibc",
+                "2.35",
+                "--run-result",
+                result_path.to_str().unwrap(),
+            ],
+        ),
+    );
+    assert_eq!(ran.code(), 0, "{}", ran.stderr);
+    let binary = fixture.repo.join(&output);
+    assert_eq!(std::fs::read(&binary).unwrap(), b"binary");
+    assert_eq!(
+        std::fs::metadata(binary).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    let requests = fake.requests.borrow();
+    let request = &requests[0].0;
+    let remote = format!(".oxide-build-outputs/{output}");
+    assert_eq!(request.outputs[0].path, remote);
+    assert!(request.outputs_max_bytes.unwrap() < 1 << 30);
+    assert_eq!(request.command[1], BUILD_COMMAND);
+    let command: serde_json::Value = serde_json::from_str(&request.command[2]).unwrap();
+    assert_eq!(
+        command["args"],
+        serde_json::json!([
+            "--bin",
+            "app",
+            "--profile",
+            "release",
+            "--glibc",
+            "2.35",
+            "--target",
+            TARGET
+        ])
+    );
+    let prepare = request.prepare.as_ref().unwrap();
+    assert_eq!(prepare[1], BUILD_PREPARE);
+    assert_eq!(prepare[2], request.command[2]);
+    assert_eq!(&prepare[3..], &["cargo", "fetch"]);
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(result_path).unwrap()).unwrap();
+    assert_eq!(record["outputs"][0]["status"], "collected");
+    assert_eq!(record["artifact_paths"][remote], output);
+    assert_eq!(fixture.leases(), 0);
+}
+
+#[test]
+fn a_platform_build_returns_explicit_workspace_relative_outputs() {
+    use barge::run::OutputStatus::Collected;
+    let fixture = Fixture::new();
+    fixture.machine(FOREIGN);
+    fixture.write(
+        "nested/Cargo.toml",
+        "[package]\nname = 'data'\nversion = '0.1.0'\n[workspace]\n",
+    );
+    fixture.write("nested/src/lib.rs", "");
+    fixture.write("nested/.gitignore", "dist/\n");
+    let mut fake = Fake::exits(0);
+    fake.artifacts = vec![
+        (Collected, b"archive"),
+        (Collected, b"shared object"),
+        (Collected, b"00"),
+    ];
+    let ran = Setup::new(&fake).run(
+        &fixture,
+        &invocation(
+            "build",
+            &[
+                "--platform",
+                FOREIGN,
+                "--manifest-path",
+                "nested/Cargo.toml",
+                "--lib",
+                "--artifact",
+                "dist/data.a",
+                "--artifact=target/debug/libdata.so",
+            ],
+        ),
+    );
+    assert_eq!(ran.code(), 0, "{}", ran.stderr);
+    assert_eq!(
+        std::fs::read(fixture.repo.join("nested/dist/data.a")).unwrap(),
+        b"archive"
+    );
+    assert_eq!(
+        std::fs::read(fixture.repo.join("nested/target/debug/libdata.so")).unwrap(),
+        b"shared object"
+    );
+    let requests = fake.requests.borrow();
+    assert_eq!(requests[0].0.outputs[0].path, "nested/dist/data.a");
+    assert_eq!(
+        requests[0].0.outputs[1].path,
+        ".oxide-build-outputs/target/debug/libdata.so"
+    );
+}
+
+#[test]
+fn ambiguous_binaries_and_unsafe_artifact_paths_refuse_before_placement() {
+    let fixture = Fixture::new();
+    fixture.machine(FOREIGN);
+    fixture.write("src/bin/alpha.rs", "fn main() {}");
+    fixture.write("src/bin/beta.rs", "fn main() {}");
+    let fake = Fake::exits(0);
+    for (extra, expected) in [
+        (&[][..], "Available binaries: alpha, beta"),
+        (&["--artifact", "../elsewhere"], "relative path"),
+        (&["--artifact", "target/debug/*.a"], "expected a final file"),
+        (
+            &["--artifact", "target/debug/deps/libdata.a"],
+            "expected a final file",
+        ),
+        (&["--artifact", "src/lib.rs"], "Git's ignore rules"),
+    ] {
+        let mut options = vec!["--platform", FOREIGN];
+        options.extend(extra);
+        let ran = Setup::new(&fake).run(&fixture, &invocation("build", &options));
+        let reason = ran.result.unwrap_err();
+        assert!(reason.contains(expected), "{reason}");
+        assert!(fake.requests.borrow().is_empty());
+        assert!(ran.stderr.is_empty(), "{}", ran.stderr);
+        assert_eq!(fixture.leases(), 0);
+    }
+    fixture.machine(&host_platform());
+    let ran = Setup::new(&fake).run(&fixture, &invocation("build", &["--platform", "any"]));
+    assert!(ran
+        .result
+        .unwrap_err()
+        .contains("Available binaries: alpha, beta"));
+    assert!(fake.requests.borrow().is_empty());
+    assert!(ran.stderr.is_empty(), "{}", ran.stderr);
+    assert_eq!(fixture.leases(), 0);
+}
+
+#[test]
+fn configured_targets_require_a_remote_artifact_layout_before_placement() {
+    use barge::run::OutputStatus::Collected;
+
+    let fixture = Fixture::new();
+    fixture.machine(FOREIGN);
+    let mut fake = Fake::exits(0);
+    fake.artifacts = vec![(Collected, b"binary"), (Collected, b"1")];
+    let ran = Setup::new(&fake).run(
+        &fixture,
+        &invocation(
+            "build",
+            &[
+                "--platform",
+                FOREIGN,
+                "--bin",
+                "app",
+                "--config",
+                "build.target='wasm32-unknown-unknown'",
+            ],
+        ),
+    );
+    let reason = ran.result.unwrap_err();
+    assert!(reason.contains("--config sets build.target"), "{reason}");
+
+    fixture.write(
+        ".cargo/config.toml",
+        "[build]\ntarget = ['wasm32-unknown-unknown']\n",
+    );
+    let ran = Setup::new(&fake).run(
+        &fixture,
+        &invocation("build", &["--platform", FOREIGN, "--bin", "app"]),
+    );
+    let reason = ran.result.unwrap_err();
+    assert!(
+        reason.contains(".cargo/config.toml sets build.target"),
+        "{reason}"
+    );
+    assert!(reason.contains("--target explicitly"), "{reason}");
+    assert!(fake.requests.borrow().is_empty());
+    assert_eq!(fixture.leases(), 0);
+
+    let ran = Setup::new(&fake).run(
+        &fixture,
+        &invocation(
+            "build",
+            &[
+                "--platform",
+                FOREIGN,
+                "--bin",
+                "app",
+                "--target",
+                "aarch64-unknown-linux-gnu",
+            ],
+        ),
+    );
+    assert_eq!(ran.code(), 0, "{}", ran.stderr);
+    assert_eq!(
+        fake.requests.borrow()[0].0.outputs[0].path,
+        ".oxide-build-outputs/target/aarch64-unknown-linux-gnu/debug/app",
+    );
+}
+
+#[test]
+fn a_platform_build_names_each_non_collected_status_and_fails() {
+    use barge::run::OutputStatus::{
+        Collected, Missing, NotRegular, OutsideTree, TooLarge, Unknown, Unreadable,
+    };
+    for (status, expected) in [
+        (Missing, "missing"),
+        (TooLarge, "too_large"),
+        (NotRegular, "not_regular"),
+        (OutsideTree, "outside_tree"),
+        (Unreadable, "unreadable"),
+        (Unknown, "unknown"),
+    ] {
+        let fixture = Fixture::new();
+        fixture.machine(FOREIGN);
+        let mut fake = Fake::exits(0);
+        fake.artifacts = vec![(Collected, b"first"), (status, b""), (Collected, b"11")];
+        let ran = Setup::new(&fake).run(
+            &fixture,
+            &invocation(
+                "build",
+                &["--platform", FOREIGN, "--bin", "alpha", "--bin", "beta"],
+            ),
+        );
+        assert_eq!(ran.code(), 1);
+        assert!(
+            ran.stderr
+                .contains(&format!("target/debug/beta\": {expected}")),
+            "{}",
+            ran.stderr
+        );
+        assert!(!fixture.repo.join("target").exists());
+        assert_eq!(fixture.leases(), 0);
+    }
+}
+
+#[test]
+fn a_bad_second_fetch_leaves_existing_and_absent_destinations_intact() {
+    use barge::run::OutputStatus::Collected;
+    for fault in [FetchFault::Digest, FetchFault::Size, FetchFault::Transport] {
+        let fixture = Fixture::new();
+        fixture.machine(FOREIGN);
+        fixture.write("target/debug/alpha", "previous build");
+        let mut fake = Fake::exits(0);
+        fake.artifacts = vec![
+            (Collected, b"first"),
+            (Collected, b"second"),
+            (Collected, b"11"),
+        ];
+        fake.fetch_fault = Some(fault);
+        let ran = Setup::new(&fake).run(
+            &fixture,
+            &invocation(
+                "build",
+                &["--platform", FOREIGN, "--bin", "alpha", "--bin", "beta"],
+            ),
+        );
+        assert_eq!(ran.code(), 1);
+        assert!(
+            ran.stderr.contains("target/debug/beta\": fetch failed"),
+            "{}",
+            ran.stderr
+        );
+        if matches!(fault, FetchFault::Digest | FetchFault::Size) {
+            assert!(
+                ran.stderr.contains("size or digest differs"),
+                "{}",
+                ran.stderr
+            );
+        }
+        assert_eq!(
+            std::fs::read(fixture.repo.join("target/debug/alpha")).unwrap(),
+            b"previous build"
+        );
+        assert!(!fixture.repo.join("target/debug/beta").exists());
+        assert_eq!(fixture.leases(), 0);
+    }
+}
+
+#[test]
+fn misplaced_cross_build_is_an_ordinary_refusal_even_when_the_host_matches() {
+    let fixture = Fixture::new();
+    fixture.machine(&host_platform());
+    let mut fake = Fake::exits(i32::from(super::artifacts::NOT_READY));
+    fake.failed_stage = Some(RunStage::Preparing);
+    fake.output = vec![(
+        Pipe::Stderr,
+        b"run `rustup target add --toolchain pinned aarch64-unknown-linux-gnu`\n",
+    )];
+    let ran = Setup::new(&fake).run(
+        &fixture,
+        &invocation(
+            "build",
+            &[
+                "--platform",
+                "any",
+                "--target",
+                "aarch64-unknown-linux-gnu",
+                "--bin",
+                "app",
+            ],
+        ),
+    );
+    assert_eq!(ran.code(), 1, "{}", ran.stderr);
+    assert!(
+        ran.stderr.contains("build readiness refused on fake"),
+        "{}",
+        ran.stderr
+    );
+    assert!(
+        ran.stderr.contains("rustup target add --toolchain pinned"),
+        "{}",
+        ran.stderr
+    );
+    assert!(!ran.stderr.contains("running locally"), "{}", ran.stderr);
+    assert_eq!(fixture.leases(), 0);
 }

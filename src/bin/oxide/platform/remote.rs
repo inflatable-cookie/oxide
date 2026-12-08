@@ -2,7 +2,7 @@
 //! and map its outcome to this command's exit code.
 
 use super::command::{self, Caller};
-use super::{constraint, record, source, Host, SESSION_ENDED};
+use super::{artifacts, constraint, record, source, Host, SESSION_ENDED};
 use crate::budget;
 use crate::cli::Invocation;
 use barge::run::{LogRef, MachineLease, RunOutcome, RunRequest, RunResult, RunStage};
@@ -50,6 +50,13 @@ pub(super) trait Transport {
     ) -> Result<RunResult, String>;
 
     fn fetch_log(&self, log: &LogRef) -> Result<Vec<u8>, String>;
+
+    fn fetch_output(
+        &self,
+        log: &LogRef,
+        path: &str,
+        destination: &Path,
+    ) -> Result<barge_machine::FetchedOutput, String>;
 }
 
 pub(super) struct Machines;
@@ -88,6 +95,16 @@ impl Transport for Machines {
     fn fetch_log(&self, log: &LogRef) -> Result<Vec<u8>, String> {
         barge_machine::fetch_log(log).map_err(|error| error.to_string())
     }
+
+    fn fetch_output(
+        &self,
+        log: &LogRef,
+        path: &str,
+        destination: &Path,
+    ) -> Result<barge_machine::FetchedOutput, String> {
+        barge_machine::fetch_output(log, barge_machine::OutputSelector::Path(path), destination)
+            .map_err(|error| error.to_string())
+    }
 }
 
 /// What this command asked for.
@@ -104,6 +121,7 @@ pub(super) struct Run<'a> {
     pub(super) started: Instant,
     /// Time spent waiting for a machine.
     pub(super) waited: Option<Duration>,
+    pub(super) artifacts: Option<&'a artifacts::Plan>,
 }
 
 pub(super) enum Ended {
@@ -219,11 +237,15 @@ pub(super) fn run(
         }
         Err(command::BuildError::Failed(error)) => return Err(error),
     };
-    request.command = command.argv;
-    request.prepare = Some(command::launch_prepare(&command.prepare));
-    request.env = command.env;
-    if let Some(note) = command.note {
+    if let Some(note) = &command.note {
         let _ = writeln!(host.stderr, "oxide: {note}");
+    }
+    if let Some(artifacts) = run.artifacts {
+        artifacts.launch(command, request)?;
+    } else {
+        request.command = command.argv;
+        request.prepare = Some(command::launch_prepare(&command.prepare));
+        request.env = command.env;
     }
     let requested = request.env.get("RUSTUP_TOOLCHAIN").cloned();
     // Taken now: preparing and waiting have already used part of an inherited
@@ -275,7 +297,16 @@ pub(super) fn run(
 
     let signalled = (host.interrupted)().is_some();
     let prestart = prestart(&result);
-    if let Some((stage, reason)) = &prestart {
+    let not_ready = run.artifacts.is_some()
+        && result.failed_stage == Some(RunStage::Preparing)
+        && result.outcome
+            == (RunOutcome::Exited {
+                code: i32::from(artifacts::NOT_READY),
+            });
+    if not_ready {
+        let _ = writeln!(host.stderr, "oxide: build readiness refused on {machine}");
+        result.outcome = RunOutcome::Exited { code: 1 };
+    } else if let Some((stage, reason)) = &prestart {
         let still_wanted = observed.stop.is_none()
             && !signalled
             && !(host.outer_ended)()
@@ -316,7 +347,7 @@ pub(super) fn run(
         .running
         .is_some_and(|running| windows.inherited.is_none_or(|deadline| running < deadline));
     let mut admission = false;
-    let code = match observed.stop {
+    let mut code = match observed.stop {
         Some(Stop::SessionEnded) if unfinished => {
             budget::finished(
                 budget::Outcome::InternalError,
@@ -337,14 +368,65 @@ pub(super) fn run(
             budget::Origin::Admission.exit_code()
         }
         _ if signalled && prestart.is_some() => EXIT_CANCELLED,
+        _ if not_ready => 1,
         // A prepare that failed carries its own exit status, but the command
         // never ran, so that status is not the command's to report.
         _ if prestart.is_some() => EXIT_INFRASTRUCTURE,
         _ => exit_code(&result.outcome),
     };
 
-    let written = run.run_result.map_or(Ok(()), |path| {
-        record::write_remote(path, &result, requested.as_deref(), run.requested_platform)
+    let record_path = run
+        .run_result
+        .map(|path| {
+            if let Some(artifacts) = run.artifacts {
+                artifacts.check_record(path)?;
+            }
+            Ok::<_, String>(path)
+        })
+        .transpose();
+    if code == 0 {
+        if let Some(artifacts) = run.artifacts {
+            if let Some(started) = observed.running {
+                budget::arm_execution(started, budget::Phase::PrimaryCargo);
+            }
+            let returned = record_path.as_ref().map_err(Clone::clone).and_then(|path| {
+                artifacts.retrieve(
+                    &result,
+                    *path,
+                    |log, name, dest| transport.fetch_output(log, name, dest),
+                    |workspace, files, result_path| {
+                        if (host.interrupted)().is_some()
+                            || (host.outer_ended)()
+                            || passed(windows.inherited)
+                        {
+                            return Err("interrupted before publishing remote artifacts".to_owned());
+                        }
+                        crate::outputs::publish_returned(
+                            workspace,
+                            files,
+                            result_path,
+                            host.nested,
+                            (host.output_store)()?,
+                        )
+                    },
+                )
+            });
+            if let Err(reason) = returned {
+                let _ = writeln!(host.stderr, "oxide: {reason}");
+                code = (host.interrupted)().map_or(1, crate::process::signal_exit_code);
+            }
+        }
+    }
+    let written = record_path.and_then(|path| {
+        path.map_or(Ok(()), |path| {
+            record::write_remote(
+                path,
+                &result,
+                requested.as_deref(),
+                run.requested_platform,
+                run.artifacts,
+            )
+        })
     });
     let _ = writeln!(
         host.stderr,

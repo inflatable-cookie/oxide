@@ -424,3 +424,86 @@ fn help_drops_the_glibc_option_before_asking_cargo() {
         "build --help\n"
     );
 }
+
+#[test]
+fn remote_prepare_checks_the_synced_toolchain_before_cargo_fetch() {
+    let fixture = Fixture::new();
+    let cache = fixture.root().join("cache");
+    fs::create_dir(&cache).unwrap();
+    let data = json!({
+        "workspace": "",
+        "paths": [format!("target/{LINUX}/release/app")],
+        "args": ["--target", LINUX, "--release", "--glibc", "2.35", "--bin", "app"]
+    })
+    .to_string();
+    let prepare = |workspace: &str| {
+        let mut command = fixture.oxide(
+            workspace,
+            &[
+                "__oxide-barge-build-prepare",
+                &data,
+                "cargo",
+                "fetch",
+                "--locked",
+            ],
+        );
+        command
+            .env("BARGE_WORK_DIR", fixture.root().join(workspace))
+            .env("BARGE_CACHE_DIR", &cache);
+        command
+    };
+
+    let refused = prepare("pinned").output().unwrap();
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(86), "{stderr}");
+    assert!(
+        stderr.contains(&format!("rustup target add --toolchain {PINNED} {LINUX}")),
+        "{stderr}"
+    );
+    assert!(!fixture.root().join("cargo.log").exists());
+    assert!(!fixture.pool().exists());
+
+    succeed(prepare("default"));
+    assert_eq!(
+        fs::read_to_string(fixture.root().join("cargo.log")).unwrap(),
+        "fetch --locked\n"
+    );
+    assert!(!fixture.pool().exists());
+}
+
+#[test]
+fn remote_prepare_refuses_a_machine_config_that_changes_the_inferred_target() {
+    let fixture = Fixture::new();
+    let cache = fixture.root().join("cache");
+    let shared = fixture.root().join("shared");
+    fs::create_dir(&cache).unwrap();
+    fs::create_dir_all(shared.join("cargo")).unwrap();
+    fs::write(
+        shared.join("cargo/config.toml"),
+        format!("[build]\ntarget = {LINUX:?}\n"),
+    )
+    .unwrap();
+    let data = json!({
+        "workspace": "",
+        "paths": ["target/debug/app"],
+        "args": ["--bin", "app"],
+        "inferred_target": "native"
+    })
+    .to_string();
+    let output = fixture
+        .oxide(
+            "default",
+            &["__oxide-barge-build-prepare", &data, "cargo", "fetch"],
+        )
+        .env("BARGE_WORK_DIR", fixture.root().join("default"))
+        .env("BARGE_CACHE_DIR", &cache)
+        .env("BARGE_SHARED_CACHE_DIR", &shared)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(86), "{stderr}");
+    assert!(stderr.contains("sets build.target"), "{stderr}");
+    assert!(stderr.contains("--target explicitly"), "{stderr}");
+    assert!(!fixture.root().join("cargo.log").exists());
+    assert!(!fixture.pool().exists());
+}

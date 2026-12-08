@@ -128,7 +128,7 @@ pub(super) fn rebase(root: &Path, cwd: &Path, flag: &str, value: &str) -> Result
 }
 
 /// The canonical form of a path whose last components may not exist yet.
-fn resolve(path: &Path) -> PathBuf {
+pub(super) fn resolve(path: &Path) -> PathBuf {
     if let Ok(resolved) = path.canonicalize() {
         return resolved;
     }

@@ -154,12 +154,16 @@ pub enum RunPick {
 /// binary must exist.
 pub fn run_pick(
     cargo: &str,
+    directory: Option<&Path>,
     manifest_path: Option<&Path>,
     package: Option<&str>,
 ) -> Result<RunPick, String> {
     let mut command = Command::new(cargo);
     command.args(["metadata", "--no-deps", "--format-version", "1"]);
     crate::wrapper::apply(&mut command);
+    if let Some(directory) = directory {
+        command.current_dir(directory);
+    }
     if let Some(manifest) = manifest_path {
         command.arg("--manifest-path").arg(manifest);
     }

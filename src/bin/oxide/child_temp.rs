@@ -331,6 +331,7 @@ pub(crate) struct Entry {
     pub(crate) ino: u64,
     pub(crate) uid: u32,
     pub(crate) dir: bool,
+    pub(crate) regular: bool,
 }
 
 /// Open flags for a directory handle: a link at the last component is refused.
@@ -384,6 +385,7 @@ impl Dir {
             ino: stat.st_ino,
             uid: stat.st_uid,
             dir: stat.st_mode & libc::S_IFMT == libc::S_IFDIR,
+            regular: stat.st_mode & libc::S_IFMT == libc::S_IFREG,
         })
     }
 
@@ -393,6 +395,54 @@ impl Dir {
         let name = c_string(name)?;
         // SAFETY: the descriptor is open and `name` is a valid NUL-terminated path.
         owned(unsafe { libc::openat(self.0.as_raw_fd(), name.as_ptr(), DIR_FLAGS) }).map(Self)
+    }
+
+    /// Open an existing child directory or create it in this directory.
+    #[allow(unsafe_code, reason = "Calls libc mkdirat")]
+    pub(crate) fn ensure_dir(&self, name: &OsStr) -> std::io::Result<Self> {
+        match self.open_dir(name) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let child = c_string(name)?;
+                // SAFETY: the descriptor and C string are valid for the call.
+                if unsafe { libc::mkdirat(self.0.as_raw_fd(), child.as_ptr(), 0o755) } != 0 {
+                    let error = std::io::Error::last_os_error();
+                    if error.kind() != std::io::ErrorKind::AlreadyExists {
+                        return Err(error);
+                    }
+                }
+                self.open_dir(name)
+            }
+            result => result,
+        }
+    }
+
+    /// Create a private sibling without truncating or following an entry.
+    #[allow(unsafe_code, reason = "Calls libc openat")]
+    pub(crate) fn create_file(&self, name: &OsStr) -> std::io::Result<std::fs::File> {
+        let name = c_string(name)?;
+        // SAFETY: the descriptor and C string are valid for the call.
+        let fd = unsafe {
+            libc::openat(
+                self.0.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                0o600,
+            )
+        };
+        owned(fd).map(std::fs::File::from)
+    }
+
+    /// Rename within the held directory, including when its path was moved.
+    #[allow(unsafe_code, reason = "Calls libc renameat")]
+    pub(crate) fn rename(&self, from: &OsStr, to: &OsStr) -> std::io::Result<()> {
+        let (from, to) = (c_string(from)?, c_string(to)?);
+        let directory = self.0.as_raw_fd();
+        // SAFETY: the descriptor and C strings are valid for the call.
+        if unsafe { libc::renameat(directory, from.as_ptr(), directory, to.as_ptr()) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
     }
 
     /// A regular child file, opened without following a link.

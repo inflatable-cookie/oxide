@@ -78,8 +78,10 @@ oxide: Cargo with managed build storage and profiles
 
 USAGE:
     oxide <check|test|clippy|build|run> [budget options] [--profile quick|debug|release] [--no-dep-debug] [cargo args] [-- args]
-    oxide <check|test|clippy|nextest run> [--platform <os-arch|os-any|any>] [--run-result <path>] [cargo args]
-                                         verify on another platform through Barge, or record the result
+    oxide <build|check|test|clippy|nextest run> [--platform <constraint>] [--run-result <path>] [cargo args]
+                                         run on another platform through Barge, or record the result
+    oxide build --platform <constraint> [--artifact <path>]... [cargo args]
+                                         return selected binaries or named files to this workspace
     oxide build --target <triple> [--glibc <x.y>] [cargo args]
                                          cross-build; --glibc uses cargo-zigbuild with that floor
     oxide targets --json                 toolchain, installed targets and zigbuild readiness
@@ -226,6 +228,8 @@ fn run(args: &[OsString]) -> Result<u8, String> {
             return Err(exec_cargo(args));
         }
         "--list" => return Err(exec_cargo(args)),
+        platform::BUILD_PREPARE => return platform::prepare_build(rest),
+        platform::BUILD_COMMAND => return platform::execute_build(rest),
         _ if command.starts_with('+') => {
             return Err(
                 "toolchain overrides are refused: Oxide uses the toolchain rustup resolves for the project"
@@ -266,12 +270,18 @@ fn run(args: &[OsString]) -> Result<u8, String> {
         }
         // Oxide's platform flags are not Cargo's either, on the commands that
         // take them; any other command keeps its arguments.
-        if matches!(command, "check" | "clippy" | "test" | "nextest") {
+        if matches!(command, "build" | "check" | "clippy" | "test" | "nextest") {
             for flag in [cli::PLATFORM, cli::RUN_RESULT] {
                 let mut stripped = kept.clone();
                 if cli::take_value_flag(&mut stripped, flag).is_ok() {
                     kept = stripped;
                 }
+            }
+        }
+        if command == "build" {
+            let mut stripped = kept.clone();
+            if cli::take_value_flags(&mut stripped, cli::ARTIFACT).is_ok() {
+                kept = stripped;
             }
         }
         if class == Class::Modelled {

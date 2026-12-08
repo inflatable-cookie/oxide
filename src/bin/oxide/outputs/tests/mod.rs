@@ -820,3 +820,51 @@ fn register_live_volume(fixture: &Fixture) -> (PathBuf, PathBuf) {
         .unwrap();
     (mount, state)
 }
+
+#[test]
+fn returned_artifact_lands_in_its_committed_profile_member() {
+    let fixture = Fixture::new();
+    let member = "aarch64-unknown-linux-gnu/release";
+    let (context, _, root) = placed_profile(&fixture, &[member], &[]);
+    let path = format!("target/{member}/app");
+    let link = fixture.checkout.join("target").join(member);
+    let staged = fixture.root.join("received");
+    fs::write(&staged, b"new binary").unwrap();
+    let artifacts = [ReturnedArtifact {
+        path: &path,
+        staged: &staged,
+        executable: true,
+    }];
+    super::returned::publish(&context, &artifacts, None).unwrap();
+    let binary = root.join(member).join("app");
+    assert_eq!(fs::read(&binary).unwrap(), b"new binary");
+    assert_eq!(
+        fs::metadata(&binary).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert_eq!(fs::read_link(&link).unwrap(), binary.parent().unwrap());
+
+    // A replaced profile link and a symlink below a valid member both refuse.
+    let foreign = fixture.root.join("foreign");
+    fs::create_dir(&foreign).unwrap();
+    fs::remove_file(&link).unwrap();
+    symlink(&foreign, &link).unwrap();
+    let result = super::returned::publish(&context, &artifacts, None);
+    assert!(result.unwrap_err().contains("cannot place output"));
+    assert!(!foreign.join("app").exists());
+    fs::remove_file(&link).unwrap();
+    symlink(binary.parent().unwrap(), &link).unwrap();
+    symlink(&foreign, binary.with_file_name("examples")).unwrap();
+    let path = format!("target/{member}/examples/app");
+    let result = super::returned::publish(
+        &context,
+        &[ReturnedArtifact {
+            path: &path,
+            staged: &staged,
+            executable: true,
+        }],
+        None,
+    );
+    assert!(result.unwrap_err().contains("cannot stage output"));
+    assert!(!foreign.join("app").exists());
+}
