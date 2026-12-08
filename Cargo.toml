@@ -9,6 +9,9 @@ license = "MIT"
 repository = "https://github.com/inflatable-cookie/oxide"
 readme = "README.md"
 
+[features]
+test-fixture-pools = []
+
 [dependencies]
 # Barge's storage library at the reviewed, merged revision. Pinned by full
 # 40-hex rev, never a branch or tag. An

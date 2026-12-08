@@ -619,6 +619,11 @@ mod tests {
                 .env_remove("RUSTC_WORKSPACE_WRAPPER")
                 .env_remove("BARGE_WORK_DIR")
                 .env_remove("BARGE_CACHE_DIR");
+            // The outer suite may itself use Oxide's runner to restore RAM temp.
+            // This fixture exercises a fresh command with no configured runner.
+            for (name, _) in std::env::vars_os().filter(|(name, _)| runner_env(name)) {
+                child.env_remove(name);
+            }
             let output = child.output().unwrap();
             assert!(
                 output.status.success(),

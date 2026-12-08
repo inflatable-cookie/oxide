@@ -79,6 +79,9 @@ use oxide_storage::lease::{
     VOLUME_BACKEND_APFS_V1,
 };
 
+#[cfg(all(debug_assertions, feature = "test-fixture-pools"))]
+pub(crate) use self::control_io::fixture_pool_parent;
+
 use self::control_io::{
     check_writer_generation, create_pool, ensure_private_dir, free_bytes_for_creation, lease_error,
     lock_release_admission, prepare_front_door_pool, read_control_state_if_present, read_state,
