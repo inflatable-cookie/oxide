@@ -2,9 +2,10 @@ use super::{fake_cargo, private_env, Scratch, OXIDE};
 use serde_json::Value;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output};
@@ -1005,5 +1006,271 @@ fn unreachable_broker_refuses_leases_and_leaves_nonjoining_commands_alone() {
             stderr(&output)
         );
     }
+    assert!(!fixture.pool.exists());
+}
+
+#[allow(
+    unsafe_code,
+    reason = "Creates a nonblocking Unix socket and small backlog listener for saturation tests"
+)]
+fn try_nonblocking_connect(path: &Path) -> std::io::Result<UnixStream> {
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: zero-initialized sockaddr_un is valid before writing sun_family and sun_path.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    address.sun_family = libc::sa_family_t::try_from(libc::AF_UNIX).expect("AF_UNIX fits");
+    assert!(bytes.len() < address.sun_path.len());
+    // SAFETY: `bytes.len() < address.sun_path.len()` and `sun_path` is zeroed.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            address.sun_path.as_mut_ptr().cast::<u8>(),
+            bytes.len(),
+        );
+    }
+    let address_len = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
+    let address_len = libc::socklen_t::try_from(address_len).expect("socklen_t fits");
+    #[cfg(target_os = "macos")]
+    {
+        address.sun_len = u8::try_from(address_len).expect("sun_len fits");
+    }
+    // SAFETY: AF_UNIX, SOCK_STREAM, 0 are valid socket arguments.
+    let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if raw_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `raw_fd` is newly created and owned here.
+    let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let stream = UnixStream::from(owned);
+    stream.set_nonblocking(true)?;
+    // SAFETY: `address` is initialized for `address_len` bytes.
+    let status =
+        unsafe { libc::connect(stream.as_raw_fd(), (&raw const address).cast(), address_len) };
+    if status != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(stream)
+}
+
+#[allow(
+    unsafe_code,
+    reason = "Sets a small test listen backlog and optional liveness lock"
+)]
+fn bind_saturated_broker(
+    dir: &Path,
+    with_live_lock: bool,
+) -> (PathBuf, UnixListener, Option<fs::File>, Vec<UnixStream>) {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    fs::create_dir(dir).unwrap();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let live_lock = if with_live_lock {
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join("live"))
+            .unwrap();
+        // SAFETY: `lock` is an open descriptor owned here; LOCK_EX | LOCK_NB is valid.
+        assert_eq!(
+            unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        Some(lock)
+    } else {
+        None
+    };
+    let path = dir.join("s");
+    let listener = UnixListener::bind(&path).unwrap();
+    // SAFETY: `listener` is bound and `1` is a valid listen backlog.
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 1) }, 0);
+    listener.set_nonblocking(true).unwrap();
+
+    let mut held = Vec::new();
+    for _ in 0..64 {
+        match try_nonblocking_connect(&path) {
+            Ok(stream) => held.push(stream),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                assert!(!held.is_empty());
+                return (path, listener, live_lock, held);
+            }
+            Err(error) => panic!("unexpected connect error while saturating backlog: {error}"),
+        }
+    }
+    panic!("listener with backlog=1 did not saturate");
+}
+
+fn run_saturated_broker_retry_case(test_name: &str, with_live_lock: bool) {
+    let fixture = Fixture::new();
+    if fake_broker_socket_too_long(test_name, fixture.scratch.path()) {
+        return;
+    }
+    let dir = fixture.scratch.path().join("broker");
+    let (path, listener, live_lock, held) = bind_saturated_broker(&dir, with_live_lock);
+    let queued = held.len();
+    let server = thread::spawn(move || {
+        let _keep_live = live_lock;
+        thread::sleep(Duration::from_millis(80));
+        drop(held);
+        for _ in 0..queued {
+            let (stream, _) = listener.accept().unwrap();
+            drop(stream);
+        }
+        let start = Instant::now();
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && start.elapsed() < Duration::from_secs(10) =>
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("broker accept: {error}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(90)))
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let join: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(join["body"]["type"], "join");
+        assert_eq!(join["body"]["token"].as_str(), Some(TOKEN));
+        writeln!(
+            reader.get_mut(),
+            "{{\"version\":1,\"body\":{{\"type\":\"joined\",\"session_id\":\"test\",\"member_id\":1,\"permit_mode\":\"inherited\",\"remaining_execution_ms\":60000}}}}"
+        )
+        .unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        let release: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(release["body"]["type"], "release");
+        writeln!(
+            reader.get_mut(),
+            r#"{{"version":1,"body":{{"type":"released"}}}}"#
+        )
+        .unwrap();
+    });
+
+    let output = fixture
+        .command()
+        .env("OXIDE_SESSION_BROKER", &path)
+        .env("OXIDE_SESSION_TOKEN", TOKEN)
+        .args([
+            "exec",
+            "--admission-budget",
+            SUCCESS_ADMISSION,
+            "--",
+            "/usr/bin/true",
+        ])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    fs::remove_file(path).unwrap();
+    if with_live_lock {
+        fs::remove_file(dir.join("live")).unwrap();
+    }
+    fs::remove_dir(dir).unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+}
+
+#[test]
+fn nested_join_retries_saturated_broker_and_succeeds() {
+    run_saturated_broker_retry_case("nested_join_retries_saturated_broker_and_succeeds", true);
+}
+
+#[test]
+fn nested_join_retries_saturated_old_style_broker_without_live_lock() {
+    run_saturated_broker_retry_case(
+        "nested_join_retries_saturated_old_style_broker_without_live_lock",
+        false,
+    );
+}
+
+#[test]
+fn nested_join_fails_with_clear_message_when_broker_stays_saturated() {
+    let fixture = Fixture::new();
+    if fake_broker_socket_too_long(
+        "nested_join_fails_with_clear_message_when_broker_stays_saturated",
+        fixture.scratch.path(),
+    ) {
+        return;
+    }
+    let dir = fixture.scratch.path().join("broker");
+    let (path, listener, live_lock, held) = bind_saturated_broker(&dir, true);
+    let output = fixture
+        .command()
+        .env("OXIDE_SESSION_BROKER", &path)
+        .env("OXIDE_SESSION_TOKEN", TOKEN)
+        .args(["exec", "--admission-budget", "150ms", "--", "/usr/bin/true"])
+        .output()
+        .unwrap();
+    drop(held);
+    drop(listener);
+    drop(live_lock);
+    fs::remove_file(path).unwrap();
+    fs::remove_file(dir.join("live")).unwrap();
+    fs::remove_dir(dir).unwrap();
+    assert!(!output.status.success());
+    let message = stderr(&output);
+    assert!(
+        message.contains("cannot join the outer Oxide session"),
+        "{message}"
+    );
+    assert!(
+        message.contains("the outer session's broker was saturated"),
+        "{message}"
+    );
+    assert!(!fixture.pool.exists());
+}
+
+#[test]
+fn nested_join_fails_immediately_on_stale_broker_socket() {
+    let fixture = Fixture::new();
+    if fake_broker_socket_too_long(
+        "nested_join_fails_immediately_on_stale_broker_socket",
+        fixture.scratch.path(),
+    ) {
+        return;
+    }
+    let dir = fixture.scratch.path().join("broker");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.join("s");
+    let listener = UnixListener::bind(&path).unwrap();
+    fs::write(dir.join("live"), "").unwrap();
+    drop(listener);
+
+    let output = fixture
+        .command()
+        .env("OXIDE_SESSION_BROKER", &path)
+        .env("OXIDE_SESSION_TOKEN", TOKEN)
+        .args([
+            "exec",
+            "--admission-budget",
+            SUCCESS_ADMISSION,
+            "--",
+            "/usr/bin/true",
+        ])
+        .output()
+        .unwrap();
+    fs::remove_file(path).unwrap();
+    fs::remove_file(dir.join("live")).unwrap();
+    fs::remove_dir(dir).unwrap();
+    assert!(!output.status.success());
+    let message = stderr(&output);
+    assert!(
+        message.contains("cannot join the outer Oxide session"),
+        "{message}"
+    );
+    assert!(!message.contains("saturated"), "{message}");
     assert!(!fixture.pool.exists());
 }

@@ -634,3 +634,424 @@ fn permit_policy_controls_grant_and_broker_drop_returns_it() {
     client.wait_for_end().unwrap();
     assert_eq!(*borrowed.lock().unwrap(), None);
 }
+
+fn saturate_backlog(path: &Path) -> Vec<UnixStream> {
+    let mut held = Vec::new();
+    for _ in 0..512 {
+        match connect_once(path, Instant::now() + Duration::from_secs(1)) {
+            Ok(stream) => held.push(stream),
+            Err(error)
+                if !matches!(classify_connect_error(path, &error), SaturationAction::Fail) =>
+            {
+                assert!(
+                    !held.is_empty(),
+                    "backlog must accept at least one queued socket before saturating"
+                );
+                return held;
+            }
+            Err(error) => panic!("unexpected error while saturating backlog: {error}"),
+        }
+    }
+    panic!("backlog did not saturate within 512 queued connections");
+}
+
+#[test]
+fn join_retries_saturated_broker_backlog_then_succeeds() {
+    let mut broker = SessionBroker::bind_with_backlog(
+        &scratch_root(),
+        &fallback_bases(),
+        Some(4),
+        PermitMode::Inherited,
+        DenyBorrowing,
+    )
+    .unwrap();
+    let path = broker.directory.socket();
+    let token = broker.session.token.clone();
+    let held = saturate_backlog(&path);
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let seen_attempts = Arc::clone(&attempts);
+
+    let releaser = thread::spawn(move || {
+        while seen_attempts.load(Ordering::SeqCst) < 2 {
+            thread::sleep(Duration::from_millis(5));
+        }
+        drop(held);
+        broker.arm(None).unwrap();
+        broker
+    });
+
+    let (client, joined) = SessionClient::join_within(
+        &path,
+        &token,
+        Some(Instant::now() + Duration::from_secs(5)),
+        || {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(
+        attempts.load(Ordering::SeqCst) >= 2,
+        "expected at least one retry after saturation"
+    );
+    assert_eq!(joined.permit_mode, PermitMode::Inherited);
+    let broker = releaser.join().unwrap();
+    assert_eq!(broker.member_count(), 1);
+    client.release().unwrap();
+    assert_eq!(broker.member_count(), 0);
+}
+
+#[test]
+fn join_retries_saturated_old_style_listener_without_live_lock_then_succeeds() {
+    let dir = fixture_dir();
+    let socket = dir.socket();
+    let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let listener = UnixListener::bind(&socket).unwrap();
+    set_listen_backlog(&listener, 2).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let held = saturate_backlog(&socket);
+    let queued = held.len();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let seen_attempts = Arc::clone(&attempts);
+
+    let server = thread::spawn(move || {
+        use std::io::Write;
+
+        while seen_attempts.load(Ordering::SeqCst) < 2 {
+            thread::sleep(Duration::from_millis(5));
+        }
+        drop(held);
+        for _ in 0..queued {
+            let (stream, _) = listener.accept().unwrap();
+            drop(stream);
+        }
+        let start = Instant::now();
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        && start.elapsed() < Duration::from_secs(5) =>
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("old-style listener accept: {error}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        writeln!(
+            reader.get_mut(),
+            r#"{{"version":1,"body":{{"type":"joined","session_id":"legacy","member_id":1,"remaining_execution_ms":null,"permit_mode":"inherited"}}}}"#,
+        )
+        .unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        writeln!(
+            reader.get_mut(),
+            r#"{{"version":1,"body":{{"type":"released"}}}}"#,
+        )
+        .unwrap();
+    });
+
+    let (client, joined) = SessionClient::join_within(
+        &socket,
+        token,
+        Some(Instant::now() + Duration::from_secs(5)),
+        || {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(attempts.load(Ordering::SeqCst) >= 2);
+    assert_eq!(joined.session_id, "legacy");
+    client.release().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn persistent_saturation_fails_within_deadline_with_clear_message() {
+    let broker = SessionBroker::bind_with_backlog(
+        &scratch_root(),
+        &fallback_bases(),
+        Some(2),
+        PermitMode::Inherited,
+        DenyBorrowing,
+    )
+    .unwrap();
+    let path = broker.directory.socket();
+    let token = broker.session.token.clone();
+    let _held = saturate_backlog(&path);
+
+    let bound = Duration::from_millis(80);
+    let error = SessionClient::join_within(&path, &token, Some(Instant::now() + bound), || Ok(()))
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("the outer session's broker was saturated"),
+        "{error}"
+    );
+}
+
+#[test]
+fn connect_retry_enforces_expiry_before_attempt_and_bounds_interruptions() {
+    use std::cell::Cell;
+
+    let broker = broker(None);
+    let path = broker.directory.socket();
+
+    // Virtual-clock verification of exact backoff progression and tighter 80 ms bound:
+    // attempts occur at 0, 5, 15, 35, 75 ms; at 75 ms remaining (5 ms) <= backoff (80 ms),
+    // so the retry loop stops strictly before the 80 ms deadline without extra attempts.
+    let epoch = Instant::now();
+    let clock = Cell::new(epoch);
+    let mut attempt_offsets_ms = Vec::new();
+    let mut sleeps_ms = Vec::new();
+    let error = connect_with_retry_clock(
+        Some(epoch + Duration::from_millis(80)),
+        || Ok(()),
+        |_| {
+            attempt_offsets_ms.push(clock.get().duration_since(epoch).as_millis());
+            Err(io::Error::from(io::ErrorKind::WouldBlock))
+        },
+        |error| classify_connect_error(&path, error),
+        || clock.get(),
+        |d| {
+            sleeps_ms.push(d.as_millis());
+            clock.set(clock.get() + d);
+        },
+    )
+    .unwrap_err();
+    assert_eq!(attempt_offsets_ms, vec![0, 5, 15, 35, 75]);
+    assert_eq!(sleeps_ms, vec![5, 10, 20, 40]);
+    assert!(clock.get() < epoch + Duration::from_millis(80));
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert!(
+        error
+            .to_string()
+            .contains("the outer session's broker was saturated"),
+        "{error}"
+    );
+
+    // Without a caller deadline, retries stop strictly before CONNECT_RETRY_TIMEOUT (2000 ms).
+    let clock = Cell::new(epoch);
+    let mut last_attempt_ms = 0u128;
+    let error = connect_with_retry_clock(
+        None,
+        || Ok(()),
+        |_| {
+            last_attempt_ms = clock.get().duration_since(epoch).as_millis();
+            Err(io::Error::from(io::ErrorKind::WouldBlock))
+        },
+        |error| classify_connect_error(&path, error),
+        || clock.get(),
+        |d| clock.set(clock.get() + d),
+    )
+    .unwrap_err();
+    assert!(last_attempt_ms < CONNECT_RETRY_TIMEOUT.as_millis());
+    assert!(last_attempt_ms >= CONNECT_RETRY_TIMEOUT.as_millis() - CONNECT_MAX_BACKOFF.as_millis());
+    assert!(
+        error
+            .to_string()
+            .contains("the outer session's broker was saturated"),
+        "{error}"
+    );
+
+    let mut attempts = 0usize;
+    let stream = connect_with_retry_using(
+        Some(Instant::now() + Duration::from_secs(2)),
+        || Ok(()),
+        |bound| {
+            attempts += 1;
+            if attempts < 3 {
+                Err(io::Error::from(io::ErrorKind::WouldBlock))
+            } else {
+                connect_once(&path, bound)
+            }
+        },
+        |error| classify_connect_error(&path, error),
+    )
+    .unwrap();
+    assert_eq!(attempts, 3);
+    drop(stream);
+
+    // Non-saturation errors fail on the first attempt without sleeping.
+    let mut attempts = 0usize;
+    let error = connect_with_retry_using(
+        Some(Instant::now() + Duration::from_secs(2)),
+        || Ok(()),
+        |_| {
+            attempts += 1;
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        },
+        |error| classify_connect_error(&path, error),
+    )
+    .unwrap_err();
+    assert_eq!(attempts, 1);
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+
+    // Already-expired deadline refuses before calling connect at all.
+    let clock = Cell::new(epoch);
+    let mut attempts = 0usize;
+    let error = connect_with_retry_clock(
+        Some(epoch),
+        || Ok(()),
+        |_| {
+            attempts += 1;
+            connect_once(&path, epoch + Duration::from_secs(1))
+        },
+        |error| classify_connect_error(&path, error),
+        || clock.get(),
+        |d| clock.set(clock.get() + d),
+    )
+    .unwrap_err();
+    assert_eq!(attempts, 0);
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+
+    // A connection that becomes available only after the deadline has expired
+    // must never be accepted.
+    let clock = Cell::new(epoch);
+    let mut attempts = 0usize;
+    let error = connect_with_retry_clock(
+        Some(epoch + Duration::from_millis(40)),
+        || Ok(()),
+        |bound| {
+            attempts += 1;
+            if attempts == 1 {
+                clock.set(epoch + Duration::from_millis(50));
+                Err(io::Error::from(io::ErrorKind::WouldBlock))
+            } else {
+                connect_once(&path, bound)
+            }
+        },
+        |error| classify_connect_error(&path, error),
+        || clock.get(),
+        |d| clock.set(clock.get() + d),
+    )
+    .unwrap_err();
+    assert_eq!(attempts, 1);
+    assert!(
+        error
+            .to_string()
+            .contains("the outer session's broker was saturated"),
+        "{error}"
+    );
+
+    // Repeated Interrupted errors stop as soon as the retry bound expires.
+    let clock = Cell::new(epoch);
+    let mut interrupt_offsets_ms = Vec::new();
+    let error = connect_with_retry_clock(
+        Some(epoch + Duration::from_millis(25)),
+        || Ok(()),
+        |_| {
+            interrupt_offsets_ms.push(clock.get().duration_since(epoch).as_millis());
+            clock.set(clock.get() + Duration::from_millis(10));
+            Err(io::Error::from(io::ErrorKind::Interrupted))
+        },
+        |error| classify_connect_error(&path, error),
+        || clock.get(),
+        |d| clock.set(clock.get() + d),
+    )
+    .unwrap_err();
+    assert_eq!(interrupt_offsets_ms, vec![0, 10, 20]);
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+}
+
+#[test]
+fn stale_socket_fails_immediately_without_reporting_saturation() {
+    let dir = fixture_dir();
+    let socket = dir.socket();
+
+    // Unlocked liveness file left after a closed or crashed broker fails on
+    // the first attempt without retrying or claiming saturation.
+    let listener = UnixListener::bind(&socket).unwrap();
+    drop(listener);
+    let lock = open_live_lock(&dir.live_lock()).unwrap();
+    drop(lock);
+    let mut attempts = 0usize;
+    let error = connect_with_retry_using(
+        Some(Instant::now() + Duration::from_secs(2)),
+        || Ok(()),
+        |bound| {
+            attempts += 1;
+            connect_once(&socket, bound)
+        },
+        |error| classify_connect_error(&socket, error),
+    )
+    .unwrap_err();
+    assert_eq!(attempts, 1);
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+    assert!(!error.to_string().contains("saturated"), "{error}");
+
+    let join_err = SessionClient::join(&socket, &"0".repeat(TOKEN_HEX_BYTES)).unwrap_err();
+    assert_eq!(join_err.kind(), io::ErrorKind::ConnectionRefused);
+    assert!(!join_err.to_string().contains("saturated"), "{join_err}");
+
+    // Without a `live` lock, macOS ECONNREFUSED cannot distinguish a stale
+    // socket from an older protocol-v1 saturated broker, so it must not assert
+    // unambiguous saturation when retries expire (and Linux still fails at once).
+    fs::remove_file(dir.live_lock()).unwrap();
+    let err = SessionClient::join_within(
+        &socket,
+        &"0".repeat(TOKEN_HEX_BYTES),
+        Some(Instant::now() + Duration::from_millis(20)),
+        || Ok(()),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+    #[cfg(target_os = "macos")]
+    assert!(
+        err.to_string()
+            .contains("the outer session's broker was saturated or refused the connection"),
+        "{err}"
+    );
+    #[cfg(not(target_os = "macos"))]
+    assert!(!err.to_string().contains("saturated"), "{err}");
+}
+
+#[test]
+fn accept_drains_queued_burst_promptly_on_arm() {
+    let mut broker = bound(PermitMode::Inherited, DenyBorrowing);
+    let path = broker.directory.socket();
+    let token = broker.session.token.clone();
+
+    let mut clients = Vec::new();
+    for _ in 0..16 {
+        let mut stream = connect_once(&path, Instant::now() + Duration::from_secs(1)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        wire::write(
+            &mut stream,
+            Request::Join {
+                token: token.clone(),
+            },
+        )
+        .unwrap();
+        clients.push(stream);
+    }
+
+    broker.arm(None).unwrap();
+    for stream in &mut clients {
+        let mut reader = BufReader::new(stream);
+        assert!(matches!(
+            wire::read::<Response>(&mut reader).unwrap(),
+            Some(Response::Joined(_))
+        ));
+    }
+    assert_eq!(broker.member_count(), 16);
+    drop(clients);
+    let until = Instant::now() + Duration::from_secs(2);
+    while broker.member_count() != 0 {
+        assert!(Instant::now() < until, "burst members stayed active");
+        thread::sleep(Duration::from_millis(5));
+    }
+}

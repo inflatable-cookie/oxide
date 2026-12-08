@@ -30,6 +30,7 @@ use wire::{Request, Response};
 pub(super) const BROKER_ENV: &str = "OXIDE_SESSION_BROKER";
 pub(super) const TOKEN_ENV: &str = "OXIDE_SESSION_TOKEN";
 const SOCKET_NAME: &str = "s";
+const LIVE_LOCK_NAME: &str = "live";
 /// `sun_path` is the last field, so its capacity is the struct tail. That is
 /// 104 bytes on Darwin and 108 on Linux, both including the terminator.
 const SUN_PATH_BYTES: usize =
@@ -41,6 +42,11 @@ pub(super) const SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "li
 const MAX_CONNECTIONS: usize = 64;
 const ACCEPT_INTERVAL: Duration = Duration::from_millis(10);
 const AUTH_READ_TIMEOUT: Duration = Duration::from_secs(2);
+/// Upper bound for retrying a saturated broker socket when no tighter command
+/// deadline applies.
+const CONNECT_RETRY_TIMEOUT: Duration = Duration::from_secs(2);
+const CONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(5);
+const CONNECT_MAX_BACKOFF: Duration = Duration::from_millis(50);
 const TOKEN_HEX_BYTES: usize = 64;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -250,6 +256,10 @@ impl SocketDirectory {
     fn socket(&self) -> PathBuf {
         self.path.join(SOCKET_NAME)
     }
+
+    fn live_lock(&self) -> PathBuf {
+        self.path.join(LIVE_LOCK_NAME)
+    }
 }
 
 /// Name prefix for the default directory inside the caller's root.
@@ -291,6 +301,7 @@ fn fallback_bases() -> Vec<PathBuf> {
 impl Drop for SocketDirectory {
     fn drop(&mut self) {
         let _ = fs::remove_file(self.socket());
+        let _ = fs::remove_file(self.live_lock());
         let _ = fs::remove_dir(&self.path);
     }
 }
@@ -400,6 +411,83 @@ struct Session {
     permits: Box<dyn PermitController>,
 }
 
+#[cfg(test)]
+#[allow(unsafe_code, reason = "Sets a small test listen backlog")]
+fn set_listen_backlog(listener: &UnixListener, backlog: libc::c_int) -> io::Result<()> {
+    // SAFETY: `listener` is a bound socket descriptor and `backlog` is a valid positive limit.
+    if unsafe { libc::listen(listener.as_raw_fd(), backlog) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[allow(unsafe_code, reason = "Calls libc flock to advertise broker liveness")]
+fn open_live_lock(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(path)?;
+    // SAFETY: `file` is an open descriptor owned here; LOCK_EX | LOCK_NB is valid.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(file)
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BrokerLiveness {
+    Live,
+    Closed,
+    Unknown,
+}
+
+#[cfg(target_os = "macos")]
+#[allow(
+    unsafe_code,
+    reason = "Probes the broker liveness flock on ECONNREFUSED"
+)]
+fn broker_liveness(socket_path: &Path) -> BrokerLiveness {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let Some(directory) = socket_path.parent() else {
+        return BrokerLiveness::Closed;
+    };
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(directory.join(LIVE_LOCK_NAME))
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return BrokerLiveness::Unknown,
+        Err(_) => return BrokerLiveness::Closed,
+    };
+    loop {
+        // SAFETY: `file` is an open descriptor owned here; LOCK_EX | LOCK_NB is valid.
+        // While the broker holds LOCK_EX on its open file description, probing
+        // returns WouldBlock; once the broker closes or dies, the probe succeeds
+        // and drops immediately.
+        let status = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if status == 0 {
+            return BrokerLiveness::Closed;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return if error.kind() == io::ErrorKind::WouldBlock {
+            BrokerLiveness::Live
+        } else {
+            BrokerLiveness::Closed
+        };
+    }
+}
+
 /// Bound before launch and armed once the outer execution start is observed.
 pub(super) struct SessionBroker {
     directory: SocketDirectory,
@@ -447,11 +535,29 @@ impl SessionBroker {
         permit_mode: PermitMode,
         permits: impl PermitController,
     ) -> io::Result<Self> {
+        Self::bind_with_backlog(root, fallbacks, None, permit_mode, permits)
+    }
+
+    fn bind_with_backlog(
+        root: &Path,
+        fallbacks: &[PathBuf],
+        #[cfg_attr(not(test), allow(unused_variables))] backlog: Option<libc::c_int>,
+        permit_mode: PermitMode,
+        permits: impl PermitController,
+    ) -> io::Result<Self> {
         if !SUPPORTED {
             return Err(unsupported());
         }
         let directory = SocketDirectory::create(root, fallbacks)?;
+        let live_lock = open_live_lock(&directory.live_lock())?;
+        // std binds with a 128-entry listen backlog, which matches macOS's default
+        // kern.ipc.somaxconn (128) and exceeds MAX_CONNECTIONS (64); the
+        // non-blocking accept loop drains it until WouldBlock on each wake-up.
         let listener = UnixListener::bind(directory.socket())?;
+        #[cfg(test)]
+        if let Some(backlog) = backlog {
+            set_listen_backlog(&listener, backlog)?;
+        }
         listener.set_nonblocking(true)?;
         let session = Arc::new(Session {
             id: random_hex::<16>()?,
@@ -464,7 +570,7 @@ impl SessionBroker {
         let server_session = Arc::clone(&session);
         let accept_thread = thread::Builder::new()
             .name("oxide-session".into())
-            .spawn(move || accept_connections(listener, commands, server_session))?;
+            .spawn(move || accept_connections(listener, live_lock, commands, server_session))?;
         Ok(Self {
             directory,
             session,
@@ -519,12 +625,22 @@ struct Connection {
     thread: JoinHandle<()>,
 }
 
+fn reap_finished(connections: &mut Vec<Connection>) {
+    while let Some(index) = connections
+        .iter()
+        .position(|entry| entry.thread.is_finished())
+    {
+        let _ = connections.swap_remove(index).thread.join();
+    }
+}
+
 #[allow(
     clippy::needless_pass_by_value,
     reason = "The accept thread owns the receiver and session for its lifetime"
 )]
 fn accept_connections(
     listener: UnixListener,
+    live_lock: File,
     commands: Receiver<Option<Instant>>,
     session: Arc<Session>,
 ) {
@@ -533,45 +649,51 @@ fn accept_connections(
     };
     let mut connections: Vec<Connection> = Vec::new();
     let mut next_id = 1u64;
-    while commands.try_recv() == Err(TryRecvError::Empty) {
-        while let Some(index) = connections
-            .iter()
-            .position(|entry| entry.thread.is_finished())
-        {
-            let _ = connections.swap_remove(index).thread.join();
+    'accept: while commands.try_recv() == Err(TryRecvError::Empty) {
+        reap_finished(&mut connections);
+        loop {
+            if commands.try_recv() != Err(TryRecvError::Empty) {
+                break 'accept;
+            }
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    if connections.len() >= MAX_CONNECTIONS {
+                        reap_finished(&mut connections);
+                    }
+                    if connections.len() >= MAX_CONNECTIONS {
+                        // Refuse excess connections without allocating workers.
+                        continue;
+                    }
+                    let Ok(socket) = stream.try_clone() else {
+                        continue;
+                    };
+                    let id = next_id;
+                    let Some(successor) = id.checked_add(1) else {
+                        break 'accept;
+                    };
+                    next_id = successor;
+                    let session = Arc::clone(&session);
+                    if let Ok(thread) = thread::Builder::new()
+                        .name("oxide-session-peer".into())
+                        .spawn(move || {
+                            let _ = serve(stream, &session, id, deadline);
+                        })
+                    {
+                        connections.push(Connection { socket, thread });
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => break 'accept,
+            }
         }
-        match listener.accept() {
-            Ok((stream, _)) if connections.len() < MAX_CONNECTIONS => {
-                let Ok(socket) = stream.try_clone() else {
-                    continue;
-                };
-                let id = next_id;
-                let Some(successor) = id.checked_add(1) else {
-                    break;
-                };
-                next_id = successor;
-                let session = Arc::clone(&session);
-                if let Ok(thread) = thread::Builder::new()
-                    .name("oxide-session-peer".into())
-                    .spawn(move || {
-                        let _ = serve(stream, &session, id, deadline);
-                    })
-                {
-                    connections.push(Connection { socket, thread });
-                }
-            }
-            Ok(_) => {} // Refuse excess connections without allocating workers.
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                if commands.recv_timeout(ACCEPT_INTERVAL) != Err(RecvTimeoutError::Timeout) {
-                    break;
-                }
-            }
-            Err(_) => break,
+        if commands.recv_timeout(ACCEPT_INTERVAL) != Err(RecvTimeoutError::Timeout) {
+            break;
         }
     }
 
     drop(listener);
+    drop(live_lock);
     for entry in &connections {
         let _ = entry.socket.shutdown(Shutdown::Both);
     }
@@ -745,15 +867,260 @@ fn reported_deadline(sent: Instant, remaining_ms: Option<u64>) -> io::Result<Opt
         .transpose()
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RetryOutcome {
+    Saturated,
+    #[cfg(target_os = "macos")]
+    AmbiguousRefusal,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SaturationAction {
+    Retry(RetryOutcome),
+    Fail,
+}
+
+/// Non-blocking connect reports backlog saturation as `EAGAIN`/`EWOULDBLOCK` on
+/// Linux (instead of blocking indefinitely in `unix_wait_for_peer`) and as
+/// `ECONNREFUSED` (or `EAGAIN`/`EWOULDBLOCK`) on macOS. On macOS, `ECONNREFUSED`
+/// with a held `live` lock is unambiguously saturation, an unlocked `live` lock
+/// fails immediately as closed, and a missing `live` lock (such as an older
+/// protocol-v1 broker) still retries and reports the ambiguity if retries run out.
+fn classify_connect_error(path: &Path, error: &io::Error) -> SaturationAction {
+    if error.kind() == io::ErrorKind::WouldBlock {
+        return SaturationAction::Retry(RetryOutcome::Saturated);
+    }
+    #[cfg(target_os = "macos")]
+    if error.kind() == io::ErrorKind::ConnectionRefused {
+        return match broker_liveness(path) {
+            BrokerLiveness::Live => SaturationAction::Retry(RetryOutcome::Saturated),
+            BrokerLiveness::Unknown => SaturationAction::Retry(RetryOutcome::AmbiguousRefusal),
+            BrokerLiveness::Closed => SaturationAction::Fail,
+        };
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = path;
+    SaturationAction::Fail
+}
+
+fn saturation_error(outcome: RetryOutcome, kind: io::ErrorKind) -> io::Error {
+    let message = match outcome {
+        RetryOutcome::Saturated => "the outer session's broker was saturated",
+        #[cfg(target_os = "macos")]
+        RetryOutcome::AmbiguousRefusal => {
+            "the outer session's broker was saturated or refused the connection"
+        }
+    };
+    io::Error::new(kind, message)
+}
+
+fn retry_exhausted_error(
+    last_retry: Option<(RetryOutcome, io::ErrorKind)>,
+    fallback: Option<io::Error>,
+) -> io::Error {
+    if let Some((outcome, kind)) = last_retry {
+        return saturation_error(outcome, kind);
+    }
+    fallback.unwrap_or_else(|| io::Error::from(io::ErrorKind::TimedOut))
+}
+
+#[allow(
+    unsafe_code,
+    reason = "Calls libc poll and getsockopt for nonblocking connect"
+)]
+fn wait_connect_ready(stream: &UnixStream, deadline: Instant) -> io::Result<()> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
+        let mut poll = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let timeout = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
+        // SAFETY: one valid pollfd and a bounded, nonnegative timeout.
+        let ready = unsafe { libc::poll(&raw mut poll, 1, timeout) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if ready == 0 {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
+        let mut err: libc::c_int = 0;
+        let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
+            .expect("c_int size fits in socklen_t");
+        // SAFETY: `stream` is open and `err`/`len` are valid writable storage for SO_ERROR.
+        if unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                (&raw mut err).cast(),
+                &raw mut len,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if err == 0 {
+            return Ok(());
+        }
+        return Err(io::Error::from_raw_os_error(err));
+    }
+}
+
+/// Connect using a non-blocking socket so backlog saturation never blocks
+/// indefinitely on Linux, then restore blocking mode before peer checks and I/O.
+#[allow(
+    unsafe_code,
+    reason = "Creates a nonblocking Unix socket for bounded connect retries"
+)]
+fn connect_once(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.len() > MAX_SOCKET_PATH_BYTES || bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "session broker requires an absolute socket path of at most {MAX_SOCKET_PATH_BYTES} bytes without NUL"
+            ),
+        ));
+    }
+
+    // SAFETY: zero-initialized `sockaddr_un` is valid before setting `sun_family` and `sun_path`.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    address.sun_family = libc::sa_family_t::try_from(libc::AF_UNIX).expect("AF_UNIX fits");
+    // SAFETY: `bytes.len() <= MAX_SOCKET_PATH_BYTES < address.sun_path.len()`,
+    // so the copy stays within `sun_path` and leaves at least one NUL byte.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            address.sun_path.as_mut_ptr().cast::<u8>(),
+            bytes.len(),
+        );
+    }
+    let address_len = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
+    let address_len = libc::socklen_t::try_from(address_len)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "socket path too long"))?;
+    #[cfg(target_os = "macos")]
+    {
+        address.sun_len = u8::try_from(address_len)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "socket path too long"))?;
+    }
+
+    // SAFETY: `AF_UNIX`, `SOCK_STREAM`, `0` are valid arguments to `socket(2)`.
+    let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if raw_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw_fd` is a newly created, uniquely owned socket descriptor.
+    let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    // SAFETY: `owned` is an open descriptor; `F_SETFD` with `FD_CLOEXEC` is valid.
+    if unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let stream = UnixStream::from(owned);
+    stream.set_nonblocking(true)?;
+    // SAFETY: `address` is initialized for `address_len` bytes and `stream` is valid.
+    let status =
+        unsafe { libc::connect(stream.as_raw_fd(), (&raw const address).cast(), address_len) };
+    if status != 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::EINPROGRESS) {
+            wait_connect_ready(&stream, deadline)?;
+        } else {
+            return Err(error);
+        }
+    }
+
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
+fn connect_with_retry_using(
+    deadline: Option<Instant>,
+    check: impl FnMut() -> io::Result<()>,
+    connect: impl FnMut(Instant) -> io::Result<UnixStream>,
+    classify: impl FnMut(&io::Error) -> SaturationAction,
+) -> io::Result<UnixStream> {
+    connect_with_retry_clock(
+        deadline,
+        check,
+        connect,
+        classify,
+        Instant::now,
+        thread::sleep,
+    )
+}
+
+fn connect_with_retry_clock(
+    deadline: Option<Instant>,
+    mut check: impl FnMut() -> io::Result<()>,
+    mut connect: impl FnMut(Instant) -> io::Result<UnixStream>,
+    mut classify: impl FnMut(&io::Error) -> SaturationAction,
+    mut now: impl FnMut() -> Instant,
+    mut sleep: impl FnMut(Duration),
+) -> io::Result<UnixStream> {
+    let retry_deadline = now() + CONNECT_RETRY_TIMEOUT;
+    let bound = deadline.map_or(retry_deadline, |limit| limit.min(retry_deadline));
+    let mut backoff = CONNECT_INITIAL_BACKOFF;
+    let mut last_retry: Option<(RetryOutcome, io::ErrorKind)> = None;
+    let mut last_interrupted: Option<io::Error> = None;
+    loop {
+        check()?;
+        if now() >= bound {
+            return Err(retry_exhausted_error(last_retry, last_interrupted));
+        }
+        match connect(bound) {
+            Ok(stream) => return Ok(stream),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                last_interrupted = Some(error);
+            }
+            Err(error) => match classify(&error) {
+                SaturationAction::Retry(outcome) => {
+                    let Some(remaining) = bound.checked_duration_since(now()) else {
+                        return Err(saturation_error(outcome, error.kind()));
+                    };
+                    if remaining <= backoff {
+                        return Err(saturation_error(outcome, error.kind()));
+                    }
+                    last_retry = Some((outcome, error.kind()));
+                    sleep(backoff);
+                    backoff = (backoff * 2).min(CONNECT_MAX_BACKOFF);
+                }
+                SaturationAction::Fail => return Err(error),
+            },
+        }
+    }
+}
+
 impl SessionClient {
     fn live(reader: BufReader<UnixStream>, member_id: Option<u64>) -> io::Result<Self> {
         reader.get_ref().set_read_timeout(None)?;
         Ok(Self { reader, member_id })
     }
 
-    fn open(path: &Path, request: Request) -> io::Result<BufReader<UnixStream>> {
+    fn open(
+        path: &Path,
+        request: Request,
+        deadline: Option<Instant>,
+        check: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<BufReader<UnixStream>> {
         check_socket_path(path)?;
-        let mut stream = UnixStream::connect(path)?;
+        let mut stream = connect_with_retry_using(
+            deadline,
+            check,
+            |bound| connect_once(path, bound),
+            |error| classify_connect_error(path, error),
+        )?;
         check_peer(&stream)?;
         stream.set_read_timeout(Some(AUTH_READ_TIMEOUT))?;
         stream.set_write_timeout(Some(AUTH_READ_TIMEOUT))?;
@@ -772,11 +1139,27 @@ impl SessionClient {
 
     /// Join using the endpoint inherited from the parent.
     pub(super) fn join(path: &Path, token: &str) -> io::Result<(Self, Joined)> {
+        Self::join_within(path, token, crate::budget::admission_deadline(), || {
+            if crate::process::received_signal().is_some() {
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            Ok(())
+        })
+    }
+
+    fn join_within(
+        path: &Path,
+        token: &str,
+        deadline: Option<Instant>,
+        check: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<(Self, Joined)> {
         let mut reader = Self::open(
             path,
             Request::Join {
                 token: token.into(),
             },
+            deadline,
+            check,
         )?;
         let Response::Joined(joined) = Self::read_response(&mut reader)? else {
             return Err(wire::invalid("expected a session join response"));
@@ -798,6 +1181,8 @@ impl SessionClient {
                 token: token.into(),
                 admission_ms: remaining_ms(deadline),
             },
+            deadline,
+            &mut check,
         )?;
         loop {
             check()?;
