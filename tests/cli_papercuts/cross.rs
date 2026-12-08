@@ -1,0 +1,323 @@
+//! oxide#472: cross builds, their pre-lease readiness check and the
+//! `oxide targets --json` query, against stub toolchains and tools.
+
+use super::{private_env, Scratch};
+use serde_json::{json, Value};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const HOST: &str = "aarch64-apple-darwin";
+const LINUX: &str = "aarch64-unknown-linux-gnu";
+const PINNED: &str = "1.100.0-aarch64-apple-darwin";
+const DEFAULT: &str = "stable-aarch64-apple-darwin";
+
+/// A `rustc` that selects a toolchain the way rustup does here: the pinned one
+/// where a toolchain file is present, else the default. Only the default has
+/// the Linux standard library.
+const RUSTC: &str = r#"#!/bin/sh
+if [ -f rust-toolchain.toml ]; then name=1.100.0-aarch64-apple-darwin; else name=stable-aarch64-apple-darwin; fi
+root="$RUSTUP_HOME/toolchains/$name"
+case "$1 $2" in
+  "-vV ") printf 'rustc 1.100.0\nbinary: rustc\nhost: aarch64-apple-darwin\nrelease: 1.100.0\n' ;;
+  "--print sysroot") echo "$root" ;;
+  "--print target-libdir") echo "$root/lib/rustlib/$4/lib" ;;
+  *) exit 1 ;;
+esac
+"#;
+
+const CARGO: &str = r#"#!/bin/sh
+case "$1" in
+  locate-project) echo "$PWD/Cargo.toml" ;;
+  -V) ;;
+  *) printf '%s\n' "$*" >> "$FIXTURE/cargo.log"; env > "$FIXTURE/child.env" ;;
+esac
+"#;
+
+struct Fixture {
+    scratch: Scratch,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let fixture = Self {
+            scratch: Scratch::new("cli-papercuts"),
+        };
+        for directory in ["pinned", "default"] {
+            let app = fixture.root().join(directory);
+            fs::create_dir_all(&app).unwrap();
+            fs::write(
+                app.join("Cargo.toml"),
+                "[package]\nname = 'app'\nversion = '0.1.0'\n",
+            )
+            .unwrap();
+        }
+        fs::write(
+            fixture.root().join("pinned/rust-toolchain.toml"),
+            "[toolchain]\nchannel = '1.100.0'\n",
+        )
+        .unwrap();
+        fixture.standard_library(PINNED, HOST);
+        fixture.standard_library(DEFAULT, HOST);
+        fixture.standard_library(DEFAULT, LINUX);
+        fs::create_dir_all(fixture.root().join("bin")).unwrap();
+        fixture.stub("rustc", RUSTC);
+        fixture.stub("cargo", CARGO);
+        fixture.stub("zig", "#!/bin/sh\necho 0.17.1\n");
+        fixture.stub("cargo-zigbuild", "#!/bin/sh\necho cargo-zigbuild 0.24.1\n");
+        fixture
+    }
+
+    fn root(&self) -> &Path {
+        self.scratch.path()
+    }
+
+    fn pool(&self) -> PathBuf {
+        self.root().join("pool")
+    }
+
+    fn standard_library(&self, toolchain: &str, target: &str) {
+        let lib = self
+            .root()
+            .join("rustup/toolchains")
+            .join(toolchain)
+            .join("lib/rustlib")
+            .join(target)
+            .join("lib");
+        fs::create_dir_all(&lib).unwrap();
+        fs::write(lib.join("libcore-0123.rlib"), "").unwrap();
+    }
+
+    fn stub(&self, name: &str, script: &str) {
+        let path = self.root().join("bin").join(name);
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// `oxide` in one of the two checkouts, seeing only the stub tools.
+    fn oxide(&self, directory: &str, args: &[&str]) -> Command {
+        let bin = self.root().join("bin");
+        let mut command = private_env(self.root(), &bin, &self.pool());
+        command
+            .current_dir(self.root().join(directory))
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("RUSTUP_HOME", self.root().join("rustup"))
+            .env("OXIDE_TASK_SCRATCH_ROOT", self.root())
+            .env("FIXTURE", self.root())
+            .args(args);
+        command
+    }
+
+    fn assert_refused(&self, mut command: Command, expected: &[&str]) {
+        let output = command.output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        for text in expected {
+            assert!(stderr.contains(text), "missing {text:?} in: {stderr}");
+        }
+        assert!(!self.pool().exists(), "a refusal created the pool");
+        assert!(
+            !self.root().join("cargo.log").exists(),
+            "a refusal reached Cargo"
+        );
+    }
+
+    fn targets(&self, directory: &str) -> Value {
+        let output = succeed(self.oxide(directory, &["targets", "--json"]));
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+}
+
+fn succeed(mut command: Command) -> Output {
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+#[test]
+fn glibc_arguments_are_refused_before_any_effect() {
+    let fixture = Fixture::new();
+    for (args, expected) in [
+        (&["build", "--glibc", "2.35"][..], "needs --target"),
+        (
+            &["build", "--target", HOST, "--glibc", "2.35"],
+            "needs a *-linux-gnu --target",
+        ),
+        (
+            &["build", "--target", LINUX, "--glibc=latest"],
+            "such as 2.35",
+        ),
+        (
+            &["run", "--target", LINUX, "--glibc", "2.35"],
+            "run it on a Linux host",
+        ),
+        (
+            &["check", "--target", LINUX, "--glibc", "2.35"],
+            "is for `oxide build`",
+        ),
+    ] {
+        fixture.assert_refused(fixture.oxide("default", args), &[expected]);
+    }
+}
+
+/// The E0463 case: the default toolchain has the target and the pinned one,
+/// which this directory selects, does not.
+#[test]
+fn a_target_missing_from_the_pinned_toolchain_refuses_before_a_lease() {
+    let fixture = Fixture::new();
+    let fix = format!("rustup target add --toolchain {PINNED} {LINUX}");
+    for args in [
+        &["build", "--target", LINUX][..],
+        &["build", "--release", "--target", LINUX, "--glibc", "2.35"],
+    ] {
+        fixture.assert_refused(fixture.oxide("pinned", args), &[&fix, "no slot was taken"]);
+    }
+    succeed(fixture.oxide("default", &["build", "--target", LINUX]));
+    assert_eq!(
+        fs::read_to_string(fixture.root().join("cargo.log")).unwrap(),
+        format!("build --target {LINUX}\n")
+    );
+}
+
+#[test]
+fn missing_zig_tools_and_a_preset_linker_refuse_together() {
+    let fixture = Fixture::new();
+    let args = ["build", "--target", LINUX, "--glibc", "2.35"];
+    let linker = "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER";
+    let mut command = fixture.oxide("default", &args);
+    command.env(linker, "some-gcc");
+    fixture.assert_refused(command, &[linker, "unset it"]);
+
+    fs::remove_file(fixture.root().join("bin/zig")).unwrap();
+    fixture.assert_refused(fixture.oxide("default", &args), &["zig is not on PATH"]);
+    fs::remove_file(fixture.root().join("bin/cargo-zigbuild")).unwrap();
+    fixture.assert_refused(
+        fixture.oxide("default", &args),
+        &[
+            "zig is not on PATH",
+            "cargo-zigbuild is not on PATH",
+            "cargo install --locked cargo-zigbuild",
+        ],
+    );
+    // A plain cross build needs neither tool.
+    succeed(fixture.oxide("default", &["build", "--target", LINUX]));
+}
+
+#[test]
+fn glibc_runs_zigbuild_in_its_own_slot_and_cache_partition() {
+    let fixture = Fixture::new();
+    fixture.stub("kache", "#!/bin/sh\nexit 0\n");
+    let build = |glibc: Option<&str>| {
+        let mut args = vec!["build", "--release", "--target", LINUX];
+        if let Some(glibc) = glibc {
+            args.extend(["--glibc", glibc]);
+        }
+        let mut command = fixture.oxide("default", &args);
+        command.env("OXIDE_SLOT_KEY_DEBUG", "1");
+        let output = succeed(command);
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let key = stderr
+            .lines()
+            .find_map(|line| line.strip_prefix("oxide: slot key "))
+            .unwrap_or_else(|| panic!("no slot key: {stderr}"));
+        let key: Value = serde_json::from_str(key).unwrap();
+        // Outputs and the key's target stay those of the plain triple.
+        assert_eq!(key["target"], LINUX);
+        let log = fs::read_to_string(fixture.root().join("cargo.log")).unwrap();
+        let ran = log.lines().last().unwrap().to_owned();
+        let env = super::environment_file(&fixture.root().join("child.env"));
+        (key, ran, env)
+    };
+
+    let (plain, ran, env) = build(None);
+    assert_eq!(ran, format!("build --target {LINUX} --release"));
+    assert_eq!(plain["recipe"], "release");
+    assert!(!env.contains_key("KACHE_KEY_SALT"));
+    assert!(!env.contains_key("CARGO_ZIGBUILD_ZIG_COMMAND"));
+
+    let (floor, ran, env) = build(Some("2.35"));
+    assert_eq!(ran, format!("zigbuild --target {LINUX}.2.35 --release"));
+    let identity = "zigbuild:glibc=2.35:zig=0.17.1:cargo-zigbuild=0.24.1";
+    assert_eq!(floor["recipe"], format!("release:{identity}"));
+    assert_eq!(env["KACHE_KEY_SALT"], identity);
+    assert_eq!(
+        env["CARGO_ZIGBUILD_ZIG_COMMAND"],
+        fixture.root().join("bin/zig").to_str().unwrap()
+    );
+    assert!(env["CARGO_TARGET_DIR"].ends_with("default/target"));
+
+    let (older, _, _) = build(Some("2.17"));
+    fixture.stub("zig", "#!/bin/sh\necho 0.18.0\n");
+    let (upgraded, _, _) = build(Some("2.35"));
+    let keys = [&plain, &floor, &older, &upgraded].map(|key| key["compatibility"].to_string());
+    for (index, key) in keys.iter().enumerate() {
+        assert!(
+            !keys[index + 1..].contains(key),
+            "shared slot key: {keys:?}"
+        );
+    }
+}
+
+#[test]
+fn targets_reports_this_directorys_toolchain_without_a_pool() {
+    let fixture = Fixture::new();
+    let sysroot = |name: &str| fixture.root().join("rustup/toolchains").join(name);
+    let ready = fixture.targets("default");
+    let tool = |name: &str, version: &str| json!({"path": fixture.root().join("bin").join(name), "version": version});
+    assert_eq!(
+        ready,
+        json!({
+            "schema": "oxide.targets/1",
+            "toolchain": {
+                "name": DEFAULT,
+                "release": "1.100.0",
+                "host": HOST,
+                "sysroot": sysroot(DEFAULT),
+            },
+            "targets": [HOST, LINUX],
+            "zigbuild": {
+                "available": true,
+                "zig": tool("zig", "0.17.1"),
+                "cargo_zigbuild": tool("cargo-zigbuild", "0.24.1"),
+                "targets": [LINUX],
+                "missing": [],
+            },
+        })
+    );
+    let pinned = fixture.targets("pinned");
+    assert_eq!(pinned["toolchain"]["name"], PINNED);
+    assert_eq!(pinned["targets"], json!([HOST]));
+    assert_eq!(pinned["zigbuild"]["targets"], json!([]));
+
+    fs::remove_file(fixture.root().join("bin/zig")).unwrap();
+    let missing = fixture.targets("default");
+    assert_eq!(missing["zigbuild"]["available"], false);
+    assert_eq!(missing["zigbuild"]["zig"], Value::Null);
+    assert_eq!(missing["zigbuild"]["targets"], json!([]));
+    assert_eq!(missing["zigbuild"]["missing"][0]["tool"], "zig");
+    assert_eq!(missing["targets"], json!([HOST, LINUX]));
+
+    fixture.assert_refused(
+        fixture.oxide("default", &["targets"]),
+        &["usage: oxide targets --json"],
+    );
+    assert!(
+        !fixture.root().join("home/Library").exists(),
+        "inspection touched the private home"
+    );
+}
+
+#[test]
+fn help_drops_the_glibc_option_before_asking_cargo() {
+    let fixture = Fixture::new();
+    succeed(fixture.oxide("default", &["build", "--glibc", "2.35", "--help"]));
+    assert_eq!(
+        fs::read_to_string(fixture.root().join("cargo.log")).unwrap(),
+        "build --help\n"
+    );
+}

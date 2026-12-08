@@ -580,7 +580,7 @@ fn cargo_program_in(path: Option<&OsStr>) -> OsString {
     found.map_or_else(|| OsString::from(crate::CARGO), PathBuf::into_os_string)
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     fs::metadata(path)
         .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)

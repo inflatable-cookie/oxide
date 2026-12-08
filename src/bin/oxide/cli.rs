@@ -1,6 +1,6 @@
 //! Command classes, Oxide profiles and argument translation.
 
-use crate::budget;
+use crate::{budget, cross};
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
@@ -27,6 +27,8 @@ pub enum Class {
     Outputs,
     /// `exec`: a tool that calls Cargo itself, leased; not a Cargo built-in.
     Exec,
+    /// `targets`: Oxide-owned cross-target readiness; reads only.
+    Targets,
 }
 
 pub fn classify(command: &str) -> Class {
@@ -37,6 +39,7 @@ pub fn classify(command: &str) -> Class {
         "pool" => Class::Pool,
         "outputs" => Class::Outputs,
         "exec" => Class::Exec,
+        "targets" => Class::Targets,
         "init" => Class::Init,
         "new" => Class::New,
         "fmt" | "tree" | "metadata" | "add" | "remove" | "update" | "info" | "search"
@@ -290,6 +293,8 @@ pub struct Invocation {
     pub platform: Option<String>,
     /// `--run-result` as given, on the same commands.
     pub run_result: Option<PathBuf>,
+    /// `build` only: the validated `--glibc` floor, which selects zigbuild.
+    pub glibc: Option<String>,
     /// `run` only: the caller's `-p`/`--package` selection, used to pick a
     /// binary once the budget clock exists.
     pub package: Option<String>,
@@ -501,6 +506,7 @@ pub fn parse_exec(args: &[OsString]) -> Result<Option<Invocation>, String> {
         package: None,
         platform,
         run_result: None,
+        glibc: None,
     }))
 }
 
@@ -519,6 +525,18 @@ pub fn parse_leased(command: &str, args: &[OsString]) -> Result<Invocation, Stri
         (None, take_value_flag(&mut args, RUN_RESULT)?)
     };
     let run_result = run_result.map(PathBuf::from);
+    // An external subcommand owns its own `--glibc`.
+    let glibc = if known {
+        take_value_flag(&mut args, cross::GLIBC)?
+            .map(|value| {
+                value
+                    .into_string()
+                    .map_err(|_| format!("{} must be valid UTF-8", cross::GLIBC))
+            })
+            .transpose()?
+    } else {
+        None
+    };
     let (budget, mut args) = budget::scan(&args)?;
     let no_dep_debug = take_no_dep_debug(&mut args);
     let args = &args[..];
@@ -527,6 +545,9 @@ pub fn parse_leased(command: &str, args: &[OsString]) -> Result<Invocation, Stri
     let manifest_path = flag_value_os(args, "--manifest-path").map(PathBuf::from);
     let targets = flag_values(args, "--target");
     let target = targets.first().cloned();
+    if let Some(glibc) = &glibc {
+        cross::validate(command, glibc, &targets)?;
+    }
     let modelled = classify(command) == Class::Modelled;
     if !modelled && !is_building_builtin(command) {
         if no_dep_debug
@@ -566,6 +587,7 @@ pub fn parse_leased(command: &str, args: &[OsString]) -> Result<Invocation, Stri
             package,
             platform,
             run_result,
+            glibc,
         });
     }
 
@@ -694,6 +716,7 @@ pub fn parse_leased(command: &str, args: &[OsString]) -> Result<Invocation, Stri
         package,
         platform,
         run_result,
+        glibc,
     })
 }
 
@@ -1076,6 +1099,7 @@ mod tests {
         assert_eq!(classify("status"), Class::Status);
         assert_eq!(classify("pool"), Class::Pool);
         assert_eq!(classify("exec"), Class::Exec);
+        assert_eq!(classify("targets"), Class::Targets);
         assert_eq!(classify("outputs"), Class::Outputs);
         assert_eq!(classify("init"), Class::Init);
         assert_eq!(classify("new"), Class::New);

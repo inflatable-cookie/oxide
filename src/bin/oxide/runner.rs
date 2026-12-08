@@ -7,8 +7,8 @@ use crate::session_broker::{BorrowStop, JoinedSession, PermitMode, SessionBroker
 use crate::store::{Acquired, Admission, Backend, Store};
 use crate::watchdog::Watchdog;
 use crate::{
-    budget, capacity, cargo_prune, child_temp, cli, freshness, identity, incremental, outputs,
-    platform, process, removable, store, wrapper, CARGO, MIB,
+    budget, capacity, cargo_prune, child_temp, cli, cross, freshness, identity, incremental,
+    outputs, platform, process, removable, store, wrapper, CARGO, MIB,
 };
 use barge::run::{RunOutcome, RunStage};
 use oxide_storage::lease::ReuseMeasurement;
@@ -115,6 +115,13 @@ fn run_barge_slot(mut invocation: Invocation, cache: &Path) -> Result<u8, String
     if let Some(signal) = process::received_signal() {
         return Ok(process::signal_exit_code(signal));
     }
+    let zigbuild = match cross::check(&invocation) {
+        Ok(zigbuild) => zigbuild,
+        Err(_) if budget::admission_expired() => {
+            return Ok(stop_for_admission(budget::Lease::Released))
+        }
+        Err(reason) => return Err(reason),
+    };
     let exec = invocation.command == "exec";
     let mut command = if exec {
         let (program, args) = invocation
@@ -173,6 +180,9 @@ fn run_barge_slot(mut invocation: Invocation, cache: &Path) -> Result<u8, String
             Err(reason) => eprintln!("oxide: compiler cache: disabled ({reason})"),
         },
         Err(reason) => eprintln!("oxide: compiler cache: {reason}"),
+    }
+    if let Some(zigbuild) = &zigbuild {
+        zigbuild.apply(&mut command);
     }
     let mut group = match timing::timed(Phase::Spawn, || process::start_group(&mut command)) {
         Ok(group) => group,
@@ -339,6 +349,7 @@ struct PreparedInvocation {
     _output_expiry: crate::prune::ExpiryHandoff,
     selection_mode: Option<removable::DriveMode>,
     fallback_reason: Option<String>,
+    zigbuild: Option<cross::Zigbuild>,
     exec: bool,
     run: bool,
 }
@@ -603,6 +614,11 @@ fn prepare_invocation(
     if budget::admission_expired() {
         return Ok(Step::Exit(stop_for_admission(budget::Lease::Released)));
     }
+    // A cross build that cannot succeed refuses before any pool effect.
+    let zigbuild = prep!(timing::timed(Phase::Workspace, || cross::check(invocation)));
+    if budget::admission_expired() {
+        return Ok(Step::Exit(stop_for_admission(budget::Lease::Released)));
+    }
     let internal = if selected.is_none() {
         Some(prep!(timing::timed(
             Phase::StoreOpen,
@@ -730,9 +746,15 @@ fn prepare_invocation(
     drop(outputs_span);
     let _timing = timing::span(Phase::Workspace);
     let incremental_key = incremental::key_component(&checkout, invocation);
+    // A zigbuild slot is never shared with a plain build of the same triple,
+    // or with another floor or tool version.
+    let recipe = match &zigbuild {
+        Some(zigbuild) => format!("{}:{}", invocation.recipe_key(), zigbuild.identity()),
+        None => invocation.recipe_key().to_owned(),
+    };
     let key = prep!(SlotKey::resolve_in(
         &checkout,
-        invocation.recipe_key(),
+        &recipe,
         invocation.target.as_deref(),
         &destination,
         &incremental_key,
@@ -763,6 +785,7 @@ fn prepare_invocation(
         _output_expiry: output_expiry,
         selection_mode,
         fallback_reason,
+        zigbuild,
         exec,
         run,
     }))
@@ -852,7 +875,10 @@ pub(crate) fn cargo_build_command(invocation: &Invocation) -> Command {
         .position(|arg| arg == "--")
         .unwrap_or(args.len());
     let (options, trailing) = args.split_at(separator);
-    cargo.args(options);
+    match &invocation.glibc {
+        Some(glibc) => cargo.args(cross::zigbuild_options(options, glibc)),
+        None => cargo.args(options),
+    };
     // Keep this recipe override out of caller config analysis and put it after
     // the subcommand so external Cargo tools such as Clippy receive it too.
     if invocation.no_dep_debug {
@@ -916,6 +942,9 @@ fn prepare_primary_command(
     }
     if let Some(kache) = &prepared.kache {
         kache.apply(&mut cargo);
+    }
+    if let Some(zigbuild) = &prepared.zigbuild {
+        zigbuild.apply(&mut cargo);
     }
     // Where this command's children put temporary files (oxide#136): an
     // inherited `TMPDIR` that is a writable directory on the selected pool's
@@ -1248,6 +1277,7 @@ fn compose_summary_note(
         .flatten()
         .collect::<Vec<_>>();
     notes.push(chosen_temp.note());
+    notes.extend(prepared.zigbuild.as_ref().map(cross::Zigbuild::note));
     if let Some(platform) = requested_platform {
         notes.push(format!("platform {platform}"));
     }
@@ -3105,6 +3135,7 @@ mod tests {
             package: None,
             platform: None,
             run_result: None,
+            glibc: None,
         }
     }
 

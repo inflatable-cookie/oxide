@@ -20,6 +20,9 @@ mod barge_slot;
 #[path = "cli_papercuts/no_dep_debug.rs"]
 mod no_dep_debug;
 
+#[path = "cli_papercuts/cross.rs"]
+mod cross;
+
 #[path = "cli_papercuts/platform_runs.rs"]
 mod platform_runs;
 
