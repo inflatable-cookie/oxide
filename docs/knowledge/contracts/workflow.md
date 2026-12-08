@@ -287,11 +287,12 @@ At the project slot cap, Oxide first prefers taking over an idle compatible slot
 
 ### Choosing a slot and waiting
 
-When a slot preparation keeps racing pool or queue changes for 120 seconds,
-an unbudgeted command yields back to the FIFO poll with its existing ticket.
-It may yield three times per command; a fourth such attempt fails rather than
-livelock. This includes preparation at the host permit limit. A command with
-an admission budget instead waits until that budget expires; signals interrupt
+When ticket registration or slot preparation keeps racing pool or queue changes
+for 120 seconds, an unbudgeted command yields and retries. Once registered it
+keeps its FIFO ticket. Registration and preparation share three yields per
+command; a fourth such attempt fails rather than livelock. This includes
+preparation at the host permit limit. A budgeted command retains the 120-second
+backstop and fails sooner if its admission budget expires. Signals interrupt
 both paths.
 
 1. This checkout's last slot, if idle and compatible (preserving per-checkout affinity).

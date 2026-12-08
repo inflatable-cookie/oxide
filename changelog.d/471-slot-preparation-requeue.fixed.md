@@ -1,1 +1,1 @@
-Unbudgeted commands requeue after prolonged slot preparation churn instead of failing immediately.
+Unbudgeted commands retry prolonged ticket registration and slot preparation churn instead of failing immediately.

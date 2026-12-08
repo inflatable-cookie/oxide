@@ -497,6 +497,9 @@ pub(super) struct ClaimedRecord {
 thread_local! {
     pub(super) static CHURN_TEST: Cell<usize> = const { Cell::new(0) };
     static CHURN_BOUND_TEST: Cell<bool> = const { Cell::new(false) };
+    pub(super) static HOST_CHURN_TEST: Cell<usize> = const { Cell::new(0) };
+    pub(super) static REGISTRATION_CHURN_TEST: Cell<usize> = const { Cell::new(0) };
+    pub(super) static SIMULATE_BOUND_TEST: Cell<bool> = const { Cell::new(true) };
     pub(super) static BEFORE_SLOT_RECHECK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     pub(super) static BEFORE_PERMIT_RECHECK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
@@ -1314,14 +1317,51 @@ impl Store {
         let _cost = front::track();
         let _timing = timing::span(timing::Phase::Lease);
         let max_active = self.max_active;
+        let mut churn_requeues = 0;
         let ordinary;
+        let register = |already_admitted,
+                        churn_requeues: &mut usize|
+         -> Result<Result<(u64, File), Acquired>, String> {
+            loop {
+                match self.register_waiter(already_admitted) {
+                    Ok(Some(ticket)) => return Ok(Ok(ticket)),
+                    Ok(None) => {
+                        *churn_requeues += 1;
+                        if *churn_requeues > 3 {
+                            return Err(
+                                "the pool or queue kept changing while preparing a slot".to_owned()
+                            );
+                        }
+                        waits.observe(&Wait::Churn, max_active, Instant::now());
+                        std::thread::sleep(crate::budget::clamp(WAIT_POLL));
+                        waits.stop(Instant::now());
+                    }
+                    Err(error) => {
+                        if crate::budget::admission_expired() {
+                            return Ok(Err(Acquired::AdmissionExpired));
+                        }
+                        if let Some(signal) = process::received_signal() {
+                            return Ok(Err(Acquired::Interrupted(signal)));
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+        };
+        let mut register = register;
         let (ticket, mut permit, joined) = match admission {
             Admission::Independent => {
-                ordinary = self.register_waiter(false)?;
+                ordinary = match register(false, &mut churn_requeues)? {
+                    Ok(ticket) => ticket,
+                    Err(outcome) => return Ok(outcome),
+                };
                 (ordinary.0, Permit::Independent(max_active), None)
             }
             Admission::Joined(joined) => {
-                ordinary = self.register_waiter(true)?;
+                ordinary = match register(true, &mut churn_requeues)? {
+                    Ok(ticket) => ticket,
+                    Err(outcome) => return Ok(outcome),
+                };
                 (ordinary.0, Permit::Inherited, Some(joined))
             }
             Admission::Reserved(HostPermit(reserved)) => {
@@ -1334,7 +1374,6 @@ impl Store {
         // The sleep behind the last blocked attempt. It ends when the next
         // attempt starts, exactly where the `waited` accounting ends it.
         let mut sleeping = None;
-        let mut churn_requeues = 0;
         loop {
             // End the polling interval before doing any admission work. A
             // slow attempt that finally grants must count as work, even
@@ -1676,9 +1715,11 @@ impl Store {
         }
     }
 
-    // Yield to the outer FIFO poll after a bounded preparation attempt. Budgeted
-    // commands keep waiting until their own deadline, rather than this backstop.
+    // Bound each churn attempt; budgeted commands retain the original 120s
+    // backstop as well as their admission deadline.
     fn slot_retry_wait(started: Instant) -> Result<bool, String> {
+        #[cfg(test)]
+        let simulated = CHURN_BOUND_TEST.replace(false) && SIMULATE_BOUND_TEST.get();
         if crate::budget::admission_expired() {
             return Err("the admission budget expired while preparing a slot".to_owned());
         }
@@ -1686,30 +1727,17 @@ impl Store {
             return Err("interrupted while preparing an Oxide slot".to_owned());
         }
         #[cfg(test)]
-        let elapsed = started.elapsed() >= crate::budget::UNBUDGETED_LOCK_BOUND
-            || CHURN_BOUND_TEST.replace(false);
+        let elapsed = started.elapsed() >= crate::budget::UNBUDGETED_LOCK_BOUND || simulated;
         #[cfg(not(test))]
         let elapsed = started.elapsed() >= crate::budget::UNBUDGETED_LOCK_BOUND;
-        if elapsed && crate::budget::admission_deadline().is_none() {
+        if elapsed {
+            if crate::budget::admission_deadline().is_some() {
+                return Err("the pool or queue kept changing while preparing a slot".to_owned());
+            }
             return Ok(true);
         }
         std::thread::sleep(crate::budget::clamp(Duration::from_millis(10)));
         Ok(false)
-    }
-
-    fn wait_for_changed_slot(started: Instant) -> Result<(), String> {
-        if crate::budget::admission_expired() {
-            return Err("the admission budget expired while preparing a slot".to_owned());
-        }
-        if process::received_signal().is_some() {
-            return Err("interrupted while preparing an Oxide slot".to_owned());
-        }
-        if started.elapsed() >= crate::budget::UNBUDGETED_LOCK_BOUND {
-            return Err("the pool or queue kept changing while preparing a slot".to_owned());
-        }
-        // Give any return waiting for a gate or the pool lock a turn.
-        std::thread::sleep(crate::budget::clamp(Duration::from_millis(10)));
-        Ok(())
     }
 
     fn check_slot_readiness(
@@ -1775,6 +1803,15 @@ impl Store {
         let update = (!dead.is_empty() || release_placement)
             .then(|| self.stage_state(&state))
             .transpose()?;
+        #[cfg(test)]
+        HOST_CHURN_TEST.with(|count| {
+            if capacity.is_some() && count.get() > 0 {
+                count.set(count.get() - 1);
+                let state = self.load().expect("read host test state");
+                self.save(&state).expect("replace host test state");
+                CHURN_BOUND_TEST.set(true);
+            }
+        });
         let sibling = self.sibling_admission()?;
         let admission = lock_admission(&self.control)?;
         if !readiness.still_current(state_path)? {
@@ -2721,10 +2758,11 @@ impl Store {
 
     #[cfg(test)]
     pub(super) fn register_ticket(&self) -> Result<(u64, File), String> {
-        self.register_waiter(false)
+        self.register_waiter(false)?
+            .ok_or_else(|| "test ticket registration encountered churn".to_owned())
     }
 
-    fn register_waiter(&self, already_admitted: bool) -> Result<(u64, File), String> {
+    fn register_waiter(&self, already_admitted: bool) -> Result<Option<(u64, File)>, String> {
         let path = self.control.join("state.json");
         let started = Instant::now();
         loop {
@@ -2732,10 +2770,21 @@ impl Store {
             let dead = self.prepare_dead_waiters(&mut state)?;
             let id = Self::plan_waiter(&mut state)?;
             let staged = self.stage_state(&fenced_state(state, WRITER_GENERATION)?)?;
+            #[cfg(test)]
+            REGISTRATION_CHURN_TEST.with(|count| {
+                if count.get() > 0 {
+                    count.set(count.get() - 1);
+                    let state = self.load().expect("read registration test state");
+                    self.save(&state).expect("replace registration test state");
+                    CHURN_BOUND_TEST.set(true);
+                }
+            });
             let admission = lock_admission(&self.control)?;
             if !file_still_current(stamp.as_ref(), &path)? {
                 drop(admission);
-                Self::wait_for_changed_slot(started)?;
+                if Self::slot_retry_wait(started)? {
+                    return Ok(None);
+                }
                 continue;
             }
             self.check_waiter_pool()?;
@@ -2743,7 +2792,7 @@ impl Store {
             Self::publish_staged_state(staged)?;
             drop(admission);
             self.remove_dead_waiter_files(dead);
-            return Ok((id, file));
+            return Ok(Some((id, file)));
         }
     }
 
