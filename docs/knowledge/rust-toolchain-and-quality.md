@@ -36,12 +36,14 @@ including the configuration used by [`clean --cargo-cache`](contracts/workflow.m
 
 Since oxide#314 the package depends on Barge's lean storage core through `barge`
 and platform runs through `barge-machine`. Both are pinned to
-`7aa7fe4c23e6cc4244bcacc1464ad01ff6ad2e77` in [`Cargo.toml`](../../Cargo.toml).
+`6e5c48c3d4384edb8992313d9d22e005ebd87fcf` in [`Cargo.toml`](../../Cargo.toml).
 The revision includes the lean core, adopted-root seam, under-lock eviction
 identity checks and read-only account opener (Barge PRs 65, 66, 68 and 67), plus
 support for the short RAM volume layout and warning-and-skip handling for
 unparseable volume entries, plus the optional `budget_s` pass budget in
-`maintain-config.json` (Barge PR #291). `Cargo.lock` records Barge and its dependency
+`maintain-config.json` (Barge PR #291), plus timestamp-only root activity
+writes that replace atomically without a flush while ownership markers, size
+records, pins and areas stay durable (Barge PR #294). `Cargo.lock` records Barge and its dependency
 closure. Offline builds use the locked Barge source in Cargo's cache, as they do
 for Longhorn.
 
