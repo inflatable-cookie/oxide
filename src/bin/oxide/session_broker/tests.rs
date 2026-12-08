@@ -640,7 +640,7 @@ fn saturate_backlog(path: &Path) -> Vec<UnixStream> {
     for _ in 0..512 {
         match connect_once(path, Instant::now() + Duration::from_secs(1)) {
             Ok(stream) => held.push(stream),
-            Err(error) if is_saturation_connect_error(&error) => {
+            Err(error) if is_saturation_connect_error(path, &error) => {
                 assert!(
                     !held.is_empty(),
                     "backlog must accept at least one queued socket before saturating"
@@ -717,10 +717,10 @@ fn persistent_saturation_fails_within_deadline_with_clear_message() {
     let started = Instant::now();
     let error =
         SessionClient::join_within(&path, &token, Some(started + bound), || Ok(())).unwrap_err();
+    let elapsed = started.elapsed();
     assert!(
-        started.elapsed() < CONNECT_RETRY_TIMEOUT,
-        "join exceeded its tight deadline: {:?}",
-        started.elapsed()
+        elapsed < Duration::from_millis(500),
+        "join exceeded its tighter 80 ms bound: {elapsed:?}"
     );
     assert!(
         error
@@ -731,7 +731,7 @@ fn persistent_saturation_fails_within_deadline_with_clear_message() {
 }
 
 #[test]
-fn connect_retry_handles_would_block_and_fails_other_errors_immediately() {
+fn connect_retry_enforces_expiry_before_attempt_and_bounds_interruptions() {
     let broker = broker(None);
     let path = broker.directory.socket();
 
@@ -747,11 +747,13 @@ fn connect_retry_handles_would_block_and_fails_other_errors_immediately() {
                 connect_once(&path, bound)
             }
         },
+        |error| is_saturation_connect_error(&path, error),
     )
     .unwrap();
     assert_eq!(attempts, 3);
     drop(stream);
 
+    // Non-saturation errors fail on the first attempt without sleeping.
     let mut attempts = 0usize;
     let error = connect_with_retry_using(
         Some(Instant::now() + Duration::from_secs(2)),
@@ -760,11 +762,78 @@ fn connect_retry_handles_would_block_and_fails_other_errors_immediately() {
             attempts += 1;
             Err(io::Error::from(io::ErrorKind::PermissionDenied))
         },
+        |error| is_saturation_connect_error(&path, error),
     )
     .unwrap_err();
     assert_eq!(attempts, 1);
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
 
+    // Already-expired deadline refuses before calling connect at all.
+    let mut attempts = 0usize;
+    let error = connect_with_retry_using(
+        Some(
+            Instant::now()
+                .checked_sub(Duration::from_millis(1))
+                .unwrap_or_else(Instant::now),
+        ),
+        || Ok(()),
+        |_| {
+            attempts += 1;
+            connect_once(&path, Instant::now() + Duration::from_secs(1))
+        },
+        |error| is_saturation_connect_error(&path, error),
+    )
+    .unwrap_err();
+    assert_eq!(attempts, 0);
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+
+    // A connection that becomes available only after the deadline has expired
+    // must never be accepted.
+    let mut attempts = 0usize;
+    let deadline = Instant::now() + Duration::from_millis(40);
+    let error = connect_with_retry_using(
+        Some(deadline),
+        || Ok(()),
+        |bound| {
+            attempts += 1;
+            if attempts == 1 {
+                thread::sleep(Duration::from_millis(60));
+                Err(io::Error::from(io::ErrorKind::WouldBlock))
+            } else {
+                connect_once(&path, bound)
+            }
+        },
+        |error| is_saturation_connect_error(&path, error),
+    )
+    .unwrap_err();
+    assert_eq!(attempts, 1);
+    assert!(
+        error
+            .to_string()
+            .contains("the outer session's broker was saturated"),
+        "{error}"
+    );
+
+    // Repeated Interrupted errors stop when the retry bound expires.
+    let mut attempts = 0usize;
+    let started = Instant::now();
+    let error = connect_with_retry_using(
+        Some(started + Duration::from_millis(30)),
+        || Ok(()),
+        |_| {
+            attempts += 1;
+            if attempts == 1 {
+                thread::sleep(Duration::from_millis(40));
+            }
+            Err(io::Error::from(io::ErrorKind::Interrupted))
+        },
+        |error| is_saturation_connect_error(&path, error),
+    )
+    .unwrap_err();
+    assert_eq!(attempts, 1);
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+
+    // Persistent saturation stops within its tighter bound with a clear message.
     let mut attempts = 0usize;
     let started = Instant::now();
     let error = connect_with_retry_using(
@@ -774,12 +843,14 @@ fn connect_retry_handles_would_block_and_fails_other_errors_immediately() {
             attempts += 1;
             Err(io::Error::from(io::ErrorKind::WouldBlock))
         },
+        |error| is_saturation_connect_error(&path, error),
     )
     .unwrap_err();
     assert!(
         attempts >= 2,
         "expected retries before bound, got {attempts}"
     );
+    assert!(started.elapsed() < Duration::from_millis(500));
     assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
     assert!(
         error
@@ -787,6 +858,37 @@ fn connect_retry_handles_would_block_and_fails_other_errors_immediately() {
             .contains("the outer session's broker was saturated"),
         "{error}"
     );
+}
+
+#[test]
+fn stale_socket_fails_immediately_without_reporting_saturation() {
+    let dir = fixture_dir();
+    let socket = dir.socket();
+
+    // Case 1: bare stale socket pathname with no liveness lock.
+    let listener = UnixListener::bind(&socket).unwrap();
+    drop(listener);
+    let mut attempts = 0usize;
+    let error = connect_with_retry_using(
+        Some(Instant::now() + Duration::from_secs(2)),
+        || Ok(()),
+        |bound| {
+            attempts += 1;
+            connect_once(&socket, bound)
+        },
+        |error| is_saturation_connect_error(&socket, error),
+    )
+    .unwrap_err();
+    assert_eq!(attempts, 1);
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+    assert!(!error.to_string().contains("saturated"), "{error}");
+
+    // Case 2: stale socket with an unlocked liveness file left after a crash.
+    let lock = open_live_lock(&dir.live_lock()).unwrap();
+    drop(lock);
+    let join_err = SessionClient::join(&socket, &"0".repeat(TOKEN_HEX_BYTES)).unwrap_err();
+    assert_eq!(join_err.kind(), io::ErrorKind::ConnectionRefused);
+    assert!(!join_err.to_string().contains("saturated"), "{join_err}");
 }
 
 #[test]

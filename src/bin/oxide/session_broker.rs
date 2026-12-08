@@ -30,6 +30,7 @@ use wire::{Request, Response};
 pub(super) const BROKER_ENV: &str = "OXIDE_SESSION_BROKER";
 pub(super) const TOKEN_ENV: &str = "OXIDE_SESSION_TOKEN";
 const SOCKET_NAME: &str = "s";
+const LIVE_LOCK_NAME: &str = "live";
 /// `sun_path` is the last field, so its capacity is the struct tail. That is
 /// 104 bytes on Darwin and 108 on Linux, both including the terminator.
 const SUN_PATH_BYTES: usize =
@@ -255,6 +256,10 @@ impl SocketDirectory {
     fn socket(&self) -> PathBuf {
         self.path.join(SOCKET_NAME)
     }
+
+    fn live_lock(&self) -> PathBuf {
+        self.path.join(LIVE_LOCK_NAME)
+    }
 }
 
 /// Name prefix for the default directory inside the caller's root.
@@ -296,6 +301,7 @@ fn fallback_bases() -> Vec<PathBuf> {
 impl Drop for SocketDirectory {
     fn drop(&mut self) {
         let _ = fs::remove_file(self.socket());
+        let _ = fs::remove_file(self.live_lock());
         let _ = fs::remove_dir(&self.path);
     }
 }
@@ -415,6 +421,55 @@ fn set_listen_backlog(listener: &UnixListener, backlog: libc::c_int) -> io::Resu
     Ok(())
 }
 
+#[allow(unsafe_code, reason = "Calls libc flock to advertise broker liveness")]
+fn open_live_lock(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(path)?;
+    // SAFETY: `file` is an open descriptor owned here; LOCK_EX | LOCK_NB is valid.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(file)
+}
+
+#[cfg(target_os = "macos")]
+#[allow(
+    unsafe_code,
+    reason = "Probes the broker liveness flock on ECONNREFUSED"
+)]
+fn broker_is_live(socket_path: &Path) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let Some(directory) = socket_path.parent() else {
+        return false;
+    };
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(directory.join(LIVE_LOCK_NAME))
+    else {
+        return false;
+    };
+    // SAFETY: `file` is an open descriptor owned here; LOCK_EX | LOCK_NB is valid.
+    // While the broker holds LOCK_EX on its open file description, probing
+    // returns WouldBlock; once the broker closes or dies, the probe succeeds
+    // and drops immediately.
+    let status = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    status != 0 && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock
+}
+
+#[cfg(not(target_os = "macos"))]
+fn broker_is_live(_: &Path) -> bool {
+    false
+}
+
 /// Bound before launch and armed once the outer execution start is observed.
 pub(super) struct SessionBroker {
     directory: SocketDirectory,
@@ -476,6 +531,7 @@ impl SessionBroker {
             return Err(unsupported());
         }
         let directory = SocketDirectory::create(root, fallbacks)?;
+        let live_lock = open_live_lock(&directory.live_lock())?;
         // std binds with a 128-entry listen backlog, which matches macOS's default
         // kern.ipc.somaxconn (128) and exceeds MAX_CONNECTIONS (64); the
         // non-blocking accept loop drains it until WouldBlock on each wake-up.
@@ -496,7 +552,7 @@ impl SessionBroker {
         let server_session = Arc::clone(&session);
         let accept_thread = thread::Builder::new()
             .name("oxide-session".into())
-            .spawn(move || accept_connections(listener, commands, server_session))?;
+            .spawn(move || accept_connections(listener, live_lock, commands, server_session))?;
         Ok(Self {
             directory,
             session,
@@ -566,6 +622,7 @@ fn reap_finished(connections: &mut Vec<Connection>) {
 )]
 fn accept_connections(
     listener: UnixListener,
+    live_lock: File,
     commands: Receiver<Option<Instant>>,
     session: Arc<Session>,
 ) {
@@ -618,6 +675,7 @@ fn accept_connections(
     }
 
     drop(listener);
+    drop(live_lock);
     for entry in &connections {
         let _ = entry.socket.shutdown(Shutdown::Both);
     }
@@ -793,14 +851,28 @@ fn reported_deadline(sent: Instant, remaining_ms: Option<u64>) -> io::Result<Opt
 
 /// Non-blocking connect reports backlog saturation as `EAGAIN`/`EWOULDBLOCK` on
 /// Linux (instead of blocking indefinitely in `unix_wait_for_peer`) and as
-/// `ECONNREFUSED` (or `EAGAIN`/`EWOULDBLOCK`) on macOS.
-fn is_saturation_connect_error(error: &io::Error) -> bool {
+/// `ECONNREFUSED` (or `EAGAIN`/`EWOULDBLOCK`) on macOS. On macOS, `ECONNREFUSED`
+/// also occurs when a stale socket pathname remains after its listener closed,
+/// so it is treated as saturation only while the broker's liveness lock is held.
+fn is_saturation_connect_error(path: &Path, error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::WouldBlock
-        || (cfg!(target_os = "macos") && error.kind() == io::ErrorKind::ConnectionRefused)
+        || (cfg!(target_os = "macos")
+            && error.kind() == io::ErrorKind::ConnectionRefused
+            && broker_is_live(path))
 }
 
 fn broker_saturated_error(kind: io::ErrorKind) -> io::Error {
     io::Error::new(kind, "the outer session's broker was saturated")
+}
+
+fn retry_exhausted_error(
+    last_saturation: Option<io::Error>,
+    fallback: Option<io::Error>,
+) -> io::Error {
+    if let Some(error) = last_saturation {
+        return broker_saturated_error(error.kind());
+    }
+    fallback.unwrap_or_else(|| io::Error::from(io::ErrorKind::TimedOut))
 }
 
 #[allow(
@@ -928,23 +1000,32 @@ fn connect_with_retry_using(
     deadline: Option<Instant>,
     mut check: impl FnMut() -> io::Result<()>,
     mut connect: impl FnMut(Instant) -> io::Result<UnixStream>,
+    mut is_saturated: impl FnMut(&io::Error) -> bool,
 ) -> io::Result<UnixStream> {
     let retry_deadline = Instant::now() + CONNECT_RETRY_TIMEOUT;
     let bound = deadline.map_or(retry_deadline, |limit| limit.min(retry_deadline));
     let mut backoff = CONNECT_INITIAL_BACKOFF;
+    let mut last_saturation: Option<io::Error> = None;
+    let mut last_interrupted: Option<io::Error> = None;
     loop {
         check()?;
+        if Instant::now() >= bound {
+            return Err(retry_exhausted_error(last_saturation, last_interrupted));
+        }
         match connect(bound) {
             Ok(stream) => return Ok(stream),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) if is_saturation_connect_error(&error) => {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                last_interrupted = Some(error);
+            }
+            Err(error) if is_saturated(&error) => {
                 let Some(remaining) = bound.checked_duration_since(Instant::now()) else {
                     return Err(broker_saturated_error(error.kind()));
                 };
-                if remaining.is_zero() {
+                if remaining <= backoff {
                     return Err(broker_saturated_error(error.kind()));
                 }
-                thread::sleep(backoff.min(remaining));
+                last_saturation = Some(error);
+                thread::sleep(backoff);
                 backoff = (backoff * 2).min(CONNECT_MAX_BACKOFF);
             }
             Err(error) => return Err(error),
@@ -965,8 +1046,12 @@ impl SessionClient {
         check: impl FnMut() -> io::Result<()>,
     ) -> io::Result<BufReader<UnixStream>> {
         check_socket_path(path)?;
-        let mut stream =
-            connect_with_retry_using(deadline, check, |bound| connect_once(path, bound))?;
+        let mut stream = connect_with_retry_using(
+            deadline,
+            check,
+            |bound| connect_once(path, bound),
+            |error| is_saturation_connect_error(path, error),
+        )?;
         check_peer(&stream)?;
         stream.set_read_timeout(Some(AUTH_READ_TIMEOUT))?;
         stream.set_write_timeout(Some(AUTH_READ_TIMEOUT))?;

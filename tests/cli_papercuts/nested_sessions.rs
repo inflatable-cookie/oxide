@@ -1051,10 +1051,27 @@ fn try_nonblocking_connect(path: &Path) -> std::io::Result<UnixStream> {
     Ok(stream)
 }
 
-#[allow(unsafe_code, reason = "Sets a small test listen backlog")]
-fn bind_saturated_broker(dir: &Path) -> (PathBuf, UnixListener, Vec<UnixStream>) {
+#[allow(
+    unsafe_code,
+    reason = "Sets a small test listen backlog and liveness lock"
+)]
+fn bind_saturated_broker(dir: &Path) -> (PathBuf, UnixListener, fs::File, Vec<UnixStream>) {
+    use std::os::unix::fs::OpenOptionsExt;
+
     fs::create_dir(dir).unwrap();
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let live_lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dir.join("live"))
+        .unwrap();
+    // SAFETY: `live_lock` is an open descriptor owned here; LOCK_EX | LOCK_NB is valid.
+    assert_eq!(
+        unsafe { libc::flock(live_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
     let path = dir.join("s");
     let listener = UnixListener::bind(&path).unwrap();
     // SAFETY: `listener` is bound and `1` is a valid listen backlog.
@@ -1072,7 +1089,7 @@ fn bind_saturated_broker(dir: &Path) -> (PathBuf, UnixListener, Vec<UnixStream>)
                 ) =>
             {
                 assert!(!held.is_empty());
-                return (path, listener, held);
+                return (path, listener, live_lock, held);
             }
             Err(error) => panic!("unexpected connect error while saturating backlog: {error}"),
         }
@@ -1090,9 +1107,10 @@ fn nested_join_retries_saturated_broker_and_succeeds() {
         return;
     }
     let dir = fixture.scratch.path().join("broker");
-    let (path, listener, held) = bind_saturated_broker(&dir);
+    let (path, listener, live_lock, held) = bind_saturated_broker(&dir);
     let queued = held.len();
     let server = thread::spawn(move || {
+        let _keep_live = live_lock;
         thread::sleep(Duration::from_millis(80));
         drop(held);
         for _ in 0..queued {
@@ -1153,6 +1171,7 @@ fn nested_join_retries_saturated_broker_and_succeeds() {
         .unwrap();
     server.join().unwrap();
     fs::remove_file(path).unwrap();
+    fs::remove_file(dir.join("live")).unwrap();
     fs::remove_dir(dir).unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
 }
@@ -1167,7 +1186,7 @@ fn nested_join_fails_with_clear_message_when_broker_stays_saturated() {
         return;
     }
     let dir = fixture.scratch.path().join("broker");
-    let (path, listener, held) = bind_saturated_broker(&dir);
+    let (path, listener, live_lock, held) = bind_saturated_broker(&dir);
     let output = fixture
         .command()
         .env("OXIDE_SESSION_BROKER", &path)
@@ -1177,7 +1196,9 @@ fn nested_join_fails_with_clear_message_when_broker_stays_saturated() {
         .unwrap();
     drop(held);
     drop(listener);
+    drop(live_lock);
     fs::remove_file(path).unwrap();
+    fs::remove_file(dir.join("live")).unwrap();
     fs::remove_dir(dir).unwrap();
     assert!(!output.status.success());
     let message = stderr(&output);
@@ -1189,5 +1210,48 @@ fn nested_join_fails_with_clear_message_when_broker_stays_saturated() {
         message.contains("the outer session's broker was saturated"),
         "{message}"
     );
+    assert!(!fixture.pool.exists());
+}
+
+#[test]
+fn nested_join_fails_immediately_on_stale_broker_socket() {
+    let fixture = Fixture::new();
+    if fake_broker_socket_too_long(
+        "nested_join_fails_immediately_on_stale_broker_socket",
+        fixture.scratch.path(),
+    ) {
+        return;
+    }
+    let dir = fixture.scratch.path().join("broker");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.join("s");
+    let listener = UnixListener::bind(&path).unwrap();
+    fs::write(dir.join("live"), "").unwrap();
+    drop(listener);
+
+    let output = fixture
+        .command()
+        .env("OXIDE_SESSION_BROKER", &path)
+        .env("OXIDE_SESSION_TOKEN", TOKEN)
+        .args([
+            "exec",
+            "--admission-budget",
+            SUCCESS_ADMISSION,
+            "--",
+            "/usr/bin/true",
+        ])
+        .output()
+        .unwrap();
+    fs::remove_file(path).unwrap();
+    fs::remove_file(dir.join("live")).unwrap();
+    fs::remove_dir(dir).unwrap();
+    assert!(!output.status.success());
+    let message = stderr(&output);
+    assert!(
+        message.contains("cannot join the outer Oxide session"),
+        "{message}"
+    );
+    assert!(!message.contains("saturated"), "{message}");
     assert!(!fixture.pool.exists());
 }

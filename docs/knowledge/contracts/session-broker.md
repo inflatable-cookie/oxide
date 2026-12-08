@@ -81,10 +81,13 @@ nor joins.
 A leased invocation given either variable requires both and authenticates
 before opening the pool. Client connects use non-blocking sockets and retry
 backlog saturation with short exponential backoff (`5 ms` to `50 ms`) up to `2 s`
-or the command's own admission deadline if tighter (`ECONNREFUSED` or
-`EAGAIN`/`EWOULDBLOCK` on macOS; `EAGAIN`/`EWOULDBLOCK` on Linux). Other connect
-errors fail immediately, and the `2 s` authentication I/O timeout and peer UID
-check are unchanged. When retries run out, the invocation ends with a message
+or the command's own admission deadline if tighter (`EAGAIN`/`EWOULDBLOCK` on
+Linux or macOS, and `ECONNREFUSED` on macOS only while the broker holds an
+exclusive `flock` on a sibling `live` lock inside the private socket directory).
+When `ECONNREFUSED` occurs without that live lock (such as a stale socket left
+after a crash) or any other connect error occurs, the client fails immediately
+without retrying. The `2 s` authentication I/O timeout and peer UID check are
+unchanged. When saturation retries run out, the invocation ends with a message
 that the outer session's broker was saturated. A missing, invalid, unreachable or
 refusing broker also ends the invocation. Help, passthrough and read-only
 commands leave the broker alone. A joined command hosts its own broker for its
@@ -149,7 +152,7 @@ automatically. A disconnected pending request also stops competing for a
 permit. Connection cleanup gives no authority to release a storage hold
 or assume a process group has stopped writing. On normal shutdown the broker
 stops accepting, shuts down all client sockets, drains connection cleanup, and
-removes the socket and its private directory. An already-connected child
+removes the socket, liveness lock, and its private directory. An already-connected child
 treats EOF or connection loss as the end of its outer session. Oxide refuses
 further slot admission and stops any group it is supervising through its normal
 bounded closure path. A process death
