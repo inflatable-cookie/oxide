@@ -14,7 +14,7 @@ use super::{
     lock_pool, measure_within as measure_walks, open_budget_payload, prepare_new_pool, random_hex,
     read_config, read_consistent_pair, read_ledger, recorded_volume, refuse_foreign_pool_entries,
     refuse_retired_image_pool, snapshot_of, verify_scratch_initializer, write_config, write_ledger,
-    Ledger, Pool, PoolConfig, SlotPersistState, VolumeConfig,
+    Ledger, LockPhase, Pool, PoolConfig, SlotPersistState, VolumeConfig,
 };
 use crate::lease::HeldEvictionFailure;
 use crate::volume::Binding;
@@ -37,7 +37,7 @@ pub fn init_volume_pool(
         return Err(LeaseError::InvalidInput("budget must be positive"));
     }
     let pool = prepare_new_pool(pool)?;
-    let _lock = lock_pool(&pool)?;
+    let _lock = lock_pool(&pool, LockPhase::Initialize)?;
     if pool.join(CONFIG_NAME).symlink_metadata().is_ok() {
         return Err(LeaseError::InvalidInput("pool already initialized"));
     }
@@ -45,10 +45,12 @@ pub fn init_volume_pool(
         .dir_path_at(payload_dir, true)
         .map_err(LeaseError::Io)?;
     let root = binding.mount_point().join(payload_dir);
-    let entries = std::fs::read_dir(&root)
+    let first_entry = std::fs::read_dir(&root)
         .map_err(|error| LeaseError::Io(error.to_string()))?
-        .count();
-    if entries != 0 {
+        .next()
+        .transpose()
+        .map_err(io_error)?;
+    if first_entry.is_some() {
         return Err(LeaseError::InvalidInput(
             "the volume's payload directory is not empty",
         ));
@@ -218,7 +220,7 @@ pub fn init_scratch_pool(
         return Err(LeaseError::InvalidInput("budget must be positive"));
     }
     verify_scratch_initializer(pool, &leaf.file, binding, false)?;
-    let _lock = lock_pool(pool)?;
+    let _lock = lock_pool(pool, LockPhase::Initialize)?;
     verify_scratch_initializer(pool, &leaf.file, binding, true)?;
     init_budget_pool_locked(pool, budget_bytes)
 }
@@ -259,7 +261,7 @@ pub fn init_budget_pool(pool: &Path, budget_bytes: u64) -> Result<PoolInfo, Leas
         return Err(LeaseError::InvalidInput("budget must be positive"));
     }
     let pool = prepare_new_pool(pool)?;
-    let _lock = lock_pool(&pool)?;
+    let _lock = lock_pool(&pool, LockPhase::Initialize)?;
     init_budget_pool_locked(&pool, budget_bytes)
 }
 

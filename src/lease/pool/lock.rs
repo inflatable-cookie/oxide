@@ -1,13 +1,131 @@
 //! The pool's exclusive lock: bounded waits, probes and the trash-sweep test hooks.
 
 use super::{
-    admission_cost, current_uid, fs, io_error, read_ledger, AsRawFd, Duration, File, Instant,
-    LeaseError, MetadataExt, OpenOptions, OpenOptionsExt, Path, PermissionsExt, SlotPersistState,
-    LOCK_NAME,
+    admission_cost, current_uid, fs, io_error, AsRawFd, Duration, File, Instant, LeaseError,
+    MetadataExt, OpenOptions, OpenOptionsExt, Path, PermissionsExt, LOCK_NAME,
 };
+use serde::{Deserialize, Serialize};
+use std::os::unix::fs::FileExt;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-pub(super) fn lock_pool(pool: &Path) -> Result<File, LeaseError> {
-    lock_pool_inner(pool, true, false)
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum LockPhase {
+    Initialize,
+    Accounting,
+    Adoption,
+    Reserve,
+    Eviction,
+    TrashSettlement,
+    Release,
+}
+
+impl From<admission_cost::Phase> for LockPhase {
+    fn from(phase: admission_cost::Phase) -> Self {
+        match phase {
+            admission_cost::Phase::Accounting => Self::Accounting,
+            admission_cost::Phase::Adoption => Self::Adoption,
+            admission_cost::Phase::Reserve => Self::Reserve,
+            admission_cost::Phase::Eviction => Self::Eviction,
+        }
+    }
+}
+
+// The existing lock inode carries the advisory record. Older binaries ignore
+// its contents and still lock the same inode. Neither a missing record nor a
+// failed diagnostic read or write affects the flock or lease state.
+#[derive(Deserialize, Serialize)]
+struct Holder {
+    pid: libc::pid_t,
+    phase: LockPhase,
+    acquired_ms: u64,
+    pin: Option<String>,
+}
+
+const HOLDER_BYTES: usize = 512;
+
+fn binary_pin(pin: &str) -> bool {
+    pin.len() == 40 && pin.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+impl Holder {
+    fn record(file: &File, phase: LockPhase) {
+        let Ok(pid) = libc::pid_t::try_from(std::process::id()) else {
+            return;
+        };
+        let acquired_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |age| u64::try_from(age.as_millis()).unwrap_or(u64::MAX));
+        let pin = option_env!("OXIDE_BUILD_PIN")
+            .or(option_env!("OXIDE_RELEASE_PIN"))
+            .filter(|pin| binary_pin(pin))
+            .map(str::to_owned);
+        if let Ok(bytes) = serde_json::to_vec(&Self {
+            pid,
+            phase,
+            acquired_ms,
+            pin,
+        }) {
+            // Clear before writing so a partial write cannot be completed by
+            // bytes from the previous holder. No durable write is needed.
+            let _ = file.set_len(0).and_then(|()| file.write_all_at(&bytes, 0));
+        }
+    }
+
+    fn read(file: &File) -> Option<Self> {
+        let mut bytes = [0; HOLDER_BYTES];
+        let count = file.read_at(&mut bytes, 0).ok()?;
+        (count < bytes.len())
+            .then(|| serde_json::from_slice::<Self>(&bytes[..count]).ok())
+            .flatten()
+            .filter(|holder| holder.pid > 0)
+    }
+
+    fn describe(&self) -> String {
+        let mut description = format!(
+            "recorded holder: oxide pid {}, phase {:?}, acquired at Unix time {}.{:03}",
+            self.pid,
+            self.phase,
+            self.acquired_ms / 1000,
+            self.acquired_ms % 1000
+        );
+        if let Some(pin) = self.pin.as_deref().filter(|pin| binary_pin(pin)) {
+            use std::fmt::Write as _;
+            let _ = write!(description, ", pin {pin}");
+        }
+        if pid_is_gone(self.pid) {
+            description.push_str(" (stale record: PID is gone)");
+        }
+        description
+    }
+}
+
+#[allow(unsafe_code, reason = "Calls libc kill to describe a diagnostic PID")]
+fn pid_is_gone(pid: libc::pid_t) -> bool {
+    // SAFETY: positive PID and signal zero only query existence.
+    // A live PID may have been reused.
+    pid > 0
+        && unsafe { libc::kill(pid, 0) } != 0
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+#[derive(Debug)]
+pub(crate) struct LockedPoolFile {
+    file: File,
+    diagnostic: bool,
+}
+
+impl Drop for LockedPoolFile {
+    fn drop(&mut self) {
+        if self.diagnostic {
+            // Clear while this descriptor still holds the flock.
+            let _ = self.file.set_len(0);
+        }
+    }
+}
+
+pub(super) fn lock_pool(pool: &Path, phase: LockPhase) -> Result<LockedPoolFile, LeaseError> {
+    lock_pool_inner(pool, phase, true, false)
 }
 
 /// Whether a descriptor in this process holds the pool lock. A test seam: a
@@ -44,18 +162,24 @@ pub(crate) fn fail_next_trash_sweep() {
     super::pending::fail_next_sweep();
 }
 
-pub(super) fn lock_pool_inner(pool: &Path, create: bool, notice: bool) -> Result<File, LeaseError> {
+pub(super) fn lock_pool_inner(
+    pool: &Path,
+    phase: LockPhase,
+    create: bool,
+    notice: bool,
+) -> Result<LockedPoolFile, LeaseError> {
     let (deadline, bound) = pool_lock_deadline(Instant::now());
-    lock_pool_until(pool, create, notice, deadline, bound)
+    lock_pool_until(pool, phase, create, notice, deadline, bound)
 }
 
 pub(super) fn lock_pool_until(
     pool: &Path,
+    phase: LockPhase,
     create: bool,
     notice: bool,
     deadline: Instant,
     bound: &'static str,
-) -> Result<File, LeaseError> {
+) -> Result<LockedPoolFile, LeaseError> {
     let _phase = admission_cost::front::span(admission_cost::front::Phase::PoolWait);
     let path = pool.join(LOCK_NAME);
     let existing = match fs::symlink_metadata(&path) {
@@ -73,7 +197,7 @@ pub(super) fn lock_pool_until(
         .read(true)
         .write(true)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW);
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
     if create {
         options.create(true);
     }
@@ -87,25 +211,25 @@ pub(super) fn lock_pool_until(
     {
         return Err(LeaseError::UnsafePath("lock file must be private"));
     }
+    // The flock remains usable on an existing hard-linked inode; only a
+    // private, single-link lock file is suitable for diagnostic writes.
+    let diagnostic = metadata.nlink() == 1;
     wait_for_pool_lock(
         &file,
         notice.then_some(POOL_LOCK_NOTICE),
         deadline,
         bound,
-        || match read_ledger(pool).ok().and_then(|ledger| {
-            ledger
-                .slots
-                .into_iter()
-                .find(|slot| slot.state == SlotPersistState::Evicting)
-        }) {
-            Some(slot) => format!(
-                "slot {} is recorded as being deleted; its current writer is unknown",
-                slot.id
-            ),
-            None => "holder unknown".to_owned(),
+        || {
+            diagnostic
+                .then(|| Holder::read(&file))
+                .flatten()
+                .map_or_else(|| "holder unknown".to_owned(), |holder| holder.describe())
         },
     )?;
-    Ok(file)
+    if diagnostic {
+        Holder::record(&file, phase);
+    }
+    Ok(LockedPoolFile { file, diagnostic })
 }
 
 /// The longest a pool-lock wait may notice a holder before it gives up, after
@@ -117,8 +241,7 @@ const POOL_LOCK_NOTICE: Duration = Duration::from_secs(5);
 pub(super) const POOL_LOCK_BOUND_SECONDS: u64 = 120;
 /// The release's one observation walk happens inside the pool lock, so it is
 /// bounded well below [`POOL_LOCK_BOUND_SECONDS`]: a walk that runs out leaves
-/// the slot unrecorded, which the next admission charges conservatively, and
-/// no other command waits longer than this for the lock.
+/// the slot unrecorded, which the next admission charges conservatively.
 pub(super) const RELEASE_WALK_MAX_ELAPSED_MS: u64 = 10_000;
 const POOL_LOCK_POLL: Duration = Duration::from_millis(10);
 
@@ -166,7 +289,7 @@ fn wait_for_pool_lock(
         }
         let now = Instant::now();
         if now >= deadline {
-            return Err(LeaseError::Io(format!(
+            return Err(LeaseError::PoolLockTimeout(format!(
                 "gave up waiting for the pool lock after {:.1}s: {bound}; {}",
                 now.duration_since(started).as_secs_f64(),
                 holder()

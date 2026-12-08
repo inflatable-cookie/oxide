@@ -2374,12 +2374,13 @@ fn the_return_flush_runs_outside_admission() {
     store.backend = Backend::ApfsVolume;
     let control = store.control.clone();
     let admitted_during_flush = std::cell::Cell::new(None);
-    let disposition = store.release_with_flush(leased, None, |_| {
-        admitted_during_flush.set(Some(admission_is_free(&control)));
-        // A slow flush: the slot stays held and fenced until the release.
-        std::thread::sleep(Duration::from_millis(50));
-        Ok(Duration::from_millis(50))
-    });
+    let disposition =
+        store.release_with_flush(leased, None, super::release::ReleaseKind::Ordinary, |_| {
+            admitted_during_flush.set(Some(admission_is_free(&control)));
+            // A slow flush: the slot stays held and fenced until the release.
+            std::thread::sleep(Duration::from_millis(50));
+            Ok(Duration::from_millis(50))
+        });
     assert_eq!(
         disposition,
         Ok(ReleaseDisposition::Released),
@@ -2415,9 +2416,10 @@ fn a_failed_return_flush_still_retires_the_slot() {
     let leased = lease(&store, &key, None).expect("a slot");
     let (record_id, slot_id) = (leased.record_id(), leased.slot_id.clone());
     store.backend = Backend::ApfsVolume;
-    let disposition = store.release_with_flush(leased, None, |_| {
-        Err(LeaseError::Io("fsync_volume_np failed".to_owned()))
-    });
+    let disposition =
+        store.release_with_flush(leased, None, super::release::ReleaseKind::Ordinary, |_| {
+            Err(LeaseError::Io("fsync_volume_np failed".to_owned()))
+        });
     assert_eq!(
         disposition,
         Ok(ReleaseDisposition::Deferred),

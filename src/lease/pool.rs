@@ -63,7 +63,8 @@ use ledger::{
     ledger_slot, read_config, read_ledger, require_holder, validate_lease_id, write_config,
     write_ledger,
 };
-use lock::{lock_pool, lock_pool_inner, RELEASE_WALK_MAX_ELAPSED_MS};
+pub(super) use lock::LockedPoolFile;
+use lock::{lock_pool, lock_pool_inner, LockPhase, RELEASE_WALK_MAX_ELAPSED_MS};
 use open::{
     measure_within, measurement_remaining, open_budget_payload, pool_backing, pool_storage,
     read_consistent_pair, recorded_volume, snapshot_of,

@@ -1,11 +1,14 @@
 //! Costs observed while the Oxide pool lock is held.
 
+use super::pool::LockedPoolFile;
 use super::{
     canonical_existing_dir, current_uid, random_hex, read_private_file_bounded, MANAGED_NAME,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
-use std::fs::{File, OpenOptions};
+#[cfg(test)]
+use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::{self, Write as _};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -271,14 +274,14 @@ pub fn take_summary() -> Option<String> {
 }
 
 pub(super) struct PoolLock {
-    file: Option<File>,
+    file: Option<LockedPoolFile>,
     control: Option<PathBuf>,
     front: Option<front::Span>,
     _defer_front_writes: front::DeferWrites,
 }
 
 impl PoolLock {
-    pub(super) fn new(file: File, pool: &Path, phase: Option<Phase>) -> Self {
+    pub(super) fn new(file: LockedPoolFile, pool: &Path, phase: Option<Phase>) -> Self {
         let started = Instant::now();
         let control = phase.map(|phase| {
             TRACE.set(Some(Trace {

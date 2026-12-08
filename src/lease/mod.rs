@@ -277,6 +277,7 @@ pub enum LeaseError {
     LegacyWriterUnverified(u64),
     EvictionIncomplete(String),
     Unsupported(&'static str),
+    PoolLockTimeout(String),
     Io(String),
 }
 
@@ -306,7 +307,10 @@ impl LeaseError {
     #[must_use]
     pub fn exit_code(&self) -> u8 {
         match self {
-            Self::InvalidInput(_) | Self::Io(_) | Self::Unsupported(_) => 1,
+            Self::InvalidInput(_)
+            | Self::Io(_)
+            | Self::PoolLockTimeout(_)
+            | Self::Unsupported(_) => 1,
             Self::Busy | Self::BargeHeld(_) | Self::HolderConflict => 2,
             Self::WriterUpdated => 76,
             Self::Full
@@ -350,7 +354,7 @@ impl LeaseError {
             Self::LegacyAdoptionPending(_) => "legacy_adoption_pending",
             Self::LegacyWriterUnverified(_) => "legacy_writer_unverified",
             Self::Unsupported(_) => "unsupported",
-            Self::Io(_) => "io",
+            Self::Io(_) | Self::PoolLockTimeout(_) => "io",
         }
     }
 }
@@ -372,7 +376,7 @@ impl std::fmt::Display for LeaseError {
             Self::UnknownAccounting => {
                 formatter.write_str("owned accounting is unknown or a foreign entry is present")
             }
-            Self::Barge(message) | Self::ControlState(message) | Self::Io(message) | Self::SlotCeiling(message) | Self::EvictionIncomplete(message) => formatter.write_str(message),
+            Self::Barge(message) | Self::ControlState(message) | Self::Io(message) | Self::PoolLockTimeout(message) | Self::SlotCeiling(message) | Self::EvictionIncomplete(message) => formatter.write_str(message),
             Self::WriterFenceBusy => {
                 formatter.write_str("the admission lock is held during the writer generation upgrade")
             }

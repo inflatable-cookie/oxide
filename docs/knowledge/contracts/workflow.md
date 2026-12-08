@@ -952,8 +952,9 @@ explicit recovery.
   lock before publishing the release.
 - Ctrl-C and termination signals (INT, TERM, HUP, QUIT) are forwarded to the
   group, and the group is continued after them so a stopped member acts on the
-  signal. Oxide releases only after the group is empty. A clean exit or Ctrl-C is
-  never logged as a recovery.
+  signal. Oxide releases only after the group is empty. If the finished child's
+  [slot return times out on the pool lock](local-lease.md#commands), Oxide keeps
+  the child's status and leaves the slot for automatic recovery.
 - A group that does not own the terminal's foreground reads `/dev/null` instead
   of a terminal standard input, so a background read cannot stop the job. A
   program Oxide runs in the foreground owns it, and a job-control stop (Ctrl-Z)

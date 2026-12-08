@@ -5,9 +5,9 @@ use super::{
     is_finder_metadata, is_tolerated_metadata_file, ledger_slot, lock_pool, lock_pool_inner,
     occupancy, prelock, read_config, read_ledger, refuse_foreign_pool_entries,
     refuse_foreign_pool_entries_before, refuse_retired_image_pool, unexpected_entry,
-    AccountingCoverage, BackingPaths, Binding, LeaseError, Ledger, MeasuredPool, MetadataExt,
-    PassiveSnapshot, Path, PathBuf, Payload, PermissionsExt, Phase, Pool, PoolConfig, PoolLock,
-    RecordedVolume, SlotPersistState, SlotRecord, ACCOUNTING_MAX_ELAPSED_MS,
+    AccountingCoverage, BackingPaths, Binding, LeaseError, Ledger, LockPhase, MeasuredPool,
+    MetadataExt, PassiveSnapshot, Path, PathBuf, Payload, PermissionsExt, Phase, Pool, PoolConfig,
+    PoolLock, RecordedVolume, SlotPersistState, SlotRecord, ACCOUNTING_MAX_ELAPSED_MS,
     BUDGET_BACKEND_DIRECTORY_V1, HOLDING_NAME, LEASE_VERSION, MANAGED_NAME, MAX_SLOTS,
     PAYLOAD_PLACE, SLOTS_NAME, VOLUME_BACKEND_APFS_V1,
 };
@@ -457,11 +457,16 @@ impl Pool {
             run_before_lock_hook();
         }
         let lock = if trace_release {
-            crate::release_trace::phase("pool lock", || lock_pool_inner(&root, true, true))?
+            crate::release_trace::phase("pool lock", || {
+                lock_pool_inner(&root, LockPhase::Release, true, true)
+            })?
         } else if reconcile {
-            lock_pool(&root)?
+            lock_pool(
+                &root,
+                observed_phase.map_or(LockPhase::Eviction, LockPhase::from),
+            )?
         } else {
-            lock_pool_inner(&root, false, false)?
+            lock_pool_inner(&root, LockPhase::Eviction, false, false)?
         };
         let lock = PoolLock::new(lock, &root, observed_phase);
         if matches!(mode, Reconcile::Fallback) {

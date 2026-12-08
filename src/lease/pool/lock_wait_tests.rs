@@ -8,32 +8,76 @@ use crate::lease::tests::Fixture;
 fn a_pool_lock_wait_ends_at_its_bound_and_names_what_it_waited_on() {
     let fixture = Fixture::new("pool-lock-bound");
     let pool = fixture.dir("pool");
-    let holder = lock_pool_inner(&pool, true, false).unwrap();
+    let holder = lock_pool(&pool, LockPhase::Accounting).unwrap();
+    let started = Instant::now();
+    let text = lock_refusal(&pool);
+    assert!(
+        text.contains(&format!("oxide pid {}", std::process::id())),
+        "{text}"
+    );
+    assert!(text.contains("phase Accounting"), "{text}");
+    assert!(text.contains("acquired at Unix time"), "{text}");
+    assert!(!text.contains("stale"), "{text}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    drop(holder);
+    assert_eq!(fs::metadata(pool.join(LOCK_NAME)).unwrap().len(), 0);
+    assert!(lock_pool(&pool, LockPhase::Accounting).is_ok());
+}
+
+#[test]
+fn stale_missing_and_torn_holder_records_are_diagnostic_only() {
+    let fixture = Fixture::new("pool-lock-stale");
+    let pool = fixture.dir("pool");
+    drop(lock_pool(&pool, LockPhase::Initialize).unwrap());
+    let path = pool.join(LOCK_NAME);
+    let older_binary = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    older_binary.try_lock().unwrap();
+    assert!(lock_refusal(&pool).contains("holder unknown"));
+
+    fs::write(
+        &path,
+        br#"{"pid":2147483647,"phase":"release","acquired_ms":1234,"pin":null}"#,
+    )
+    .unwrap();
+    let text = lock_refusal(&pool);
+    assert!(
+        text.contains("oxide pid 2147483647, phase Release, acquired at Unix time 1.234"),
+        "{text}"
+    );
+    assert!(text.contains("stale record: PID is gone"), "{text}");
+
+    fs::write(
+        &path,
+        br#"{"pid":2147483647,"phase":"release","acquired_ms":"#,
+    )
+    .unwrap();
+    assert!(lock_refusal(&pool).contains("holder unknown"));
+    drop(older_binary);
+    assert!(lock_pool(&pool, LockPhase::Accounting).is_ok());
+    assert_eq!(fs::metadata(path).unwrap().len(), 0);
+}
+
+fn lock_refusal(pool: &Path) -> String {
     let started = Instant::now();
     let (deadline, bound) = (
         started + Duration::from_millis(60),
         "the pool-lock bound was reached",
     );
-    let refusal = lock_pool_until(&pool, true, false, deadline, bound)
+    let refusal = lock_pool_until(pool, LockPhase::Release, true, false, deadline, bound)
         .map(|_| ())
         .unwrap_err();
+    assert!(matches!(refusal, LeaseError::PoolLockTimeout(_)));
     let text = refusal.to_string();
     assert!(
         text.starts_with("gave up waiting for the pool lock after "),
         "{text}"
     );
     assert!(text.contains("the pool-lock bound was reached"), "{text}");
-    assert!(text.contains("holder unknown"), "{text}");
-    assert!(started.elapsed() < Duration::from_secs(10));
-    drop(holder);
-    assert!(lock_pool_until(
-        &pool,
-        true,
-        false,
-        Instant::now() + Duration::from_secs(5),
-        bound
-    )
-    .is_ok());
+    text
 }
 
 #[test]
