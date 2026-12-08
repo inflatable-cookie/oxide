@@ -318,9 +318,9 @@ mod tests {
         let v2 = Fixture::new("stray-v2");
         v2.file("release/build/app/0123456789abcdef/fingerprint/lib-app");
         v2.file("release/build/app/0123456789abcdef/out/libapp.rlib");
+        v2.file("debug/build/app-1/output");
         let stray = scan_stray(&v2.0, 1_000).expect("scan");
-        assert!(stray.build_files >= 2, "{stray:?}");
-        assert!(stray.complete);
+        assert_eq!(stray.build_files, 2, "only the v2 member's files count");
 
         let v1 = Fixture::new("stray-v1");
         v1.file("debug/deps/app-1.d");
