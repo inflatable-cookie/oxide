@@ -1,0 +1,1 @@
+Shrink oversized fixtures in `tests/storage_trash_sweep.rs` and `auto_adopt_tests::fresh_auto_adoption_does_not_measure_neighboring_outputs`, relying on Barge's own `a_hold_can_be_taken_while_a_sweep_deletes` test for the mid-deletion concurrency check.

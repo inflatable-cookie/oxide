@@ -242,7 +242,11 @@ fn fresh_auto_adoption_does_not_measure_neighboring_outputs() {
     let context = Context::new(Some(control.to_path_buf()), fixture.checkout.clone());
     crate::prune::ensure_ready(&store, &fixture.checkout).unwrap();
     let spec = fixture.local();
-    let neighbors = crate::prune::seed_output_neighbors(control, &spec.selected(1), 708);
+    // Nine neighbours is the smallest fixture that locks both bounds: measuring
+    // any one fails `measured == 0`, listing the area once per root fails
+    // `listings <= 8`, and `index % 2 == 0` still covers both recorded and
+    // unrecorded `barge_id` rows.
+    let neighbors = crate::prune::seed_output_neighbors(control, &spec.selected(1), 9);
     assert!(context.receipt().unwrap().is_none());
     assert_eq!(context.target().unwrap(), TargetState::Missing);
 

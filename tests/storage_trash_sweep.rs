@@ -1,8 +1,13 @@
-//! The pinned Barge sweep must not hold the area lock during tree deletion.
+//! Smoke test for Oxide's [`Area::sweep_trash`] wrapper.
+//!
+//! Barge owns the lock-releasing trash sweep and proves the mid-deletion hold
+//! invariant deterministically in
+//! `barge::trash::tests::a_hold_can_be_taken_while_a_sweep_deletes`. This test
+//! verifies Oxide's wrapper deletes and reports a renamed entry on a small
+//! tree and leaves a surviving root holdable afterwards.
 
 use std::fs;
-use std::sync::{mpsc, Arc};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
 mod common;
 use barge::{FakeOs, ManualClock, Mode};
@@ -10,8 +15,8 @@ use common::TempDir;
 use oxide_storage::storage::{AreaConfig, Storage, POOL_AREA};
 
 #[test]
-fn hold_completes_while_trash_tree_is_being_deleted() {
-    let temp = TempDir::new("sweep-hold").unwrap();
+fn sweep_deletes_renamed_entry_and_survivor_remains_holdable() {
+    let temp = TempDir::new("sweep-smoke").unwrap();
     let mount = temp.path().join("mount");
     fs::create_dir(&mount).unwrap();
     let storage = Storage::open_with(
@@ -33,56 +38,22 @@ fn hold_completes_while_trash_tree_is_being_deleted() {
         .unwrap();
     let doomed = area.create_root("doomed").unwrap();
     let survivor = area.create_root("survivor").unwrap();
-    // Count entries while deletion runs, so the hold is attempted during the
-    // walk rather than merely racing the start of the sweep.
-    for i in 0..20_000 {
-        fs::write(doomed.path.join(format!("{i:05}")), b"x").unwrap();
-    }
+    let build = doomed.path.join("build");
+    fs::create_dir(&build).unwrap();
+    fs::write(build.join("artifact.bin"), b"x").unwrap();
+
     let trash = doomed.path.parent().unwrap().join(".trash");
     fs::create_dir_all(&trash).unwrap();
     let entry = trash.join("doomed");
     fs::rename(&doomed.path, &entry).unwrap();
-    let claimed = trash.join(".barge-claim-doomed");
-    let sweeping = area.clone();
-    let (done_tx, done_rx) = mpsc::channel();
-    let sweep = std::thread::spawn(move || {
-        let result = sweeping.sweep_trash();
-        done_tx.send(()).unwrap();
-        result
-    });
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if let Ok(entries) = fs::read_dir(&claimed) {
-            let count = entries.count();
-            if count < 20_000 && count > 100 {
-                break;
-            }
-        }
-        assert!(
-            Instant::now() < deadline,
-            "did not observe deletion in progress"
-        );
-        assert!(
-            done_rx.try_recv().is_err(),
-            "sweep ended before deletion was observed"
-        );
-        std::thread::yield_now();
-    }
-    let holding = area.clone();
-    let (held_tx, held_rx) = mpsc::channel();
-    let holder = std::thread::spawn(move || {
-        let hold = holding.hold(&survivor.id, Mode::Exclusive).unwrap();
-        held_tx.send(()).unwrap();
-        hold
-    });
-    held_rx
-        .recv_timeout(Duration::from_secs(10))
-        .expect("hold waited for deletion");
-    assert!(
-        done_rx.try_recv().is_err(),
-        "sweep finished before the hold completed"
-    );
-    drop(holder.join().unwrap());
-    let report = sweep.join().unwrap().unwrap();
+
+    let report = area.sweep_trash().unwrap();
     assert_eq!(report.deleted.len(), 1);
+    assert_eq!(report.deleted[0].path, entry);
+    assert!(report.kept.is_empty(), "{:?}", report.kept);
+    assert!(!entry.exists());
+
+    let hold = area.hold(&survivor.id, Mode::Exclusive).unwrap();
+    assert!(survivor.path.is_dir());
+    drop(hold);
 }
