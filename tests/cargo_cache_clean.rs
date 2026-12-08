@@ -7,8 +7,8 @@ use std::fs::{self, OpenOptions};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Command, Output};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const OXIDE: &str = env!("CARGO_BIN_EXE_oxide");
 
@@ -114,6 +114,70 @@ fn create_adopted_workspace(
     app
 }
 
+/// One `oxide clean --cargo-cache` on `app`.
+fn clean_cargo_cache(scratch: &Path, cargo_home: &Path, app: &Path) -> Output {
+    oxide_command(scratch, None, cargo_home, app)
+        .args(["clean", "--cargo-cache"])
+        .output()
+        .expect("clean --cargo-cache")
+}
+
+fn output_stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// Cargo's own gate reads the pass recorded in its cache database: a pass
+/// recorded in the current second, or later, is not due again. Driving that
+/// value is what makes the skip deterministic — waiting for a host to land an
+/// immediate retry inside the one-second window is a race against its speed.
+/// The value is Cargo's; the database is Cargo's SQLite file, written through
+/// Python's standard library because the suite already runs `python3`.
+fn record_last_auto_gc(cargo_home: &Path, at: i64) -> Result<(), String> {
+    let db = cargo_home.join(".global-cache");
+    if !db.is_file() {
+        return Err(format!(
+            "Cargo's cache database {} does not exist",
+            db.display()
+        ));
+    }
+    let drive = "\
+import sqlite3, sys
+
+db = sqlite3.connect(sys.argv[1])
+changed = db.execute(
+    'UPDATE global_data SET last_auto_gc = ?', (int(sys.argv[2]),)
+).rowcount
+db.commit()
+db.close()
+if changed != 1:
+    sys.exit(f'global_data held {changed} rows, not one')
+";
+    let output = Command::new("python3")
+        .args(["-c", drive])
+        .arg(&db)
+        .arg(at.to_string())
+        .output()
+        .map_err(|error| format!("cannot run python3: {error}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "cannot record Cargo's last pass: {}",
+            output_stderr(&output).trim()
+        ))
+    }
+}
+
+fn unix_seconds_now() -> i64 {
+    i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("the clock is after the Unix epoch")
+            .as_secs(),
+    )
+    .expect("the clock fits in an i64")
+}
+
 #[allow(unsafe_code, reason = "Calls libc flock")]
 fn verify_runs_and_skips_for_channel(channel: &str) {
     let scratch = Scratch::new("cargo-cache-clean");
@@ -128,54 +192,58 @@ fn verify_runs_and_skips_for_channel(channel: &str) {
         &cargo_home,
     );
 
-    // First run initializes Cargo's cache db with `last_auto_gc = now`, so
-    // Cargo skips on the same-second frequency gate (exit 75). That stamp
-    // has one-second granularity: when a second boundary falls between the
-    // previous run's db write and this run's gate check, Cargo runs cleanup
-    // instead of skipping. Retry at once on a run (which refreshes the db)
-    // so the skip is proven against a db this test just refreshed; a gate
-    // that never skips still exhausts the retries and fails.
-    (0..5)
-        .find_map(|_| {
-            let first = oxide_command(scratch.path(), None, &cargo_home, &app)
-                .args(["clean", "--cargo-cache"])
-                .output()
-                .expect("clean --cargo-cache");
-            let first_stderr = String::from_utf8_lossy(&first.stderr).into_owned();
-            match first.status.code() {
-                Some(75) => {
-                    assert!(
-                        first_stderr.contains("Cargo skipped cleanup: its frequency gate"),
-                        "{channel}: {first_stderr}"
-                    );
-                    Some(first_stderr)
-                }
-                Some(0) => None,
-                _ => panic!("{channel}: unexpected clean exit: {first_stderr}"),
-            }
-        })
-        .unwrap_or_else(|| {
-            panic!("{channel}: frequency gate never skipped across 5 immediate retries")
-        });
+    // Cargo's first pass creates the cache database with `last_auto_gc = now`,
+    // so it either cleans up or reports the frequency gate (exit 75) depending
+    // on whether its own gate check lands in the database's birth second. Both
+    // are Cargo's decision; move past that second and require a real pass.
+    let first = clean_cargo_cache(scratch.path(), &cargo_home, &app);
+    let first_stderr = output_stderr(&first);
+    match first.status.code() {
+        Some(75) => assert!(
+            first_stderr.contains("Cargo skipped cleanup: its frequency gate"),
+            "{channel}: {first_stderr}"
+        ),
+        Some(0) => assert!(
+            first_stderr.contains("oxide: Cargo cleanup ran"),
+            "{channel}: {first_stderr}"
+        ),
+        _ => panic!("{channel}: unexpected first clean exit: {first_stderr}"),
+    }
     // Advance past Cargo's one-second `last_auto_gc` timestamp granularity.
     std::thread::sleep(Duration::from_millis(1200));
 
-    let second = oxide_command(scratch.path(), None, &cargo_home, &app)
-        .args(["clean", "--cargo-cache"])
-        .output()
-        .expect("second clean --cargo-cache");
-    let second_stderr = String::from_utf8_lossy(&second.stderr);
-    assert!(second.status.success(), "{channel}: {second_stderr}");
+    let ran = clean_cargo_cache(scratch.path(), &cargo_home, &app);
+    let ran_stderr = output_stderr(&ran);
+    assert!(ran.status.success(), "{channel}: {ran_stderr}");
     assert!(
-        second_stderr.contains("oxide: Cargo cleanup ran"),
-        "{channel}: {second_stderr}"
+        ran_stderr.contains("oxide: Cargo cleanup ran"),
+        "{channel}: {ran_stderr}"
     );
     assert!(
-        second_stderr.contains("closed 0 connection(s) and forwarded nothing"),
-        "{channel}: {second_stderr}"
+        ran_stderr.contains("closed 0 connection(s) and forwarded nothing"),
+        "{channel}: {ran_stderr}"
     );
 
-    // Holding Cargo's mutate lock forces the lock-skip trace and exit 75.
+    // The pass the `ran` run recorded is now ahead of the wall clock, so Cargo's
+    // own gate reports it as the current pass and skips. An hour is far beyond
+    // any command's startup time, so the decision cannot depend on this host's
+    // speed; Cargo's trace and Oxide's classification are the same either way.
+    let ahead = unix_seconds_now() + 3600;
+    record_last_auto_gc(&cargo_home, ahead).unwrap_or_else(|why| panic!("{channel}: {why}"));
+    let skipped = clean_cargo_cache(scratch.path(), &cargo_home, &app);
+    let skipped_stderr = output_stderr(&skipped);
+    assert_eq!(
+        skipped.status.code(),
+        Some(75),
+        "{channel}: {skipped_stderr}"
+    );
+    assert!(
+        skipped_stderr.contains("Cargo skipped cleanup: its frequency gate"),
+        "{channel}: {skipped_stderr}"
+    );
+
+    // Holding Cargo's mutate lock forces the lock-skip trace and exit 75. The
+    // lock decision wins over the frequency gate the previous run left closed.
     let mutate_lock = cargo_home.join(".package-cache-mutate");
     let lock_file = OpenOptions::new()
         .read(true)
@@ -185,12 +253,9 @@ fn verify_runs_and_skips_for_channel(channel: &str) {
     // SAFETY: `lock_file` is an open descriptor owned by this test.
     let locked = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     assert_eq!(locked, 0, "acquire exclusive mutate lock");
-    let third = oxide_command(scratch.path(), None, &cargo_home, &app)
-        .args(["clean", "--cargo-cache"])
-        .output()
-        .expect("locked clean --cargo-cache");
+    let third = clean_cargo_cache(scratch.path(), &cargo_home, &app);
     drop(lock_file);
-    let third_stderr = String::from_utf8_lossy(&third.stderr);
+    let third_stderr = output_stderr(&third);
     assert_eq!(third.status.code(), Some(75), "{channel}: {third_stderr}");
     assert!(
         third_stderr.contains("Cargo skipped cleanup: another Cargo holds the package cache lock"),

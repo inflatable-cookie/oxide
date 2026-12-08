@@ -223,18 +223,17 @@ struct Host<'a> {
     probe: Option<&'a dyn barge::run::RemoteStateProbe>,
     #[cfg(test)]
     display_lock: Option<&'a dyn barge::run::DisplayLock>,
-    #[cfg(test)]
-    admission_now: &'a dyn Fn() -> Instant,
+    /// The clock the admission waits and a run's watch loop read. A test drives
+    /// it from the fixture's own progress, so a window closes at a known point
+    /// instead of after the host has spent some unknown time reaching it.
+    clock: &'a (dyn Fn() -> Instant + Sync),
     stdout: &'a mut dyn Write,
     stderr: &'a mut dyn Write,
 }
 
 impl Host<'_> {
     fn admission_left(&self) -> Option<Duration> {
-        #[cfg(test)]
-        let now = (self.admission_now)();
-        #[cfg(not(test))]
-        let now = Instant::now();
+        let now = (self.clock)();
         self.windows
             .admission
             .map(|at| at.saturating_duration_since(now))
@@ -271,8 +270,7 @@ pub(crate) fn run(
         probe: None,
         #[cfg(test)]
         display_lock: None,
-        #[cfg(test)]
-        admission_now: &Instant::now,
+        clock: &Instant::now,
         stdout: &mut std::io::stdout(),
         stderr: &mut std::io::stderr(),
     };
