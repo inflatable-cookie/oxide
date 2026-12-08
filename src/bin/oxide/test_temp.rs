@@ -358,29 +358,22 @@ mod tests {
             && value.is_some_and(|v| v.to_string_lossy().contains(RUNNER_ARG))));
     }
 
-    fn push_unique(candidates: &mut Vec<std::path::PathBuf>, path: std::path::PathBuf) {
-        if !candidates.contains(&path) {
-            candidates.push(path);
-        }
-    }
-
-    fn runner_exe_candidates(
+    fn resolve_runner_exe(
         exe: &Path,
         cargo_target_dir: Option<&OsStr>,
-        manifest_dir: &Path,
-    ) -> Vec<std::path::PathBuf> {
-        let mut candidates = Vec::new();
-        let mut profile_dir = exe.parent().and_then(|parent| {
-            (parent.file_name() == Some(OsStr::new("deps")))
-                .then(|| parent.parent())
-                .flatten()
-        });
-        if let Some(dir) = profile_dir {
-            push_unique(&mut candidates, dir.join("oxide"));
+    ) -> Result<std::path::PathBuf, String> {
+        let candidate = if exe
+            .parent()
+            .is_some_and(|parent| parent.file_name() == Some(OsStr::new("deps")))
+        {
+            exe.parent()
+                .and_then(Path::parent)
+                .map(|dir| dir.join("oxide"))
         } else {
             // Leased Oxide runs set `CARGO_BUILD_BUILD_DIR=<slot>/build`, so the unit-test
-            // executable lives under `<slot>/build/<profile>/build/<pkg>/<hash>/out/<bin>`.
-            profile_dir = exe
+            // executable lives under `<slot>/build/<rel>/build/<pkg>/<hash>/out/<bin>`
+            // while final binaries sit in `<target>/<rel>/oxide` (`<slot>/test-target` by default).
+            let profile_dir = exe
                 .parent()
                 .filter(|dir| dir.file_name() == Some(OsStr::new("out")))
                 .and_then(Path::parent)
@@ -388,85 +381,89 @@ mod tests {
                 .and_then(Path::parent)
                 .filter(|dir| dir.file_name() == Some(OsStr::new("build")))
                 .and_then(Path::parent);
-        }
-        if let Some(dir) = profile_dir {
-            if let Some(outer_build) = dir
-                .ancestors()
-                .skip(1)
-                .find(|ancestor| ancestor.file_name() == Some(OsStr::new("build")))
-            {
-                if let (Some(slot), Ok(rel)) = (outer_build.parent(), dir.strip_prefix(outer_build))
-                {
-                    push_unique(
-                        &mut candidates,
-                        slot.join("test-target").join(rel).join("oxide"),
-                    );
-                    if let Some(target_dir) = cargo_target_dir {
-                        push_unique(
-                            &mut candidates,
-                            Path::new(target_dir).join(rel).join("oxide"),
-                        );
-                    }
-                    push_unique(
-                        &mut candidates,
-                        manifest_dir.join("target").join(rel).join("oxide"),
-                    );
+            profile_dir.and_then(|dir| {
+                let outer_build = dir
+                    .ancestors()
+                    .skip(1)
+                    .find(|ancestor| ancestor.file_name() == Some(OsStr::new("build")))?;
+                let rel = dir.strip_prefix(outer_build).ok()?;
+                if let Some(target_dir) = cargo_target_dir {
+                    Some(Path::new(target_dir).join(rel).join("oxide"))
+                } else {
+                    outer_build
+                        .parent()
+                        .map(|slot| slot.join("test-target").join(rel).join("oxide"))
                 }
-            } else if let (Some(target_dir), Some(name)) = (cargo_target_dir, dir.file_name()) {
-                push_unique(
-                    &mut candidates,
-                    Path::new(target_dir).join(name).join("oxide"),
-                );
-            }
-        }
-        push_unique(&mut candidates, manifest_dir.join("target/debug/oxide"));
-        candidates
-    }
-
-    fn locate_runner_exe(
-        exe: &Path,
-        cargo_target_dir: Option<&OsStr>,
-        manifest_dir: &Path,
-    ) -> std::path::PathBuf {
-        let candidates = runner_exe_candidates(exe, cargo_target_dir, manifest_dir);
-        candidates
-            .iter()
-            .find(|path| path.is_file())
-            .cloned()
-            .unwrap_or_else(|| {
-                let checked = candidates
-                    .iter()
-                    .map(|path| path.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                panic!(
-                    "missing built oxide binary for {}; checked: {checked}",
-                    exe.display()
-                );
             })
+        };
+
+        let Some(runner_exe) = candidate else {
+            return Err(format!(
+                "cannot resolve built oxide binary from test executable {}",
+                exe.display()
+            ));
+        };
+        if runner_exe.is_file() {
+            Ok(runner_exe)
+        } else {
+            Err(format!(
+                "missing built oxide binary for {}: expected {}",
+                exe.display(),
+                runner_exe.display()
+            ))
+        }
     }
 
     #[test]
-    fn runner_exe_candidates_cover_checkout_and_leased_slot_layouts() {
-        let manifest = Path::new("/work/oxide");
-        assert_eq!(
-            runner_exe_candidates(
-                Path::new("/work/oxide/target/debug/deps/oxide-1234"),
-                None,
-                manifest,
-            ),
-            vec![std::path::PathBuf::from("/work/oxide/target/debug/oxide")]
+    fn resolve_runner_exe_uses_current_target_without_stale_fallback() {
+        use crate::cargo_layout::support::Fixture;
+
+        let fixture = Fixture::new("runner-exe-resolution");
+        let root = &fixture.0;
+
+        // Stale checkout binary must never mask a missing current-run binary.
+        let stale_checkout = root.join("checkout/target/debug/oxide");
+        std::fs::create_dir_all(stale_checkout.parent().unwrap()).unwrap();
+        std::fs::write(&stale_checkout, b"stale").unwrap();
+
+        // 1. Standard target/<profile>/deps layout resolves <target>/<profile>/oxide only.
+        let std_target_bin = root.join("checkout/target/debug/oxide");
+        let std_exe = root.join("checkout/target/debug/deps/oxide-1234");
+        assert_eq!(resolve_runner_exe(&std_exe, None).unwrap(), std_target_bin);
+        let missing_custom_exe = root.join("custom/target/debug/deps/oxide-1234");
+        let err = resolve_runner_exe(&missing_custom_exe, None).unwrap_err();
+        assert!(
+            err.contains("custom/target/debug/oxide"),
+            "expected missing custom target error, got: {err}"
         );
+
+        // 2. Leased <slot>/build/.../out layout fails when <slot>/test-target/.../oxide
+        //    is absent even though a stale checkout binary exists, and succeeds once present.
+        let slot_exe = root.join("slot/build/debug/build/oxide-storage/abcd/out/oxide-abcd");
+        let slot_bin = root.join("slot/test-target/debug/oxide");
+        let err = resolve_runner_exe(&slot_exe, None).unwrap_err();
+        assert!(
+            err.contains("slot/test-target/debug/oxide"),
+            "expected missing slot test-target error, got: {err}"
+        );
+        std::fs::create_dir_all(slot_bin.parent().unwrap()).unwrap();
+        std::fs::write(&slot_bin, b"current").unwrap();
+        assert_eq!(resolve_runner_exe(&slot_exe, None).unwrap(), slot_bin);
+
+        // 3. Explicit CARGO_TARGET_DIR with separated build dir ignores both stale checkout
+        //    and stale <slot>/test-target when its own oxide binary is missing.
+        let custom_target = root.join("custom-target");
+        let custom_bin = custom_target.join("debug/oxide");
+        let err = resolve_runner_exe(&slot_exe, Some(custom_target.as_os_str())).unwrap_err();
+        assert!(
+            err.contains("custom-target/debug/oxide"),
+            "expected missing explicit CARGO_TARGET_DIR error, got: {err}"
+        );
+        std::fs::create_dir_all(custom_bin.parent().unwrap()).unwrap();
+        std::fs::write(&custom_bin, b"custom").unwrap();
         assert_eq!(
-            runner_exe_candidates(
-                Path::new("/pool/slots/s1/build/debug/build/oxide-storage/abcd/out/oxide-abcd"),
-                None,
-                manifest,
-            ),
-            vec![
-                std::path::PathBuf::from("/pool/slots/s1/test-target/debug/oxide"),
-                std::path::PathBuf::from("/work/oxide/target/debug/oxide"),
-            ]
+            resolve_runner_exe(&slot_exe, Some(custom_target.as_os_str())).unwrap(),
+            custom_bin
         );
     }
 
@@ -477,11 +474,8 @@ mod tests {
         use crate::cargo_layout::support::Fixture;
         let exe = std::env::current_exe().unwrap();
         let cargo_target_dir = std::env::var_os("CARGO_TARGET_DIR");
-        let runner_exe = locate_runner_exe(
-            &exe,
-            cargo_target_dir.as_deref(),
-            Path::new(env!("CARGO_MANIFEST_DIR")),
-        );
+        let runner_exe = resolve_runner_exe(&exe, cargo_target_dir.as_deref())
+            .unwrap_or_else(|error| panic!("{error}"));
         let commands = Command::new("cargo").arg("--list").output().unwrap();
         assert!(commands.status.success(), "cargo --list failed");
         let has_nextest = String::from_utf8_lossy(&commands.stdout)
