@@ -528,8 +528,10 @@ other threads counts only while the command waits for it.
 - zig is `CARGO_ZIGBUILD_ZIG_PATH`, else `zig` on `PATH`. Oxide pins it for
   cargo-zigbuild, which would otherwise prefer `python -m ziglang`.
 - `oxide exec -- cargo zigbuild` and `oxide zigbuild` are ordinary leased tools.
-  They get neither separation: with Kache on, builds that differ only in glibc
-  floor can receive each other's executables. Use `oxide build --glibc`.
+  Explicit GNU targets with floors partition Kache by the complete target list.
+  If targets are implicit, lack a floor, or arguments are ambiguous or not
+  recognized, Oxide bypasses the rustc wrapper. These tools do not get the
+  `--glibc` recipe's separate slot identity.
 
 ### Readiness before a lease
 

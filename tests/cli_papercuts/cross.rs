@@ -264,6 +264,109 @@ fn glibc_runs_zigbuild_in_its_own_slot_and_cache_partition() {
 }
 
 #[test]
+fn exec_zigbuild_partitions_explicit_floors_and_bypasses_ambiguous_targets() {
+    let fixture = Fixture::new();
+    fixture.stub("kache", "#!/bin/sh\nexit 0\n");
+    let run = |args: &[&str]| {
+        let output = succeed(fixture.oxide("default", args));
+        (
+            super::environment_file(&fixture.root().join("child.env")),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let first_target = format!("{LINUX}.2.35");
+    let second_target = format!("{LINUX}.2.17");
+    let (first, _) = run(&[
+        "exec",
+        "--output",
+        "debug",
+        "--",
+        "cargo",
+        "zigbuild",
+        "--target",
+        &first_target,
+    ]);
+    let (second, _) = run(&[
+        "exec",
+        "--output",
+        "debug",
+        "--",
+        "cargo",
+        "zigbuild",
+        "--target",
+        &second_target,
+    ]);
+    assert_ne!(first["KACHE_KEY_SALT"], second["KACHE_KEY_SALT"]);
+    assert_ne!(first["RUSTC_WRAPPER"], "");
+    let (external, _) = run(&["zigbuild", "--target", &first_target]);
+    assert_eq!(first["KACHE_KEY_SALT"], external["KACHE_KEY_SALT"]);
+    fixture.stub("cargo-zigbuild", CARGO);
+    let (direct, _) = run(&[
+        "exec",
+        "--output",
+        "debug",
+        "--",
+        "cargo-zigbuild",
+        "zigbuild",
+        "--target",
+        &first_target,
+    ]);
+    assert_eq!(first["KACHE_KEY_SALT"], direct["KACHE_KEY_SALT"]);
+    for args in [
+        vec!["zigbuild"],
+        vec!["zigbuild", "--target", LINUX],
+        vec![
+            "zigbuild",
+            "--config",
+            "build.target='other'",
+            "--target",
+            &first_target,
+        ],
+        vec![
+            "exec",
+            "--output",
+            "debug",
+            "--",
+            "cargo",
+            "--config",
+            "build.target='other'",
+            "zigbuild",
+            "--target",
+            &first_target,
+        ],
+    ] {
+        let (env, stderr) = run(&args);
+        assert_eq!(env["RUSTC_WRAPPER"], "");
+        assert!(stderr.contains("zigbuild target not explicit or ambiguous"));
+    }
+}
+
+#[test]
+fn barge_slot_zigbuild_uses_the_same_cache_policy() {
+    let fixture = Fixture::new();
+    fixture.stub("kache", "#!/bin/sh\nexit 0\n");
+    for name in ["work", "cache", "shared"] {
+        fs::create_dir_all(fixture.root().join(name)).unwrap();
+    }
+    let run = |target: Option<&str>| {
+        let mut cmd = fixture.oxide("default", &["exec", "--", "cargo", "zigbuild"]);
+        cmd.env("BARGE_WORK_DIR", fixture.root().join("work"))
+            .env("BARGE_CACHE_DIR", fixture.root().join("cache"))
+            .env("BARGE_SHARED_CACHE_DIR", fixture.root().join("shared"));
+        if let Some(target) = target {
+            cmd.args(["--target", target]);
+        }
+        succeed(cmd);
+        super::environment_file(&fixture.root().join("child.env"))
+    };
+    let first = run(Some(&format!("{LINUX}.2.35")));
+    let second = run(Some(&format!("{LINUX}.2.17")));
+    assert_ne!(first["KACHE_KEY_SALT"], second["KACHE_KEY_SALT"]);
+    assert_ne!(first["RUSTC_WRAPPER"], "");
+    assert_eq!(run(None)["RUSTC_WRAPPER"], "");
+}
+
+#[test]
 fn targets_reports_this_directorys_toolchain_without_a_pool() {
     let fixture = Fixture::new();
     let sysroot = |name: &str| fixture.root().join("rustup/toolchains").join(name);
