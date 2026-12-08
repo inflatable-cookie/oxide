@@ -69,7 +69,7 @@ oxide build --release --target aarch64-unknown-linux-gnu --glibc 2.35
 - `--glibc <x.y>` builds a `*-linux-gnu` target with that glibc floor, through [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild) and [zig](https://ziglang.org/). It works on `build` only.
 - Before taking a slot, `oxide build --target` checks that the toolchain this directory uses has the target, and with `--glibc` that zig and cargo-zigbuild are present. A refusal names the fix, such as `rustup target add --toolchain <name> <triple>`. Oxide installs nothing.
 - Each glibc floor and tool version has its own build slot and compiler cache entries, so its first build is cold.
-- Build floored binaries with `--glibc`. With the compiler cache on, `oxide exec -- cargo zigbuild` and `oxide zigbuild` can return an executable built for another floor.
+- `oxide exec -- cargo zigbuild` and `oxide zigbuild` partition the compiler cache by explicit GNU targets with floors. If targets are implicit, lack a floor, or arguments are ambiguous or unrecognized, Oxide bypasses the compiler cache.
 - `oxide targets --json` reports the toolchain, its installed targets and whether `--glibc` is available. It reads only. The shape is in the [workflow contract](knowledge/contracts/workflow.md#oxide-targets---json).
 
 ## Platform runs
