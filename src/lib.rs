@@ -3,6 +3,13 @@
 #[cfg(all(test, unix))]
 mod test_fs;
 
+#[cfg(test)]
+mod test_fixture;
+
+#[cfg(test)]
+#[path = "test_fixture_tests.rs"]
+mod test_fixture_tests;
+
 #[cfg(unix)]
 #[doc(hidden)]
 pub mod lock_retry;

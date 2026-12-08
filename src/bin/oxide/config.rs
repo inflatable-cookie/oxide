@@ -2043,7 +2043,7 @@ mod tests {
         assert!(parse_config("[compiler_cache]\nunknown = true\n").is_err());
         let mut facts = facts(false);
         facts.oxide_config = Some(
-            std::env::temp_dir()
+            crate::test_fixture::temp_dir()
                 .join("absent-oxide-config")
                 .into_os_string(),
         );

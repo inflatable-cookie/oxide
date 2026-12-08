@@ -2836,8 +2836,8 @@ mod marker_tests {
     /// the owner's yield fail.
     #[test]
     fn a_marker_briefly_held_by_a_probe_is_still_taken() {
-        let fixture = barge::testing::TempDir::new("oxide-marker-brief").unwrap();
-        let path = fixture.child("yielded");
+        let fixture = crate::test_fixture::TempDir::new("oxide-marker-brief").unwrap();
+        let path = fixture.path().join("yielded");
         let Probe::Free(probe) = probe_lock(&path, true).unwrap() else {
             panic!("a fresh marker is free");
         };
@@ -2853,8 +2853,8 @@ mod marker_tests {
     /// A marker that stays held past the bound is still refused.
     #[test]
     fn a_marker_held_past_the_bound_is_refused() {
-        let fixture = barge::testing::TempDir::new("oxide-marker-held").unwrap();
-        let path = fixture.child("yielded");
+        let fixture = crate::test_fixture::TempDir::new("oxide-marker-held").unwrap();
+        let path = fixture.path().join("yielded");
         let Probe::Free(_holder) = probe_lock(&path, true).unwrap() else {
             panic!("a fresh marker is free");
         };

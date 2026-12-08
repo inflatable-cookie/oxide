@@ -918,7 +918,7 @@ mod tests {
     }
 
     fn fixture(label: &str) -> Fixture {
-        let base = std::env::temp_dir();
+        let base = crate::test_fixture::temp_dir();
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_nanos());

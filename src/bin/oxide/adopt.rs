@@ -886,7 +886,8 @@ mod tests {
     /// itself now refuses the link, and the size is checked on the descriptor.
     #[test]
     fn a_guidance_read_refuses_a_link_and_bounds_the_size() {
-        let dir = std::env::temp_dir().join(format!("oxide-adopt-read-{}", std::process::id()));
+        let dir = crate::test_fixture::temp_dir()
+            .join(format!("oxide-adopt-read-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("fixture");
         let outside = dir.join("outside");

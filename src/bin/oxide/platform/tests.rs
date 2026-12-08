@@ -70,7 +70,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!(
+        let root = crate::test_fixture::temp_dir().join(format!(
             "oxide-platform-test-{}-{}-{}",
             std::process::id(),
             crate::process::now_ms(),

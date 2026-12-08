@@ -981,7 +981,7 @@ mod tests {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::test_fixture::temp_dir().join(format!(
             "oxide-cargo-version-held-{}-{nonce}",
             std::process::id()
         ));
@@ -1144,7 +1144,7 @@ mod tests {
         manifest_deps: &str,
         lock: &str,
     ) -> (PathBuf, PathBuf) {
-        let root = std::env::temp_dir()
+        let root = crate::test_fixture::temp_dir()
             .canonicalize()
             .unwrap()
             .join(format!("oxide-offline-{label}-{}", std::process::id()));
@@ -1211,7 +1211,8 @@ mod tests {
 
     #[test]
     fn config_files_are_found_in_ancestors_and_the_home() {
-        let root = std::env::temp_dir().join(format!("oxide-config-{}", std::process::id()));
+        let root =
+            crate::test_fixture::temp_dir().join(format!("oxide-config-{}", std::process::id()));
         let deep = root.join("a/b");
         std::fs::create_dir_all(deep.join(".cargo")).unwrap();
         std::fs::create_dir_all(root.join(".cargo")).unwrap();
@@ -1291,7 +1292,7 @@ mod tests {
 
     #[test]
     fn unreadable_configs_refuse_without_values() {
-        let root = std::env::temp_dir()
+        let root = crate::test_fixture::temp_dir()
             .canonicalize()
             .unwrap()
             .join(format!("oxide-config-read-{}", std::process::id()));

@@ -1795,7 +1795,7 @@ pub(crate) fn acquire_fixture_lease(store: &Store, key: &SlotKey) -> Lease {
 pub(crate) fn private_lease_fixture() -> (PathBuf, Store, SlotKey) {
     use std::ffi::{CStr, CString, OsStr};
     use std::os::unix::ffi::OsStrExt;
-    let template = std::env::temp_dir().join("oxide-lease.XXXXXX");
+    let template = crate::test_fixture::temp_dir().join("oxide-lease.XXXXXX");
     let mut name = CString::new(template.as_os_str().as_bytes())
         .unwrap()
         .into_bytes_with_nul();

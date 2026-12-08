@@ -325,8 +325,8 @@ mod tests {
         fn new() -> Self {
             let root = loop {
                 let id = NEXT.fetch_add(1, Ordering::Relaxed);
-                let root =
-                    std::env::temp_dir().join(format!("oxide-version-{}-{id}", std::process::id()));
+                let root = crate::test_fixture::temp_dir()
+                    .join(format!("oxide-version-{}-{id}", std::process::id()));
                 match fs::create_dir(&root) {
                     Ok(()) => {
                         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();

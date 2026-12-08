@@ -419,14 +419,11 @@ mod tests {
     #[allow(unsafe_code, reason = "Calls libc mkdtemp")]
     fn fixture() -> PathBuf {
         let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT").expect("supervised scratch root");
-        let mut name = CString::new(
-            Path::new(&base)
-                .join("scratch-io.XXXXXX")
-                .as_os_str()
-                .as_bytes(),
-        )
-        .unwrap()
-        .into_bytes_with_nul();
+        let base = crate::test_fixture::checked_base("OXIDE_TASK_SCRATCH_ROOT", Path::new(&base))
+            .unwrap_or_else(|message| panic!("{message}"));
+        let mut name = CString::new(base.join("scratch-io.XXXXXX").as_os_str().as_bytes())
+            .unwrap()
+            .into_bytes_with_nul();
         assert!(!unsafe { libc::mkdtemp(name.as_mut_ptr().cast()) }.is_null());
         PathBuf::from(OsStr::from_bytes(
             CStr::from_bytes_until_nul(&name).unwrap().to_bytes(),

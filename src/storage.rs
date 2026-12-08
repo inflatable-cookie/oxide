@@ -1699,7 +1699,7 @@ pub fn volume_state(volume: &Volume) -> Result<VolumeState, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use barge::testing::TempDir;
+    use crate::test_fixture::TempDir;
     use barge::{FakeOs, ManualClock, Mode, Os};
 
     const UUID: &str = "8E4A5C1D-0000-4000-8000-00000000BEEF";
@@ -2491,8 +2491,8 @@ mod revision_tests {
 
     const UUID: &str = "8E4A5C1D-0000-4000-8000-00000000BEEF";
 
-    fn fixture(label: &str) -> (barge::testing::TempDir, Storage, FakeOs, PathBuf) {
-        let temp = barge::testing::TempDir::new(label).expect("temp");
+    fn fixture(label: &str) -> (crate::test_fixture::TempDir, Storage, FakeOs, PathBuf) {
+        let temp = crate::test_fixture::TempDir::new(label).expect("temp");
         let mount = temp.path().join("Builds");
         std::fs::create_dir_all(&mount).expect("mount");
         let os = FakeOs::with_volume(mount.clone(), UUID, 100 << 30);
@@ -2524,7 +2524,7 @@ mod revision_tests {
 
     #[test]
     fn an_unreadable_drive_identity_refuses_instead_of_falling_back() {
-        let temp = barge::testing::TempDir::new("storage-unknown-identity").expect("temp");
+        let temp = crate::test_fixture::TempDir::new("storage-unknown-identity").expect("temp");
         let mount = temp.path().join("Builds");
         std::fs::create_dir_all(&mount).expect("mount");
         let storage = Storage::open_with(

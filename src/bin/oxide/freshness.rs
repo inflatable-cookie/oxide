@@ -2755,7 +2755,7 @@ mod tests {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::test_fixture::temp_dir().join(format!(
             "oxide-freshness-{label}-{}-{nonce}",
             std::process::id()
         ));

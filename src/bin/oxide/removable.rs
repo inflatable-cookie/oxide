@@ -1220,7 +1220,7 @@ mod tests {
         fn new() -> Self {
             loop {
                 let id = TEST_DIRECTORY_ID.fetch_add(1, Ordering::Relaxed);
-                let root = std::env::temp_dir()
+                let root = crate::test_fixture::temp_dir()
                     .join(format!("oxide-drive-mode-{}-{id}", std::process::id()));
                 match fs::create_dir(&root) {
                     Ok(()) => {
@@ -1247,7 +1247,7 @@ mod tests {
 
     #[test]
     fn registered_barge_location_refuses_absence_and_wrong_volume() {
-        let temp = barge::testing::TempDir::new("oxide-removable-location").unwrap();
+        let temp = crate::test_fixture::TempDir::new("oxide-removable-location").unwrap();
         let mount = temp.path().join("drive");
         fs::create_dir(&mount).unwrap();
         let mut registration = registration(DriveMode::Permanent);
@@ -1292,7 +1292,7 @@ mod tests {
 
     #[test]
     fn low_space_stays_on_registered_volume_and_admission_refuses_at_floor() {
-        let temp = barge::testing::TempDir::new("oxide-removable-floor").unwrap();
+        let temp = crate::test_fixture::TempDir::new("oxide-removable-floor").unwrap();
         let mount = temp.path().join("drive");
         fs::create_dir(&mount).unwrap();
         let mut registration = registration(DriveMode::Ephemeral);
@@ -1577,7 +1577,7 @@ mod tests {
     /// back to the internal pool without a positive absence.
     #[test]
     fn an_unreadable_barge_registration_refuses_even_when_the_drive_is_absent() {
-        let temp = barge::testing::TempDir::new("oxide-removable-unreadable").unwrap();
+        let temp = crate::test_fixture::TempDir::new("oxide-removable-unreadable").unwrap();
         let mount = temp.path().join("drive");
         fs::create_dir(&mount).unwrap();
         let mut registration = registration(DriveMode::Ephemeral);
@@ -1613,7 +1613,7 @@ mod tests {
     /// it created, so the next attempt is not blocked by a leftover.
     #[test]
     fn a_failed_registration_rolls_back_only_what_it_created() {
-        let temp = barge::testing::TempDir::new("oxide-removable-rollback").unwrap();
+        let temp = crate::test_fixture::TempDir::new("oxide-removable-rollback").unwrap();
         let pool = temp.path().join("removable");
         fs::create_dir_all(pool.join("nested")).unwrap();
         fs::write(pool.join("config.json"), b"{}").unwrap();
@@ -1634,7 +1634,7 @@ mod tests {
 
     #[test]
     fn creation_probe_does_not_treat_unreadable_paths_as_absent() {
-        let temp = barge::testing::TempDir::new("oxide-removable-unknown").unwrap();
+        let temp = crate::test_fixture::TempDir::new("oxide-removable-unknown").unwrap();
         let loop_path = temp.path().join("loop");
         std::os::unix::fs::symlink(&loop_path, &loop_path).unwrap();
         let created = Created::note(&loop_path, PAYLOAD_DIR);
@@ -1643,7 +1643,7 @@ mod tests {
 
     #[test]
     fn a_rollback_keeps_drive_folders_that_predate_the_attempt() {
-        let temp = barge::testing::TempDir::new("oxide-removable-preexisting").unwrap();
+        let temp = crate::test_fixture::TempDir::new("oxide-removable-preexisting").unwrap();
         let pool = temp.path().join("removable");
         fs::create_dir(&pool).unwrap();
         let mount = temp.path().join("drive");
@@ -1795,7 +1795,7 @@ mod nested_tests {
 
     #[test]
     fn nested_payload_declares_and_locates_its_slots_under_the_nested_directory() {
-        let temp = barge::testing::TempDir::new("oxide-removable-nested").unwrap();
+        let temp = crate::test_fixture::TempDir::new("oxide-removable-nested").unwrap();
         let mount = temp.path().join("drive");
         fs::create_dir(&mount).unwrap();
         let registration = nested_registration(&mount);
@@ -1827,7 +1827,7 @@ mod nested_tests {
 
     #[test]
     fn failed_nested_registration_reports_every_intermediate_parent() {
-        let temp = barge::testing::TempDir::new("oxide-removable-residue").unwrap();
+        let temp = crate::test_fixture::TempDir::new("oxide-removable-residue").unwrap();
         let mount = temp.path().join("drive");
         fs::create_dir_all(mount.join("builds/oxide/pool/slots")).unwrap();
         let pool = temp.path().join("pool");

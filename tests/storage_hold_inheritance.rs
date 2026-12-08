@@ -8,8 +8,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use barge::testing::TempDir;
+mod common;
 use barge::{FakeOs, ManualClock, Mode};
+use common::TempDir;
 use oxide_storage::storage::{AreaConfig, Storage, POOL_AREA};
 
 const UUID: &str = "8E4A5C1D-0000-4000-8000-00000000BEEF";

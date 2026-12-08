@@ -1,32 +1,33 @@
-use std::ffi::{CStr, CString, OsStr};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-pub struct Scratch(pub PathBuf);
+#[path = "../../src/test_fixture.rs"]
+#[allow(dead_code)]
+mod test_fixture;
+pub(crate) use test_fixture::TempDir;
 
+#[allow(dead_code)]
+pub struct Scratch(pub PathBuf, TempDir);
+
+#[allow(dead_code)]
 impl Scratch {
-    #[allow(unsafe_code, reason = "Calls libc mkdtemp")]
     pub fn new(prefix: &str) -> Self {
-        let base = std::env::var_os("OXIDE_TEST_INTERNAL_ROOT")
-            .map_or_else(std::env::temp_dir, PathBuf::from);
-        let template = base.join(format!("{prefix}.XXXXXX"));
-        let mut name = CString::new(template.as_os_str().as_bytes())
-            .unwrap()
-            .into_bytes_with_nul();
-        // SAFETY: the buffer is writable, NUL-terminated, and ends in XXXXXX.
-        assert!(!unsafe { libc::mkdtemp(name.as_mut_ptr().cast()) }.is_null());
-        let name = CStr::from_bytes_until_nul(&name).unwrap();
-        Self(std::fs::canonicalize(PathBuf::from(OsStr::from_bytes(name.to_bytes()))).unwrap())
+        let (variable, base) = match std::env::var_os("OXIDE_TEST_INTERNAL_ROOT") {
+            Some(base) => ("OXIDE_TEST_INTERNAL_ROOT", PathBuf::from(base)),
+            None => (
+                "TMPDIR",
+                PathBuf::from(
+                    std::env::var_os("TMPDIR")
+                        .unwrap_or_else(|| panic!("TMPDIR must name a test fixture directory")),
+                ),
+            ),
+        };
+        let temp = TempDir::with_base(variable, &base, prefix)
+            .unwrap_or_else(|error| panic!("{variable} fixture creation failed: {error}"));
+        Self(temp.path().to_path_buf(), temp)
     }
 
     #[allow(dead_code)]
     pub fn path(&self) -> &Path {
         &self.0
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }

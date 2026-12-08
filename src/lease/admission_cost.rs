@@ -684,8 +684,8 @@ mod history_tests {
         result.expect("history recording blocked behind the held lock")
     }
 
-    fn history_fixture(label: &str) -> (barge::testing::TempDir, PathBuf) {
-        let fixture = barge::testing::TempDir::new(label).unwrap();
+    fn history_fixture(label: &str) -> (crate::test_fixture::TempDir, PathBuf) {
+        let fixture = crate::test_fixture::TempDir::new(label).unwrap();
         let control = fixture.path().canonicalize().unwrap();
         std::fs::set_permissions(&control, std::fs::Permissions::from_mode(0o700)).unwrap();
         record_history(&control, HISTORY, 1_u64).unwrap();
@@ -717,7 +717,7 @@ mod history_tests {
     /// of failing for ever.
     #[test]
     fn a_partial_history_is_started_again_and_a_shared_one_still_refuses() {
-        let control = std::env::temp_dir().join(format!(
+        let control = crate::test_fixture::temp_dir().join(format!(
             "oxide-admission-history-{}-{}",
             std::process::id(),
             random_hex(8).unwrap()

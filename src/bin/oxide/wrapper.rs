@@ -963,7 +963,8 @@ mod tests {
 
     #[test]
     fn concurrent_first_preparation_publishes_complete_private_state() {
-        let root = std::env::temp_dir().join(format!("oxide-kache-race-{}", std::process::id()));
+        let root = crate::test_fixture::temp_dir()
+            .join(format!("oxide-kache-race-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
         let candidate = Kache {
             program: root.join("kache"),
@@ -1128,7 +1129,8 @@ mod tests {
 
     #[test]
     fn host_configuration_must_be_provably_absent() {
-        let scratch = std::env::temp_dir().join(format!("oxide-kache-host-{}", std::process::id()));
+        let scratch = crate::test_fixture::temp_dir()
+            .join(format!("oxide-kache-host-{}", std::process::id()));
         std::fs::create_dir(&scratch).unwrap();
         let missing = scratch.join("config.toml");
         assert!(check_host_config(&missing).is_ok());
