@@ -440,34 +440,52 @@ fn open_live_lock(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BrokerLiveness {
+    Live,
+    Closed,
+    Unknown,
+}
+
+#[cfg(target_os = "macos")]
 #[allow(
     unsafe_code,
     reason = "Probes the broker liveness flock on ECONNREFUSED"
 )]
-fn broker_is_live(socket_path: &Path) -> bool {
+fn broker_liveness(socket_path: &Path) -> BrokerLiveness {
     use std::os::unix::fs::OpenOptionsExt;
 
     let Some(directory) = socket_path.parent() else {
-        return false;
+        return BrokerLiveness::Closed;
     };
-    let Ok(file) = fs::OpenOptions::new()
+    let file = match fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
         .open(directory.join(LIVE_LOCK_NAME))
-    else {
-        return false;
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return BrokerLiveness::Unknown,
+        Err(_) => return BrokerLiveness::Closed,
     };
-    // SAFETY: `file` is an open descriptor owned here; LOCK_EX | LOCK_NB is valid.
-    // While the broker holds LOCK_EX on its open file description, probing
-    // returns WouldBlock; once the broker closes or dies, the probe succeeds
-    // and drops immediately.
-    let status = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    status != 0 && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock
-}
-
-#[cfg(not(target_os = "macos"))]
-fn broker_is_live(_: &Path) -> bool {
-    false
+    loop {
+        // SAFETY: `file` is an open descriptor owned here; LOCK_EX | LOCK_NB is valid.
+        // While the broker holds LOCK_EX on its open file description, probing
+        // returns WouldBlock; once the broker closes or dies, the probe succeeds
+        // and drops immediately.
+        let status = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if status == 0 {
+            return BrokerLiveness::Closed;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return if error.kind() == io::ErrorKind::WouldBlock {
+            BrokerLiveness::Live
+        } else {
+            BrokerLiveness::Closed
+        };
+    }
 }
 
 /// Bound before launch and armed once the outer execution start is observed.
@@ -849,28 +867,59 @@ fn reported_deadline(sent: Instant, remaining_ms: Option<u64>) -> io::Result<Opt
         .transpose()
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RetryOutcome {
+    Saturated,
+    #[cfg(target_os = "macos")]
+    AmbiguousRefusal,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SaturationAction {
+    Retry(RetryOutcome),
+    Fail,
+}
+
 /// Non-blocking connect reports backlog saturation as `EAGAIN`/`EWOULDBLOCK` on
 /// Linux (instead of blocking indefinitely in `unix_wait_for_peer`) and as
 /// `ECONNREFUSED` (or `EAGAIN`/`EWOULDBLOCK`) on macOS. On macOS, `ECONNREFUSED`
-/// also occurs when a stale socket pathname remains after its listener closed,
-/// so it is treated as saturation only while the broker's liveness lock is held.
-fn is_saturation_connect_error(path: &Path, error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::WouldBlock
-        || (cfg!(target_os = "macos")
-            && error.kind() == io::ErrorKind::ConnectionRefused
-            && broker_is_live(path))
+/// with a held `live` lock is unambiguously saturation, an unlocked `live` lock
+/// fails immediately as closed, and a missing `live` lock (such as an older
+/// protocol-v1 broker) still retries and reports the ambiguity if retries run out.
+fn classify_connect_error(path: &Path, error: &io::Error) -> SaturationAction {
+    if error.kind() == io::ErrorKind::WouldBlock {
+        return SaturationAction::Retry(RetryOutcome::Saturated);
+    }
+    #[cfg(target_os = "macos")]
+    if error.kind() == io::ErrorKind::ConnectionRefused {
+        return match broker_liveness(path) {
+            BrokerLiveness::Live => SaturationAction::Retry(RetryOutcome::Saturated),
+            BrokerLiveness::Unknown => SaturationAction::Retry(RetryOutcome::AmbiguousRefusal),
+            BrokerLiveness::Closed => SaturationAction::Fail,
+        };
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = path;
+    SaturationAction::Fail
 }
 
-fn broker_saturated_error(kind: io::ErrorKind) -> io::Error {
-    io::Error::new(kind, "the outer session's broker was saturated")
+fn saturation_error(outcome: RetryOutcome, kind: io::ErrorKind) -> io::Error {
+    let message = match outcome {
+        RetryOutcome::Saturated => "the outer session's broker was saturated",
+        #[cfg(target_os = "macos")]
+        RetryOutcome::AmbiguousRefusal => {
+            "the outer session's broker was saturated or refused the connection"
+        }
+    };
+    io::Error::new(kind, message)
 }
 
 fn retry_exhausted_error(
-    last_saturation: Option<io::Error>,
+    last_retry: Option<(RetryOutcome, io::ErrorKind)>,
     fallback: Option<io::Error>,
 ) -> io::Error {
-    if let Some(error) = last_saturation {
-        return broker_saturated_error(error.kind());
+    if let Some((outcome, kind)) = last_retry {
+        return saturation_error(outcome, kind);
     }
     fallback.unwrap_or_else(|| io::Error::from(io::ErrorKind::TimedOut))
 }
@@ -998,37 +1047,57 @@ fn connect_once(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
 
 fn connect_with_retry_using(
     deadline: Option<Instant>,
+    check: impl FnMut() -> io::Result<()>,
+    connect: impl FnMut(Instant) -> io::Result<UnixStream>,
+    classify: impl FnMut(&io::Error) -> SaturationAction,
+) -> io::Result<UnixStream> {
+    connect_with_retry_clock(
+        deadline,
+        check,
+        connect,
+        classify,
+        Instant::now,
+        thread::sleep,
+    )
+}
+
+fn connect_with_retry_clock(
+    deadline: Option<Instant>,
     mut check: impl FnMut() -> io::Result<()>,
     mut connect: impl FnMut(Instant) -> io::Result<UnixStream>,
-    mut is_saturated: impl FnMut(&io::Error) -> bool,
+    mut classify: impl FnMut(&io::Error) -> SaturationAction,
+    mut now: impl FnMut() -> Instant,
+    mut sleep: impl FnMut(Duration),
 ) -> io::Result<UnixStream> {
-    let retry_deadline = Instant::now() + CONNECT_RETRY_TIMEOUT;
+    let retry_deadline = now() + CONNECT_RETRY_TIMEOUT;
     let bound = deadline.map_or(retry_deadline, |limit| limit.min(retry_deadline));
     let mut backoff = CONNECT_INITIAL_BACKOFF;
-    let mut last_saturation: Option<io::Error> = None;
+    let mut last_retry: Option<(RetryOutcome, io::ErrorKind)> = None;
     let mut last_interrupted: Option<io::Error> = None;
     loop {
         check()?;
-        if Instant::now() >= bound {
-            return Err(retry_exhausted_error(last_saturation, last_interrupted));
+        if now() >= bound {
+            return Err(retry_exhausted_error(last_retry, last_interrupted));
         }
         match connect(bound) {
             Ok(stream) => return Ok(stream),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {
                 last_interrupted = Some(error);
             }
-            Err(error) if is_saturated(&error) => {
-                let Some(remaining) = bound.checked_duration_since(Instant::now()) else {
-                    return Err(broker_saturated_error(error.kind()));
-                };
-                if remaining <= backoff {
-                    return Err(broker_saturated_error(error.kind()));
+            Err(error) => match classify(&error) {
+                SaturationAction::Retry(outcome) => {
+                    let Some(remaining) = bound.checked_duration_since(now()) else {
+                        return Err(saturation_error(outcome, error.kind()));
+                    };
+                    if remaining <= backoff {
+                        return Err(saturation_error(outcome, error.kind()));
+                    }
+                    last_retry = Some((outcome, error.kind()));
+                    sleep(backoff);
+                    backoff = (backoff * 2).min(CONNECT_MAX_BACKOFF);
                 }
-                last_saturation = Some(error);
-                thread::sleep(backoff);
-                backoff = (backoff * 2).min(CONNECT_MAX_BACKOFF);
-            }
-            Err(error) => return Err(error),
+                SaturationAction::Fail => return Err(error),
+            },
         }
     }
 }
@@ -1050,7 +1119,7 @@ impl SessionClient {
             deadline,
             check,
             |bound| connect_once(path, bound),
-            |error| is_saturation_connect_error(path, error),
+            |error| classify_connect_error(path, error),
         )?;
         check_peer(&stream)?;
         stream.set_read_timeout(Some(AUTH_READ_TIMEOUT))?;

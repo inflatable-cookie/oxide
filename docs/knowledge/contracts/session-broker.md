@@ -81,17 +81,19 @@ nor joins.
 A leased invocation given either variable requires both and authenticates
 before opening the pool. Client connects use non-blocking sockets and retry
 backlog saturation with short exponential backoff (`5 ms` to `50 ms`) up to `2 s`
-or the command's own admission deadline if tighter (`EAGAIN`/`EWOULDBLOCK` on
-Linux or macOS, and `ECONNREFUSED` on macOS only while the broker holds an
-exclusive `flock` on a sibling `live` lock inside the private socket directory).
-When `ECONNREFUSED` occurs without that live lock (such as a stale socket left
-after a crash) or any other connect error occurs, the client fails immediately
-without retrying. The `2 s` authentication I/O timeout and peer UID check are
-unchanged. When saturation retries run out, the invocation ends with a message
-that the outer session's broker was saturated. A missing, invalid, unreachable or
-refusing broker also ends the invocation. Help, passthrough and read-only
-commands leave the broker alone. A joined command hosts its own broker for its
-leased children so a deeper invocation inherits the tighter deadline too.
+or the command's own admission deadline if tighter: `EAGAIN`/`EWOULDBLOCK` on
+Linux or macOS, and `ECONNREFUSED` on macOS when the broker holds an exclusive
+`flock` on its sibling `live` lock inside the private socket directory or when
+that `live` file is absent (preserving compatibility with older protocol-v1
+brokers). When `ECONNREFUSED` occurs with an unlocked `live` file (a closed or
+crashed current broker) or any other connect error occurs, the client fails
+immediately without retrying. The `2 s` authentication I/O timeout and peer UID
+check are unchanged. When saturation retries run out, the invocation ends with a
+message stating that the outer session's broker was saturated (or saturated or
+refused the connection when `live` was absent on macOS). A missing, invalid,
+unreachable or refusing broker also ends the invocation. Help, passthrough and
+read-only commands leave the broker alone. A joined command hosts its own broker
+for its leased children so a deeper invocation inherits the tighter deadline too.
 
 ## Protocol version 1
 

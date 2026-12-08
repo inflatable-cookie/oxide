@@ -1053,25 +1053,33 @@ fn try_nonblocking_connect(path: &Path) -> std::io::Result<UnixStream> {
 
 #[allow(
     unsafe_code,
-    reason = "Sets a small test listen backlog and liveness lock"
+    reason = "Sets a small test listen backlog and optional liveness lock"
 )]
-fn bind_saturated_broker(dir: &Path) -> (PathBuf, UnixListener, fs::File, Vec<UnixStream>) {
+fn bind_saturated_broker(
+    dir: &Path,
+    with_live_lock: bool,
+) -> (PathBuf, UnixListener, Option<fs::File>, Vec<UnixStream>) {
     use std::os::unix::fs::OpenOptionsExt;
 
     fs::create_dir(dir).unwrap();
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
-    let live_lock = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(dir.join("live"))
-        .unwrap();
-    // SAFETY: `live_lock` is an open descriptor owned here; LOCK_EX | LOCK_NB is valid.
-    assert_eq!(
-        unsafe { libc::flock(live_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-        0
-    );
+    let live_lock = if with_live_lock {
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join("live"))
+            .unwrap();
+        // SAFETY: `lock` is an open descriptor owned here; LOCK_EX | LOCK_NB is valid.
+        assert_eq!(
+            unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        Some(lock)
+    } else {
+        None
+    };
     let path = dir.join("s");
     let listener = UnixListener::bind(&path).unwrap();
     // SAFETY: `listener` is bound and `1` is a valid listen backlog.
@@ -1097,17 +1105,13 @@ fn bind_saturated_broker(dir: &Path) -> (PathBuf, UnixListener, fs::File, Vec<Un
     panic!("listener with backlog=1 did not saturate");
 }
 
-#[test]
-fn nested_join_retries_saturated_broker_and_succeeds() {
+fn run_saturated_broker_retry_case(test_name: &str, with_live_lock: bool) {
     let fixture = Fixture::new();
-    if fake_broker_socket_too_long(
-        "nested_join_retries_saturated_broker_and_succeeds",
-        fixture.scratch.path(),
-    ) {
+    if fake_broker_socket_too_long(test_name, fixture.scratch.path()) {
         return;
     }
     let dir = fixture.scratch.path().join("broker");
-    let (path, listener, live_lock, held) = bind_saturated_broker(&dir);
+    let (path, listener, live_lock, held) = bind_saturated_broker(&dir, with_live_lock);
     let queued = held.len();
     let server = thread::spawn(move || {
         let _keep_live = live_lock;
@@ -1171,9 +1175,24 @@ fn nested_join_retries_saturated_broker_and_succeeds() {
         .unwrap();
     server.join().unwrap();
     fs::remove_file(path).unwrap();
-    fs::remove_file(dir.join("live")).unwrap();
+    if with_live_lock {
+        fs::remove_file(dir.join("live")).unwrap();
+    }
     fs::remove_dir(dir).unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
+}
+
+#[test]
+fn nested_join_retries_saturated_broker_and_succeeds() {
+    run_saturated_broker_retry_case("nested_join_retries_saturated_broker_and_succeeds", true);
+}
+
+#[test]
+fn nested_join_retries_saturated_old_style_broker_without_live_lock() {
+    run_saturated_broker_retry_case(
+        "nested_join_retries_saturated_old_style_broker_without_live_lock",
+        false,
+    );
 }
 
 #[test]
@@ -1186,7 +1205,7 @@ fn nested_join_fails_with_clear_message_when_broker_stays_saturated() {
         return;
     }
     let dir = fixture.scratch.path().join("broker");
-    let (path, listener, live_lock, held) = bind_saturated_broker(&dir);
+    let (path, listener, live_lock, held) = bind_saturated_broker(&dir, true);
     let output = fixture
         .command()
         .env("OXIDE_SESSION_BROKER", &path)
