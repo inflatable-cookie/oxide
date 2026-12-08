@@ -59,6 +59,103 @@ pub fn validate(command: &str, glibc: &str, targets: &[String]) -> Result<(), St
     }
 }
 
+pub enum ZigbuildCache {
+    Salt(String),
+    Bypass,
+}
+
+/// Direct zigbuilds need explicit targets; unknown arguments fail closed.
+pub fn exec_cache_salt(invocation: &Invocation) -> Option<ZigbuildCache> {
+    let args = if invocation.command == "exec" {
+        let (program, args) = invocation.tool.split_first()?;
+        match Path::new(program).file_name()?.to_str()? {
+            "cargo" => {
+                let args = if args
+                    .first()
+                    .and_then(|a| a.to_str())
+                    .is_some_and(|a| a.starts_with('+') && a.len() > 1)
+                {
+                    &args[1..]
+                } else {
+                    args
+                };
+                if args.first()? != "zigbuild" {
+                    return args
+                        .iter()
+                        .any(|arg| arg == "zigbuild")
+                        .then_some(ZigbuildCache::Bypass);
+                }
+                &args[1..]
+            }
+            "cargo-zigbuild" => {
+                if args.first().is_some_and(|a| a == "zigbuild") {
+                    &args[1..]
+                } else {
+                    args
+                }
+            }
+            _ => return None,
+        }
+    } else if invocation.command == "zigbuild" {
+        &invocation.cargo_args[1..]
+    } else {
+        return None;
+    };
+    Some(match zigbuild_target_salt(args) {
+        Some(salt) => ZigbuildCache::Salt(salt),
+        None => ZigbuildCache::Bypass,
+    })
+}
+
+fn zigbuild_target_salt(args: &[OsString]) -> Option<String> {
+    let mut targets = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let arg = arg.to_str()?;
+        let target = if arg == "--target" {
+            Some(args.next()?.to_str()?)
+        } else if let Some(target) = arg.strip_prefix("--target=") {
+            Some(target)
+        } else if matches!(
+            arg,
+            "--release"
+                | "-r"
+                | "--locked"
+                | "--frozen"
+                | "--offline"
+                | "--verbose"
+                | "-v"
+                | "--quiet"
+                | "-q"
+        ) {
+            None
+        } else {
+            return None;
+        };
+        if let Some(target) = target {
+            let (triple, floor) = target.split_once('.')?;
+            let (major, minor) = floor.split_once('.')?;
+            if !layout::plain_triple(triple)
+                || !triple.ends_with(GNU_SUFFIX)
+                || major.is_empty()
+                || minor.is_empty()
+                || !major.bytes().all(|b| b.is_ascii_digit())
+                || !minor.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            targets.push(target);
+        }
+    }
+    if targets.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "zigbuild:targets={}",
+        serde_json::to_string(&targets).ok()?
+    ))
+}
+
 /// `cargo build ... --target <t>` as `cargo zigbuild ... --target <t>.<glibc>`.
 /// `options` start with `build` and hold nothing after a `--`.
 pub fn zigbuild_options(options: &[OsString], glibc: &str) -> Vec<OsString> {

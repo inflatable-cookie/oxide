@@ -43,6 +43,23 @@ fn apply_recipe(command: &mut Command, profile: Profile) {
     wrapper::apply(command);
 }
 
+fn apply_exec_zigbuild_cache(invocation: &Invocation, command: &mut Command) -> bool {
+    match cross::exec_cache_salt(invocation) {
+        Some(cross::ZigbuildCache::Salt(salt)) => {
+            command.env("KACHE_KEY_SALT", salt);
+            false
+        }
+        Some(cross::ZigbuildCache::Bypass) => {
+            command.env("RUSTC_WRAPPER", "");
+            eprintln!(
+                "oxide: compiler cache: disabled (zigbuild target not explicit or ambiguous)"
+            );
+            true
+        }
+        None => false,
+    }
+}
+
 pub(crate) fn run_invocation(invocation: Invocation) -> Result<u8, String> {
     LEASED.set(true);
     let front_door = timing::span(Phase::FrontDoor);
@@ -184,6 +201,7 @@ fn run_barge_slot(mut invocation: Invocation, cache: &Path) -> Result<u8, String
     if let Some(zigbuild) = &zigbuild {
         zigbuild.apply(&mut command);
     }
+    apply_exec_zigbuild_cache(&invocation, &mut command);
     let mut group = match timing::timed(Phase::Spawn, || process::start_group(&mut command)) {
         Ok(group) => group,
         Err(error) if exec => {
@@ -945,6 +963,10 @@ fn prepare_primary_command(
     }
     if let Some(zigbuild) = &prepared.zigbuild {
         zigbuild.apply(&mut cargo);
+    }
+    if apply_exec_zigbuild_cache(invocation, &mut cargo) {
+        wrapper_note =
+            Some("compiler cache: disabled (zigbuild target not explicit or ambiguous)".to_owned());
     }
     // Where this command's children put temporary files (oxide#136): an
     // inherited `TMPDIR` that is a writable directory on the selected pool's
