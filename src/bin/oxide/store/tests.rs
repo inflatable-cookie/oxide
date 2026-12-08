@@ -3789,6 +3789,190 @@ fn a_legacy_match_past_the_first_batch_refuses_and_the_next_command_reuses_it() 
     fs::remove_dir_all(root).unwrap();
 }
 
+// The churn hooks replace the control file and simulate the 120-second bound.
+#[test]
+fn registration_churn_yields_then_grants_and_shares_the_retry_cap() {
+    crate::budget::clear();
+    let (root, store, key) = lease_fixture("registration-churn");
+    REGISTRATION_CHURN_TEST.set(2);
+    CHURN_TEST.set(1);
+    let mut waits = WaitAccounting::default();
+    let acquired = store
+        .acquire_excluding(
+            &key,
+            Profile::Quick,
+            false,
+            &std::collections::BTreeSet::new(),
+            None,
+            &mut waits,
+            Admission::Independent,
+        )
+        .unwrap();
+    let Acquired::Lease(lease) = acquired else {
+        panic!("expected a lease")
+    };
+    assert_eq!(REGISTRATION_CHURN_TEST.get(), 0);
+    assert_eq!(CHURN_TEST.get(), 0);
+    assert!(waits.summary_suffix().is_some());
+    store.release(lease, None).unwrap();
+    REGISTRATION_CHURN_TEST.set(2);
+    CHURN_TEST.set(2);
+    let result = store.acquire_excluding(
+        &key,
+        Profile::Quick,
+        false,
+        &std::collections::BTreeSet::new(),
+        None,
+        &mut WaitAccounting::default(),
+        Admission::Independent,
+    );
+    assert!(result
+        .err()
+        .expect("shared retry cap")
+        .contains("kept changing"));
+    assert!(store.load().unwrap().tickets.is_empty());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn budgeted_churn_keeps_the_original_preparation_bound() {
+    crate::budget::clear();
+    let (root, store, key) = lease_fixture("churn-budget-bound");
+    crate::budget::install(crate::budget::Options {
+        admission: Some(Duration::from_secs(600)),
+        execution: None,
+        events: None,
+    })
+    .unwrap();
+    REGISTRATION_CHURN_TEST.set(1);
+    let result = store.acquire_excluding(
+        &key,
+        Profile::Quick,
+        false,
+        &std::collections::BTreeSet::new(),
+        None,
+        &mut WaitAccounting::default(),
+        Admission::Independent,
+    );
+    assert!(result
+        .err()
+        .expect("120-second bound")
+        .contains("kept changing"));
+    assert!(store.load().unwrap().tickets.is_empty());
+    crate::budget::clear();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn churn_at_a_full_host_limit_yields_then_waits_for_capacity() {
+    crate::budget::clear();
+    let (root, mut store, key) = lease_fixture("churn-full-host");
+    store.max_active = 1;
+    let held = acquire_fixture_lease(&store, &key);
+    let (ticket, _lock) = store.register_ticket().unwrap();
+    HOST_CHURN_TEST.set(1);
+    assert!(matches!(
+        store.poll_host(ticket, &key),
+        Ok(Err(Wait::Churn))
+    ));
+    assert!(matches!(
+        store.poll_host(ticket, &key),
+        Ok(Err(Wait::HostLimit(1)))
+    ));
+    store.release(held, None).unwrap();
+    let lease = store.poll_host(ticket, &key).unwrap().unwrap();
+    store.remove_ticket(ticket).unwrap();
+    store.release(lease, None).unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn churn_requeues_the_existing_ticket_and_eventually_grants() {
+    crate::budget::clear();
+    let (root, store, key) = lease_fixture("churn-requeue");
+    CHURN_TEST.set(3);
+    let mut waits = WaitAccounting::default();
+    let acquired = store
+        .acquire_excluding(
+            &key,
+            Profile::Quick,
+            false,
+            &std::collections::BTreeSet::new(),
+            None,
+            &mut waits,
+            Admission::Independent,
+        )
+        .unwrap();
+    let Acquired::Lease(lease) = acquired else {
+        panic!("expected a lease after churn settles")
+    };
+    assert!(store.load().unwrap().tickets.is_empty());
+    assert_eq!(CHURN_TEST.get(), 0);
+    assert!(
+        waits.summary_suffix().is_some(),
+        "churn must return to the queue"
+    );
+    store.release(lease, None).unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn persistent_churn_hits_the_requeue_cap_and_removes_the_ticket() {
+    crate::budget::clear();
+    let (root, store, key) = lease_fixture("churn-cap");
+    CHURN_TEST.set(4);
+    let mut waits = WaitAccounting::default();
+    let result = store.acquire_excluding(
+        &key,
+        Profile::Quick,
+        false,
+        &std::collections::BTreeSet::new(),
+        None,
+        &mut waits,
+        Admission::Independent,
+    );
+    let Err(error) = result else {
+        panic!("persistent churn must hit its cap")
+    };
+    assert!(error.contains("kept changing"), "{error}");
+    assert_eq!(CHURN_TEST.get(), 0);
+    assert!(store.load().unwrap().tickets.is_empty());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn churn_does_not_extend_the_admission_budget() {
+    crate::budget::clear();
+    let (root, store, key) = lease_fixture("churn-budget");
+    crate::budget::install(crate::budget::Options {
+        admission: Some(Duration::from_millis(500)),
+        execution: None,
+        events: None,
+    })
+    .unwrap();
+    CHURN_TEST.set(1000);
+    SIMULATE_BOUND_TEST.set(false);
+    let mut waits = WaitAccounting::default();
+    let acquired = store
+        .acquire_excluding(
+            &key,
+            Profile::Quick,
+            false,
+            &std::collections::BTreeSet::new(),
+            None,
+            &mut waits,
+            Admission::Independent,
+        )
+        .unwrap();
+    assert!(matches!(acquired, Acquired::AdmissionExpired));
+    assert!(CHURN_TEST.get() < 1000, "the budget expired during churn");
+    assert!(store.load().unwrap().tickets.is_empty());
+    CHURN_TEST.set(0);
+    SIMULATE_BOUND_TEST.set(true);
+    crate::budget::clear();
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn a_slot_plan_retries_when_its_control_state_is_replaced() {
     use std::cell::RefCell;
