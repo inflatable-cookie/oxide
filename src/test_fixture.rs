@@ -15,6 +15,25 @@ pub(crate) fn temp_dir() -> PathBuf {
     checked_base("TMPDIR", Path::new(&base)).unwrap_or_else(|message| panic!("{message}"))
 }
 
+/// Return the validated task scratch directory, falling back to validated `TMPDIR`.
+pub(crate) fn task_scratch_dir() -> PathBuf {
+    match std::env::var_os("OXIDE_TASK_SCRATCH_ROOT") {
+        Some(base) => checked_base("OXIDE_TASK_SCRATCH_ROOT", Path::new(&base))
+            .unwrap_or_else(|message| panic!("{message}")),
+        None => temp_dir(),
+    }
+}
+
+/// Return the validated internal fixture root, falling back to validated `TMPDIR`.
+#[allow(dead_code)]
+pub(crate) fn internal_test_root() -> PathBuf {
+    match std::env::var_os("OXIDE_TEST_INTERNAL_ROOT") {
+        Some(base) => checked_base("OXIDE_TEST_INTERNAL_ROOT", Path::new(&base))
+            .unwrap_or_else(|message| panic!("{message}")),
+        None => temp_dir(),
+    }
+}
+
 /// A private temporary directory that removes itself when dropped.
 #[derive(Debug)]
 pub(crate) struct TempDir {

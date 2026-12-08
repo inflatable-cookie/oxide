@@ -581,8 +581,7 @@ mod regressions {
     use std::os::unix::fs::PermissionsExt;
 
     fn fixture(label: &str) -> (PathBuf, PathBuf, PathBuf) {
-        let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map_or_else(std::env::temp_dir, PathBuf::from);
+        let base = crate::test_fixture::task_scratch_dir();
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_nanos());

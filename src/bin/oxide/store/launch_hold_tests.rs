@@ -16,8 +16,7 @@ fn the_real_launch_keeps_the_lease_hold_until_the_child_exits() {
     use std::io::Write as _;
 
     if std::env::var_os("OXIDE_LAUNCH_HOLD_CHILD").is_none() {
-        let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map_or_else(std::env::temp_dir, PathBuf::from);
+        let base = crate::test_fixture::task_scratch_dir();
         let root = base.join(format!("oxide-launch-hold-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
         let status = std::process::Command::new(std::env::current_exe().unwrap())

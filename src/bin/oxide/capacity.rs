@@ -577,8 +577,7 @@ mod tests {
     static NEXT: AtomicU64 = AtomicU64::new(1);
 
     fn scratch() -> PathBuf {
-        let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map_or_else(std::env::temp_dir, PathBuf::from);
+        let base = crate::test_fixture::task_scratch_dir();
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = base.join(format!("oxide-capacity-{}-{id}", std::process::id()));
         std::fs::create_dir_all(&path).expect("capacity scratch");

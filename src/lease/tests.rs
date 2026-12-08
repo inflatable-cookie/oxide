@@ -219,8 +219,7 @@ pub(super) struct Fixture {
 
 impl Fixture {
     pub(super) fn new(label: &str) -> Self {
-        let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map_or_else(std::env::temp_dir, PathBuf::from);
+        let base = crate::test_fixture::task_scratch_dir();
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = base.join(format!("lease-direct-{label}-{}-{id}", std::process::id()));
         if path.exists() {
@@ -282,8 +281,7 @@ fn flush_refuses_a_pool_that_is_not_on_a_removable_volume() {
 }
 
 fn entity(name: &str) -> PathBuf {
-    let base =
-        std::env::var_os("OXIDE_TASK_SCRATCH_ROOT").map_or_else(std::env::temp_dir, PathBuf::from);
+    let base = crate::test_fixture::task_scratch_dir();
     let path = base.join(format!("lease-entity-{name}-{}", std::process::id()));
     fs::create_dir_all(&path).unwrap();
     fs::canonicalize(path).unwrap()

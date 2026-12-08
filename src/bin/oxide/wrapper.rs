@@ -882,8 +882,7 @@ mod tests {
 
     impl Fixture {
         fn new(label: &str) -> Self {
-            let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-                .map_or_else(std::env::temp_dir, PathBuf::from);
+            let base = crate::test_fixture::task_scratch_dir();
             let nonce = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |elapsed| elapsed.as_nanos());
@@ -1282,8 +1281,7 @@ mod tests {
 
     #[test]
     fn config_files_follow_cargos_choice_of_one_file_per_directory() {
-        let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map_or_else(std::env::temp_dir, PathBuf::from);
+        let base = crate::test_fixture::task_scratch_dir();
         let root = base.join(format!("oxide-wrapper-files-{}", std::process::id()));
         let cwd = root.join("work/app");
         let home = root.join("cargo-home");

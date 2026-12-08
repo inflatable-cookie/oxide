@@ -1503,8 +1503,7 @@ mod tests {
     fn scratch_fixture() -> PathBuf {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map_or_else(std::env::temp_dir, PathBuf::from)
+        let base = crate::test_fixture::task_scratch_dir()
             .canonicalize()
             .expect("canonical test scratch");
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -1723,8 +1722,7 @@ mod tests {
 
     #[test]
     fn a_config_file_pool_or_honoured_xdg_cache_root_is_not_noticed() {
-        let dir = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map_or_else(std::env::temp_dir, PathBuf::from)
+        let dir = crate::test_fixture::task_scratch_dir()
             .join(format!("config-notice-{}", std::process::id()));
         fs::create_dir_all(&dir).expect("scratch");
         let config = dir.join("config.toml");
@@ -2098,8 +2096,7 @@ mod tests {
 
     impl Scratch {
         fn new(label: &str) -> Self {
-            let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-                .map_or_else(std::env::temp_dir, PathBuf::from);
+            let base = crate::test_fixture::task_scratch_dir();
             let path = base.join(format!("oxide-config-{label}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&path);
             fs::create_dir_all(&path).expect("scratch");

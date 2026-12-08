@@ -707,8 +707,7 @@ mod tests {
     }
 
     fn scratch(label: &str) -> PathBuf {
-        let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map_or_else(std::env::temp_dir, PathBuf::from);
+        let base = crate::test_fixture::task_scratch_dir();
         let path = base.join(format!(
             "oxide-volume-{label}-{}-{}",
             std::process::id(),

@@ -2034,8 +2034,7 @@ mod tests {
     /// still gets the same answers: `cargo_accepts` forces plain output.
     #[test]
     fn parse_check_asks_cargo_without_effects() {
-        let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map_or_else(std::env::temp_dir, PathBuf::from);
+        let base = crate::test_fixture::task_scratch_dir();
         let dir = base.join(format!("parse-check-{:x}", std::process::id()));
         fs::create_dir(&dir).expect("scratch dir");
         let accepts = |values: &[&str], colour: bool| -> Option<bool> {
@@ -2538,8 +2537,7 @@ mod tests {
 
     #[test]
     fn module_store_refuses_a_redirected_modules_root() {
-        let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map_or_else(std::env::temp_dir, PathBuf::from);
+        let base = crate::test_fixture::task_scratch_dir();
         let dir = base.join(format!("modules-{:x}", std::process::id()));
         let real = dir.join("real");
         let redirected = dir.join("redirected");
@@ -2558,8 +2556,7 @@ mod tests {
 
     #[test]
     fn refresh_skips_only_declared_gitlink_directories() {
-        let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map_or_else(std::env::temp_dir, PathBuf::from);
+        let base = crate::test_fixture::task_scratch_dir();
         let dir = base.join(format!("refresh-{:x}", std::process::id()));
         fs::create_dir(&dir).expect("scratch dir");
         let declared = dir.join("sub");

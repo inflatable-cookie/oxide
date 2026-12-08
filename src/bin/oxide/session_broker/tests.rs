@@ -1,9 +1,7 @@
 use super::*;
 
 fn scratch_root() -> PathBuf {
-    std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-        .expect("broker tests require a task scratch root")
-        .into()
+    crate::test_fixture::task_scratch_dir()
 }
 
 /// A fixture directory that stays under the scratch root at any depth. It is

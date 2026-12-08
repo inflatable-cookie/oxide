@@ -799,8 +799,7 @@ mod tests {
     }
 
     fn scratch(label: &str) -> PathBuf {
-        let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map_or_else(std::env::temp_dir, PathBuf::from);
+        let base = crate::test_fixture::task_scratch_dir();
         let dir = base.join(format!("identity-{label}-{:x}", std::process::id()));
         fs::create_dir(&dir).expect("scratch dir");
         fs::canonicalize(dir).expect("canonical scratch")
