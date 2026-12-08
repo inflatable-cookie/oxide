@@ -62,7 +62,7 @@ impl Fixture {
     /// A checkout that is not inside any Git work tree this fixture made.
     fn without_git() -> Self {
         let id = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir()
+        let root = crate::test_fixture::temp_dir()
             .canonicalize()
             .unwrap()
             .join(format!("oxide-outputs-{}-{id}", std::process::id()));
@@ -600,7 +600,10 @@ impl OutputFixture {
     fn new(label: &str) -> Self {
         let id = SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let name = format!("oxide-guard-{label}-{}-{id}", std::process::id());
-        let root = std::env::temp_dir().canonicalize().unwrap().join(name);
+        let root = crate::test_fixture::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(name);
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         let checkout_root = root.join("temporary");

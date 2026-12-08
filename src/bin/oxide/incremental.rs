@@ -314,8 +314,7 @@ mod tests {
             return;
         }
 
-        let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+        let base = crate::test_fixture::task_scratch_dir();
         let root = base.join(format!(
             "incremental-{}",
             crate::prune::fresh_nonce().unwrap()
@@ -539,8 +538,7 @@ mod tests {
             return;
         }
 
-        let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+        let base = crate::test_fixture::task_scratch_dir();
         let root = base.join(format!(
             "nextest-slot-{}",
             crate::prune::fresh_nonce().unwrap()

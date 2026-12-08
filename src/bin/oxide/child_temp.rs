@@ -748,7 +748,7 @@ mod tests {
         fn new(label: &str) -> Self {
             // Short, like a real pool: the fixture must leave room for a
             // slot path under the injected temporary-directory bound.
-            let base = std::env::temp_dir().join(format!(
+            let base = crate::test_fixture::temp_dir().join(format!(
                 "ot{}-{}-{label}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
@@ -961,7 +961,7 @@ mod tests {
         let fixture = Fixture::new("replaced");
         let pool = fixture.pool();
         let slot = Fixture::slot(&pool);
-        let other = std::env::temp_dir();
+        let other = crate::test_fixture::temp_dir();
         assert_eq!(inheritable(OsStr::new(""), device(&pool)), None);
         assert_eq!(
             inheritable(&pool.join("missing").into_os_string(), device(&pool)),

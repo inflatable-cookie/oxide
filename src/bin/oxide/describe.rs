@@ -502,7 +502,8 @@ mod tests {
     #[test]
     #[allow(unsafe_code, reason = "Calls libc kill")]
     fn a_timed_out_command_leaves_no_grandchild_behind() {
-        let dir = std::env::temp_dir().join(format!("oxide-describe-group-{}", std::process::id()));
+        let dir = crate::test_fixture::temp_dir()
+            .join(format!("oxide-describe-group-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("fixture");
         let pidfile = dir.join("pid");
@@ -532,7 +533,8 @@ mod tests {
     #[test]
     #[allow(unsafe_code, reason = "Calls libc kill")]
     fn output_held_open_by_a_grandchild_stays_within_one_deadline() {
-        let dir = std::env::temp_dir().join(format!("oxide-describe-held-{}", std::process::id()));
+        let dir = crate::test_fixture::temp_dir()
+            .join(format!("oxide-describe-held-{}", std::process::id()));
         fs::create_dir(&dir).expect("fresh fixture");
         let pidfile = dir.join("pid");
         // The shell exits after most of the deadline, while a grandchild holds the pipe.
@@ -635,8 +637,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root =
-            std::env::temp_dir().join(format!("oxide-describe-map-{}-{nonce}", std::process::id()));
+        let root = crate::test_fixture::temp_dir()
+            .join(format!("oxide-describe-map-{}-{nonce}", std::process::id()));
         let pool = root.join("pool");
         let control = pool.join("oxide-managed");
         fs::create_dir_all(&control).unwrap();
@@ -901,7 +903,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let stale = std::env::temp_dir().join(format!(
+        let stale = crate::test_fixture::temp_dir().join(format!(
             "oxide-describe-stale-{}-{nonce}",
             std::process::id()
         ));

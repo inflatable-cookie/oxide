@@ -237,8 +237,7 @@ mod tests {
     #[test]
     #[allow(unsafe_code, reason = "Calls libc fcntl")]
     fn an_exited_marker_owner_invalidates_the_permit_watch() {
-        let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+        let base = crate::test_fixture::task_scratch_dir();
         let dir = base.join(format!("oxide-permit-owner-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("marker");

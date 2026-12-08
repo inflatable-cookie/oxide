@@ -1128,7 +1128,8 @@ mod walk_tests {
 
     #[test]
     fn slot_tree_refuses_entry_and_depth_limits() {
-        let root = std::env::temp_dir().join(format!("oxide-walk-{}", std::process::id()));
+        let root =
+            crate::test_fixture::temp_dir().join(format!("oxide-walk-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
         fs::write(root.join("entry"), b"x").unwrap();
         let device = fs::metadata(&root).unwrap().dev();

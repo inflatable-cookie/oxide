@@ -2740,7 +2740,7 @@ mod tests {
         .expect("a clock");
         let (root, store, key) = store::tests::private_lease_fixture();
         let held = store::tests::acquire_fixture_lease(&store, &key);
-        let chosen = child_temp::Chosen::Inherited(std::env::temp_dir());
+        let chosen = child_temp::Chosen::Inherited(crate::test_fixture::temp_dir());
         let custody = ProgramCustody {
             store: &store,
             held,
@@ -2823,7 +2823,7 @@ mod tests {
         // defers instead of handing the slot back.
         std::fs::remove_file(owned.path().join("owner")).expect("the marker");
         held.scratch = Some(owned.clone());
-        let chosen = child_temp::Chosen::Inherited(std::env::temp_dir());
+        let chosen = child_temp::Chosen::Inherited(crate::test_fixture::temp_dir());
         let custody = ProgramCustody {
             store: &store,
             held,
@@ -2849,7 +2849,7 @@ mod tests {
         let (reader, _writer) = install_event_sink();
         let (root, store, key) = store::tests::private_lease_fixture();
         let held = store::tests::acquire_fixture_lease(&store, &key);
-        let chosen = child_temp::Chosen::Inherited(std::env::temp_dir());
+        let chosen = child_temp::Chosen::Inherited(crate::test_fixture::temp_dir());
         let custody = ProgramCustody {
             store: &store,
             held,
@@ -3186,7 +3186,7 @@ mod tests {
                 (store::tests::acquire_fixture_lease(&store, &key), None)
             };
             let slot = held.slot_id.clone();
-            let chosen = child_temp::Chosen::Inherited(std::env::temp_dir());
+            let chosen = child_temp::Chosen::Inherited(crate::test_fixture::temp_dir());
             let mut invocation = budget_invocation();
             invocation.command = "check".to_owned();
             let waits = store::WaitAccounting::default();
@@ -3245,7 +3245,7 @@ mod tests {
             } else {
                 (store::tests::acquire_fixture_lease(&store, &key), None)
             };
-            let chosen = child_temp::Chosen::Inherited(std::env::temp_dir());
+            let chosen = child_temp::Chosen::Inherited(crate::test_fixture::temp_dir());
             let custody = ProgramCustody {
                 store: &store,
                 held,

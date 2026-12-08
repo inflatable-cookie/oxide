@@ -1188,8 +1188,7 @@ mod tests {
 
     impl Fixture {
         fn new(label: &str) -> Self {
-            let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-                .map_or_else(std::env::temp_dir, PathBuf::from);
+            let base = crate::test_fixture::task_scratch_dir();
             let parent = base.join("inventory");
             fs::create_dir_all(&parent).expect("create inventory fixture parent");
             loop {

@@ -173,7 +173,7 @@ pub(crate) mod support {
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |elapsed| elapsed.as_nanos());
-            let path = std::env::temp_dir().join(format!(
+            let path = crate::test_fixture::temp_dir().join(format!(
                 "oxide-cargo-{label}-{}-{nanos}",
                 std::process::id()
             ));

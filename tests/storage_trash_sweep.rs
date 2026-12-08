@@ -4,8 +4,9 @@ use std::fs;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use barge::testing::TempDir;
+mod common;
 use barge::{FakeOs, ManualClock, Mode};
+use common::TempDir;
 use oxide_storage::storage::{AreaConfig, Storage, POOL_AREA};
 
 #[test]

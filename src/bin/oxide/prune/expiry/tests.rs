@@ -29,7 +29,7 @@ fn write_marker_at(root: &Path, checkout: &Path, checkout_uuid: Option<&str>, vo
 }
 
 struct Fixture {
-    _temp: barge::testing::TempDir,
+    _temp: crate::test_fixture::TempDir,
     store: Store,
     checkout: PathBuf,
     root: barge::Root,
@@ -38,7 +38,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let temp = barge::testing::TempDir::new("oxide-expiry").unwrap();
+        let temp = crate::test_fixture::TempDir::new("oxide-expiry").unwrap();
         let home = temp.path().canonicalize().unwrap();
         let checkout = home.join("checkout");
         fs::create_dir(&checkout).unwrap();
@@ -285,7 +285,7 @@ fn removed_checkout_ancestors_make_the_owned_root_eligible() {
 
 #[test]
 fn missing_checkout_ancestors_are_proven_on_the_recorded_volume() {
-    let temp = barge::testing::TempDir::new("oxide-expiry-ancestors").unwrap();
+    let temp = crate::test_fixture::TempDir::new("oxide-expiry-ancestors").unwrap();
     let base = temp.path().canonicalize().unwrap();
     let parent = base.join("grandparent/parent");
     let checkout = parent.join("checkout");
@@ -302,7 +302,7 @@ fn missing_checkout_ancestors_are_proven_on_the_recorded_volume() {
 #[test]
 fn symlinked_ancestor_is_unknown() {
     use std::os::unix::fs::symlink;
-    let temp = barge::testing::TempDir::new("oxide-expiry-symlink").unwrap();
+    let temp = crate::test_fixture::TempDir::new("oxide-expiry-symlink").unwrap();
     let base = temp.path().canonicalize().unwrap();
     let target = base.join("target");
     fs::create_dir(&target).unwrap();
@@ -326,7 +326,7 @@ fn unreadable_ancestor_is_unknown() {
     if unsafe { libc::geteuid() } == 0 {
         return;
     }
-    let temp = barge::testing::TempDir::new("oxide-expiry-unreadable").unwrap();
+    let temp = crate::test_fixture::TempDir::new("oxide-expiry-unreadable").unwrap();
     let base = temp.path().canonicalize().unwrap();
     let ancestor = base.join("ancestor");
     fs::create_dir(&ancestor).unwrap();

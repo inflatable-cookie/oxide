@@ -168,10 +168,11 @@ and test doubles. Production reads, refusals and writes are unchanged.
 Ordinary bounded unit and integration tests run on private temporary directories
 with a fake volume identity. Validation follows the lean policy in [vision](../vision.md#validation-policy): ordinary tests on private fixtures and an independent exact-head review. There is no native or isolated diagnostic ladder, and no real drive, image, VM, install or live data migration.
 
-- `effigy rust:barge-adoption` runs the workspace suite, serially, with one fresh
-  fixture directory strictly below the task TMPDIR. It runs under ordinary Effigy
-  admission and has no named skips. The run's directory is removed only after a
-  successful run.
+- `effigy rust:barge-adoption` runs the workspace suite through
+  `oxide nextest run --workspace --all-targets --locked --test-threads 8 --no-fail-fast`,
+  with fresh fixture directories strictly below the task TMPDIR. It runs under
+  ordinary Effigy admission and has no named skips. The run's directory is removed
+  only after a successful run.
 - `effigy rust:barge-adoption-linux` compiles all targets for the installed Linux
   target, including the Linux pool-opening regression. It claims no runtime result.
 

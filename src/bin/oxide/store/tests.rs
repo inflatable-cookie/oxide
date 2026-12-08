@@ -145,8 +145,7 @@ fn a_failed_attempt_leaves_no_dead_wait_ticket() {
 /// exists (oxide#337).
 #[test]
 fn pool_creation_does_not_swallow_an_unexpected_failure() {
-    let base =
-        std::env::var_os("OXIDE_TASK_SCRATCH_ROOT").map_or_else(std::env::temp_dir, PathBuf::from);
+    let base = crate::test_fixture::task_scratch_dir();
     let root = base.join(format!("oxide-create-pool-{}", std::process::id()));
     if root.exists() {
         fs::remove_dir_all(&root).unwrap();
@@ -525,8 +524,7 @@ fn wait_ticket_age_requires_private_regular_nonsymlink_metadata() {
 }
 
 fn paired_controls(label: &str) -> (PathBuf, Store, Store) {
-    let base =
-        std::env::var_os("OXIDE_TASK_SCRATCH_ROOT").map_or_else(std::env::temp_dir, PathBuf::from);
+    let base = crate::test_fixture::task_scratch_dir();
     let root = base.join(format!(
         "oxide-{label}-{}-{}",
         std::process::id(),
@@ -985,8 +983,7 @@ fn output_initialization_accepts_a_lost_slot_from_an_earlier_boot() {
 #[test]
 #[allow(unsafe_code, reason = "Calls libc getpgrp")]
 fn a_lost_slot_from_an_earlier_boot_is_deleted_whole() {
-    let base =
-        std::env::var_os("OXIDE_TASK_SCRATCH_ROOT").map_or_else(std::env::temp_dir, PathBuf::from);
+    let base = crate::test_fixture::task_scratch_dir();
     let root = base.join(format!(
         "oxide-lost-boot-{}-{}",
         std::process::id(),
@@ -1795,7 +1792,7 @@ pub(crate) fn acquire_fixture_lease(store: &Store, key: &SlotKey) -> Lease {
 pub(crate) fn private_lease_fixture() -> (PathBuf, Store, SlotKey) {
     use std::ffi::{CStr, CString, OsStr};
     use std::os::unix::ffi::OsStrExt;
-    let template = std::env::temp_dir().join("oxide-lease.XXXXXX");
+    let template = crate::test_fixture::temp_dir().join("oxide-lease.XXXXXX");
     let mut name = CString::new(template.as_os_str().as_bytes())
         .unwrap()
         .into_bytes_with_nul();
@@ -1815,8 +1812,7 @@ pub(crate) fn private_lease_fixture() -> (PathBuf, Store, SlotKey) {
 #[test]
 #[allow(unsafe_code, reason = "Calls libc getpgrp")]
 fn a_busy_slot_sends_a_further_command_elsewhere() {
-    let base =
-        std::env::var_os("OXIDE_TASK_SCRATCH_ROOT").map_or_else(std::env::temp_dir, PathBuf::from);
+    let base = crate::test_fixture::task_scratch_dir();
     let root = base.join(format!(
         "oxide-second-slot-{}-{}",
         std::process::id(),
@@ -1906,8 +1902,7 @@ fn a_busy_slot_sends_a_further_command_elsewhere() {
 #[test]
 #[allow(unsafe_code, reason = "Calls libc getpgrp")]
 fn a_live_program_keeps_its_owned_temporary_directory_from_a_competing_lease() {
-    let base =
-        std::env::var_os("OXIDE_TASK_SCRATCH_ROOT").map_or_else(std::env::temp_dir, PathBuf::from);
+    let base = crate::test_fixture::task_scratch_dir();
     let root = base.join(format!(
         "oxide-live-scratch-{}-{}",
         std::process::id(),
@@ -3227,8 +3222,7 @@ fn an_incomplete_admission_walk_reads_as_not_measured() {
 /// generation replaces it (oxide#186).
 #[test]
 fn recording_an_incomplete_walk_says_not_measured_until_a_complete_walk() {
-    let base =
-        std::env::var_os("OXIDE_TASK_SCRATCH_ROOT").map_or_else(std::env::temp_dir, PathBuf::from);
+    let base = crate::test_fixture::task_scratch_dir();
     let root = base.join(format!(
         "oxide-incomplete-walk-{}-{}",
         std::process::id(),
@@ -3393,8 +3387,7 @@ fn observation_retention_keeps_the_newest_deterministically() {
 /// as not measured instead of scanning.
 #[test]
 fn observations_read_strictly_and_never_scan_as_fallback() {
-    let base =
-        std::env::var_os("OXIDE_TASK_SCRATCH_ROOT").map_or_else(std::env::temp_dir, PathBuf::from);
+    let base = crate::test_fixture::task_scratch_dir();
     let root = base.join(format!(
         "oxide-observations-{}-{}",
         std::process::id(),
@@ -3460,8 +3453,7 @@ fn observations_read_strictly_and_never_scan_as_fallback() {
 /// bounded set, and never rewrites a document it cannot read.
 #[test]
 fn recording_observations_is_bounded_and_never_repairs_a_foreign_file() {
-    let base =
-        std::env::var_os("OXIDE_TASK_SCRATCH_ROOT").map_or_else(std::env::temp_dir, PathBuf::from);
+    let base = crate::test_fixture::task_scratch_dir();
     let root = base.join(format!(
         "oxide-observation-write-{}-{}",
         std::process::id(),
@@ -3558,8 +3550,7 @@ pub(super) fn lease_fixture(label: &str) -> (PathBuf, Store, SlotKey) {
 }
 
 fn lease_fixture_with_budget(label: &str, budget: u64) -> (PathBuf, Store, SlotKey) {
-    let base =
-        std::env::var_os("OXIDE_TASK_SCRATCH_ROOT").map_or_else(std::env::temp_dir, PathBuf::from);
+    let base = crate::test_fixture::task_scratch_dir();
     let root = base.join(format!(
         "oxide-lease-{label}-{}-{}",
         std::process::id(),

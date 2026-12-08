@@ -52,6 +52,9 @@ mod session_broker;
 mod status;
 mod stdout;
 mod store;
+#[cfg(test)]
+#[path = "../../test_fixture.rs"]
+mod test_fixture;
 mod test_temp;
 mod version;
 mod watchdog;

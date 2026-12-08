@@ -713,8 +713,7 @@ mod tests {
     }
 
     fn scratch(label: &str) -> std::path::PathBuf {
-        let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+        let base = crate::test_fixture::task_scratch_dir();
         let dir = base.join(format!("process-{label}-{:x}", std::process::id()));
         std::fs::create_dir(&dir).expect("scratch dir");
         dir

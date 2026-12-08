@@ -1590,7 +1590,8 @@ mod tests {
         })
         .is_err());
         // A regular file is refused.
-        let path = std::env::temp_dir().join(format!("oxide-budget-{}", std::process::id()));
+        let path =
+            crate::test_fixture::temp_dir().join(format!("oxide-budget-{}", std::process::id()));
         let file = std::fs::File::create(&path).unwrap();
         assert!(install(Options {
             admission: Some(Duration::from_secs(1)),
@@ -1790,7 +1791,7 @@ mod lock_wait_tests {
 
     #[test]
     fn an_unbudgeted_admission_lock_wait_ends_at_its_bound() {
-        let path = std::env::temp_dir().join(format!(
+        let path = crate::test_fixture::temp_dir().join(format!(
             "oxide-lock-wait-{}-{}",
             std::process::id(),
             line!()

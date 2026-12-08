@@ -1,11 +1,15 @@
+#[path = "common/mod.rs"]
+mod common;
+
 mod script_regressions {
+    use super::common::TempDir;
     use std::fs;
     use std::os::unix::fs::MetadataExt;
     use std::process::Command;
 
     #[test]
     fn changelog_rejects_incomplete_flags_and_folds_atomically() {
-        let temp = barge::testing::TempDir::new("oxide-changelog-regressions").unwrap();
+        let temp = TempDir::new("oxide-changelog-regressions").unwrap();
         let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/changelog.py");
         for flag in ["--repo", "--version", "--date"] {
             let out = Command::new("python3")

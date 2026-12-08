@@ -1042,9 +1042,7 @@ mod tests {
 
     /// A fresh directory under the scratch temp root.
     fn scratch(label: &str) -> PathBuf {
-        let root = std::env::temp_dir()
-            .canonicalize()
-            .unwrap()
+        let root = crate::test_fixture::temp_dir()
             .join(format!("oxide-clean-{label}-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
         root

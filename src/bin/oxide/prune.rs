@@ -2443,7 +2443,7 @@ mod plan_identity_tests {
     use std::os::unix::fs::PermissionsExt;
 
     struct Fixture {
-        temp: barge::testing::TempDir,
+        temp: crate::test_fixture::TempDir,
         store: Store,
         control: PathBuf,
         area: barge::Area,
@@ -2453,7 +2453,7 @@ mod plan_identity_tests {
     }
 
     fn fixture() -> Fixture {
-        let fixture = barge::testing::TempDir::new("oxide-prune-identity").unwrap();
+        let fixture = crate::test_fixture::TempDir::new("oxide-prune-identity").unwrap();
         let store = Store::for_tests(&fixture.path().join("pool"));
         let control = store.owner_control().to_path_buf();
         seed_test_registry(&control).unwrap();
@@ -2915,7 +2915,7 @@ mod plan_identity_tests {
     /// closed so `pin_selected` never skips `area.pin(...)` on an unknown state.
     #[test]
     fn the_pin_record_reader_fails_closed_on_non_not_found_errors() {
-        let temp = barge::testing::TempDir::new("oxide-pin-reader-errors").unwrap();
+        let temp = crate::test_fixture::TempDir::new("oxide-pin-reader-errors").unwrap();
         let absent = temp.path().join("absent").join("root");
         assert!(!pin_record_exists(&absent, "any-id").unwrap());
         // A regular file in the parent position makes the record path fail
@@ -3005,7 +3005,7 @@ mod plan_identity_tests {
 
     #[test]
     fn ensure_private_dir_creates_owner_only_and_rejects_broad_permissions() {
-        let temp = barge::testing::TempDir::new("oxide-private-dir").unwrap();
+        let temp = crate::test_fixture::TempDir::new("oxide-private-dir").unwrap();
         let dir = temp.path().join("private");
         ensure_private_dir(&dir).unwrap();
         let mode = fs::symlink_metadata(&dir).unwrap().permissions().mode() & 0o777;
@@ -3103,7 +3103,7 @@ mod output_area_tests {
 
     #[test]
     fn nested_registered_outputs_take_the_registration_mount_and_folder() {
-        let temp = barge::testing::TempDir::new("oxide-output-area-nested").unwrap();
+        let temp = crate::test_fixture::TempDir::new("oxide-output-area-nested").unwrap();
         let control = temp.path().join("control");
         let mount = temp.path().join("drive");
         register(&control, &mount, "builds/oxide/outputs");
@@ -3117,7 +3117,7 @@ mod output_area_tests {
 
     #[test]
     fn default_external_root_keeps_the_single_oxide_outputs_folder() {
-        let temp = barge::testing::TempDir::new("oxide-output-area-default").unwrap();
+        let temp = crate::test_fixture::TempDir::new("oxide-output-area-default").unwrap();
         let control = temp.path().join("control");
         let mount = temp.path().join("drive");
         let selected = external(mount.join("oxide-outputs/app-0000"));
@@ -3130,7 +3130,7 @@ mod output_area_tests {
 
     #[test]
     fn nested_external_root_outside_the_registration_refuses() {
-        let temp = barge::testing::TempDir::new("oxide-output-area-refuse").unwrap();
+        let temp = crate::test_fixture::TempDir::new("oxide-output-area-refuse").unwrap();
         let control = temp.path().join("control");
         let mount = temp.path().join("drive");
         register(&control, &mount, "builds/oxide/outputs");

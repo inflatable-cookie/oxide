@@ -255,8 +255,7 @@ mod tests {
     use std::process::Command;
 
     fn scratch(label: &str) -> PathBuf {
-        let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map_or_else(std::env::temp_dir, PathBuf::from);
+        let base = crate::test_fixture::task_scratch_dir();
         let path = base.join(format!("watchdog-{label}-{}", std::process::id()));
         std::fs::create_dir_all(&path).expect("watchdog scratch");
         path

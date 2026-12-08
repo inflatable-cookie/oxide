@@ -886,7 +886,8 @@ mod tests {
     /// itself now refuses the link, and the size is checked on the descriptor.
     #[test]
     fn a_guidance_read_refuses_a_link_and_bounds_the_size() {
-        let dir = std::env::temp_dir().join(format!("oxide-adopt-read-{}", std::process::id()));
+        let dir = crate::test_fixture::temp_dir()
+            .join(format!("oxide-adopt-read-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("fixture");
         let outside = dir.join("outside");
@@ -1043,8 +1044,7 @@ Managed by `oxide init`; edits between these markers are replaced.
     #[test]
     fn rewriting_gitignore_keeps_its_permissions() {
         use std::os::unix::fs::PermissionsExt;
-        let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map_or_else(std::env::temp_dir, PathBuf::from);
+        let base = crate::test_fixture::task_scratch_dir();
         let workspace = base.join(format!("gitignore-mode-{}", std::process::id()));
         fs::create_dir_all(&workspace).unwrap();
         let path = workspace.join(GITIGNORE);
@@ -1061,8 +1061,7 @@ Managed by `oxide init`; edits between these markers are replaced.
 
     #[test]
     fn readiness_names_the_pool_a_build_would_use() {
-        let base = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
-            .map_or_else(std::env::temp_dir, PathBuf::from);
+        let base = crate::test_fixture::task_scratch_dir();
         let present = base.join(format!("readiness-mount-{}", std::process::id()));
         fs::create_dir_all(&present).unwrap();
         let absent = base.join(format!("readiness-absent-{}", std::process::id()));

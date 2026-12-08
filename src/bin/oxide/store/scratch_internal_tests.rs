@@ -14,11 +14,13 @@ use std::process::Command;
 fn fixture() -> PathBuf {
     let named =
         std::env::var_os("OXIDE_TEST_INTERNAL_ROOT").expect("OXIDE_TEST_INTERNAL_ROOT is required");
-    let root = fs::canonicalize(&named).expect("internal root");
+    let root = crate::test_fixture::checked_base("OXIDE_TEST_INTERNAL_ROOT", Path::new(&named))
+        .unwrap_or_else(|message| panic!("{message}"));
     assert_eq!(Path::new(&named), root);
     let supervised =
-        fs::canonicalize(std::env::var_os("OXIDE_TASK_SCRATCH_ROOT").expect("supervised root"))
-            .expect("supervised root");
+        PathBuf::from(std::env::var_os("OXIDE_TASK_SCRATCH_ROOT").expect("supervised root"));
+    let supervised = crate::test_fixture::checked_base("OXIDE_TASK_SCRATCH_ROOT", &supervised)
+        .unwrap_or_else(|message| panic!("{message}"));
     assert!(
         root.starts_with(supervised),
         "internal root must be supervised"

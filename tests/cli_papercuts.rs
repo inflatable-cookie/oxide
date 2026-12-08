@@ -44,7 +44,7 @@ use std::process::Command;
 const OXIDE: &str = env!("CARGO_BIN_EXE_oxide");
 
 mod common;
-use common::Scratch;
+use common::{internal_test_root, Scratch};
 
 /// One recording fake `cargo`. It logs its arguments and answers `oxide`'s
 /// workspace lookup so a leased command reaches its primary child; it never
@@ -75,8 +75,7 @@ fn private_env(scratch: &Path, bin: &Path, pool: &Path) -> Command {
 
 fn private_env_for(executable: &Path, scratch: &Path, bin: &Path, pool: &Path) -> Command {
     let home = scratch.join("home");
-    let test_internal_root =
-        std::env::var_os("OXIDE_TEST_INTERNAL_ROOT").map_or_else(std::env::temp_dir, PathBuf::from);
+    let test_internal_root = internal_test_root();
     fs::create_dir_all(&home).unwrap();
     let mut command = Command::new(executable);
     command

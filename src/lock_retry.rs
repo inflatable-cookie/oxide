@@ -74,7 +74,8 @@ mod tests {
     #[test]
     #[allow(unsafe_code, reason = "Uses POSIX pipe or terminal descriptors")]
     fn retries_until_spawned_child_exec_closes_inherited_lock() {
-        let dir = std::env::temp_dir().join(format!("oxide-spawn-lock-{}", std::process::id()));
+        let dir = crate::test_fixture::temp_dir()
+            .join(format!("oxide-spawn-lock-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("admission.lock");
         let holder = OpenOptions::new()
@@ -133,7 +134,8 @@ mod tests {
 
     #[test]
     fn genuine_contention_stays_bounded() {
-        let path = std::env::temp_dir().join(format!("oxide-busy-lock-{}", std::process::id()));
+        let path =
+            crate::test_fixture::temp_dir().join(format!("oxide-busy-lock-{}", std::process::id()));
         let holder = OpenOptions::new()
             .read(true)
             .write(true)
