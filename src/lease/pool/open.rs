@@ -463,7 +463,7 @@ impl Pool {
         } else if reconcile {
             lock_pool(
                 &root,
-                observed_phase.map_or(LockPhase::Eviction, LockPhase::from),
+                observed_phase.map_or(LockPhase::PoolOpen, LockPhase::from),
             )?
         } else {
             lock_pool_inner(&root, LockPhase::Eviction, false, false)?

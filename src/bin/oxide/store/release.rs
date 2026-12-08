@@ -9,7 +9,7 @@
 //! admission lock. Admission is taken only for the control writes that hand the
 //! slot back, so a slow flush never blocks other commands' admission.
 
-use super::{Lease, Phase, Store};
+use super::{Lease, Phase, Record, Store};
 use crate::freshness::Built;
 use oxide_storage::lease::admission_cost::front;
 use oxide_storage::lease::managed::{evict_idle_slot, release};
@@ -34,6 +34,24 @@ pub enum ReleaseDisposition {
 pub(super) enum ReleaseKind {
     Ordinary,
     FinishedChild,
+}
+
+/// A finished child can use normal recovery if its exact running record is
+/// still present. Read control state only for a pool-lock timeout.
+fn can_defer_release(
+    held: &Lease,
+    error: &LeaseError,
+    load_record: impl FnOnce() -> Option<Record>,
+) -> bool {
+    matches!(error, LeaseError::PoolLockTimeout(_))
+        && load_record().is_some_and(|record| {
+            record.lease_id.as_deref() == Some(held.lease_id())
+                && record.phase == Phase::Running
+                && record.process_group.is_some_and(|group| group > 1)
+                && record
+                    .holder
+                    .is_some_and(|holder| holder.pid == std::process::id())
+        })
 }
 
 impl Store {
@@ -101,18 +119,12 @@ impl Store {
         }
         if let Err(error) = release(&self.pool, &held.lease_id) {
             if kind == ReleaseKind::FinishedChild
-                && matches!(error, LeaseError::PoolLockTimeout(_))
-                && self.load().is_ok_and(|state| {
-                    state.records.iter().any(|record| {
-                        record.id == held.record
-                            && record.lease_id.as_deref() == Some(held.lease_id())
-                            && record.phase == Phase::Running
-                            && record.process_group.is_some_and(|group| group > 1)
-                            && record
-                                .holder
-                                .as_ref()
-                                .is_some_and(|holder| holder.pid == std::process::id())
-                    })
+                && can_defer_release(&held, &error, || {
+                    self.load()
+                        .ok()?
+                        .records
+                        .into_iter()
+                        .find(|record| record.id == held.record)
                 })
             {
                 // Keep the running record and its exact lease/group binding.

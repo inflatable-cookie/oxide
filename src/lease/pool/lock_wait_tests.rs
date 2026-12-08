@@ -48,7 +48,10 @@ fn stale_missing_and_torn_holder_records_are_diagnostic_only() {
         text.contains("oxide pid 2147483647, phase Release, acquired at Unix time 1.234"),
         "{text}"
     );
-    assert!(text.contains("stale record: PID is gone"), "{text}");
+    assert!(
+        text.contains("stale record: PID is gone; current holder unknown"),
+        "{text}"
+    );
 
     fs::write(
         &path,

@@ -34,13 +34,15 @@ account. Compatible idle reuse keeps both root path and bytes. A new generation,
 after retirement or eviction, gets a fresh ID and path. An unrecorded stray at an
 old path never becomes its successor.
 
-The pool lock is a close-on-exec flock on the existing `lock` file. After
-acquiring it, Oxide records its PID, operation phase, acquisition time and
-embedded binary pin when available, then clears the record before unlocking.
-Wait notices and timeouts read this bounded, advisory record and mark it stale
-when the PID is gone. Empty, unreadable or malformed records leave the holder
-unknown. Older binaries can keep using the same lock. The record needs no disk
-flush and carries no admission or recovery authority.
+The pool lock is a close-on-exec flock on the existing `lock` file. Oxide opens
+it with `O_NONBLOCK` to avoid stalling if a FIFO replaces the path before the
+descriptor checks. After acquiring the lock, Oxide records its PID, operation
+phase, acquisition time and embedded binary pin when available, then clears
+the record before unlocking. Wait notices and timeouts read this bounded,
+advisory record. A vanished PID makes the record stale and the current holder
+unknown. Empty, unreadable or malformed records also leave the holder unknown.
+Older binaries can keep using the same lock. The record needs no disk flush
+and carries no admission or recovery authority.
 
 Pool preparation adopts an idle legacy row only when the kernel confirms its
 recorded Oxide holder PID is absent. A live or unverifiable holder keeps the row

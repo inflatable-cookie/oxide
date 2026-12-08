@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[serde(rename_all = "snake_case")]
 pub(super) enum LockPhase {
     Initialize,
+    PoolOpen,
     Accounting,
     Adoption,
     Reserve,
@@ -94,7 +95,7 @@ impl Holder {
             let _ = write!(description, ", pin {pin}");
         }
         if pid_is_gone(self.pid) {
-            description.push_str(" (stale record: PID is gone)");
+            description.push_str(" (stale record: PID is gone; current holder unknown)");
         }
         description
     }
