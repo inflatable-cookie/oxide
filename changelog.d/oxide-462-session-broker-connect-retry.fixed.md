@@ -1,0 +1,1 @@
+Retry nested session broker socket connects with bounded backoff when the outer broker backlog is saturated, drain the non-blocking accept loop until `WouldBlock` on each wake-up, and report broker saturation clearly when retries are exhausted.

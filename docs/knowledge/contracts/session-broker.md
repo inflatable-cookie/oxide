@@ -79,10 +79,16 @@ fails closed with an unsupported-platform error, and the broker neither binds
 nor joins.
 
 A leased invocation given either variable requires both and authenticates
-before opening the pool. A missing, invalid, unreachable or refusing broker
-ends the invocation. Help, passthrough and read-only commands leave the broker
-alone. A joined command hosts its own broker for its leased children so a
-deeper invocation inherits the tighter deadline too.
+before opening the pool. Client connects use non-blocking sockets and retry
+backlog saturation with short exponential backoff (`5 ms` to `50 ms`) up to `2 s`
+or the command's own admission deadline if tighter (`ECONNREFUSED` or
+`EAGAIN`/`EWOULDBLOCK` on macOS; `EAGAIN`/`EWOULDBLOCK` on Linux). Other connect
+errors fail immediately, and the `2 s` authentication I/O timeout and peer UID
+check are unchanged. When retries run out, the invocation ends with a message
+that the outer session's broker was saturated. A missing, invalid, unreachable or
+refusing broker also ends the invocation. Help, passthrough and read-only
+commands leave the broker alone. A joined command hosts its own broker for its
+leased children so a deeper invocation inherits the tighter deadline too.
 
 ## Protocol version 1
 
@@ -117,7 +123,11 @@ slot under the cooperative storage contract. It does not request a host
 permit because Oxide does not intercept it.
 
 The broker starts accepting handshakes once the parent publishes the outer
-execution deadline, or explicitly marks execution unbounded. The deadline is
+execution deadline, or explicitly marks execution unbounded. Its non-blocking
+listener uses `std`'s `128`-entry backlog (matching macOS's default
+`kern.ipc.somaxconn`), polls every `10 ms` when idle, and drains pending
+connections in a loop until `WouldBlock` on each wake-up while capping active
+peer workers at `64`. The deadline is
 set once. `remaining_execution_ms` is sampled against that monotonic deadline
 when the response is sent. It is an unsigned integer rounded down, with zero
 meaning no usable time remains and JSON `null` meaning unbounded. Nested
