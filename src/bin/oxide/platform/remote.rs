@@ -390,8 +390,9 @@ fn watched(
     machine: &str,
 ) -> (Result<RunResult, String>, Observed) {
     let (interrupted, outer_ended, windows) = (host.interrupted, host.outer_ended, host.windows);
+    let clock = host.clock;
     let reason = move |started: bool| {
-        let now = Instant::now();
+        let now = clock();
         if windows.inherited.is_some_and(|deadline| now >= deadline) {
             Some(Stop::Deadline)
         } else if interrupted().is_some() {

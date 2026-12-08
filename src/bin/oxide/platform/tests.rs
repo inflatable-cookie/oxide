@@ -226,6 +226,12 @@ struct Fake {
     log: Option<&'static [u8]>,
     requests: RefCell<Vec<(RunRequest, Option<Vec<u8>>)>>,
     fetched: Cell<u32>,
+    /// Tests drive a window past the machine's own progress: `called` once the
+    /// machine holds the request, and `reported_start` once it has said the
+    /// command is running. Both are read from the watch thread, so they are
+    /// atomics rather than cells.
+    called: AtomicBool,
+    reported_start: AtomicBool,
     /// What the machine's compiler probe reports.
     toolchain: Option<&'static str>,
     image: Option<&'static str>,
@@ -242,6 +248,8 @@ impl Fake {
             log: None,
             requests: RefCell::default(),
             fetched: Cell::new(0),
+            called: AtomicBool::new(false),
+            reported_start: AtomicBool::new(false),
             toolchain: Some("rustc 1.100.0"),
             image: None,
             failed_stage: None,
@@ -287,6 +295,7 @@ impl Transport for Fake {
             .as_ref()
             .map(|path| std::fs::read(path).unwrap());
         self.requests.borrow_mut().push((request.clone(), patch));
+        self.called.store(true, Ordering::SeqCst);
         let mut outcome = match &self.script {
             Script::Finish(outcome) => outcome.clone(),
             Script::Unconfirmed => {
@@ -298,6 +307,7 @@ impl Transport for Fake {
             Script::UntilCancelled { started } => {
                 if *started {
                     events(Event::Stage(RunStage::Running));
+                    self.reported_start.store(true, Ordering::SeqCst);
                 }
                 let limit = Instant::now() + Duration::from_secs(20);
                 while !cancelled.load(Ordering::SeqCst) {
@@ -376,7 +386,7 @@ struct Setup<'a> {
     open_pool: Option<&'a dyn Fn() -> Result<Selected, String>>,
     probe: &'a dyn RemoteStateProbe,
     display_lock: Option<&'a dyn DisplayLock>,
-    admission_now: &'a dyn Fn() -> Instant,
+    clock: &'a (dyn Fn() -> Instant + Sync),
     local_release: &'a dyn Fn() -> Result<String, String>,
 }
 
@@ -392,7 +402,7 @@ impl<'a> Setup<'a> {
             open_pool: None,
             probe: &NoRemoteStateProbe,
             display_lock: None,
-            admission_now: &Instant::now,
+            clock: &Instant::now,
             local_release: &|| Ok(LOCAL_RELEASE.to_owned()),
         }
     }
@@ -431,7 +441,7 @@ impl<'a> Setup<'a> {
                 open_pool: self.open_pool,
                 probe: Some(self.probe),
                 display_lock: self.display_lock,
-                admission_now: self.admission_now,
+                clock: self.clock,
                 transport: self.transport,
                 local_release: self.local_release,
                 stdout: &mut stdout,
@@ -563,13 +573,13 @@ fn fixture_lease(store: &Store, key: &SlotKey, admission: Admission<'_>) -> Leas
 
 struct AvailableMemory<'a> {
     gib: u64,
-    probed: Option<&'a Cell<bool>>,
+    probed: Option<&'a AtomicBool>,
 }
 
 impl RemoteStateProbe for AvailableMemory<'_> {
     fn probe(&self, _: &str) -> RemoteLiveState {
         if let Some(probed) = self.probed {
-            probed.set(true);
+            probed.store(true, Ordering::SeqCst);
         }
         RemoteLiveState::Awake {
             labels: Vec::new(),
@@ -596,11 +606,9 @@ fn an_explicit_local_resolution_uses_ordinary_admission() {
     };
     let start = Instant::now();
     let deadline = start + WAIT_SLICE;
-    let polls = Cell::new(0);
+    let polls = AtomicUsize::new(0);
     let clock = || {
-        let poll = polls.get();
-        polls.set(poll + 1);
-        if poll >= 2 {
+        if polls.fetch_add(1, Ordering::SeqCst) >= 2 {
             deadline
         } else {
             start
@@ -609,7 +617,7 @@ fn an_explicit_local_resolution_uses_ordinary_admission() {
     let mut setup = Setup::new(&fake);
     setup.open_pool = Some(&open);
     setup.windows.admission = Some(deadline);
-    setup.admission_now = &clock;
+    setup.clock = &clock;
 
     // The CLI normally handles `local` before dispatch. Exercise Barge's
     // unreserved result with the ordinary pool-opening callback available.
@@ -790,7 +798,7 @@ fn deadline_and_signal_release_placement_state() {
     let mut setup = Setup::new(&fake);
     setup.open_pool = Some(&open);
     setup.windows.admission = Some(deadline);
-    setup.admission_now = &expire_waiter;
+    setup.clock = &expire_waiter;
     let ran = setup.run(&fixture, &command);
     assert_eq!(ran.code(), 124);
     let (active, state) = permit_snapshot(&store);
@@ -811,7 +819,7 @@ fn deadline_and_signal_release_placement_state() {
     let mut setup = Setup::new(&fake);
     setup.open_pool = Some(&open);
     setup.windows.admission = Some(deadline);
-    setup.admission_now = &expire_grant;
+    setup.clock = &expire_grant;
     let ran = setup.run(&fixture, &command);
     assert_eq!(ran.code(), 124);
     let (active, state) = permit_snapshot(&store);
@@ -838,17 +846,23 @@ fn a_live_state_denial_keeps_the_filter_detail() {
     }));
     let fake = Fake::exits(0);
     let mut setup = Setup::new(&fake);
-    let probed = Cell::new(false);
+    let probed = AtomicBool::new(false);
     let start = Instant::now();
     let deadline = start + Duration::from_secs(1);
-    let expire_filtered = || if probed.get() { deadline } else { start };
+    let expire_filtered = || {
+        if probed.load(Ordering::SeqCst) {
+            deadline
+        } else {
+            start
+        }
+    };
     let probe = AvailableMemory {
         gib: 1,
         probed: Some(&probed),
     };
     setup.probe = &probe;
     setup.windows.admission = Some(deadline);
-    setup.admission_now = &expire_filtered;
+    setup.clock = &expire_filtered;
     let ran = setup.run(&fixture, &invocation("check", &["--platform", FOREIGN]));
     assert_eq!(ran.code(), 124);
     assert!(ran
@@ -3631,19 +3645,36 @@ fn signals_and_the_admission_window_cancel_a_machine() {
     fixture.machine(FOREIGN);
     let check = invocation("check", &["--platform", FOREIGN]);
 
-    let started = AtomicUsize::new(0);
-    let interrupted = || (started.fetch_add(1, Ordering::SeqCst) >= 6).then_some(libc::SIGINT);
+    // A signal after the machine has reported the command running cancels it;
+    // the fake machine's own report is the trigger, never a poll count.
     let fake = Fake::new(Script::UntilCancelled { started: true });
+    let reported = &fake.reported_start;
+    let interrupted = || reported.load(Ordering::SeqCst).then_some(libc::SIGINT);
     let mut setup = Setup::new(&fake);
     setup.interrupted = &interrupted;
     let ran = setup.run(&fixture, &check);
     assert_eq!(ran.code(), 130, "{}", ran.stderr);
+    assert_eq!(fake.requests.borrow().len(), 1);
     assert_eq!(fixture.leases(), 0);
 
-    // Still preparing when the window closes: the admission deadline.
+    // Still preparing when the window closes: the admission deadline. The
+    // window is an hour away in real time and closes once the machine holds
+    // the request, so a slow host cannot spend the window before the machine
+    // is reached and a fast one does not wait for it.
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(3600);
     let fake = Fake::new(Script::UntilCancelled { started: false });
+    let called = &fake.called;
+    let clock = || {
+        if called.load(Ordering::SeqCst) {
+            deadline
+        } else {
+            start
+        }
+    };
     let mut setup = Setup::new(&fake);
-    setup.windows.admission = Some(Instant::now() + Duration::from_secs(5));
+    setup.windows.admission = Some(deadline);
+    setup.clock = &clock;
     let ran = setup.run(&fixture, &check);
     assert_eq!(ran.code(), 124, "{}", ran.stderr);
     assert_eq!(fake.requests.borrow().len(), 1);
@@ -3697,17 +3728,36 @@ fn a_delayed_nested_run_gets_only_what_is_left_of_the_outer_deadline() {
 #[test]
 fn the_outer_deadline_cancels_the_machine() {
     // Before the command starts it is the admission deadline; once it is
-    // running, the execution budget.
+    // running, the execution budget. The window is a whole hour away in real
+    // time and the clock jumps past it at a point the machine itself reports,
+    // so neither assertion depends on how long the host spends before the
+    // machine is reached.
     for (started, code) in [(false, 124), (true, 125)] {
         let fixture = Fixture::new();
         fixture.machine(FOREIGN);
         let record = fixture.root.join("result.json");
         budget::clear();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(3600);
         budget::cap_to_outer(deadline).unwrap();
         let fake = Fake::new(Script::UntilCancelled { started });
+        // The window closes once the machine holds the request, or once it has
+        // reported the command running; which one is the case under test.
+        let reached = if started {
+            &fake.reported_start
+        } else {
+            &fake.called
+        };
+        let clock = || {
+            if reached.load(Ordering::SeqCst) {
+                deadline
+            } else {
+                start
+            }
+        };
         let mut setup = Setup::new(&fake);
         setup.windows = Windows::current();
+        setup.clock = &clock;
         let ran = setup.run(
             &fixture,
             &invocation(
@@ -3720,8 +3770,7 @@ fn the_outer_deadline_cancels_the_machine() {
                 ],
             ),
         );
-        assert!(Instant::now() >= deadline);
-        assert_eq!(ran.code(), code, "{}", ran.stderr);
+        assert_eq!(ran.code(), code, "{}: {}", started, ran.stderr);
         assert_eq!(fake.requests.borrow().len(), 1);
         assert_eq!(
             recorded(&record).outcome,
@@ -3808,18 +3857,16 @@ fn a_full_machine_is_waited_for_within_admission() {
     let mut setup = Setup::new(&fake);
     let start = Instant::now();
     let deadline = start + Duration::from_secs(1);
-    let rounds = Cell::new(0);
+    let rounds = AtomicUsize::new(0);
     let clock = || {
-        let round = rounds.get();
-        rounds.set(round + 1);
-        if round >= 2 {
+        if rounds.fetch_add(1, Ordering::SeqCst) >= 2 {
             deadline
         } else {
             start
         }
     };
     setup.windows.admission = Some(deadline);
-    setup.admission_now = &clock;
+    setup.clock = &clock;
     let ran = setup.run(&fixture, &check);
     assert_eq!(ran.code(), 124, "{}", ran.stderr);
     assert_eq!(ran.stderr.matches(waiting).count(), 1, "{}", ran.stderr);
