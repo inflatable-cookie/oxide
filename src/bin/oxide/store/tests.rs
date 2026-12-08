@@ -3790,6 +3790,91 @@ fn a_legacy_match_past_the_first_batch_refuses_and_the_next_command_reuses_it() 
 }
 
 #[test]
+fn churn_requeues_the_existing_ticket_and_eventually_grants() {
+    crate::budget::clear();
+    let (root, store, key) = lease_fixture("churn-requeue");
+    CHURN_TEST.set(3);
+    let mut waits = WaitAccounting::default();
+    let acquired = store
+        .acquire_excluding(
+            &key,
+            Profile::Quick,
+            false,
+            &std::collections::BTreeSet::new(),
+            None,
+            &mut waits,
+            Admission::Independent,
+        )
+        .unwrap();
+    let Acquired::Lease(lease) = acquired else {
+        panic!("expected a lease after churn settles")
+    };
+    assert!(store.load().unwrap().tickets.is_empty());
+    assert_eq!(CHURN_TEST.get(), 0);
+    assert!(
+        waits.summary_suffix().is_some(),
+        "churn must return to the queue"
+    );
+    store.release(lease, None).unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn persistent_churn_hits_the_requeue_cap_and_removes_the_ticket() {
+    crate::budget::clear();
+    let (root, store, key) = lease_fixture("churn-cap");
+    CHURN_TEST.set(4);
+    let mut waits = WaitAccounting::default();
+    let result = store.acquire_excluding(
+        &key,
+        Profile::Quick,
+        false,
+        &std::collections::BTreeSet::new(),
+        None,
+        &mut waits,
+        Admission::Independent,
+    );
+    let Err(error) = result else {
+        panic!("persistent churn must hit its cap")
+    };
+    assert!(error.contains("kept changing"), "{error}");
+    assert_eq!(CHURN_TEST.get(), 0);
+    assert!(store.load().unwrap().tickets.is_empty());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn churn_does_not_extend_the_admission_budget() {
+    crate::budget::clear();
+    let (root, store, key) = lease_fixture("churn-budget");
+    crate::budget::install(crate::budget::Options {
+        admission: Some(Duration::from_millis(500)),
+        execution: None,
+        events: None,
+    })
+    .unwrap();
+    CHURN_TEST.set(1000);
+    let mut waits = WaitAccounting::default();
+    let acquired = store
+        .acquire_excluding(
+            &key,
+            Profile::Quick,
+            false,
+            &std::collections::BTreeSet::new(),
+            None,
+            &mut waits,
+            Admission::Independent,
+        )
+        .unwrap();
+    assert!(matches!(acquired, Acquired::AdmissionExpired));
+    assert!(CHURN_TEST.get() < 1000, "the budget expired during churn");
+    assert!(store.load().unwrap().tickets.is_empty());
+    CHURN_TEST.set(0);
+    crate::budget::clear();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn a_slot_plan_retries_when_its_control_state_is_replaced() {
     use std::cell::RefCell;
     use std::rc::Rc;

@@ -75,6 +75,7 @@ pub(super) struct OriginFile<T = Built> {
 #[derive(Debug)]
 pub(super) enum Wait {
     Queue(usize),
+    Churn,
     HostLimit(usize),
     Checkout,
     Clean,
@@ -105,7 +106,7 @@ impl Wait {
 
     pub(super) fn category(&self) -> WaitCategory {
         match self {
-            Self::Queue(_) => WaitCategory::Queue,
+            Self::Queue(_) | Self::Churn => WaitCategory::Queue,
             Self::HostLimit(_) => WaitCategory::HostLimit,
             Self::Checkout => WaitCategory::Checkout,
             Self::Clean => WaitCategory::Clean,
@@ -122,6 +123,7 @@ impl Wait {
             Self::Queue(position) => {
                 format!("earlier unblocked oxide commands (position {position})")
             }
+            Self::Churn => "the pool to settle".to_owned(),
             Self::HostLimit(active) => {
                 format!("a build slot ({active} of {max_active} host-wide in use)")
             }
@@ -493,6 +495,8 @@ pub(super) struct ClaimedRecord {
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static CHURN_TEST: Cell<usize> = const { Cell::new(0) };
+    static CHURN_BOUND_TEST: Cell<bool> = const { Cell::new(false) };
     pub(super) static BEFORE_SLOT_RECHECK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     pub(super) static BEFORE_PERMIT_RECHECK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
@@ -1330,6 +1334,7 @@ impl Store {
         // The sleep behind the last blocked attempt. It ends when the next
         // attempt starts, exactly where the `waited` accounting ends it.
         let mut sleeping = None;
+        let mut churn_requeues = 0;
         loop {
             // End the polling interval before doing any admission work. A
             // slow attempt that finally grants must count as work, even
@@ -1383,6 +1388,15 @@ impl Store {
                     return Ok(Acquired::Lease(lease));
                 }
                 Ok(Err(wait)) => {
+                    if matches!(wait, Wait::Churn) {
+                        churn_requeues += 1;
+                        if churn_requeues > 3 {
+                            self.remove_ticket(ticket)?;
+                            return Err(
+                                "the pool or queue kept changing while preparing a slot".to_owned()
+                            );
+                        }
+                    }
                     if matches!(permit, Permit::Reserved) {
                         // Storage could not take over yet. Let other builds
                         // have the permit while retaining this wait ticket.
@@ -1538,7 +1552,9 @@ impl Store {
                 Readiness::Wait(wait) => return Ok(Err(wait)),
                 Readiness::Ready(state, readiness) => (state, readiness),
                 Readiness::Retry => {
-                    Self::wait_for_changed_slot(started)?;
+                    if Self::slot_retry_wait(started)? {
+                        return Ok(Err(Wait::Churn));
+                    }
                     if attempt.independent_limit().is_some() {
                         if let Some(wait) = self.queued_behind_live_ticket(ticket)? {
                             return Ok(Err(wait));
@@ -1602,6 +1618,16 @@ impl Store {
                 reserve: request.as_ref().and_then(|request| request.reserve_bytes),
             };
             #[cfg(test)]
+            CHURN_TEST.with(|count| {
+                let remaining = count.get();
+                if remaining > 0 {
+                    count.set(remaining - 1);
+                    let state = self.load().expect("read test control state");
+                    self.save(&state).expect("replace test control state");
+                    CHURN_BOUND_TEST.set(true);
+                }
+            });
+            #[cfg(test)]
             BEFORE_SLOT_RECHECK.with(|hook| {
                 if let Some(hook) = hook.take() {
                     hook();
@@ -1639,13 +1665,36 @@ impl Store {
                 }
                 None => {}
             }
-            Self::wait_for_changed_slot(started)?;
+            if Self::slot_retry_wait(started)? {
+                return Ok(Err(Wait::Churn));
+            }
             if attempt.independent_limit().is_some() {
                 if let Some(wait) = self.queued_behind_live_ticket(ticket)? {
                     return Ok(Err(wait));
                 }
             }
         }
+    }
+
+    // Yield to the outer FIFO poll after a bounded preparation attempt. Budgeted
+    // commands keep waiting until their own deadline, rather than this backstop.
+    fn slot_retry_wait(started: Instant) -> Result<bool, String> {
+        if crate::budget::admission_expired() {
+            return Err("the admission budget expired while preparing a slot".to_owned());
+        }
+        if process::received_signal().is_some() {
+            return Err("interrupted while preparing an Oxide slot".to_owned());
+        }
+        #[cfg(test)]
+        let elapsed = started.elapsed() >= crate::budget::UNBUDGETED_LOCK_BOUND
+            || CHURN_BOUND_TEST.replace(false);
+        #[cfg(not(test))]
+        let elapsed = started.elapsed() >= crate::budget::UNBUDGETED_LOCK_BOUND;
+        if elapsed && crate::budget::admission_deadline().is_none() {
+            return Ok(true);
+        }
+        std::thread::sleep(crate::budget::clamp(Duration::from_millis(10)));
+        Ok(false)
     }
 
     fn wait_for_changed_slot(started: Instant) -> Result<(), String> {

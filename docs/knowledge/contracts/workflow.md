@@ -287,6 +287,13 @@ At the project slot cap, Oxide first prefers taking over an idle compatible slot
 
 ### Choosing a slot and waiting
 
+When a slot preparation keeps racing pool or queue changes for 120 seconds,
+an unbudgeted command yields back to the FIFO poll with its existing ticket.
+It may yield three times per command; a fourth such attempt fails rather than
+livelock. This includes preparation at the host permit limit. A command with
+an admission budget instead waits until that budget expires; signals interrupt
+both paths.
+
 1. This checkout's last slot, if idle and compatible (preserving per-checkout affinity).
 2. Another checkout's idle compatible slot with a trusted compile origin, free
    record lock and free Barge hold, after the [freshness gate](#cross-checkout-freshness)
