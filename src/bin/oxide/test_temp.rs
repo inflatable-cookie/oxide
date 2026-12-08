@@ -370,9 +370,11 @@ mod tests {
                 .and_then(Path::parent)
                 .map(|dir| dir.join("oxide"))
         } else {
-            // Leased Oxide runs set `CARGO_BUILD_BUILD_DIR=<slot>/build`, so the unit-test
-            // executable lives under `<slot>/build/<rel>/build/<pkg>/<hash>/out/<bin>`
-            // while final binaries sit in `<target>/<rel>/oxide` (`<slot>/test-target` by default).
+            // Cargo 1.100 layout v2 places unit-test binaries under
+            // `<root>/<rel>/build/<pkg>/<hash>/out/<bin>`. In monolithic builds
+            // `<root>` is `<target>`, so `oxide` sits in `<dir>/oxide`; when Oxide
+            // separates `CARGO_BUILD_BUILD_DIR=<slot>/build`, `<root>` is `build/`
+            // and final binaries sit in `<target>/<rel>/oxide` (`<slot>/test-target`).
             let profile_dir = exe
                 .parent()
                 .filter(|dir| dir.file_name() == Some(OsStr::new("out")))
@@ -382,17 +384,26 @@ mod tests {
                 .filter(|dir| dir.file_name() == Some(OsStr::new("build")))
                 .and_then(Path::parent);
             profile_dir.and_then(|dir| {
-                let outer_build = dir
-                    .ancestors()
-                    .skip(1)
-                    .find(|ancestor| ancestor.file_name() == Some(OsStr::new("build")))?;
-                let rel = dir.strip_prefix(outer_build).ok()?;
-                if let Some(target_dir) = cargo_target_dir {
-                    Some(Path::new(target_dir).join(rel).join("oxide"))
+                let nearest_root = dir.ancestors().skip(1).find(|ancestor| {
+                    matches!(
+                        ancestor.file_name().and_then(OsStr::to_str),
+                        Some("target" | "build")
+                    )
+                });
+                let separated_build = nearest_root
+                    .filter(|root| root.file_name() == Some(OsStr::new("build")))
+                    .filter(|_| !cargo_target_dir.is_some_and(|td| dir.starts_with(td)));
+                if let Some(outer_build) = separated_build {
+                    let rel = dir.strip_prefix(outer_build).ok()?;
+                    if let Some(target_dir) = cargo_target_dir {
+                        Some(Path::new(target_dir).join(rel).join("oxide"))
+                    } else {
+                        outer_build
+                            .parent()
+                            .map(|slot| slot.join("test-target").join(rel).join("oxide"))
+                    }
                 } else {
-                    outer_build
-                        .parent()
-                        .map(|slot| slot.join("test-target").join(rel).join("oxide"))
+                    Some(dir.join("oxide"))
                 }
             })
         };
@@ -426,14 +437,35 @@ mod tests {
         std::fs::create_dir_all(stale_checkout.parent().unwrap()).unwrap();
         std::fs::write(&stale_checkout, b"stale").unwrap();
 
-        // 1. Standard target/<profile>/deps layout resolves <target>/<profile>/oxide only.
+        // 1. Monolithic checkout/custom target layouts (both v1 `deps/` and v2 `build/.../out/`)
+        //    resolve `<target>/<profile>/oxide` only, even under an ancestor named `build`.
         let std_target_bin = root.join("checkout/target/debug/oxide");
-        let std_exe = root.join("checkout/target/debug/deps/oxide-1234");
-        assert_eq!(resolve_runner_exe(&std_exe, None).unwrap(), std_target_bin);
-        let missing_custom_exe = root.join("custom/target/debug/deps/oxide-1234");
+        let std_deps_exe = root.join("checkout/target/debug/deps/oxide-1234");
+        let std_v2_exe = root.join("checkout/target/debug/build/oxide-storage/abcd/out/oxide-abcd");
+        assert_eq!(
+            resolve_runner_exe(&std_deps_exe, None).unwrap(),
+            std_target_bin
+        );
+        assert_eq!(
+            resolve_runner_exe(&std_v2_exe, None).unwrap(),
+            std_target_bin
+        );
+
+        let repo_under_build_bin = root.join("build/repo/target/debug/oxide");
+        let repo_under_build_exe =
+            root.join("build/repo/target/debug/build/oxide-storage/abcd/out/oxide-abcd");
+        std::fs::create_dir_all(repo_under_build_bin.parent().unwrap()).unwrap();
+        std::fs::write(&repo_under_build_bin, b"repo-under-build").unwrap();
+        assert_eq!(
+            resolve_runner_exe(&repo_under_build_exe, None).unwrap(),
+            repo_under_build_bin
+        );
+
+        let missing_custom_exe =
+            root.join("custom/out/debug/build/oxide-storage/abcd/out/oxide-abcd");
         let err = resolve_runner_exe(&missing_custom_exe, None).unwrap_err();
         assert!(
-            err.contains("custom/target/debug/oxide"),
+            err.contains("custom/out/debug/oxide"),
             "expected missing custom target error, got: {err}"
         );
 
