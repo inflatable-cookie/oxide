@@ -33,6 +33,7 @@ mod child_temp;
 mod clean;
 mod cli;
 mod config;
+mod cross;
 mod describe;
 mod freshness;
 mod guidance;
@@ -79,6 +80,9 @@ USAGE:
     oxide <check|test|clippy|build|run> [budget options] [--profile quick|debug|release] [--no-dep-debug] [cargo args] [-- args]
     oxide <check|test|clippy|nextest run> [--platform <os-arch|os-any|any>] [--run-result <path>] [cargo args]
                                          verify on another platform through Barge, or record the result
+    oxide build --target <triple> [--glibc <x.y>] [cargo args]
+                                         cross-build; --glibc uses cargo-zigbuild with that floor
+    oxide targets --json                 toolchain, installed targets and zigbuild readiness
     oxide <other cargo command> [args]   passed to Cargo; leased when it can build
     oxide exec [budget options] [--manifest-path <Cargo.toml>] [--profile quick|debug|release] [--output <member>]... -- <command> [args]
                                          run a tool that calls Cargo itself, leased
@@ -270,6 +274,12 @@ fn run(args: &[OsString]) -> Result<u8, String> {
                 }
             }
         }
+        if class == Class::Modelled {
+            let mut stripped = kept.clone();
+            if cli::take_value_flag(&mut stripped, cross::GLIBC).is_ok() {
+                kept = stripped;
+            }
+        }
         let mut forwarded = Vec::with_capacity(kept.len() + 1);
         forwarded.push(first.clone());
         forwarded.extend(kept);
@@ -292,7 +302,8 @@ fn run(args: &[OsString]) -> Result<u8, String> {
     // One pre-effect hand-off check (oxide#122), after help, version, list and
     // toolchain handling. Leased commands do this in the runner once their
     // budgets and session membership are known.
-    if !leased && class != Class::Plain {
+    // `targets` reads no pool state, so it needs no hand-off.
+    if !leased && !matches!(class, Class::Plain | Class::Targets) {
         if let Some(code) = handoff::preflight(false) {
             return Ok(code);
         }
@@ -302,6 +313,7 @@ fn run(args: &[OsString]) -> Result<u8, String> {
         Class::Status => status::run(rest),
         Class::Pool => removable::run(rest),
         Class::Outputs => outputs::run(rest),
+        Class::Targets => cross::run(rest),
         Class::Clean => clean::run(rest),
         Class::Init => adopt::run_init(rest),
         Class::New => adopt::run_new(rest),

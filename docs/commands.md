@@ -11,7 +11,7 @@
 | Plain passthrough | `fmt`, `tree`, `metadata`, `add`, `remove`, `update`, `fetch`, `package`, `publish`, `install` and similar | Runs plain Cargo with no lease. |
 | Exact passthrough | `deny`, `audit`, `outdated`, `machete` | Replaces itself with your Cargo, with the same arguments, directory, environment and exit status. |
 | Extended | `init`, `new`, `clean` | Cargo's behaviour plus Oxide's step. See [getting started](getting-started.md) and [clean](#oxide-clean). |
-| Oxide-owned | `exec`, `status`, `pool`, `outputs` | Oxide's own commands, described below. |
+| Oxide-owned | `exec`, `status`, `pool`, `outputs`, `targets` | Oxide's own commands, described below. |
 
 Two rules apply everywhere:
 
@@ -57,6 +57,20 @@ macOS and Linux, a leased `oxide` call inside another leased command shares the
 outer host build permit and gets its own slot. Its admission and execution each
 use the tighter of their own budget and the outer execution time left. Help,
 passthrough and inspection commands do not join.
+
+## Cross builds
+
+```sh
+oxide targets --json
+oxide build --release --target aarch64-unknown-linux-gnu --glibc 2.35
+```
+
+- `--target` builds into `target/<triple>/<profile>`, as with Cargo.
+- `--glibc <x.y>` builds a `*-linux-gnu` target with that glibc floor, through [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild) and [zig](https://ziglang.org/). It works on `build` only.
+- Before taking a slot, `oxide build --target` checks that the toolchain this directory uses has the target, and with `--glibc` that zig and cargo-zigbuild are present. A refusal names the fix, such as `rustup target add --toolchain <name> <triple>`. Oxide installs nothing.
+- Each glibc floor and tool version has its own build slot and compiler cache entries, so its first build is cold.
+- Build floored binaries with `--glibc`. With the compiler cache on, `oxide exec -- cargo zigbuild` and `oxide zigbuild` can return an executable built for another floor.
+- `oxide targets --json` reports the toolchain, its installed targets and whether `--glibc` is available. It reads only. The shape is in the [workflow contract](knowledge/contracts/workflow.md#oxide-targets---json).
 
 ## Platform runs
 

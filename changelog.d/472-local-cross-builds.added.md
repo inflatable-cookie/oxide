@@ -1,0 +1,1 @@
+`oxide build --target <triple> --glibc <x.y>` builds Linux binaries with a glibc floor in its own slots and cache entries, cross builds with a missing target or tool refuse before taking a slot, and `oxide targets --json` reports readiness.

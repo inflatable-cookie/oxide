@@ -37,7 +37,7 @@ into six classes; the exact lists are in [`cli.rs`](../../../src/bin/oxide/cli.r
 | Plain passthrough | Non-building built-ins such as `fmt`, `tree`, `metadata`, `add`, `update`, `fetch`, `locate-project`, `help`, `package`, `publish`, `install` | Plain Cargo, no lease. |
 | Exact passthrough | `deny`, `audit`, `outdated`, `machete` | Oxide replaces itself with the caller's Cargo: same arguments, directory, environment, streams and exit status. No slot, pool, adoption or recipe. |
 | Extended built-ins | `init`, `new`, `clean` | Cargo's command plus Oxide's step. See [adoption](#adoption-oxide-init-and-oxide-new) and [clean](#clean). |
-| Oxide-owned | `status`, `pool`, `outputs`, `exec` | Oxide semantics. `exec` runs a tool that calls Cargo under a lease. |
+| Oxide-owned | `status`, `pool`, `outputs`, `exec`, `targets` | Oxide semantics. `exec` runs a tool that calls Cargo under a lease. `targets` reads [cross-target readiness](#oxide-targets---json). |
 
 Rules:
 
@@ -245,8 +245,9 @@ At the project slot cap, Oxide first prefers taking over an idle compatible slot
   Outside Git, the canonical workspace root is used, with no cross-checkout reuse.
 - **Slot key:** the repository identity digest; recipe (`quick:dev-recipe-2`,
   `debug:dev-recipe-2`, `release`, or `quick:dev-recipe-2:no-dep-debug`);
-  digest of `rustc -vV` from `RUSTC` or `rustc` in the caller's working
-  directory; explicit target, else `CARGO_BUILD_TARGET`, else the compiler's
+  for a [`--glibc` build](#cross-builds), the glibc floor and the zig and
+  cargo-zigbuild versions; digest of `rustc -vV` from `RUSTC` or `rustc` in the
+  caller's working directory; explicit target, else `CARGO_BUILD_TARGET`, else the compiler's
   host; the `default` codegen backend; output destination facts; and the
   effective incremental discriminator. Oxide does not select or pin a
   toolchain. `rustup` does.
@@ -496,6 +497,94 @@ other threads counts only while the command waits for it.
    `llvm-cov report`/`show`; unclassified leased tools say `tool`.
    `OXIDE_TRACE_RELEASE=1` adds phase lines on
    stderr for closeout diagnosis.
+
+## Cross builds
+
+`oxide build --target <triple>` is a leased local build. Outputs are at
+`target/<triple>/<profile>`.
+
+### The `--glibc` recipe
+
+- `--glibc <major.minor>` is Oxide's, on `build` only, with exactly one
+  `*-linux-gnu` `--target`. `run` and every other modelled command or building
+  built-in refuse it before any effect. An external subcommand keeps its own
+  `--glibc`.
+- Cargo runs as `cargo zigbuild` with `--target <triple>.<x.y>`. Output
+  placement, the slot key's target and output receipts use the plain triple.
+- The floor, the zig version and the cargo-zigbuild version are one recipe
+  identity. It is part of the slot key, so a zigbuild slot is never shared with
+  a plain build or another floor. It is also `KACHE_KEY_SALT`: Kache's key
+  leaves out the linker path, where the floor lives, and without the salt it can
+  restore another floor's executable. Each new identity therefore builds cold,
+  host build scripts and procedural macros included.
+- zig is `CARGO_ZIGBUILD_ZIG_PATH`, else `zig` on `PATH`. Oxide pins it for
+  cargo-zigbuild, which would otherwise prefer `python -m ziglang`.
+- `oxide exec -- cargo zigbuild` and `oxide zigbuild` are ordinary leased tools.
+  They get neither separation: with Kache on, builds that differ only in glibc
+  floor can receive each other's executables. Use `oxide build --glibc`.
+
+### Readiness before a lease
+
+`oxide build` with a plain-triple `--target` checks readiness before it opens a
+pool or takes a slot, and refuses with exit 1, naming each missing item and its
+fix. Nothing is installed; the `rustc` queries run with
+`RUSTUP_AUTO_INSTALL=0`.
+
+- The compiler is `RUSTC`, else `CARGO_BUILD_RUSTC`, else `rustc`, in the
+  inherited directory and environment, so rustup honours `RUSTUP_TOOLCHAIN`,
+  overrides and `rust-toolchain.toml` as the build would. `--manifest-path`
+  moves none of them.
+- The target is installed when its `target-libdir` holds `libcore`. The check is
+  skipped where a build may supply its own: a nightly or dev compiler,
+  `RUSTC_BOOTSTRAP`, or `--sysroot` in `RUSTFLAGS`. Without `--glibc`, a query
+  that cannot answer is left for Cargo to report; with it, Oxide refuses.
+- With `--glibc`, zig and cargo-zigbuild must also be found and report a
+  version. cargo-zigbuild is searched for as Cargo does: `$CARGO_HOME/bin`
+  first when `PATH` does not name it. `CARGO_TARGET_<TRIPLE>_LINKER` must be
+  unset, because cargo-zigbuild would keep that linker and drop the floor.
+- JSON target specifications, target paths, `CARGO_BUILD_TARGET` alone and
+  commands other than `build` are not checked.
+
+### `oxide targets --json`
+
+An inspection command: no pool, lock, lease, session or install. Run it from the
+directory the build would run in. The shape is versioned as `oxide.targets/1`; a
+change that removes or redefines a field changes the version, and consumers
+ignore fields they do not know.
+
+```json
+{
+  "schema": "oxide.targets/1",
+  "toolchain": {
+    "name": "1.100.0-aarch64-apple-darwin",
+    "release": "1.100.0",
+    "host": "aarch64-apple-darwin",
+    "sysroot": "/Users/me/.rustup/toolchains/1.100.0-aarch64-apple-darwin"
+  },
+  "targets": ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu"],
+  "zigbuild": {
+    "available": true,
+    "zig": {"path": "/opt/homebrew/bin/zig", "version": "0.17.1"},
+    "cargo_zigbuild": {"path": "/opt/homebrew/bin/cargo-zigbuild", "version": "0.24.1"},
+    "targets": ["aarch64-unknown-linux-gnu"],
+    "missing": []
+  }
+}
+```
+
+- `toolchain.name` is the rustup toolchain, or `null` when the sysroot is not
+  one rustup installed.
+- `targets` lists, sorted, every target whose standard library the toolchain
+  holds, the host included.
+- `zigbuild.available` is true when both tools answer. Otherwise the absent
+  tool is `null`, and `missing` holds `{"tool", "reason", "fix"}` entries, with
+  `tool` being `zig` or `cargo-zigbuild`. `fix` is advice for a person.
+- `zigbuild.targets` lists the targets ready for `--glibc`: installed
+  `*-linux-gnu` targets with no linker variable set, and empty when unavailable.
+  A listed target says nothing about whether the workspace's C dependencies
+  will cross-compile.
+- Exit 0 means a report was produced, ready or not. A toolchain that cannot be
+  queried, for example one that is not installed, exits 1 with no JSON.
 
 ## Platform runs
 
