@@ -32,7 +32,7 @@ Oxide refuses these before doing anything, because it places build output itself
 | `debug` | Stepping through code in a debugger | Full debug info for every unit, including build scripts. |
 | `release` | Production builds | Your project's own `release` profile. |
 
-`quick` and `debug` set Cargo's `dev` profile through environment variables. Output lands in `target/debug/`, and `test` inherits the recipe. `bench` keeps Cargo's release-based default unless you select a quick or debug recipe explicitly.
+`quick` and `debug` set Cargo's `dev` profile through environment variables. Builds publish to `target/debug/`. Local leased `test` and `nextest run` keep the binaries they run in their slot, and `--no-run` publishes to the checkout. `bench` keeps Cargo's release-based default unless you select a quick or debug recipe explicitly.
 
 Use `oxide build --no-dep-debug` to keep workspace file and line numbers while omitting dependency debug information. Dependency frames can still appear, but may lose source locations. The flag works on `quick` leased Cargo commands. External Cargo subcommands need to accept and apply Cargo's `--config` option. `--profile debug`, `--profile release`, `--release` and `oxide exec` refuse the flag. The opt-in has its own build slots and still writes final outputs to `target/debug/`.
 
@@ -95,7 +95,7 @@ oxide exec --manifest-path crates/app/Cargo.toml -- ./scripts/package.sh
 
 - Oxide's options come before `--`. For a local run, everything after `--` is run exactly as given, without a shell.
 - `--profile` picks the slot and recipe only. The tool still chooses its own dev or release build.
-- Final outputs go to `<workspace>/target`, or to the profile links in a converted checkout (see [configuration](configuration.md#owned-outputs)). `--output <member>` declares the complete set of output directories. If you leave it out, Oxide derives the set from the checkout's recorded output receipt.
+- Final outputs go to `<workspace>/target`, or to the profile links in a converted checkout (see [configuration](configuration.md#owned-outputs)). `--output <member>` declares the complete set of output directories. Without a declaration, Oxide derives the set from the checkout's output receipt. Direct Cargo test runs with implicit placement use their slot for final binaries.
 - A tool that passes its own `--target` needs a matching `--output <triple>/debug` or `--output <triple>/release`.
 - The tool leads its own process group. Oxide holds the slot until that group is empty. Ctrl-C and termination signals reach the whole group.
 - On macOS and Linux an independent `exec` yields its host build permit after the tool starts. Nested Oxide builds borrow one shared permit through the session, waiting if the host is at its limit. The last nested build returns it. Direct Cargo calls made by the tool do not participate in permit borrowing.

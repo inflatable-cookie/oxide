@@ -308,6 +308,44 @@ impl Invocation {
             self.profile.recipe_key()
         }
     }
+
+    /// The arguments of a test command whose Cargo invocation is visible.
+    pub(crate) fn test_args(&self) -> Option<&[OsString]> {
+        let args = if self.command == "exec" {
+            let (program, args) = self.tool.split_first()?;
+            if std::path::Path::new(program).file_name() != Some(OsStr::new("cargo")) {
+                return None;
+            }
+            if let Some(toolchain) = args
+                .first()
+                .and_then(|arg| arg.to_str())
+                .and_then(|arg| arg.strip_prefix('+'))
+            {
+                if toolchain.is_empty() {
+                    return None;
+                }
+                &args[1..]
+            } else {
+                args
+            }
+        } else {
+            &self.cargo_args
+        };
+        let command = args.first()?.to_str()?;
+        (command == "test" || (command == "nextest" && verifies(command, args))).then_some(args)
+    }
+
+    /// Running tests need the same final binaries throughout the lease.
+    pub(crate) fn uses_slot_test_target(&self) -> bool {
+        self.test_args().is_some_and(|args| {
+            self.declared_outputs.is_empty()
+                && !args
+                    .iter()
+                    .take_while(|arg| *arg != "--")
+                    .any(|arg| arg == "--no-run")
+                && refuse_storage_overrides(args).is_ok()
+        })
+    }
 }
 
 /// Remove the Oxide flag from Cargo options while preserving all trailing args.
@@ -697,7 +735,7 @@ pub fn refuse_storage_overrides(args: &[OsString]) -> Result<(), String> {
         }
         if text == "--target-dir" || text.starts_with("--target-dir=") {
             return Err(
-                "--target-dir is refused: Oxide places build output (intermediates in its slot, final output in <workspace>/target)"
+                "--target-dir is refused: Oxide places build output (intermediates and final artifacts)"
                     .to_owned(),
             );
         }

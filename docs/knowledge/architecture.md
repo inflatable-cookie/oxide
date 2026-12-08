@@ -119,9 +119,10 @@ These surfaces were deliberately kept in the 2026-12-04 red-pen pass:
    only held slots remain or capacity or ownership cannot be established. Capacity pressure
    produces an actionable refusal and inventory; never delete active or
    uncertain storage or consumer-retained evidence to make room.
-5. **Private final outputs.** Reusing Cargo intermediates must not share
-   `CARGO_TARGET_DIR`, test outputs or cleanup scope between runs. Requested
-   tests still execute and their results remain bound to their run.
+5. **Private test outputs.** Local leased test runs with Oxide-managed
+   placement keep `CARGO_TARGET_DIR` in the held slot. Commands that publish
+   final outputs for a checkout use its shared target and output links.
+   Requested tests still execute and their results remain bound to their run.
 6. **Freshness before reuse.** Cargo remains responsible for unit invalidation.
    Oxide must establish compatible inputs and path identity before reuse; it
    must not rewrite Cargo fingerprints or infer a hit from file counts.

@@ -223,6 +223,40 @@ fn unregistered_owned_root_expires_but_a_hold_protects_it() {
 }
 
 #[test]
+fn expiry_rechecks_checkout_use_after_planning() {
+    let fixture = Fixture::new();
+    let registry = ready_registry(fixture.control()).unwrap();
+    let policy = Policy {
+        ttl_days: 0,
+        now_ms: crate::process::now_ms() + DAY_MS,
+    };
+    let deadline = Instant::now() + SNAPSHOT_TIME;
+    let plan = preview(fixture.control(), &registry, policy, &Pass::until(deadline));
+    assert_eq!(plan.roots.len(), 1);
+
+    // A command can begin preparing while a previously generated plan waits
+    // to apply. It has no Barge output hold until it binds after admission.
+    let queued = fixture.store.lock_output_use(&fixture.checkout).unwrap();
+    let apply = || {
+        apply_plan(
+            &fixture.store,
+            &registry,
+            &plan,
+            policy,
+            Instant::now() + SNAPSHOT_TIME,
+            false,
+        )
+        .unwrap()
+        .not_freed
+    };
+    assert_eq!(apply(), 1);
+    assert!(fixture.root.path.is_dir());
+    drop(queued);
+    assert_eq!(apply(), 0);
+    assert!(!fixture.root.path.exists());
+}
+
+#[test]
 fn unknown_checkout_volume_keeps_the_owned_root() {
     let fixture = Fixture::new();
     let registry = ready_registry(fixture.control()).unwrap();

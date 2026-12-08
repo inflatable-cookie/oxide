@@ -49,8 +49,8 @@ Rules:
   `RUSTUP_TOOLCHAIN=<toolchain> oxide` or a `rust-toolchain` file instead.
 - Oxide injects storage only through environment variables, because child Cargo
   calls inherit them: `CARGO_BUILD_BUILD_DIR` points at the slot,
-  `CARGO_TARGET_DIR` at `<workspace>/target`, and `CARGO_PROFILE_DEV_*` carry the
-  recipe.
+  `CARGO_TARGET_DIR` selects [the final output directory](#final-outputs), and
+  `CARGO_PROFILE_DEV_*` carry the recipe.
 - `oxide <cmd> --help` forwards the caller's whole request to Cargo unchanged —
   `oxide nextest run --help` runs `cargo nextest run --help` — with no storage,
   pool or lease touched. Oxide's own leading budget options are dropped, because
@@ -98,7 +98,8 @@ oxide exec [--manifest-path <Cargo.toml>] [--profile quick|debug|release] [--out
   converted checkout. `--output` declares the tool's complete member set. Without
   it, the set derives from the checkout's committed output receipt. A tool that
   passes its own `--target` needs the matching `<triple>/debug` or
-  `<triple>/release` declaration.
+  `<triple>/release` declaration. Direct Cargo test runs without an output
+  declaration or storage override use the [slot's test target](#final-outputs).
 - The tool leads a recorded process group. The lease is held until the leader
   exits and the group is empty. Ctrl-C and termination signals (INT, TERM, HUP,
   QUIT) are forwarded to the group, and the group is continued after them so a
@@ -305,8 +306,9 @@ At the project slot cap, Oxide first prefers taking over an idle compatible slot
   ledger-idle slot whose Barge root hold is still held by another process (for
   example, a lingering child that kept the inherited descriptor) — is never
   reused, released, evicted or relabelled. The command takes another idle
-  compatible slot or a new one. Two slots of one checkout share
-  `<workspace>/target`, and the latest final artifact wins.
+  compatible slot or a new one. Commands that publish checkout outputs share
+  `<workspace>/target`, and the latest final artifact wins. Each slot used to
+  run tests has its own final binaries.
 - **Caps:** a project holds at most 12 slots (`PROJECT_SLOT_CAP`). At the cap,
   Oxide first reuses an eligible idle compatible slot from another checkout
   (preferring orphaned checkouts, then LRU live checkouts); only when no
@@ -1127,9 +1129,19 @@ proc macros and `oxide run` programs keep the selected build temp.
 
 ## Final outputs
 
-Final outputs are the binaries and artifacts Cargo writes under `target/`. In
-`ephemeral` mode they stay in `<workspace>/target`. In `permanent` mode they move
-to the registered drive, and Oxide owns the links that point there.
+Final outputs are the binaries and artifacts Cargo writes under
+`CARGO_TARGET_DIR`. Checkout outputs stay in `<workspace>/target` in
+`ephemeral` mode. In `permanent` mode, Oxide's profile links point at the
+registered drive.
+
+Local leased `oxide test` and `oxide nextest run` put final test artifacts
+in `<slot>/test-target`, protected by the same exclusive hold as their test
+executables. Cargo can unlink a checkout binary when it publishes a replacement
+from another slot, so integration tests need their own copy for the whole run.
+Test slots are keyed separately from checkout-output slots because test
+executables can embed the path in `CARGO_BIN_EXE_<name>`. Slot eviction reclaims
+these artifacts along with the intermediates. Compile-only `--no-run` keeps
+publishing to the checkout.
 
 - **Layouts.** The current (profile) layout keeps `<checkout>/target` as a real
   directory. Oxide-owned links sit at its profile members (`debug`, `release`,
@@ -1463,10 +1475,9 @@ Dev directory:
   `oxide exec --`. A `CARGO_TARGET_DIR` set on the `oxide exec` call itself does not
   survive. Move it into the tool's own command, with `--target-dir`, or into its
   child environment.
-- **Sibling binaries.** Test executables run from the slot, and final binaries are
-  uplifted to `target/<profile>/`. A test that finds a sibling from `current_exe()`
-  in `deps/` breaks. Use `env!("CARGO_BIN_EXE_<name>")`, or read
-  `$CARGO_TARGET_DIR/<profile>`.
+- **Sibling binaries.** Use `env!("CARGO_BIN_EXE_<name>")` to locate a final
+  binary from an integration test. Cargo builds the test executable and
+  publishes its companion binaries in separate directories.
 - **Throwaway stages.** A stage outside Git, or one whose `.gitignore` cannot
   cover the member links, is an unconverted checkout. It builds into a real local
   `target/`, prints one notice, and needs no preparation. Keep stages under the
