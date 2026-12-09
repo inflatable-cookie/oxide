@@ -430,8 +430,9 @@ fn bounded_with_timeout(
     // The output shares the one deadline the child was given: a grandchild that
     // keeps the pipe open cannot extend the caller's wait past READ_TIMEOUT in
     // total, as a second full bound after the child exited would.
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    let bytes = if let Ok(read) = receiver.recv_timeout(remaining) {
+    let bytes = if let Ok(read) = receive_before(deadline, Instant::now, |remaining| {
+        receiver.recv_timeout(remaining)
+    }) {
         read.map_err(|error| format!("cannot read {program}: {error}"))?
     } else {
         // A process in the group still holds the pipe open. Stop the whole
@@ -446,6 +447,15 @@ fn bounded_with_timeout(
         return Err(format!("{program} exited with {status}"));
     }
     Ok(bytes)
+}
+
+/// Give the pipe only the time left on the child's original deadline.
+fn receive_before<T>(
+    deadline: Instant,
+    now: impl FnOnce() -> Instant,
+    receive: impl FnOnce(Duration) -> T,
+) -> T {
+    receive(deadline.saturating_duration_since(now()))
 }
 
 /// Stop a child that outlived its bound: SIGKILL its whole process group, which
@@ -527,6 +537,28 @@ mod tests {
         fs::remove_dir_all(&dir).expect("remove own fixture");
     }
 
+    #[test]
+    fn output_read_uses_only_the_original_deadline() {
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(1);
+        assert_eq!(
+            receive_before(
+                deadline,
+                || started + Duration::from_millis(600),
+                |left| left
+            ),
+            Duration::from_millis(400)
+        );
+        assert_eq!(
+            receive_before(
+                deadline,
+                || deadline + Duration::from_millis(10),
+                |left| left
+            ),
+            Duration::ZERO
+        );
+    }
+
     /// Regression: after the direct child exited, the output read waited a second
     /// full bound, so a slow command could hold the caller for nearly twice
     /// `READ_TIMEOUT`. The child and its output now share one deadline.
@@ -553,10 +585,9 @@ mod tests {
         );
         let elapsed = started.elapsed();
         assert!(result.is_err(), "the held pipe must be refused");
-        assert!(
-            elapsed < Duration::from_millis(1400),
-            "the output wait ran past the one deadline: {elapsed:?}"
-        );
+        // The controlled-clock test checks the deadline; this ceiling catches
+        // hangs without treating scheduler delays as a deadline violation.
+        assert!(elapsed < Duration::from_secs(15), "{elapsed:?}");
         let pid: i32 = fs::read_to_string(&pidfile)
             .expect("the grandchild's pid")
             .trim()

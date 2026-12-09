@@ -987,6 +987,7 @@ recorded origin differs from the current checkout:
 7. Bounds per snapshot: 64 Git invocations, 60 s of waiting, 16 MiB of stdout and
    200,000 listed files. Each Git call runs with `submodule.recurse=0` and
    `core.fsmonitor=false`. Any bound refuses the slot without a partial fingerprint.
+   Deadline accounting cannot prevent host descheduling from delaying the actual return.
 
 Symlinks are covered as follows. A link to a file is digested by its target's
 content, and a refresh reaches the target, as Cargo does. A link to a directory
@@ -1581,7 +1582,8 @@ itself.
     volume's root, the UUID to match, the volume to be writable and outside the
     boot container, the payload to exist, and the config and ledger to read
     cleanly. Free space is not part of `available`; the reserve is a prune trigger. Each `diskutil` or `plutil` call is bounded
-    by 5 seconds.
+    by one 5-second deadline for the child and its output. Host descheduling can
+    delay the actual return.
   - `unavailable_reason` is `absent`, `identity_mismatch`, `volume_unusable`,
     `metadata_unknown`, `control_missing` or `payload_missing`, or `null` when
     available.
