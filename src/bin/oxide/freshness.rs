@@ -644,14 +644,17 @@ fn run_bounded(
     // One settle window for all three readers, never past the call's own
     // deadline: each wait takes only what remains of the same window, so
     // sequential waits cannot overrun it.
-    let settle_deadline = (Instant::now() + settle_time).min(deadline);
-    let left = || settle_deadline.saturating_duration_since(Instant::now());
     let settling = Instant::now();
-    let out = out_receiver.recv_timeout(left());
-    let err = err_receiver.recv_timeout(left());
-    let written = writer
-        .as_ref()
-        .map(|receiver| receiver.recv_timeout(left()));
+    let (out, err, written) = settle_pipes(
+        deadline,
+        settle_time,
+        Instant::now,
+        |left| out_receiver.recv_timeout(left),
+        |left| err_receiver.recv_timeout(left),
+        writer
+            .as_ref()
+            .map(|receiver| move |left| receiver.recv_timeout(left)),
+    );
     waited = waited.saturating_add(settling.elapsed());
     if Instant::now() > deadline {
         return Err(format!("git {name} did not finish in time"));
@@ -675,6 +678,23 @@ fn run_bounded(
         failed: !status.success() || written.is_err(),
         waited,
     })
+}
+
+/// Give each pipe only what remains of one settlement window, capped by the
+/// original call deadline. The clock is injectable for deadline tests.
+fn settle_pipes<O, E, W>(
+    deadline: Instant,
+    settle_time: Duration,
+    mut now: impl FnMut() -> Instant,
+    out: impl FnOnce(Duration) -> O,
+    err: impl FnOnce(Duration) -> E,
+    written: Option<impl FnOnce(Duration) -> W>,
+) -> (O, E, Option<W>) {
+    let settle_deadline = (now() + settle_time).min(deadline);
+    let out = out(settle_deadline.saturating_duration_since(now()));
+    let err = err(settle_deadline.saturating_duration_since(now()));
+    let written = written.map(|written| written(settle_deadline.saturating_duration_since(now())));
+    (out, err, written)
 }
 
 fn utf8(bytes: Vec<u8>) -> Result<String, String> {
@@ -2404,24 +2424,81 @@ mod tests {
     }
 
     #[test]
+    fn pipe_settlement_shares_the_call_deadline() {
+        use std::cell::Cell;
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(500);
+        let clock = Cell::new(start + Duration::from_millis(400));
+        let observed = settle_pipes(
+            deadline,
+            Duration::from_secs(5),
+            || clock.get(),
+            |left| {
+                clock.set(clock.get() + Duration::from_millis(30));
+                left
+            },
+            |left| {
+                clock.set(clock.get() + Duration::from_millis(70));
+                left
+            },
+            Some(|left| left),
+        );
+        assert_eq!(
+            observed,
+            (
+                Duration::from_millis(100),
+                Duration::from_millis(70),
+                Some(Duration::ZERO)
+            )
+        );
+        clock.set(start);
+        let observed = settle_pipes(
+            deadline,
+            Duration::from_millis(40),
+            || clock.get(),
+            |left| left,
+            |left| left,
+            Some(|left| left),
+        );
+        assert_eq!(
+            observed,
+            (
+                Duration::from_millis(40),
+                Duration::from_millis(40),
+                Some(Duration::from_millis(40))
+            )
+        );
+    }
+
+    #[test]
     fn retained_git_pipe_refuses_within_the_call_deadline() {
-        // An owned helper Git started keeps stdout and stderr open after Git
-        // exits; settlement must stop at the call's deadline, not after it.
+        // Keep the pipes open past the coarse ceiling, but let the test stop
+        // its own background shell without signaling a potentially reused PID.
+        let (dir, stop) = held_pipe_fixture("call-deadline");
+        let done = dir.join("done");
+        let quote = |path: &Path| path.to_string_lossy().replace('\'', "'\\''");
+        let alias = format!(
+            "alias.hold=! (i=0; while [ \"$i\" -lt 300 ] && [ ! -f '{}' ]; do sleep 0.1; i=$((i + 1)); done; : > '{}') &",
+            quote(&stop), quote(&done)
+        );
         let mut git = Git::new();
         git.call_time = Duration::from_millis(500);
         git.settle_time = Duration::from_secs(5);
         let started = Instant::now();
-        let result = git.run(
-            Path::new("/"),
-            &["-c", "alias.hold=!sleep 2 &", "hold"],
-            None,
-        );
+        let result = git.run(Path::new("/"), &["-c", &alias, "hold"], None);
         let elapsed = started.elapsed();
+        fs::write(&stop, "").expect("stop held-pipe child");
+        let cleanup_deadline = Instant::now() + Duration::from_secs(15);
+        while !done.exists() && Instant::now() < cleanup_deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(done.exists(), "held-pipe child did not stop");
+        fs::remove_dir_all(&dir).expect("remove own fixture");
         let error = result.expect_err("a retained pipe must refuse");
         assert!(error.contains("in time"), "{error}");
-        assert!(elapsed >= Duration::from_millis(400), "{elapsed:?}");
-        assert!(elapsed < Duration::from_millis(1500), "{elapsed:?}");
-        assert!(git.waited < Duration::from_millis(1500));
+        // Controlled time checks the shared deadline; this generous ceiling
+        // catches hangs while allowing the host to deschedule the test.
+        assert!(elapsed < Duration::from_secs(15), "{elapsed:?}");
     }
 
     #[test]

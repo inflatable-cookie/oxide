@@ -1,1 +1,1 @@
-Make capacity probe deadline tests deterministic under host contention.
+Make capacity and retained-pipe deadline tests reliable under host contention.
