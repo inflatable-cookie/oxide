@@ -740,6 +740,7 @@ fn resolve(
     let mut first = open_pool.is_some();
     let mut filtered = None;
     let mut shown: Option<Waiting> = None;
+    let mut shown_filtered: Option<String> = None;
     loop {
         if let Some(signal) = (host.interrupted)() {
             return Ok(Resolved::Interrupted(signal));
@@ -803,20 +804,36 @@ fn resolve(
                 continue;
             }
             Resolution::Denied {
-                reason: reason @ DenyReason::MachinesFiltered { .. },
+                reason: DenyReason::MachinesFiltered { detail },
                 ..
             } if request.fallback == Fallback::LocalAllowed => {
                 // Like a full slot, a live filter can clear on the next poll.
-                // Barge reports no queue position for a filtered-only wait.
+                // Barge reports no queue position for a filtered-only wait, so
+                // name each candidate machine and why it doesn't qualify yet,
+                // using the detail Oxide also reports on expiry. Reprint only
+                // when the reasons change.
                 waited.get_or_insert(poll_started);
-                if filtered.is_none() {
-                    let _ = writeln!(
-                        host.stderr,
-                        "oxide: waiting for a remote machine to qualify; Ctrl-C cancels"
-                    );
+                if shown_filtered.as_ref() != Some(detail) {
+                    if detail.is_empty() {
+                        let _ = writeln!(
+                            host.stderr,
+                            "oxide: waiting for a remote machine to qualify; Ctrl-C cancels"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            host.stderr,
+                            "oxide: waiting for a remote machine to qualify ({detail}); Ctrl-C cancels"
+                        );
+                    }
+                    shown_filtered = Some(detail.clone());
                     shown = None;
                 }
-                filtered = Some((reason.clone(), expired_why));
+                filtered = Some((
+                    DenyReason::MachinesFiltered {
+                        detail: detail.clone(),
+                    },
+                    expired_why,
+                ));
                 continue;
             }
             Resolution::LocalNative { reservation, .. } => {

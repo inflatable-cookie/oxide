@@ -924,11 +924,98 @@ fn a_live_state_denial_keeps_the_filter_detail() {
     setup.clock = &expire_filtered;
     let ran = setup.run(&fixture, &invocation("check", &["--platform", FOREIGN]));
     assert_eq!(ran.code(), 124);
-    assert!(ran
+    let wait_lines: Vec<&str> = ran
         .stderr
-        .contains("waiting for a remote machine to qualify"));
+        .lines()
+        .filter(|line| line.contains("waiting for a remote machine to qualify"))
+        .collect();
+    assert_eq!(wait_lines.len(), 1, "{}", ran.stderr);
+    assert!(wait_lines[0].contains("fake"), "{}", ran.stderr);
+    assert!(wait_lines[0].contains("1 GiB"), "{}", ran.stderr);
+    assert!(wait_lines[0].contains("Ctrl-C cancels"), "{}", ran.stderr);
     assert!(ran.stderr.contains("were filtered"), "{}", ran.stderr);
-    assert!(ran.stderr.contains("1 GiB"), "{}", ran.stderr);
+    assert_eq!(ran.stderr.matches("oxide: placement: ").count(), 1);
+}
+
+/// A probe whose report changes mid-wait, so the filtered detail changes too.
+struct ChangingMemory<'a> {
+    polls: &'a AtomicUsize,
+}
+
+impl RemoteStateProbe for ChangingMemory<'_> {
+    fn probe(&self, _: &str) -> RemoteLiveState {
+        // Barge polls about ten times per 200 ms wait slice and each slice
+        // reports its last outcome, so switch well past the first slices:
+        // polls 0..SWITCH report 1 GiB free, later polls report 2 GiB. Both
+        // stay under the 8 GiB floor, so the filtered wait line changes once
+        // and then stays quiet through the remaining polls.
+        let gib = if self.polls.fetch_add(1, Ordering::SeqCst) < 20 {
+            1
+        } else {
+            2
+        };
+        RemoteLiveState::Awake {
+            labels: Vec::new(),
+            load: Some(RemoteLoad {
+                mem_available_bytes: Some(gib << 30),
+                ..RemoteLoad::default()
+            }),
+            run_capabilities: Vec::new(),
+            run_images: Vec::new(),
+        }
+    }
+}
+
+#[test]
+fn a_filtered_wait_reprints_only_when_the_reasons_change() {
+    let fixture = Fixture::new();
+    fixture.targets(&serde_json::json!({
+        "remote": [{"machine": "fake", "platform": FOREIGN, "max": 1, "min_available_gib": 8}]
+    }));
+    let fake = Fake::exits(0);
+    let mut setup = Setup::new(&fake);
+    let polls = AtomicUsize::new(0);
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(1);
+    // Let several wait slices poll past the probe's switch, then close
+    // admission so the filtered denial expires instead of waiting out the
+    // clock.
+    let clock = || {
+        if polls.load(Ordering::SeqCst) < 40 {
+            start
+        } else {
+            deadline
+        }
+    };
+    let probe = ChangingMemory { polls: &polls };
+    setup.probe = &probe;
+    setup.windows.admission = Some(deadline);
+    setup.clock = &clock;
+    let ran = setup.run(&fixture, &invocation("check", &["--platform", FOREIGN]));
+    assert_eq!(ran.code(), 124);
+    let wait_lines: Vec<&str> = ran
+        .stderr
+        .lines()
+        .filter(|line| line.contains("waiting for a remote machine to qualify"))
+        .collect();
+    assert_eq!(wait_lines.len(), 2, "{}", ran.stderr);
+    assert!(
+        wait_lines[0].contains("fake") && wait_lines[0].contains("1 GiB"),
+        "{}",
+        ran.stderr
+    );
+    assert!(
+        wait_lines[1].contains("fake") && wait_lines[1].contains("2 GiB"),
+        "{}",
+        ran.stderr
+    );
+    assert!(
+        wait_lines
+            .iter()
+            .all(|line| line.contains("Ctrl-C cancels")),
+        "{}",
+        ran.stderr
+    );
     assert_eq!(ran.stderr.matches("oxide: placement: ").count(), 1);
 }
 
