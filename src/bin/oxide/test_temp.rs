@@ -844,7 +844,10 @@ mod tests {
             .env_remove("RUSTC_WRAPPER")
             .env_remove("RUSTC_WORKSPACE_WRAPPER")
             .env_remove("BARGE_WORK_DIR")
-            .env_remove("BARGE_CACHE_DIR");
+            .env_remove("BARGE_CACHE_DIR")
+            .env_remove("CARGO_TERM_COLOR")
+            .env_remove("CLICOLOR_FORCE")
+            .env_remove("NO_COLOR");
         for (name, _) in std::env::vars_os().filter(|(name, _)| runner_env(name)) {
             child.env_remove(name);
         }
