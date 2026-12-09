@@ -602,6 +602,7 @@ mod tests {
                 .env("OXIDE_TEST_TEMP_OTHER_DEVICE", "1")
                 .env("OXIDE_TEST_TEMP_RUNNER_EXE", &runner_exe)
                 .env("OXIDE_TEST_HOME_FROM_ENV", "1")
+                .env("OXIDE_VERBOSE", "1")
                 .env("HOME", root.join("home"))
                 .env("OXIDE_CONFIG", root.join("config.toml"))
                 .env("OXIDE_POOL", root.join("pool"))

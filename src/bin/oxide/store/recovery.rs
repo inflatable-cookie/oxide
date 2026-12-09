@@ -317,16 +317,16 @@ impl Store {
                             at_ms: process::now_ms(),
                             unclosed,
                         };
-                        eprintln!(
-                            "oxide: removable volume gone; slot {slot_id} is {}",
+                        crate::summary::eprint_warning(&format!(
+                            "removable volume gone; slot {slot_id} is {}",
                             found.describe(false)
-                        );
+                        ));
                         entry.retired = Some(found.describe(false));
                         entry.lost = Some(found);
                     } else {
-                        eprintln!(
-                            "oxide: removable volume flush failed for slot {slot_id} ({error}); the slot is retired and stays held, never reused"
-                        );
+                        crate::summary::eprint_error(&format!(
+                            "removable volume flush failed for slot {slot_id} ({error}); the slot is retired and stays held, never reused"
+                        ));
                         entry.process_group = None;
                         entry.retired = Some(format!("flush before release failed: {error}"));
                     }
@@ -353,11 +353,11 @@ impl Store {
                 at_ms: process::now_ms(),
                 unclosed: Some(why.to_owned()),
             };
-            eprintln!(
-                "oxide: removable volume gone; slot {} is {}",
+            crate::summary::eprint_warning(&format!(
+                "removable volume gone; slot {} is {}",
                 held.slot_id,
                 found.describe(false)
-            );
+            ));
             entry.phase = Phase::Retired;
             entry.retired = Some(found.describe(false));
             entry.lost = Some(found);
@@ -424,11 +424,14 @@ impl Store {
                     .ok_or("held slot has no lease ID")?;
                 evict_held_slot(&self.pool, &slot.slot_id, lease_id)
                     .map_err(|error| format!("cannot delete a lost slot: {error}"))?;
-                eprintln!("oxide: evicted held slot {}; {reported}", slot.slot_id);
+                crate::summary::eprint_note(&format!(
+                    "evicted held slot {}; {reported}",
+                    slot.slot_id
+                ));
             } else {
                 evict_idle_slot(&self.pool, &slot.slot_id)
                     .map_err(|error| lease_error("cannot delete a lost slot", &error))?;
-                eprintln!("{}", idle_slot_evicted_message(&slot.slot_id, &reported));
+                crate::summary::eprint_note(&idle_slot_evicted_message(&slot.slot_id, &reported));
             }
         }
         Ok(true)
@@ -549,15 +552,15 @@ impl Store {
             if let Some(recovery) = &recovery {
                 recover(&self.pool, &recovery.lease_id)
                     .map_err(|error| lease_error("cannot recover a settled slot", &error))?;
-                eprintln!(
-                    "oxide: recovered slot {} after oxide pid {} died ({})",
+                crate::summary::eprint_note(&format!(
+                    "recovered slot {} after oxide pid {} died ({})",
                     recovery.slot_id,
                     recovery.holder_pid,
                     recovery.process_group.map_or_else(
                         || "Cargo never started".to_owned(),
                         |group| format!("Cargo group {group} empty")
                     ),
-                );
+                ));
             }
             self.settle_recovered(current, current.pending_recovery.as_ref())?;
             changed = true;
@@ -699,15 +702,15 @@ impl Store {
                     };
                     recover(&self.pool, &recovery.lease_id)
                         .map_err(|error| lease_error("cannot recover a settled slot", &error))?;
-                    eprintln!(
-                        "oxide: recovered slot {} after oxide pid {} died ({})",
+                    crate::summary::eprint_note(&format!(
+                        "recovered slot {} after oxide pid {} died ({})",
                         recovery.slot_id,
                         recovery.holder_pid,
                         match recovery.process_group {
                             Some(group) => format!("Cargo group {group} empty"),
                             None => "Cargo never started".to_owned(),
                         }
-                    );
+                    ));
                     state.log_recovery(recovery);
                     state.settle_idle(index);
                     self.save(state)?;

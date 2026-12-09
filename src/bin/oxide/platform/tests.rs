@@ -1533,6 +1533,9 @@ fn a_remote_run_says_once_when_the_machine_is_not_told_a_toolchain() {
     );
     let mut setup = Setup::new(&fake);
     setup.local_release = &nightly;
+    setup
+        .environment
+        .push((OsString::from("OXIDE_VERBOSE"), OsString::from("1")));
 
     let ran = setup.run(&fixture, &invocation("check", &["--platform", FOREIGN]));
 
@@ -2754,21 +2757,15 @@ fn a_remote_run_streams_records_summarises_and_returns_the_lease() {
         let line = ran
             .stderr
             .lines()
-            .find(|line| line.starts_with("oxide: remote "))
+            .find(|line| line.starts_with("oxide: quick · remote "))
             .unwrap();
         assert!(
             line.starts_with(&format!(
-                "oxide: remote {FOREIGN} on fake slot 0, cwd ., tree {}, {shown}, ",
-                &tree[..12]
+                "oxide: quick · remote {FOREIGN} on fake slot 0 · {shown} · ",
             )),
             "{line}"
         );
-        assert!(
-            line.ends_with(&format!(
-                "s, wake 4.1s, log {LOG}, quick profile, build+execute strategy, toolchain 1.100.0, image ghcr.io/example/rust-runner:1"
-            )),
-            "{line}"
-        );
+        assert!(line.ends_with("s · wake 4.1s"), "{line}");
         let written = recorded(&record);
         assert_eq!(written.machine, "fake");
         assert_eq!(written.cwd, None);
@@ -2800,20 +2797,22 @@ fn nested_remote_run_uses_barges_cwd_and_records_the_echo() {
     let record = fixture.root.join("nested-result.json");
     let fake = Fake::exits(0);
 
-    let ran = Setup::new(&fake)
-        .in_directory(&fixture.repo.join("sub"))
-        .run(
-            &fixture,
-            &invocation(
-                "check",
-                &[
-                    "--platform",
-                    FOREIGN,
-                    "--run-result",
-                    record.to_str().unwrap(),
-                ],
-            ),
-        );
+    let mut setup = Setup::new(&fake).in_directory(&fixture.repo.join("sub"));
+    setup
+        .environment
+        .push((OsString::from("OXIDE_VERBOSE"), OsString::from("1")));
+    let ran = setup.run(
+        &fixture,
+        &invocation(
+            "check",
+            &[
+                "--platform",
+                FOREIGN,
+                "--run-result",
+                record.to_str().unwrap(),
+            ],
+        ),
+    );
 
     assert_eq!(ran.code(), 0, "{}", ran.stderr);
     let requests = fake.requests.borrow();
@@ -2828,7 +2827,7 @@ fn nested_remote_run_uses_barges_cwd_and_records_the_echo() {
     assert!(
         ran.stderr
             .lines()
-            .any(|line| line.starts_with("oxide: remote ") && line.contains("cwd sub,")),
+            .any(|line| line.starts_with("oxide: detail:") && line.contains("cwd sub")),
         "{}",
         ran.stderr
     );
@@ -2839,13 +2838,17 @@ fn nextest_run_keeps_its_strategy_label() {
     let fixture = Fixture::new();
     fixture.machine(FOREIGN);
     let fake = Fake::exits(0);
-    let ran = Setup::new(&fake).run(
+    let mut setup = Setup::new(&fake);
+    setup
+        .environment
+        .push((OsString::from("OXIDE_VERBOSE"), OsString::from("1")));
+    let ran = setup.run(
         &fixture,
         &invocation("nextest", &["run", "--platform", FOREIGN]),
     );
     assert_eq!(ran.code(), 0);
     assert!(
-        ran.stderr.contains("build+execute strategy"),
+        ran.stderr.contains("strategy build+execute"),
         "{}",
         ran.stderr
     );
@@ -3248,7 +3251,11 @@ fn a_prepare_failure_falls_back_to_a_matching_host_and_never_reports_its_status_
     fixture.machine(FOREIGN);
     let mut fake = Fake::exits(101);
     fake.failed_stage = Some(RunStage::Preparing);
-    let ran = Setup::new(&fake).run(
+    let mut setup = Setup::new(&fake);
+    setup
+        .environment
+        .push((OsString::from("OXIDE_VERBOSE"), OsString::from("1")));
+    let ran = setup.run(
         &fixture,
         &invocation(
             "check",
@@ -3267,7 +3274,7 @@ fn a_prepare_failure_falls_back_to_a_matching_host_and_never_reports_its_status_
         ran.stderr
     );
     assert!(
-        ran.stderr.contains(" toolchain 1.100.0") && ran.stderr.contains(", failed at Preparing, "),
+        ran.stderr.contains("toolchain 1.100.0") && ran.stderr.contains("· failed at Preparing ·"),
         "{}",
         ran.stderr
     );
@@ -4057,7 +4064,7 @@ fn a_full_machine_is_waited_for_within_admission() {
         "{}",
         ran.stderr
     );
-    assert!(ran.stderr.contains(", waited "), "{}", ran.stderr);
+    assert!(ran.stderr.contains("· waited "), "{}", ran.stderr);
     assert_eq!(fixture.leases(), 0);
 }
 
@@ -4281,11 +4288,11 @@ fn need_suffixes_parse_reach_requests_and_record_requested_platform() {
     let line = ran
         .stderr
         .lines()
-        .find(|line| line.starts_with("oxide: remote "))
+        .find(|line| line.starts_with("oxide: quick · remote "))
         .unwrap();
     assert!(
         line.starts_with(&format!(
-            "oxide: remote {FOREIGN} (any+display) on display-vm slot 0,"
+            "oxide: quick · remote {FOREIGN} (any+display) on display-vm slot 0 ·"
         )),
         "{line}"
     );

@@ -76,17 +76,17 @@ Cargo.
 
 ## What Oxide prints
 
-After each building command, one stderr line:
-`oxide: quick profile, build strategy, slot 3 warm, 4.2s, pool total: see oxide status`.
-The pool's soft budget (100 GB by default) steers admission and eviction but
-is not a ceiling: a running build may pass it.
-The strategy is how Oxide met the profile: `build+execute` for Cargo `run`,
+After each building command, Oxide prints a short, visually separated summary on stderr:
+`oxide: quick · slot 3 warm · 4.2s · cache: kache` (plus `oxide: outputs: …` when outputs went outside `target/`, and any warnings, refusals or actionable notices).
+Colour is enabled when stderr is a terminal, or forced with `CLICOLOR_FORCE=1` or `CARGO_TERM_COLOR=always`, and disabled by `NO_COLOR` or `CARGO_TERM_COLOR=never`.
+Set `OXIDE_VERBOSE=1` for internal detail (strategy, slot size, soft budget, pool backend and path, full cache paths, temp source, flush timings and pool-lock hold diagnostics).
+In verbose mode, the strategy is how Oxide met the profile: `build+execute` for Cargo `run`,
 `test` and `bench`, `exec`, and recognized execution subcommands of `nextest`,
 `llvm-cov` (including its default) and `miri`; `build` for known compilation
 and reporting commands; `tool` when Oxide cannot classify an external tool
 invocation. Cold means the slot was rebuilt; that is normal after `oxide clean`.
 A new worktree of the same repository usually starts warm on another
-checkout's idle slot: the line then adds what the freshness gate refreshed and
+checkout's idle slot: Oxide adds a notice with what the freshness gate refreshed and
 that inputs outside Git or ignored by it are not checked. If
 Oxide says the gate refused a slot, it builds cold. Kache shares compiler
 results across worktrees when available. Set `[compiler_cache] mode = "off"` or
@@ -136,7 +136,7 @@ execution deadline through the session broker.
 `--platform <os-arch|os-any|any>` to verify on a machine
 Barge knows, for example `--platform linux-x86_64`. A matching host runs as
 usual. A remote run sends the working tree (not ignored files), streams output
-and ends with `oxide: remote …`. `oxide exec --platform <constraint> -- cargo`
+and ends with `oxide: <profile> · remote …`. `oxide exec --platform <constraint> -- cargo`
 can place the same verification commands. Other wrapped tools stay local.
 Remote `exec` gets the verification environment allowlist, so a wrapper's
 `CARGO_TARGET_DIR` stays here. Commands that need their outputs here refuse
@@ -308,7 +308,7 @@ absolute or outside-the-checkout path in arguments or flags such as `RUSTFLAGS`.
   directory on the pool's device, and otherwise Oxide owns one short
   directory inside the held slot and removes it at release; a `run` program
   that uses one keeps the lease until it exits, so a competing command cannot
-  delete its temporary files. The summary says
+  delete its temporary files. With `OXIDE_VERBOSE=1`, the summary says
   `temp: inherited <path>` or `temp: oxide <path>`. Oxide never writes to or
   cleans an inherited directory; `TMPDIR`, `TMP` and `TEMP` are all set to
   the chosen value for children only, and a command that can provide neither

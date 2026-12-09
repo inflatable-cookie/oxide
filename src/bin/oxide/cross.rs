@@ -237,8 +237,8 @@ impl Zigbuild {
             .env("KACHE_KEY_SALT", self.identity());
     }
 
-    pub fn note(&self) -> String {
-        format!("zigbuild, glibc {}", self.glibc)
+    pub fn glibc(&self) -> &str {
+        &self.glibc
     }
 
     pub fn prepare_cache(&self, base: &Path) -> Result<PathBuf, String> {

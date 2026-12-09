@@ -9,7 +9,9 @@ use std::path::Path;
 pub fn key_component(checkout: &Path, invocation: &cli::Invocation) -> String {
     let setting = resolve(checkout, invocation);
     if let Err(reason) = &setting {
-        eprintln!("oxide: incremental setting unknown ({reason}); using an unknown-setting slot");
+        crate::summary::eprint_warning(&format!(
+            "incremental setting unknown ({reason}); using an unknown-setting slot"
+        ));
     }
     component(invocation.profile, setting.ok()).to_owned()
 }

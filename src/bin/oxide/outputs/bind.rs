@@ -30,8 +30,10 @@ use std::time::Duration;
 pub struct Outcome {
     /// Bounded, single-line warnings, printed before Cargo starts.
     pub warnings: Vec<String>,
-    /// One clause for the command's summary line.
+    /// One clause for the command's verbose summary line.
     pub note: Option<String>,
+    /// Short tag for the default outputs line (for example `release` or `fallback`).
+    pub summary_tag: Option<String>,
     /// The real owned root the checkout's owned link selects for this
     /// command; `None` for a real `target` directory.
     pub root: Option<PathBuf>,
@@ -40,6 +42,11 @@ pub struct Outcome {
 impl Outcome {
     pub(in crate::outputs) fn with_note(mut self, note: String) -> Self {
         self.note = Some(note);
+        self
+    }
+
+    pub(in crate::outputs) fn with_summary_tag(mut self, tag: impl Into<String>) -> Self {
+        self.summary_tag = Some(tag.into());
         self
     }
 }
@@ -449,7 +456,7 @@ fn unconverted_outcome(checkout_on_permanent_drive: bool) -> Outcome {
     Outcome {
         warnings: vec!["permanent drive mode: this checkout is not converted to owned outputs; `oxide outputs plan` shows the conversion plan and `oxide outputs adopt` performs it. Nothing was moved".to_owned()],
         note: Some("outputs not converted".to_owned()),
-        root: None,
+        ..Outcome::default()
     }
 }
 
@@ -515,10 +522,12 @@ pub(in crate::outputs) fn bind_ephemeral(
                 ..Outcome::default()
             };
             Ok((
-                outcome.with_note(format!(
-                    "owned outputs {} through an owned link",
-                    wanted.root.display()
-                )),
+                outcome
+                    .with_summary_tag("owned link")
+                    .with_note(format!(
+                        "owned outputs {} through an owned link",
+                        wanted.root.display()
+                    )),
                 receipt,
             ))
         }
@@ -913,7 +922,7 @@ fn bind_real_directory(context: &Context, receipt: &Receipt) -> Bind {
                     .to_owned(),
             ],
             note: Some("outputs detached".to_owned()),
-            root: None,
+            ..Outcome::default()
         },
         receipt: receipt.clone(),
     }
@@ -1274,6 +1283,7 @@ pub(in crate::outputs) fn bind_profile(
             "owned outputs {} through profile member links ({linked})",
             root.display()
         ));
+        outcome.summary_tag = Some(linked);
     }
     if !real.is_empty() {
         let list = real.join(", ");
@@ -1477,7 +1487,13 @@ fn bound_outcome(
         }
     }
     outcome.root = Some(bound.root.clone());
-    outcome.with_note(format!(
+    let summary_tag = match (bound.kind, relinked) {
+        (RootKind::Local, true) => "fallback, relinked",
+        (RootKind::Local, false) => "fallback",
+        (RootKind::External, true) => "owned link, relinked",
+        (RootKind::External, false) => "owned link",
+    };
+    outcome.with_summary_tag(summary_tag).with_note(format!(
         "{} outputs {}{}",
         if bound.kind == RootKind::Local {
             "fallback"

@@ -124,7 +124,7 @@ fn exec_keeps_its_local_tool_and_only_places_direct_cargo_verification() {
         let output = command.output().unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         assert!(output.status.success(), "{args:?}: {stderr}");
-        assert!(stderr.contains("build+execute strategy"), "{stderr}");
+        assert!(stderr.contains("oxide: quick · slot "), "{stderr}");
         stderr
     };
 
@@ -287,10 +287,7 @@ fn a_local_placement_runs_here_and_records_the_result() {
         1,
         "{stderr}"
     );
-    assert!(
-        stderr.contains("oxide: quick profile, build strategy"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("oxide: quick · slot "), "{stderr}");
     let result = read();
     assert_eq!(result["machine"], "local", "{result}");
     assert_eq!(result["outcome"]["kind"], "exited", "{result}");

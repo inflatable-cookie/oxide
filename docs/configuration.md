@@ -85,6 +85,9 @@ For local leases, Oxide keeps its private Kache store beside the selected pool's
 | `OXIDE_SLOT_KEY_DEBUG` | `1` prints the slot key inputs to stderr, including checkout and output paths. |
 | `OXIDE_TIMING` | `1` prints per-command phase timing; `trace` also records admission-lock intervals. |
 | `OXIDE_TRACE_RELEASE=1` | Print phase lines to stderr for command closeout diagnosis. |
+| `OXIDE_VERBOSE=1` | Include internal pool, budget, slot-size, cache-path, temp and flush timing details in the post-build summary. |
+
+Oxide colours stderr summaries, warnings and errors when stderr is a terminal, or when `CLICOLOR_FORCE=1` or `CARGO_TERM_COLOR=always` is set. `NO_COLOR` or `CARGO_TERM_COLOR=never` disables colour.
 
 Pools written by the retired sparse-image backend are refused with a message, and `oxide status` lists them as legacy. Nothing in them is changed or deleted.
 

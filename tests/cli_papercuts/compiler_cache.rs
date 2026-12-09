@@ -131,7 +131,7 @@ fn isolated_kache_is_applied() {
     assert!(log["KACHE_SOCKET_PATH"].len() < 100);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("compiler cache: kache") && !stderr.contains("unqualified"),
+        stderr.contains("cache: kache") && !stderr.contains("unqualified"),
         "{stderr}"
     );
     let status = run(command(root).arg("status"));
@@ -373,7 +373,7 @@ fn cargo_forced_kache_settings_cannot_escape_the_shim() {
         for name in ["KACHE_CONFIG", "KACHE_RUNTIME_DIR", "KACHE_SOCKET_PATH"] {
             assert_ne!(env[name], "forced", "{name}");
         }
-        assert!(String::from_utf8_lossy(&out.stderr).contains("compiler cache: kache"));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("cache: kache"));
     }
 }
 
@@ -463,7 +463,7 @@ fn barge_kache_overrides_cargo_forced_settings_and_caps_the_store() {
             )),
             "{config}"
         );
-        assert!(String::from_utf8_lossy(&out.stderr).contains("compiler cache: kache"));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("cache: kache"));
     }
 }
 

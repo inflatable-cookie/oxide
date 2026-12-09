@@ -26,6 +26,9 @@ mod cross;
 #[path = "cli_papercuts/platform_runs.rs"]
 mod platform_runs;
 
+#[path = "cli_papercuts/summary.rs"]
+mod summary;
+
 #[path = "cli_papercuts/timing.rs"]
 mod timing;
 

@@ -700,13 +700,16 @@ def assess_canary(label, result, wall, events, expected, payload, limit):
     print(f"{label}: admission {admission:.3f}s excluding queue wait")
     overruns = canary_limit_overruns(label, result.stderr, elapsed_ns, admission, limit)
     slots = list(re.finditer(
-        r"^oxide: .* profile, build strategy, slot (\S+) (cold|warm), .*?$", result.stderr, re.MULTILINE
+        r"^oxide: .* · slot (\S+) (cold|warm) · .*?$", result.stderr, re.MULTILINE
     ))
     if len(slots) != 1:
         raise Refusal(f"{label}: staged check did not report exactly one slot")
     slot = slots[0]
+    details = [line for line in result.stderr.splitlines() if line.startswith("oxide: detail: ")]
+    if len(details) != 1:
+        raise Refusal(f"{label}: staged check did not report pool details")
     marker = ", budget-only, removable "
-    correct_pool = f"{marker}{payload})" in slot[0] if payload is not None else marker not in slot[0]
+    correct_pool = f"{marker}{payload})" in details[0] if payload is not None else marker not in details[0]
     if not correct_pool or slot[2] != expected:
         raise Refusal(f"{label}: expected a {expected} slot on the selected pool")
     return slot[1], overruns
@@ -772,6 +775,8 @@ def canary_environment():
     environment["OXIDE_INTERNAL_HANDED_OFF"] = "1"
     # The timing line measures pre-child work, hold and contention separately.
     environment["OXIDE_TIMING"] = "1"
+    environment["OXIDE_VERBOSE"] = "1"
+    environment["NO_COLOR"] = "1"
     return environment
 
 

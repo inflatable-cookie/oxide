@@ -33,7 +33,7 @@ into six classes; the exact lists are in [`cli.rs`](../../../src/bin/oxide/cli.r
 | Class | Commands | Behaviour |
 | --- | --- | --- |
 | Modelled | `check`, `test`, `clippy`, `build`, `run` | Profile-aware and leased. Slot chosen by identity and freshness. |
-| Building passthrough | `doc`, `bench`, `rustc`, `rustdoc`, `fix`, and every unknown or external subcommand (for example `nextest`, `llvm-cov`) | Cargo's command under a lease, with storage and profile definitions injected. Unknown commands are leased as building passthrough; the summary uses `tool` unless Oxide recognizes the invocation's execution or build behavior. |
+| Building passthrough | `doc`, `bench`, `rustc`, `rustdoc`, `fix`, and every unknown or external subcommand (for example `nextest`, `llvm-cov`) | Cargo's command under a lease, with storage and profile definitions injected. Unknown commands are leased as building passthrough; in `OXIDE_VERBOSE=1` summary output, the strategy uses `tool` unless Oxide recognizes the invocation's execution or build behavior. |
 | Plain passthrough | Non-building built-ins such as `fmt`, `tree`, `metadata`, `add`, `update`, `fetch`, `locate-project`, `help`, `package`, `publish`, `install` | Plain Cargo, no lease. |
 | Exact passthrough | `deny`, `audit`, `outdated`, `machete` | Oxide replaces itself with the caller's Cargo: same arguments, directory, environment, streams and exit status. No slot, pool, adoption or recipe. |
 | Extended built-ins | `init`, `new`, `clean` | Cargo's command plus Oxide's step. See [adoption](#adoption-oxide-init-and-oxide-new) and [clean](#clean). |
@@ -466,8 +466,8 @@ other threads counts only while the command waits for it.
 - The summary's `waited` total is `queue + host_limit + other_wait`, and its
   per-reason figures follow the same split. With budget events, `oxide:
   admission queue wait <n> ns` is `queue + host_limit`.
-- The summary's `pool lock <n> ms` is how long the pool lock was **held**, not
-  the wait in `pool_lock`.
+- With `OXIDE_VERBOSE=1`, the summary's `pool lock <n> ms` is how long the pool
+  lock was **held**, not the wait in `pool_lock`.
 - The budget events' `admission_elapsed_ms` starts when budgets are installed
   (early in `front_door`) and, on the start record, ends when the child is
   observed to start. Between those same points, the timing line's `admission`
@@ -496,15 +496,21 @@ other threads counts only while the command waits for it.
    slot's exclusive Barge hold and release the lease. Any [evicted slot's
    trash](local-lease.md#deferred-eviction-oxide324) is handed off to a detached
    worker without delaying exit, so neither this command nor any other build
-   waits for deletion. Print one summary line: profile, strategy, slot, warm or
-   cold, elapsed time, the pool's soft budget and backend. The strategy is
-   `build+execute` for Cargo
+   waits for deletion. Print a short, visually separated summary starting with
+   `oxide:`: profile, slot and warmth, elapsed time, wait duration when
+   significant, compiler cache by name, and outputs location only when outputs
+   go somewhere other than `target/` (plus any warnings, refusals, errors or
+   actionable cache/freshness notices). Colour follows standard stderr rules:
+   `NO_COLOR` disables colour, `CLICOLOR_FORCE=1` or `CARGO_TERM_COLOR=always`
+   force it, and otherwise colour is enabled only when stderr is a terminal.
+   `OXIDE_VERBOSE=1` prints internal details (strategy, slot size, soft budget,
+   pool backend and mode, full paths, temp source, flush timings and pool-lock
+   hold diagnostics). The verbose strategy is `build+execute` for Cargo
    `run`, `test` and `bench`, `exec`, `nextest run`/`r`, `llvm-cov`'s default,
-   `test`, `run` and `nextest`, and `miri run`/`test`. It is `build` for known
+   `test`, `run` and `nextest`, and `miri run`/`test`; `build` for known
    compilation commands and reporting commands such as `nextest list` and
-   `llvm-cov report`/`show`; unclassified leased tools say `tool`.
-   `OXIDE_TRACE_RELEASE=1` adds phase lines on
-   stderr for closeout diagnosis.
+   `llvm-cov report`/`show`; and `tool` for unclassified leased tools.
+   `OXIDE_TRACE_RELEASE=1` adds phase lines on stderr for closeout diagnosis.
 
 ## Cross builds
 
@@ -821,11 +827,11 @@ capability.
   the checkout or the machine chose it) and `requested_platform` (the requested
   platform string, including any `+need` suffixes). Barge's `toolchain` is the
   compiler the machine reported, and `platform` is its concrete `os-arch`.
-  Version 2 runs no probe, so it is null. The run summary names the requested
-  toolchain and, when it differs from the machine's concrete platform, the
-  requested platform string. Barge's optional `image` identifies the
-  operator-configured image used for the run and is preserved in
-  `RunResult.image`; the one-line summary includes it when present.
+  Version 2 runs no probe, so it is null. The default summary names the
+  requested platform when it differs from the machine's concrete platform;
+  `OXIDE_VERBOSE=1` also prints the requested toolchain and Barge's optional
+  `image` (which identifies the operator-configured image used for the run and
+  is preserved in `RunResult.image`).
 - The caller's Cargo configuration files and rustup directory overrides do not
   travel. `clippy --fix` and nextest `--rerun` refuse.
 
@@ -895,12 +901,14 @@ what is left at dispatch, and Oxide cancels at the deadline: exit 124 before
 the command starts, 125 after. The outer session ending also cancels, and the
 command fails without a result or a local fallback.
 
-The summary is one line:
-`oxide: remote linux-x86_64[ (<requested>)] on bazzite slot 0, tree <short>, exited 0, 23.5s, wake 4.1s, log <location>, quick profile, build strategy, toolchain <release>[, image <reference>]`.
+The default summary is one short line in the same layout as local runs:
+`oxide: <profile> · remote <platform>[ (<requested>)] on <machine> slot <slot> · <outcome> · <elapsed>[ · wake <dur>][ · waited <dur>]`.
 The requested platform appears in parentheses when it differs from the machine's
 concrete `os-arch`, and the wake time and any capacity wait appear only when
-there were some. A platform-placed local run also records `platform <requested>`
-in the local summary note and `requested_platform` in `--run-result`.
+there were some. `OXIDE_VERBOSE=1` adds the `detail` and `log` lines (`strategy`,
+`cwd`, `tree`, `toolchain`, `image`, `log`). A platform-placed local run also
+records `platform <requested>` in the local summary and `requested_platform` in
+`--run-result`.
 
 ### Returning build artifacts
 
@@ -1159,12 +1167,14 @@ once for its whole child tree:
 own directory is refused before spawning when its path is over 91 bytes, because
 a Unix-domain socket inside it needs a short path. An inherited `TMPDIR` is kept
 at any length. A [session broker](session-broker.md#socket-path-length) then binds
-in a short private fallback when its socket path would be too long. The summary
-says `temp: inherited <path>` or `temp: oxide <path>`. For `test`,
+in a short private fallback when its socket path would be too long. With
+`OXIDE_VERBOSE=1`, the summary says `temp: inherited <path>` or
+`temp: oxide <path>`. For `test`,
 `nextest run` and their direct Cargo forms under `exec`, when Oxide moves build
 temp to the slot, it restores each usable caller temp variable for test binaries
 through a target runner. If any Cargo runner is configured or a configuration
-layer cannot be inspected, tests keep slot temp and the summary explains why;
+layer cannot be inspected, tests keep slot temp and the verbose summary
+explains why;
 Oxide does not replace or chain that runner. Doc-test execution also uses the
 caller temp when the runner is injected. Doc-test compilation, build scripts,
 proc macros and `oxide run` programs keep the selected build temp.

@@ -347,7 +347,7 @@ OXIDE_TEST_TRASH_HOLD="$HOLD" OXIDE_TEST_TRASH_WORKER_PID="$PID_FILE" "$OXIDE" c
     assert!(done.exists(), "nested command completed");
     let nested_log = fs::read_to_string(&log).unwrap();
     assert!(
-        nested_log.contains("quick profile"),
+        nested_log.contains("oxide: quick · slot "),
         "the nested build ran: {nested_log}"
     );
     let _worker_pid = fixture.wait_for_worker_pid();

@@ -193,7 +193,7 @@ reports reconciliation-blocked.
 
 Oxide keeps the last 32 observed holds for each lock in private diagnostic
 sidecars. The pool history tracks accounting sub-phases, operation counts and
-fallbacks. The build summary names the phase for pool holds over two seconds,
+fallbacks. With `OXIDE_VERBOSE=1`, the build summary names the phase for pool holds over two seconds,
 holds with more than one byte walk, and holds with an unavailable Barge inventory
 count. The front-door history covers slot acquisition and return. It partitions
 hold time into control and queue work, preparation, sizing, root creation, Barge
