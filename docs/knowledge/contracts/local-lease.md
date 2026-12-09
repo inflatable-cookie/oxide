@@ -220,22 +220,26 @@ lease generation and root identity and through the ledger write. A changed
 candidate is retried. Admission prepares its next attempt after releasing
 both locks, so measurement holds cannot change victim selection. Out-of-lock
 sizing divides the remaining accounting time budget across unrecorded idle
-candidates and checkpoints each incomplete pass's unvisited directory frontier
+candidates, streams `read_dir` in O(depth) memory without buffering or sorting
+directory entries, and checkpoints each incomplete pass's active DFS path stack
 in `oxide-managed/sizing/<slot_id>.json` (bound to store, slot, incarnation,
-lease generation and root identity), so a large idle slot that exceeds one
-pass's entry or time bound resumes across fresh admissions until its exact size
-is recorded. If a surviving idle slot still has an unknown size, byte-pressure
-eviction runs only on real observed bytes (recorded sizes plus real partial
-walk bytes) and never evicts any slot — measured or unmeasured — on a guessed
-size. Admission then checks soft-budget headroom by adding a soft admission
-reserve (`max(max_measured, budget / 12, 1)` for unmeasured idle slots,
-`max(max_measured, 1)` for held slots) on top of real observed bytes — a soft
-admission policy, not a physical upper bound on unreadable directories, while
-real free-space safety remains with the host-reserve watchdog and filesystem.
-When real observed bytes or the soft-budget reserve reach the budget, admission
-refuses with `CapacityCharged` naming the unmeasured slot(s), bytes charged,
-budget limit and remedy. Count and free-space eviction use their own checks and
-do not depend on per-slot recorded sizes.
+lease generation and root identity), so wide directories, large fan-outs, and
+deep trees resume across fresh admissions until their exact size is recorded.
+Partial byte counts carried into the locked admission are bound to the same
+slot identity and generation and revalidated under the pool lock (retrying on
+concurrent generation changes). If a surviving idle slot still has an unknown
+size, byte-pressure eviction runs only on real observed bytes (recorded sizes
+plus validated partial walk bytes, and held-slot estimates) and never evicts any
+slot — measured or unmeasured — on an unknown idle slot's guessed size.
+Admission then checks soft-budget headroom by adding a soft admission reserve
+(`max(max_measured, budget / 12, 1)` for unmeasured idle slots) on top of real
+observed bytes — a soft admission policy, not a physical upper bound on
+unreadable directories, while real free-space safety remains with the
+host-reserve watchdog and filesystem. When real observed bytes or the
+soft-budget reserve reach the budget, admission refuses with `CapacityCharged`
+naming the unmeasured slot(s), bytes charged, budget limit and remedy. Count
+and free-space eviction use their own checks and do not depend on per-slot
+recorded sizes.
 
 A front-door acquisition prepares the slot and its Barge work outside admission.
 The pool lock then protects the comparison with the selected ledger view and

@@ -718,7 +718,7 @@ impl Pool {
         root: barge::Root,
         hold: barge::Hold,
         ceiling_victim: Option<prelock::VictimCandidate>,
-        partial_bytes: &BTreeMap<u64, u64>,
+        partial_bytes: &BTreeMap<u64, prelock::PreparedPartial>,
         pre_lease: &mut prelock::PreLease,
         allow_retry: bool,
     ) -> Result<prelock::LockedOutcome<Leased>, LeaseError> {
@@ -757,6 +757,15 @@ impl Pool {
                     return Err(error);
                 }
             }
+        }
+        if allow_retry
+            && partial_bytes.iter().any(|(id, obs)| {
+                self.slot(*id)
+                    .is_some_and(|slot| !obs.still_current(slot, self.backing.payload_root()))
+            })
+        {
+            restore(pre_lease, &mut stash);
+            return Ok(prelock::LockedOutcome::Retry);
         }
         let charges = self.admission_charges(partial_bytes);
         if let Err(error) = self.evict_for_budget(&charges) {
@@ -1016,7 +1025,10 @@ impl Pool {
     ///   filesystem). Unmeasured idle slots reserve `max(max_measured, budget /
     ///   12, 1)` on top of their real partial bytes; held in-progress slots
     ///   reserve `max(max_measured, 1)`.
-    fn admission_charges(&self, partial_bytes: &BTreeMap<u64, u64>) -> AdmissionCharges {
+    fn admission_charges(
+        &self,
+        partial_bytes: &BTreeMap<u64, prelock::PreparedPartial>,
+    ) -> AdmissionCharges {
         const UNMEASURED_IDLE_RESERVE_DIVISOR: u64 = 12;
         let mut observed = BTreeMap::new();
         let mut missing = Vec::new();
@@ -1027,7 +1039,10 @@ impl Pool {
                 max_measured = max_measured.max(record.logical_bytes);
             } else {
                 let partial = if slot.is_idle() {
-                    partial_bytes.get(&slot.id).copied().unwrap_or(0)
+                    partial_bytes
+                        .get(&slot.id)
+                        .filter(|obs| obs.still_current(slot, self.backing.payload_root()))
+                        .map_or(0, |obs| obs.observed_bytes)
                 } else {
                     0
                 };

@@ -3,15 +3,18 @@
 //! A single bounded walk (`walk_slot_tree`) stops at `DEFAULT_MAX_ENTRIES` or
 //! its elapsed deadline, which can leave a large idle slot permanently
 //! unmeasured if every admission restarts from scratch. During out-of-lock
-//! `prepare_sizes`, each pass walks up to `pass_max_entries()` entries within
-//! its per-slot deadline and persists its unvisited directory frontier in
-//! `<pool>/oxide-managed/sizing/<slot_id>.json`, bound to the exact
-//! `(store_id, slot_id, incarnation, last_lease_id, root_dev, root_ino)`.
+//! `prepare_sizes`, each pass streams `read_dir` entries in O(depth) memory
+//! (never buffering or sorting a directory's entries in a `Vec`) and enforces
+//! both the per-pass entry cap and elapsed deadline during enumeration and
+//! metadata reads.
 //!
-//! Subsequent fresh-slot admissions resume from that checkpoint under an
-//! exclusive Barge hold until the walk completes and records the exact size in
-//! the ledger. Partial checkpoints also provide a real observed lower bound
-//! (`accumulated_bytes`) for admission accounting.
+//! Progress is checkpointed as an O(depth) DFS path stack of single segment
+//! names in `<pool>/oxide-managed/sizing/<slot_id>.json`, bound to the exact
+//! `(store_id, slot_id, incarnation, last_lease_id, root_dev, root_ino)`.
+//! Because checkpoint size scales only with current path depth (not directory
+//! width or subtree count), wide directories, large fan-outs, and deep trees
+//! all resume cleanly across bounded passes without artificial frontier or
+//! depth ceilings.
 
 use super::{
     admission_cost, ensure_private_dir, fs, persist_private_file, read_private_file, MetadataExt,
@@ -22,12 +25,14 @@ use std::time::Instant;
 
 const SIZING_DIR: &str = "sizing";
 const MAX_CHECKPOINT_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_PENDING_DIRS: usize = 65_536;
-const RESUMABLE_MAX_DEPTH: usize = 256;
+/// Check the wall-clock deadline every N skipped entries so skipping prior
+/// entries in a very wide directory still respects the per-slot deadline.
+const SKIP_DEADLINE_STRIDE: u64 = 64;
 
 #[cfg(test)]
 std::thread_local! {
     static MAX_ENTRIES_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static DEADLINE_MS_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 pub(super) fn pass_max_entries() -> u64 {
@@ -36,6 +41,11 @@ pub(super) fn pass_max_entries() -> u64 {
         return limit;
     }
     crate::inventory::DEFAULT_MAX_ENTRIES
+}
+
+#[cfg(test)]
+pub(super) fn deadline_override_ms() -> Option<u64> {
+    DEADLINE_MS_OVERRIDE.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]
@@ -51,6 +61,38 @@ pub(in crate::lease) fn with_pass_max_entries<T>(limit: u64, run: impl FnOnce() 
     run()
 }
 
+#[cfg(test)]
+pub(in crate::lease) fn with_pass_deadline_ms<T>(limit_ms: u64, run: impl FnOnce() -> T) -> T {
+    struct Guard(Option<u64>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            DEADLINE_MS_OVERRIDE.with(|cell| cell.set(self.0));
+        }
+    }
+    let previous = DEADLINE_MS_OVERRIDE.with(|cell| cell.replace(Some(limit_ms)));
+    let _guard = Guard(previous);
+    run()
+}
+
+/// One active directory on the O(depth) DFS stack.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DirFrame {
+    /// Single directory entry name relative to its parent frame (`""` for the slot root).
+    pub(super) name: String,
+    /// Number of `read_dir` entries already processed in this directory.
+    pub(super) next_index: u64,
+    /// Directory `(ino, mtime_sec, mtime_nsec)` recorded when `next_index > 0`.
+    /// If the directory changes between passes, the walk treats the checkpoint
+    /// as stale rather than skipping or double-counting entries.
+    #[serde(default)]
+    pub(super) ino: u64,
+    #[serde(default)]
+    pub(super) mtime_sec: i64,
+    #[serde(default)]
+    pub(super) mtime_nsec: i64,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct WalkProgress {
@@ -63,12 +105,9 @@ pub(super) struct WalkProgress {
     pub(super) accumulated_bytes: u64,
     pub(super) accumulated_entries: u64,
     pub(super) accumulated_files: u64,
-    /// Unvisited directories relative to the slot root (`""` is the root).
-    pub(super) pending_dirs: Vec<String>,
-    /// When the top of `pending_dirs` was interrupted mid-directory, the last
-    /// completed entry name in sorted order.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) resume_after: Option<String>,
+    /// Active DFS path from the slot root (`stack[0].name == ""`) to the
+    /// directory currently being streamed.
+    pub(super) stack: Vec<DirFrame>,
 }
 
 impl WalkProgress {
@@ -83,8 +122,13 @@ impl WalkProgress {
             accumulated_bytes: 0,
             accumulated_entries: 0,
             accumulated_files: 0,
-            pending_dirs: vec![String::new()],
-            resume_after: None,
+            stack: vec![DirFrame {
+                name: String::new(),
+                next_index: 0,
+                ino: 0,
+                mtime_sec: 0,
+                mtime_nsec: 0,
+            }],
         }
     }
 
@@ -99,6 +143,7 @@ impl WalkProgress {
             && self.incarnation == slot.incarnation
             && self.last_lease_id == slot.last_lease_id
             && (self.root_dev, self.root_ino) == root_identity
+            && !self.stack.is_empty()
     }
 }
 
@@ -173,8 +218,20 @@ pub(super) fn observed_record(
     }))
 }
 
-/// Advance a resumable bounded walk of `path` by up to `max_entries` entries
-/// and `deadline`. Never follows symlinks or crosses mount boundaries.
+fn stack_path(root: &Path, stack: &[DirFrame]) -> PathBuf {
+    let mut path = root.to_path_buf();
+    for frame in stack {
+        if !frame.name.is_empty() {
+            path.push(&frame.name);
+        }
+    }
+    path
+}
+
+/// Advance a resumable bounded DFS walk of `path` by up to `max_entries` newly
+/// processed entries and `deadline`. Streams `read_dir` in O(depth) memory
+/// without buffering or sorting directory contents, never follows symlinks,
+/// and never crosses mount boundaries.
 pub(super) fn walk_slot_tree_resumable(
     path: &Path,
     mut progress: WalkProgress,
@@ -217,9 +274,8 @@ pub(super) fn walk_slot_tree_resumable(
     let mut pass_entries = 0_u64;
     let mut pass_files = 0_u64;
 
-    while let Some(rel_dir) = progress.pending_dirs.pop() {
+    while !progress.stack.is_empty() {
         if pass_entries >= max_entries || Instant::now() >= deadline {
-            progress.pending_dirs.push(rel_dir);
             admission_cost::counted_walk_entries(pass_entries, pass_files);
             let observed_bytes = progress.accumulated_bytes;
             return WalkOutcome::Partial {
@@ -227,22 +283,7 @@ pub(super) fn walk_slot_tree_resumable(
                 observed_bytes,
             };
         }
-        let depth = if rel_dir.is_empty() {
-            0
-        } else {
-            rel_dir.split('/').count()
-        };
-        if depth > RESUMABLE_MAX_DEPTH {
-            admission_cost::counted_walk_entries(pass_entries, pass_files);
-            return WalkOutcome::Unreadable {
-                observed_bytes: progress.accumulated_bytes,
-            };
-        }
-        let full_dir = if rel_dir.is_empty() {
-            path.to_path_buf()
-        } else {
-            path.join(&rel_dir)
-        };
+        let full_dir = stack_path(path, &progress.stack);
         let Ok(dir_meta) = fs::symlink_metadata(&full_dir) else {
             admission_cost::counted_walk_entries(pass_entries, pass_files);
             return WalkOutcome::Unreadable {
@@ -255,47 +296,65 @@ pub(super) fn walk_slot_tree_resumable(
                 observed_bytes: progress.accumulated_bytes,
             };
         }
+        let dir_ino = dir_meta.ino();
+        let mtime_seconds = dir_meta.mtime();
+        let mtime_nanos = dir_meta.mtime_nsec();
+        let frame = progress.stack.last_mut().expect("non-empty stack");
+        if frame.next_index > 0
+            && (frame.ino != dir_ino
+                || frame.mtime_sec != mtime_seconds
+                || frame.mtime_nsec != mtime_nanos)
+        {
+            admission_cost::counted_walk_entries(pass_entries, pass_files);
+            return WalkOutcome::Unreadable {
+                observed_bytes: progress.accumulated_bytes,
+            };
+        }
+        frame.ino = dir_ino;
+        frame.mtime_sec = mtime_seconds;
+        frame.mtime_nsec = mtime_nanos;
+        let skip = frame.next_index;
+
         let Ok(read_dir) = fs::read_dir(&full_dir) else {
             admission_cost::counted_walk_entries(pass_entries, pass_files);
             return WalkOutcome::Unreadable {
                 observed_bytes: progress.accumulated_bytes,
             };
         };
-        let mut entries = Vec::new();
+
+        let mut index = 0_u64;
+        let mut descended = None;
+        let mut hit_bound = false;
+
         for entry in read_dir {
+            if index < skip {
+                index += 1;
+                if index.is_multiple_of(SKIP_DEADLINE_STRIDE) && Instant::now() >= deadline {
+                    hit_bound = true;
+                    break;
+                }
+                continue;
+            }
+            if pass_entries >= max_entries || Instant::now() >= deadline {
+                hit_bound = true;
+                break;
+            }
             let Ok(entry) = entry else {
                 admission_cost::counted_walk_entries(pass_entries, pass_files);
                 return WalkOutcome::Unreadable {
                     observed_bytes: progress.accumulated_bytes,
                 };
             };
-            let Ok(name) = entry.file_name().into_string() else {
-                admission_cost::counted_walk_entries(pass_entries, pass_files);
-                return WalkOutcome::Unreadable {
-                    observed_bytes: progress.accumulated_bytes,
-                };
-            };
-            entries.push((name, entry.path()));
-        }
-        entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-
-        let resume_after = progress.resume_after.take();
-        let mut last_completed = resume_after.clone();
-        let mut child_dirs = Vec::new();
-        let mut interrupted = false;
-
-        for (name, child) in entries {
-            if let Some(after) = resume_after.as_deref() {
-                if name.as_str() <= after {
-                    continue;
-                }
-            }
-            if pass_entries >= max_entries || Instant::now() >= deadline {
-                interrupted = true;
-                break;
-            }
+            let child = entry.path();
             pass_entries += 1;
             progress.accumulated_entries = progress.accumulated_entries.saturating_add(1);
+            index += 1;
+            progress
+                .stack
+                .last_mut()
+                .expect("non-empty stack")
+                .next_index = index;
+
             let Ok(metadata) = fs::symlink_metadata(&child) else {
                 admission_cost::counted_walk_entries(pass_entries, pass_files);
                 return WalkOutcome::Unreadable {
@@ -303,53 +362,43 @@ pub(super) fn walk_slot_tree_resumable(
                 };
             };
             if metadata.is_symlink() || metadata.dev() != device {
-                last_completed = Some(name);
                 continue;
             }
             if metadata.is_dir() {
-                if depth + 1 > RESUMABLE_MAX_DEPTH {
+                let Ok(name) = entry.file_name().into_string() else {
                     admission_cost::counted_walk_entries(pass_entries, pass_files);
                     return WalkOutcome::Unreadable {
                         observed_bytes: progress.accumulated_bytes,
                     };
-                }
-                let child_rel = if rel_dir.is_empty() {
-                    name.clone()
-                } else {
-                    format!("{rel_dir}/{name}")
                 };
-                child_dirs.push(child_rel);
-            } else {
-                pass_files = pass_files.saturating_add(1);
-                progress.accumulated_files = progress.accumulated_files.saturating_add(1);
-                progress.accumulated_bytes =
-                    progress.accumulated_bytes.saturating_add(metadata.len());
+                descended = Some(DirFrame {
+                    name,
+                    next_index: 0,
+                    ino: 0,
+                    mtime_sec: 0,
+                    mtime_nsec: 0,
+                });
+                break;
             }
-            last_completed = Some(name);
+            pass_files = pass_files.saturating_add(1);
+            progress.accumulated_files = progress.accumulated_files.saturating_add(1);
+            progress.accumulated_bytes = progress.accumulated_bytes.saturating_add(metadata.len());
         }
 
-        progress.pending_dirs.extend(child_dirs);
-        if interrupted {
-            progress.pending_dirs.push(rel_dir);
-            progress.resume_after = last_completed;
+        if let Some(child_frame) = descended {
+            progress.stack.push(child_frame);
+            continue;
+        }
+        if hit_bound {
             admission_cost::counted_walk_entries(pass_entries, pass_files);
-            if progress.pending_dirs.len() > MAX_PENDING_DIRS {
-                return WalkOutcome::Unreadable {
-                    observed_bytes: progress.accumulated_bytes,
-                };
-            }
             let observed_bytes = progress.accumulated_bytes;
             return WalkOutcome::Partial {
                 progress,
                 observed_bytes,
             };
         }
-        if progress.pending_dirs.len() > MAX_PENDING_DIRS {
-            admission_cost::counted_walk_entries(pass_entries, pass_files);
-            return WalkOutcome::Unreadable {
-                observed_bytes: progress.accumulated_bytes,
-            };
-        }
+        // Directory finished completely; pop back to its parent.
+        progress.stack.pop();
     }
 
     admission_cost::counted_walk_entries(pass_entries, pass_files);

@@ -96,6 +96,39 @@ impl PreparedSize {
     }
 }
 
+/// A real lower-bound byte count from an incomplete out-of-lock walk, bound to
+/// the exact slot generation and root identity so the locked admission never
+/// applies stale bytes to a newer generation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct PreparedPartial {
+    incarnation: u64,
+    last_lease_id: String,
+    dir: Option<String>,
+    root: Option<String>,
+    owned: bool,
+    root_identity: (u64, u64),
+    pub(super) observed_bytes: u64,
+}
+
+impl PreparedPartial {
+    pub(super) fn still_current(&self, slot: &SlotRecord, payload: &Path) -> bool {
+        if !slot.is_idle()
+            || slot.recorded_size().is_some()
+            || slot.incarnation != self.incarnation
+            || slot.last_lease_id != self.last_lease_id
+            || slot.dir != self.dir
+            || slot.root != self.root
+            || slot.owned != self.owned
+        {
+            return false;
+        }
+        let Ok(path) = slot_path_under(payload, slot.id, slot.dir.as_deref()) else {
+            return false;
+        };
+        size_root_identity(slot, &path) == Some(self.root_identity)
+    }
+}
+
 /// Out-of-lock preparation for [`managed::lease_measured`].
 pub(super) enum PreLease {
     /// A compatible idle owned slot whose Barge hold was already acquired.
@@ -115,12 +148,13 @@ pub(super) enum PreLease {
     RecordSizes(BTreeMap<u64, PreparedSize>),
     /// A fresh Barge root created and held out-of-lock, with an optional
     /// pre-selected ceiling victim and any real observed bytes from partial
-    /// resumable walks of unrecorded idle slots.
+    /// resumable walks of unrecorded idle slots (bound to slot identity and
+    /// generation for under-lock revalidation).
     Fresh {
         root: barge::Root,
         hold: barge::Hold,
         ceiling_victim: Option<VictimCandidate>,
-        partial_bytes: BTreeMap<u64, u64>,
+        partial_bytes: BTreeMap<u64, PreparedPartial>,
     },
     /// Every slot at `MAX_SLOTS` was held or pinned when diagnosed out-of-lock.
     CeilingRefusal {
@@ -538,10 +572,14 @@ fn prepare_sizes(
     request: &LeaseRequest,
     pre: &PreOpen,
     storage: &crate::storage::PoolStorage,
-) -> (BTreeMap<u64, PreparedSize>, BTreeMap<u64, u64>) {
+) -> (BTreeMap<u64, PreparedSize>, BTreeMap<u64, PreparedPartial>) {
     admission_cost::front::count(|sample| sample.sizing_passes += 1);
     let _phase = admission_cost::front::span(admission_cost::front::Phase::Sizing);
-    let deadline = Instant::now() + Duration::from_millis(ACCOUNTING_MAX_ELAPSED_MS);
+    #[cfg(test)]
+    let budget_ms = sizing::deadline_override_ms().unwrap_or(ACCOUNTING_MAX_ELAPSED_MS);
+    #[cfg(not(test))]
+    let budget_ms = ACCOUNTING_MAX_ELAPSED_MS;
+    let deadline = Instant::now() + Duration::from_millis(budget_ms);
     let candidates: Vec<&SlotRecord> = pre
         .planned_ledger
         .slots
@@ -620,13 +658,35 @@ fn prepare_sizes(
                 if identity() == Some(root_identity) {
                     sizing::save_checkpoint(&pre.pool_root, &progress);
                     if observed_bytes > 0 {
-                        partial_bytes.insert(slot.id, observed_bytes);
+                        partial_bytes.insert(
+                            slot.id,
+                            PreparedPartial {
+                                incarnation: slot.incarnation,
+                                last_lease_id: slot.last_lease_id.clone(),
+                                dir: slot.dir.clone(),
+                                root: slot.root.clone(),
+                                owned: slot.owned,
+                                root_identity,
+                                observed_bytes,
+                            },
+                        );
                     }
                 }
             }
             sizing::WalkOutcome::Unreadable { observed_bytes } => {
-                if observed_bytes > 0 {
-                    partial_bytes.insert(slot.id, observed_bytes);
+                if identity() == Some(root_identity) && observed_bytes > 0 {
+                    partial_bytes.insert(
+                        slot.id,
+                        PreparedPartial {
+                            incarnation: slot.incarnation,
+                            last_lease_id: slot.last_lease_id.clone(),
+                            dir: slot.dir.clone(),
+                            root: slot.root.clone(),
+                            owned: slot.owned,
+                            root_identity,
+                            observed_bytes,
+                        },
+                    );
                 }
             }
         }

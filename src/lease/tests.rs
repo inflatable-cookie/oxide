@@ -1820,6 +1820,238 @@ fn persistent_entry_bound_resumes_across_admissions_and_bounds_large_unknown_slo
 }
 
 #[test]
+fn wide_directory_and_deadline_resume_in_bounded_passes() {
+    let fixture = Fixture::new("wide-deadline");
+    let pool = fixture.pool();
+    let workspace = fixture.dir("workspace");
+
+    let wide_project = fixture.dir("wide");
+    let wide = managed::lease(request(&pool, &wide_project, &workspace, "wide")).unwrap();
+    let wide_build = wide.grant.env.cargo_build_build_dir.clone();
+    let wide_id = wide.grant.slot_id.clone();
+    for index in 0..160_u32 {
+        fs::write(
+            wide_build.join(format!("f-{index:04}.bin")),
+            vec![0_u8; 512],
+        )
+        .unwrap();
+    }
+    let wide_lease = wide.grant.lease_id.clone();
+    drop(wide);
+    managed::release(&pool, &wide_lease).unwrap();
+
+    update_ledger(&pool, |ledger| {
+        ledger["slots"][0]["recorded"] = serde_json::Value::Null;
+    });
+    let checkpoint = pool.join(format!("oxide-managed/sizing/{wide_id}.json"));
+
+    // A zero-millisecond deadline stops immediately without blocking or
+    // failing admission.
+    super::pool::with_pass_deadline_ms(0, || {
+        let grant = managed::lease(request(&pool, &fixture.dir("zero-ms"), &workspace, "z"))
+            .expect("zero-ms sizing deadline must still admit under cap");
+        let lease_id = grant.grant.lease_id.clone();
+        drop(grant);
+        managed::release(&pool, &lease_id).unwrap();
+    });
+
+    // Under a 25-entry per-pass cap, the 160-file single directory streams in
+    // O(depth) checkpoints (< 1 KiB on disk) and completes in bounded passes.
+    super::pool::with_pass_max_entries(25, || {
+        let mut saw_small_checkpoint = false;
+        let mut completed = false;
+        for attempt in 0..12_u32 {
+            let grant = managed::lease(request(
+                &pool,
+                &fixture.dir(&format!("wide-p-{attempt}")),
+                &workspace,
+                &format!("wide-p-{attempt}"),
+            ))
+            .unwrap();
+            let lease_id = grant.grant.lease_id.clone();
+            drop(grant);
+            managed::release(&pool, &lease_id).unwrap();
+
+            if checkpoint.is_file() {
+                let len = fs::metadata(&checkpoint).unwrap().len();
+                assert!(
+                    len < 1024,
+                    "O(depth) checkpoint for a wide directory should stay tiny, got {len} bytes"
+                );
+                saw_small_checkpoint = true;
+            }
+            let snap = managed::snapshot(&pool).unwrap();
+            if let Some(fact) = snap
+                .slots
+                .iter()
+                .find(|slot| slot.slot_id == wide_id)
+                .and_then(|slot| slot.recorded.as_ref())
+            {
+                assert!(
+                    fact.logical_bytes >= 160 * 512,
+                    "expected >= {} bytes, got {}",
+                    160 * 512,
+                    fact.logical_bytes
+                );
+                completed = true;
+                break;
+            }
+        }
+        assert!(saw_small_checkpoint, "expected a small O(depth) checkpoint");
+        assert!(
+            completed,
+            "wide directory must complete across bounded streaming passes"
+        );
+        assert!(!checkpoint.exists());
+    });
+}
+
+#[test]
+fn deep_tree_beyond_256_levels_completes_via_resumable_walk() {
+    let fixture = Fixture::new("deep-260");
+    let pool = fixture.pool();
+    let workspace = fixture.dir("workspace");
+
+    let deep_project = fixture.dir("deep");
+    let deep = managed::lease(request(&pool, &deep_project, &workspace, "deep")).unwrap();
+    let deep_id = deep.grant.slot_id.clone();
+    let mut cursor = deep.grant.env.cargo_build_build_dir.clone();
+    for _ in 0..260_u32 {
+        cursor.push("a");
+        fs::create_dir(&cursor).unwrap();
+    }
+    fs::write(cursor.join("leaf.bin"), vec![0_u8; 4096]).unwrap();
+    let deep_lease = deep.grant.lease_id.clone();
+    drop(deep);
+    managed::release(&pool, &deep_lease).unwrap();
+
+    // Release walk stops at DEFAULT_MAX_DEPTH (64), leaving the slot unrecorded.
+    assert!(
+        managed::snapshot(&pool).unwrap().slots[0]
+            .recorded
+            .is_none(),
+        "single-pass release walk stops at DEFAULT_MAX_DEPTH"
+    );
+
+    // Resumable O(depth) sizing advances past depth 256 and records the exact size.
+    super::pool::with_pass_max_entries(64, || {
+        let mut completed = false;
+        for attempt in 0..10_u32 {
+            let grant = managed::lease(request(
+                &pool,
+                &fixture.dir(&format!("deep-p-{attempt}")),
+                &workspace,
+                &format!("deep-p-{attempt}"),
+            ))
+            .unwrap();
+            let lease_id = grant.grant.lease_id.clone();
+            drop(grant);
+            managed::release(&pool, &lease_id).unwrap();
+
+            let snap = managed::snapshot(&pool).unwrap();
+            if let Some(fact) = snap
+                .slots
+                .iter()
+                .find(|slot| slot.slot_id == deep_id)
+                .and_then(|slot| slot.recorded.as_ref())
+            {
+                assert!(
+                    fact.logical_bytes >= 4096,
+                    "expected leaf bytes recorded, got {}",
+                    fact.logical_bytes
+                );
+                completed = true;
+                break;
+            }
+        }
+        assert!(
+            completed,
+            "tree deeper than 256 levels must complete via resumable sizing"
+        );
+    });
+}
+
+#[test]
+fn stale_partial_observation_is_rechecked_under_pool_lock() {
+    let fixture = Fixture::new("stale-partial-race");
+    let pool = fixture.pool();
+    let workspace = fixture.dir("workspace");
+
+    // Slot 1: large idle slot (6 files x 512 KiB = 3 MiB).
+    let large_project = fixture.dir("large");
+    let large = managed::lease(request(&pool, &large_project, &workspace, "large")).unwrap();
+    let large_build = large.grant.env.cargo_build_build_dir.clone();
+    for index in 0..6_u32 {
+        fs::write(
+            large_build.join(format!("big-{index}.bin")),
+            vec![0_u8; 512 << 10],
+        )
+        .unwrap();
+    }
+    let large_lease = large.grant.lease_id.clone();
+    drop(large);
+    managed::release(&pool, &large_lease).unwrap();
+
+    // Slot 2: small measured idle slot (4 KiB).
+    let small_project = fixture.dir("small");
+    let small = managed::lease(request(&pool, &small_project, &workspace, "small")).unwrap();
+    fill(&small, 4 << 10);
+    let small_id = small.grant.slot_id.clone();
+    let small_lease = small.grant.lease_id.clone();
+    drop(small);
+    managed::release(&pool, &small_lease).unwrap();
+
+    update_ledger(&pool, |ledger| {
+        ledger["slots"][0]["recorded"] = serde_json::Value::Null;
+    });
+
+    // Under a 4-entry per-pass cap, out-of-lock `prepare_sizes` observes >1 MiB
+    // of partial bytes for slot 1. Before the pool lock is taken, another
+    // command shrinks slot 1 to 1 KiB and advances its `last_lease_id` while
+    // leaving it unrecorded. The locked admission must detect the stale
+    // partial observation, retry, re-measure the shrunken slot 1, keep slot 2
+    // un-evicted, and admit under the 1 MiB budget.
+    let changed_pool = pool.clone();
+    let shrink_dir = large_build.clone();
+    let mut admission = request(&pool, &fixture.dir("fresh"), &workspace, "fresh");
+    admission.budget_bytes = Some(1 << 20);
+    let leased = super::pool::with_pass_max_entries(4, || {
+        super::pool::with_before_lock_hook(
+            move || {
+                for index in 0..6_u32 {
+                    let _ = fs::remove_file(shrink_dir.join(format!("big-{index}.bin")));
+                }
+                fs::write(shrink_dir.join("tiny.bin"), vec![0_u8; 1024]).unwrap();
+                update_ledger(&changed_pool, |ledger| {
+                    let last = ledger["slots"][0]["last_lease_id"].as_str().unwrap();
+                    let (prefix, _) = last.rsplit_once('.').unwrap();
+                    ledger["slots"][0]["last_lease_id"] = format!("{prefix}.999").into();
+                    ledger["slots"][0]["recorded"] = serde_json::Value::Null;
+                });
+            },
+            || managed::lease(admission),
+        )
+    })
+    .expect("stale partial observation must be discarded on retry, not refuse or evict");
+
+    let snap = managed::snapshot(&pool).unwrap();
+    assert!(
+        snap.slots.iter().any(|slot| slot.slot_id == small_id),
+        "unrelated measured idle slot must not be evicted by a stale partial observation"
+    );
+    let slot0_bytes = snap.slots[0]
+        .recorded
+        .as_ref()
+        .expect("shrunken slot should be re-measured on retry")
+        .logical_bytes;
+    assert!(
+        slot0_bytes < (64 << 10),
+        "expected shrunken slot size < 64 KiB, got {slot0_bytes}"
+    );
+    drop(leased);
+}
+
+#[test]
 fn barge_pruning_retires_workflow_rows_and_uses_fresh_successor_paths() {
     for ledger_write_completed in [true, false] {
         let fixture = Fixture::new(if ledger_write_completed {
