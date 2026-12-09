@@ -1504,6 +1504,58 @@ fn paired_admission_does_not_hold_internal_while_waiting_for_removable() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// Output initialization waits for the removable gate without retaining the
+/// internal gate between attempts, then completes under both gates
+/// (oxide#480, the #479 shape on the prune path).
+#[test]
+fn output_initialization_does_not_hold_internal_while_waiting_for_removable() {
+    let (root, internal, removable) = paired_controls("output-init-contention");
+    let holder = open_admission_file(&removable.control).unwrap().unwrap();
+    flock_blocking(&holder).unwrap();
+    std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            oxide_storage::timing::start_lock_trace();
+            internal
+                .initialize_outputs(&"f".repeat(32), None, &|_, _| Ok(()))
+                .unwrap();
+            oxide_storage::timing::take_line().unwrap()
+        });
+        std::thread::sleep(Duration::from_millis(400));
+        let available = (0..20).any(|_| {
+            let probe = open_admission_file(&internal.control).unwrap().unwrap();
+            let available = flock_nonblocking(&probe).unwrap();
+            if !available {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            available
+        });
+        drop(holder);
+        let line = waiter.join().unwrap();
+        let report: serde_json::Value =
+            serde_json::from_str(line.strip_prefix("oxide: timing ").unwrap()).unwrap();
+        assert!(
+            report["lock_waits"]["admission_lock"]["longest_ms"]
+                .as_f64()
+                .unwrap()
+                >= 200.0,
+            "{line}"
+        );
+        assert!(
+            available,
+            "internal admission remained held while removable admission was busy: {line}"
+        );
+    });
+    for side in [&internal, &removable] {
+        let state = side.load().unwrap();
+        assert!(matches!(
+            state.outputs_init,
+            Some(OutputsInit::Ready { .. })
+        ));
+        assert_eq!(state.owned_outputs.as_deref(), Some(OWNED_OUTPUTS_FENCE));
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// The `lock_admission` messages: an absent control directory names
 /// itself, and an unusable lock path reports the precise error rather than
 /// the absence of a lock.

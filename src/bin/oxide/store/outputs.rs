@@ -5,6 +5,7 @@
 //! across both pools is checked before anything is published, and a crash
 //! resumes only the recorded transaction.
 
+use super::control_io::{check_writer_generation, open_admission_file, try_admission};
 use super::{
     bounded_text, predecessor_owned_outputs_fence, OutputsInit, State, Store,
     MAX_INIT_TRANSACTION_BYTES, OWNED_OUTPUTS_FENCE,
@@ -89,6 +90,53 @@ pub(super) fn writers_closed(
     Ok(())
 }
 
+/// Output initialization's admission gates, held together for the whole
+/// protocol. The internal gate is always taken first.
+struct OutputInitGates {
+    _internal: oxide_storage::timing::AdmissionLock,
+    _paired: Option<oxide_storage::timing::AdmissionLock>,
+}
+
+/// Take the internal gate and, when a paired pool exists, its gate too,
+/// without retaining the internal gate between attempts: a busy paired gate
+/// must not stall the internal pool (the paired-admission shape of
+/// oxide#479). Each gate carries the writer-generation check
+/// [`Store::control_admission`] performs, under both gates, so no generation
+/// is published here and a newer writer still refuses.
+fn output_init_gates(internal: &Store, paired: Option<&Store>) -> Result<OutputInitGates, String> {
+    let Some(paired) = paired else {
+        return Ok(OutputInitGates {
+            _internal: internal.control_admission()?,
+            _paired: None,
+        });
+    };
+    let try_gate =
+        |control: &Path| -> Result<Option<oxide_storage::timing::AdmissionLock>, String> {
+            let file = open_admission_file(control)?
+                .ok_or_else(|| format!("{} does not exist", control.display()))?;
+            try_admission(control, file)
+        };
+    let mut acquired = None;
+    crate::budget::lock_with("admission", || {
+        let Some(internal_lock) = try_gate(&internal.control)? else {
+            return Ok(false);
+        };
+        let Some(paired_lock) = try_gate(&paired.control)? else {
+            // Dropping `internal_lock` here releases the internal gate before
+            // the next attempt, so it stays available to the internal pool.
+            return Ok(false);
+        };
+        check_writer_generation(&internal.control)?;
+        check_writer_generation(&paired.control)?;
+        acquired = Some(OutputInitGates {
+            _internal: internal_lock,
+            _paired: Some(paired_lock),
+        });
+        Ok(true)
+    })?;
+    Ok(acquired.expect("a successful admission attempt holds both gates"))
+}
+
 impl Store {
     /// Publish the owned-outputs downgrade fence in this pool's state and in
     /// its paired pool's (internal first), creating either state when absent
@@ -153,6 +201,10 @@ impl Store {
     /// caller's own `own_checkout`. An older binary's in-flight command is a
     /// record in the same state, so it must close before the fence is
     /// published.
+    ///
+    /// Both gates are acquired together (see [`output_init_gates`]) and held
+    /// for the whole protocol, so waiting for the paired gate never retains
+    /// the internal one.
     pub fn initialize_outputs(
         &self,
         transaction: &str,
@@ -165,7 +217,13 @@ impl Store {
         let internal_control = self.owner_control().to_path_buf();
         let internal = self.view(&internal_control);
         internal.ensure_control()?;
-        let _internal_admission = internal.control_admission()?;
+        let paired = self
+            .paired_view(&internal_control)
+            .map(|(store, _barrier)| store);
+        if let Some(paired) = &paired {
+            paired.ensure_control()?;
+        }
+        let _gates = output_init_gates(&internal, paired.as_ref())?;
         let internal_state = internal.load()?;
         // A recorded `ready` registry is validated, never rebuilt; an
         // `initializing` one resumes its exact transaction; a fresh control
@@ -210,8 +268,8 @@ impl Store {
     /// Validate an already recorded ready registry: the internal control is
     /// upgraded to the successor fence under positive writer closure, and the
     /// paired control must record the same transaction and carry the fence
-    /// before the registry is re-verified. The caller holds the internal
-    /// admission.
+    /// before the registry is re-verified. The caller holds both admission
+    /// gates, internal first.
     pub(super) fn resume_ready_outputs(
         &self,
         internal: &Store,
@@ -239,8 +297,6 @@ impl Store {
         let Some((sibling, _barrier)) = self.paired_view(internal_control) else {
             return Ok(());
         };
-        sibling.ensure_control()?;
-        let _admission = sibling.control_admission()?;
         let mut state = sibling.load()?;
         match &state.outputs_init {
             Some(OutputsInit::Ready { transaction, .. }) if transaction == recorded => {
@@ -289,7 +345,8 @@ impl Store {
 
     /// Record the transaction as `initializing` in the internal control, then
     /// in the paired one, both under their admission locks and after positive
-    /// writer closure in both pools.
+    /// writer closure in both pools. The caller holds both admission gates,
+    /// internal first.
     pub(super) fn publish_initializing(
         &self,
         internal: &Store,
@@ -302,10 +359,7 @@ impl Store {
         // Both admission locks are held together (internal first) from the
         // closure check through both `initializing` records.
         let sibling = self.paired_view(internal_control);
-        let mut sibling_admission = None;
         if let Some((sibling, _barrier)) = &sibling {
-            sibling.ensure_control()?;
-            sibling_admission = Some(sibling.control_admission()?);
             writers_closed(&sibling.load()?, "the paired", own_checkout)?;
         }
         writers_closed(internal_state, "the internal", own_checkout)?;
@@ -326,7 +380,6 @@ impl Store {
         // Internal-first: the paired removable control is fenced only after
         // the internal record is durable.
         if let Some((sibling, _barrier)) = &sibling {
-            let _admission = sibling_admission.take();
             let mut state = sibling.load()?;
             match &state.outputs_init {
                 Some(OutputsInit::Ready {
@@ -368,7 +421,8 @@ impl Store {
     }
 
     /// Record the registry `ready` in the internal control, then in the paired
-    /// one. The registry already exists and was synced before this runs.
+    /// one. The registry already exists and was synced before this runs. The
+    /// caller holds both admission gates, internal first.
     pub(super) fn record_ready_outputs(
         &self,
         internal: &Store,
@@ -386,7 +440,6 @@ impl Store {
         let Some((sibling, _barrier)) = self.paired_view(internal_control) else {
             return Ok(());
         };
-        let _admission = sibling.control_admission()?;
         let mut state = sibling.load()?;
         if !matches!(
             &state.outputs_init,
@@ -402,10 +455,9 @@ impl Store {
     }
 
     /// Upgrade the published whole-target fence to the successor, internal
-    /// control first (oxide#133). The caller holds the internal admission and
-    /// is inside its writer-closure window; this takes the paired pool's
-    /// admission so both are held together, and a missing, unreadable or
-    /// contradicting authority refuses and changes nothing.
+    /// control first (oxide#133). The caller holds both admission gates,
+    /// internal first, and is inside its writer-closure window; a missing,
+    /// unreadable or contradicting authority refuses and changes nothing.
     pub(super) fn upgrade_outputs_fence(
         &self,
         own_checkout: Option<&Path>,
@@ -443,10 +495,7 @@ impl Store {
         }
         writers_closed(&internal_state, "the internal", own_checkout)?;
         let sibling = self.paired_view(&internal_control);
-        let mut sibling_admission = None;
         if let Some((sibling, _barrier)) = &sibling {
-            sibling.ensure_control()?;
-            sibling_admission = Some(sibling.control_admission()?);
             let state = sibling.load()?;
             writers_closed(&state, "the paired", own_checkout)?;
             match state.outputs_init.as_ref() {
@@ -474,7 +523,6 @@ impl Store {
         internal_state.owned_outputs = Some(OWNED_OUTPUTS_FENCE.to_owned());
         internal.save_for_writer(&internal_state)?;
         if let Some((sibling, _barrier)) = &sibling {
-            let _admission = sibling_admission.take();
             let mut state = sibling.load()?;
             state.owned_outputs = Some(OWNED_OUTPUTS_FENCE.to_owned());
             if state.outputs_init.is_none() {
