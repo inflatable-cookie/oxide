@@ -871,7 +871,7 @@ struct BorrowTicket<'a> {
     ticket: Option<(u64, File)>,
 }
 
-struct PermitLocks {
+pub(super) struct PermitLocks {
     _admission: timing::AdmissionLock,
     _internal: Option<timing::AdmissionLock>,
 }
@@ -1068,6 +1068,23 @@ impl Store {
             _admission: admission,
             _internal: internal,
         }))
+    }
+
+    /// Wait without retaining either gate between attempts. A busy removable
+    /// gate must not prevent the internal pool from making progress.
+    pub(super) fn admission_gates(&self) -> Result<PermitLocks, String> {
+        if !self.sibling.as_ref().is_some_and(|sibling| sibling.barrier) {
+            return Ok(PermitLocks {
+                _admission: lock_admission(&self.control)?,
+                _internal: None,
+            });
+        }
+        let mut acquired = None;
+        crate::budget::lock_with("admission", || {
+            acquired = self.try_admission_gates()?;
+            Ok(acquired.is_some())
+        })?;
+        Ok(acquired.expect("a successful admission attempt holds both gates"))
     }
 
     fn try_reserve_placement(
@@ -1812,8 +1829,7 @@ impl Store {
                 CHURN_BOUND_TEST.set(true);
             }
         });
-        let sibling = self.sibling_admission()?;
-        let admission = lock_admission(&self.control)?;
+        let admission = self.admission_gates()?;
         if !readiness.still_current(state_path)? {
             return Ok(Readiness::Retry);
         }
@@ -1830,7 +1846,6 @@ impl Store {
             self.set_ticket_blocked(attempt.ticket, false)?;
         }
         drop(admission);
-        drop(sibling);
         self.remove_dead_waiter_files(dead);
         Ok(waiting.map_or(Readiness::Retry, Readiness::Wait))
     }
