@@ -2149,6 +2149,132 @@ fn directory_change_between_passes_invalidates_stale_checkpoint_and_restarts() {
 }
 
 #[test]
+fn file_truncated_or_completed_subtree_grown_between_passes_never_retains_stale_bytes() {
+    let fixture = Fixture::new("fenced-file-mutation");
+    let pool = fixture.pool();
+    let workspace = fixture.dir("workspace");
+
+    // Slot 1: two subtrees (`sub-a/data.bin` = 2 MiB, `sub-b/data.bin` = 16 KiB)
+    // plus a sibling file `root-file.bin` = 2 MiB.
+    let target_project = fixture.dir("target");
+    let target = managed::lease(request(&pool, &target_project, &workspace, "target")).unwrap();
+    let target_build = target.grant.env.cargo_build_build_dir.clone();
+    let target_id = target.grant.slot_id.clone();
+    fs::create_dir_all(target_build.join("sub-a")).unwrap();
+    fs::create_dir_all(target_build.join("sub-b")).unwrap();
+    let first_subtree_file = target_build.join("sub-a/data.bin");
+    let second_subtree_file = target_build.join("sub-b/data.bin");
+    let root_file = target_build.join("root-file.bin");
+    fs::write(&first_subtree_file, vec![0_u8; 2 << 20]).unwrap();
+    fs::write(&second_subtree_file, vec![0_u8; 16 << 10]).unwrap();
+    fs::write(&root_file, vec![0_u8; 2 << 20]).unwrap();
+    let target_lease = target.grant.lease_id.clone();
+    drop(target);
+    managed::release(&pool, &target_lease).unwrap();
+
+    // Slot 2: small measured idle slot (4 KiB).
+    let small_project = fixture.dir("small");
+    let small = managed::lease(request(&pool, &small_project, &workspace, "small")).unwrap();
+    fill(&small, 4 << 10);
+    let small_id = small.grant.slot_id.clone();
+    let small_lease = small.grant.lease_id.clone();
+    drop(small);
+    managed::release(&pool, &small_lease).unwrap();
+
+    update_ledger(&pool, |ledger| {
+        ledger["slots"][0]["recorded"] = serde_json::Value::Null;
+    });
+
+    // Pass 1 under a tight 5-entry cap stops partial (saving only escalation
+    // state, zero byte counts); pass 2 escalates to 10 entries and completes.
+    super::pool::with_pass_max_entries(5, || {
+        let mut req = request(&pool, &fixture.dir("p1"), &workspace, "p1");
+        req.budget_bytes = Some(64 << 20);
+        let grant = managed::lease(req).unwrap();
+        let lease_id = grant.grant.lease_id.clone();
+        drop(grant);
+        managed::release(&pool, &lease_id).unwrap();
+
+        // Case 1 (truncation without changing any directory mtime): truncate
+        // both `root-file.bin` and `sub-a/data.bin` in place to 1 KiB!
+        fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&root_file)
+            .unwrap();
+        fs::write(&root_file, vec![0_u8; 1024]).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&first_subtree_file)
+            .unwrap();
+        fs::write(&first_subtree_file, vec![0_u8; 1024]).unwrap();
+
+        // Pass 2 escalates and walks fresh under one exclusive Barge hold:
+        // must NOT retain stale 4 MiB bytes or evict slot 2 under a 1 MiB cap.
+        let mut tight = request(&pool, &fixture.dir("p2"), &workspace, "p2");
+        tight.budget_bytes = Some(1 << 20);
+        let grant =
+            managed::lease(tight).expect("truncated files must not retain stale bytes from pass 1");
+        let lease_id = grant.grant.lease_id.clone();
+        drop(grant);
+        managed::release(&pool, &lease_id).unwrap();
+
+        let snap = managed::snapshot(&pool).unwrap();
+        assert!(
+            snap.slots.iter().any(|slot| slot.slot_id == small_id),
+            "unrelated measured idle slot must not be evicted by stale pass-1 bytes"
+        );
+        let recorded = snap
+            .slots
+            .iter()
+            .find(|slot| slot.slot_id == target_id)
+            .and_then(|slot| slot.recorded.as_ref())
+            .expect("escalated fenced pass must complete and record exact size");
+        assert!(
+            recorded.logical_bytes < (128 << 10),
+            "expected actual truncated size < 128 KiB, got {}",
+            recorded.logical_bytes
+        );
+
+        // Case 2 (growth in a completed subtree without changing any directory
+        // mtime): clear recorded size, run pass 1 under cap 3, then grow
+        // `sub-b/data.bin` in place to 3 MiB before pass 2.
+        update_ledger(&pool, |ledger| {
+            ledger["slots"][0]["recorded"] = serde_json::Value::Null;
+        });
+        let mut req3 = request(&pool, &fixture.dir("p3"), &workspace, "p3");
+        req3.budget_bytes = Some(64 << 20);
+        let grant3 = managed::lease(req3).unwrap();
+        let lease_id3 = grant3.grant.lease_id.clone();
+        drop(grant3);
+        managed::release(&pool, &lease_id3).unwrap();
+
+        fs::write(&second_subtree_file, vec![0_u8; 3 << 20]).unwrap();
+
+        let mut req4 = request(&pool, &fixture.dir("p4"), &workspace, "p4");
+        req4.budget_bytes = Some(64 << 20);
+        let grant4 = managed::lease(req4).unwrap();
+        let lease_id4 = grant4.grant.lease_id.clone();
+        drop(grant4);
+        managed::release(&pool, &lease_id4).unwrap();
+
+        let snap2 = managed::snapshot(&pool).unwrap();
+        let grown = snap2
+            .slots
+            .iter()
+            .find(|slot| slot.slot_id == target_id)
+            .and_then(|slot| slot.recorded.as_ref())
+            .expect("escalated fenced pass must record grown subtree size");
+        assert!(
+            grown.logical_bytes >= 3 << 20,
+            "grown completed subtree must not be undercounted, got {}",
+            grown.logical_bytes
+        );
+    });
+}
+
+#[test]
 fn barge_pruning_retires_workflow_rows_and_uses_fresh_successor_paths() {
     for ledger_write_completed in [true, false] {
         let fixture = Fixture::new(if ledger_write_completed {

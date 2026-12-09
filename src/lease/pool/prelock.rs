@@ -97,9 +97,9 @@ impl PreparedSize {
 }
 
 /// A real lower-bound byte count from an incomplete out-of-lock walk, bound to
-/// the exact slot generation and root identity so the locked admission never
-/// applies stale bytes to a newer generation.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// the exact slot generation and root identity and fenced by its exclusive
+/// Barge hold through the locked admission check so no cooperative writer can
+/// mutate the slot before the bytes are used.
 pub(super) struct PreparedPartial {
     incarnation: u64,
     last_lease_id: String,
@@ -107,6 +107,8 @@ pub(super) struct PreparedPartial {
     root: Option<String>,
     owned: bool,
     root_identity: (u64, u64),
+    /// A recovered root's hold is already carried by `PreOpen`.
+    pub(super) hold: Option<barge::Hold>,
     pub(super) observed_bytes: u64,
 }
 
@@ -563,11 +565,10 @@ fn size_root_identity(slot: &SlotRecord, path: &Path) -> Option<(u64, u64)> {
 }
 
 /// Measure unrecorded idle roots only for a fresh admission. An exclusive
-/// hold fences Barge writers from the walk through the ledger commit. Each
-/// candidate gets a fair share of the remaining accounting budget and resumes
-/// from its saved checkpoint across admissions so a large idle slot cannot
-/// remain unmeasured indefinitely. Returns completed measurements to commit
-/// and real observed partial bytes for any incomplete slots.
+/// hold fences Barge writers from the walk through the ledger commit (or the
+/// locked admission check for a partial observation). Previously timed-out
+/// slots are prioritized with an escalated single-pass budget; zero bytes are
+/// ever carried across separate Barge holds.
 fn prepare_sizes(
     request: &LeaseRequest,
     pre: &PreOpen,
@@ -576,11 +577,11 @@ fn prepare_sizes(
     admission_cost::front::count(|sample| sample.sizing_passes += 1);
     let _phase = admission_cost::front::span(admission_cost::front::Phase::Sizing);
     #[cfg(test)]
-    let budget_ms = sizing::deadline_override_ms().unwrap_or(ACCOUNTING_MAX_ELAPSED_MS);
+    let base_budget_ms = sizing::deadline_override_ms().unwrap_or(ACCOUNTING_MAX_ELAPSED_MS);
     #[cfg(not(test))]
-    let budget_ms = ACCOUNTING_MAX_ELAPSED_MS;
-    let deadline = Instant::now() + Duration::from_millis(budget_ms);
-    let candidates: Vec<&SlotRecord> = pre
+    let base_budget_ms = ACCOUNTING_MAX_ELAPSED_MS;
+    let base_deadline = Instant::now() + Duration::from_millis(base_budget_ms);
+    let mut candidates: Vec<(&SlotRecord, PathBuf, (u64, u64), u32)> = pre
         .planned_ledger
         .slots
         .iter()
@@ -589,22 +590,31 @@ fn prepare_sizes(
                 && slot.recorded_size().is_none()
                 && Some(slot.id) != request.replace_slot
         })
+        .filter_map(|slot| {
+            let path = slot_path_under(&pre.payload_root, slot.id, slot.dir.as_deref()).ok()?;
+            let root_identity = size_root_identity(slot, &path)?;
+            let timeouts =
+                sizing::load_timeouts(&pre.pool_root, &pre.config.store_id, slot, root_identity);
+            Some((slot, path, root_identity, timeouts))
+        })
         .collect();
+    // Prioritize previously timed-out slots so shared slices cannot starve them.
+    candidates.sort_by_key(|(slot, _, _, timeouts)| (std::cmp::Reverse(*timeouts), slot.id));
     let total = candidates.len();
-    let max_entries = sizing::pass_max_entries();
     let mut prepared = BTreeMap::new();
     let mut partial_bytes = BTreeMap::new();
-    for (index, slot) in candidates.into_iter().enumerate() {
+    for (index, (slot, path, root_identity, timeouts)) in candidates.into_iter().enumerate() {
         let now = Instant::now();
-        if now >= deadline {
+        if timeouts == 0 && now >= base_deadline {
             break;
         }
         let remaining_slots = u32::try_from(total - index).unwrap_or(u32::MAX).max(1);
-        let slice = deadline.saturating_duration_since(now) / remaining_slots;
-        let slot_deadline = (now + slice).min(deadline);
-        let Ok(path) = slot_path_under(&pre.payload_root, slot.id, slot.dir.as_deref()) else {
-            continue;
-        };
+        let base_slice_ms = u64::try_from(
+            base_deadline.saturating_duration_since(now).as_millis() / u128::from(remaining_slots),
+        )
+        .unwrap_or(ACCOUNTING_MAX_ELAPSED_MS);
+        let slot_budget_ms = sizing::escalated_budget_ms(timeouts, base_slice_ms);
+        let slot_deadline = now + Duration::from_millis(slot_budget_ms);
         let hold = match slot.root.as_deref().filter(|_| slot.owned) {
             Some(root)
                 if !pre.recovered.iter().any(|rec| {
@@ -622,40 +632,17 @@ fn prepare_sizes(
             // Recovered roots already have a hold in `pre`.
             _ => None,
         };
-        let identity = || size_root_identity(slot, &path);
-        let Some(root_identity) = identity() else {
+        if size_root_identity(slot, &path) != Some(root_identity) {
             continue;
-        };
-        let loaded =
-            sizing::load_checkpoint(&pre.pool_root, &pre.config.store_id, slot, root_identity);
-        let resumed = loaded.is_some();
-        let progress = loaded.unwrap_or_else(|| {
-            sizing::WalkProgress::fresh(&pre.config.store_id, slot, root_identity)
-        });
-        let outcome = match sizing::walk_slot_tree_resumable(
-            &path,
-            progress,
-            resumed,
-            slot_deadline,
-            max_entries,
-        ) {
-            sizing::WalkOutcome::StaleCheckpoint => {
-                // The directory changed between passes without a new lease
-                // generation: remove the stale checkpoint, discard its bytes,
-                // and restart fresh within the remaining per-slot deadline.
-                sizing::remove_checkpoint(&pre.pool_root, slot.id);
-                let fresh = sizing::WalkProgress::fresh(&pre.config.store_id, slot, root_identity);
-                sizing::walk_slot_tree_resumable(&path, fresh, false, slot_deadline, max_entries)
-            }
-            other => other,
-        };
-        match outcome {
+        }
+        let max_entries = sizing::pass_max_entries(timeouts);
+        match sizing::walk_slot_tree_fenced(&path, root_identity, slot_deadline, max_entries) {
             sizing::WalkOutcome::Complete {
                 logical_bytes,
                 entries,
             } => {
-                if identity() == Some(root_identity) {
-                    sizing::remove_checkpoint(&pre.pool_root, slot.id);
+                if size_root_identity(slot, &path) == Some(root_identity) {
+                    sizing::remove_escalation(&pre.pool_root, slot.id);
                     if let Some(record) = sizing::observed_record(slot, logical_bytes, entries) {
                         prepared.insert(
                             slot.id,
@@ -669,12 +656,15 @@ fn prepare_sizes(
                     }
                 }
             }
-            sizing::WalkOutcome::Partial {
-                progress,
-                observed_bytes,
-            } => {
-                if identity() == Some(root_identity) {
-                    sizing::save_checkpoint(&pre.pool_root, &progress);
+            sizing::WalkOutcome::Partial { observed_bytes } => {
+                if size_root_identity(slot, &path) == Some(root_identity) {
+                    sizing::save_timeouts(
+                        &pre.pool_root,
+                        &pre.config.store_id,
+                        slot,
+                        root_identity,
+                        timeouts.saturating_add(1),
+                    );
                     if observed_bytes > 0 {
                         partial_bytes.insert(
                             slot.id,
@@ -685,19 +675,16 @@ fn prepare_sizes(
                                 root: slot.root.clone(),
                                 owned: slot.owned,
                                 root_identity,
+                                hold,
                                 observed_bytes,
                             },
                         );
                     }
                 }
             }
-            sizing::WalkOutcome::StaleCheckpoint => {
-                sizing::remove_checkpoint(&pre.pool_root, slot.id);
-            }
             sizing::WalkOutcome::Unreadable { observed_bytes } => {
-                if resumed {
-                    sizing::remove_checkpoint(&pre.pool_root, slot.id);
-                } else if identity() == Some(root_identity) && observed_bytes > 0 {
+                sizing::remove_escalation(&pre.pool_root, slot.id);
+                if size_root_identity(slot, &path) == Some(root_identity) && observed_bytes > 0 {
                     partial_bytes.insert(
                         slot.id,
                         PreparedPartial {
@@ -707,6 +694,7 @@ fn prepare_sizes(
                             root: slot.root.clone(),
                             owned: slot.owned,
                             root_identity,
+                            hold,
                             observed_bytes,
                         },
                     );

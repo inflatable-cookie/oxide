@@ -219,31 +219,31 @@ keeps the exclusive Barge hold through the locked recheck of the idle row,
 lease generation and root identity and through the ledger write. A changed
 candidate is retried. Admission prepares its next attempt after releasing
 both locks, so measurement holds cannot change victim selection. Out-of-lock
-sizing divides the remaining accounting time budget across unrecorded idle
-candidates, reads directories in fixed 4 KiB kernel chunks with O(1) `lseek`
-resumption (never buffering or sorting directory entries and never replaying
-previously visited chunks), and checkpoints each incomplete pass's active
-O(depth) DFS path stack in `oxide-managed/sizing/<slot_id>.json` (bound to
-store, slot, incarnation, lease generation, root identity, and each active
-directory's inode and mtime). If a checkpointed directory changes between
-passes, Oxide removes the stale checkpoint, discards its accumulated bytes, and
-restarts fresh. Wide directories, large fan-outs, and deep trees resume across
-fresh admissions until their exact size is recorded.
-Partial byte counts carried into the locked admission are bound to the same
-slot identity and generation and revalidated under the pool lock (retrying on
-concurrent generation changes). If a surviving idle slot still has an unknown
-size, byte-pressure eviction runs only on real observed bytes (recorded sizes
-plus validated partial walk bytes, and held-slot estimates) and never evicts any
-slot — measured or unmeasured — on an unknown idle slot's guessed size.
-Admission then checks soft-budget headroom by adding a soft admission reserve
-(`max(max_measured, budget / 12, 1)` for unmeasured idle slots) on top of real
-observed bytes — a soft admission policy, not a physical upper bound on
-unreadable directories, while real free-space safety remains with the
-host-reserve watchdog and filesystem. When real observed bytes or the
-soft-budget reserve reach the budget, admission refuses with `CapacityCharged`
-naming the unmeasured slot(s), bytes charged, budget limit and remedy. Count
-and free-space eviction use their own checks and do not depend on per-slot
-recorded sizes.
+sizing reads directories in fixed 4 KiB kernel chunks with O(1) `lseek` on
+child-directory returns (never buffering or sorting directory entries and with
+no artificial 200,000-entry or depth ceiling) under one continuous exclusive
+Barge hold through the locked commit. Zero byte counts are ever carried across
+separate Barge holds, so a cooperative writer cannot mutate an already-visited
+file or completed subtree between passes and corrupt accounting. If a pass hits
+its per-slot time budget, Oxide records only a small timeout counter in
+`oxide-managed/sizing/<slot_id>.json` (bound to store, slot, incarnation, lease
+generation and root identity) so the next fresh admission prioritizes that slot
+with an escalated single-pass budget (up to 5 minutes) until one fenced walk
+completes. Partial byte counts observed within the current fenced pass stay
+held under their exclusive Barge hold and are revalidated under the pool lock
+(retrying on concurrent generation changes). If a surviving idle slot still has
+an unknown size, byte-pressure eviction runs only on real observed bytes
+(recorded sizes plus validated current-pass partial walk bytes, and held-slot
+estimates) and never evicts any slot — measured or unmeasured — on an unknown
+idle slot's guessed size. Admission then checks soft-budget headroom by adding
+a soft admission reserve (`max(max_measured, budget / 12, 1)` for unmeasured
+idle slots) on top of real observed bytes — a soft admission policy, not a
+physical upper bound on unreadable directories, while real free-space safety
+remains with the host-reserve watchdog and filesystem. When real observed bytes
+or the soft-budget reserve reach the budget, admission refuses with
+`CapacityCharged` naming the unmeasured slot(s), bytes charged, budget limit
+and remedy. Count and free-space eviction use their own checks and do not
+depend on per-slot recorded sizes.
 
 A front-door acquisition prepares the slot and its Barge work outside admission.
 The pool lock then protects the comparison with the selected ledger view and
@@ -332,19 +332,20 @@ reports a capacity refusal.
 
 A size belongs to the lease generation that observed it. A new grant clears the
 old observation. Release samples only the closing root, and new-slot admission
-samples only idle rows without a current record (with fair per-slot slicing of
-the remaining accounting deadline and resumable checkpoints in
-`oxide-managed/sizing/<slot_id>.json`). A complete observation is persisted
-once per generation, removes its checkpoint, and is refreshed at release. An
-incomplete walk contributes its real observed partial bytes to byte-pressure
-eviction, never triggers eviction on a guessed size, stays out of byte-pressure
-eviction itself, and carries a soft-budget admission reserve
-(`max(max_measured, budget / 12, 1)` for unmeasured idle slots) during the
-post-eviction headroom check. When real observed bytes or the soft-budget
-reserve reach the budget, admission refuses with `CapacityCharged`, naming the
-unmeasured slot(s), charged and limit bytes, and remedy. Status reads ledger
-observations without walking. Explicit measurement makes a fresh bounded
-observation.
+samples only idle rows without a current record (under one continuous exclusive
+Barge hold per walk, with timeout escalation in
+`oxide-managed/sizing/<slot_id>.json` and zero byte counts carried across
+separate holds). A complete observation is persisted once per generation,
+removes its escalation state, and is refreshed at release. An incomplete walk
+contributes its real observed current-pass bytes (fenced by its Barge hold
+through the locked check) to byte-pressure eviction, never triggers eviction on
+a guessed size, stays out of byte-pressure eviction itself, and carries a
+soft-budget admission reserve (`max(max_measured, budget / 12, 1)` for
+unmeasured idle slots) during the post-eviction headroom check. When real
+observed bytes or the soft-budget reserve reach the budget, admission refuses
+with `CapacityCharged`, naming the unmeasured slot(s), charged and limit bytes,
+and remedy. Status reads ledger observations without walking. Explicit
+measurement makes a fresh bounded observation.
 
 ## Limits
 

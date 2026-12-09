@@ -505,7 +505,7 @@ impl Pool {
                     root,
                     hold,
                     ceiling_victim,
-                    &partial_bytes,
+                    partial_bytes,
                     pre_lease,
                     allow_retry,
                 )
@@ -718,27 +718,29 @@ impl Pool {
         root: barge::Root,
         hold: barge::Hold,
         ceiling_victim: Option<prelock::VictimCandidate>,
-        partial_bytes: &BTreeMap<u64, prelock::PreparedPartial>,
+        mut partial_bytes: BTreeMap<u64, prelock::PreparedPartial>,
         pre_lease: &mut prelock::PreLease,
         allow_retry: bool,
     ) -> Result<prelock::LockedOutcome<Leased>, LeaseError> {
         let mut stash = Some((root, hold));
-        let restore = |pre_lease: &mut prelock::PreLease,
-                       stash: &mut Option<(barge::Root, barge::Hold)>| {
-            if let Some((root, hold)) = stash.take() {
-                *pre_lease = prelock::PreLease::Fresh {
-                    root,
-                    hold,
-                    ceiling_victim: None,
-                    partial_bytes: BTreeMap::new(),
-                };
-            }
-        };
+        let restore =
+            |pre_lease: &mut prelock::PreLease,
+             stash: &mut Option<(barge::Root, barge::Hold)>,
+             partial: &mut BTreeMap<u64, prelock::PreparedPartial>| {
+                if let Some((root, hold)) = stash.take() {
+                    *pre_lease = prelock::PreLease::Fresh {
+                        root,
+                        hold,
+                        ceiling_victim: None,
+                        partial_bytes: std::mem::take(partial),
+                    };
+                }
+            };
         if let Some(victim) = request.replace_slot {
             match self.retire_idle_slot(victim) {
                 Ok(kept) => self.note_eviction(kept),
                 Err(error) => {
-                    restore(pre_lease, &mut stash);
+                    restore(pre_lease, &mut stash, &mut partial_bytes);
                     return Err(error);
                 }
             }
@@ -749,11 +751,11 @@ impl Pool {
             }) {
                 Ok(prelock::LockedOutcome::Done(())) => {}
                 Ok(prelock::LockedOutcome::Retry) => {
-                    restore(pre_lease, &mut stash);
+                    restore(pre_lease, &mut stash, &mut partial_bytes);
                     return Ok(prelock::LockedOutcome::Retry);
                 }
                 Err(error) => {
-                    restore(pre_lease, &mut stash);
+                    restore(pre_lease, &mut stash, &mut partial_bytes);
                     return Err(error);
                 }
             }
@@ -764,34 +766,38 @@ impl Pool {
                     .is_some_and(|slot| !obs.still_current(slot, self.backing.payload_root()))
             })
         {
-            restore(pre_lease, &mut stash);
+            restore(pre_lease, &mut stash, &mut partial_bytes);
             return Ok(prelock::LockedOutcome::Retry);
         }
-        let charges = self.admission_charges(partial_bytes);
+        let charges = self.admission_charges(&partial_bytes);
         if let Err(error) = self.evict_for_budget(&charges) {
-            restore(pre_lease, &mut stash);
+            restore(pre_lease, &mut stash, &mut partial_bytes);
             return Err(error);
         }
         let unmeasured = charges.unmeasured;
         let slot_id = self.ledger.next_slot;
         if slot_id == 0 {
-            restore(pre_lease, &mut stash);
+            restore(pre_lease, &mut stash, &mut partial_bytes);
             return Err(LeaseError::UnknownAccounting);
         }
         let incarnation = 1_u64;
         let lease_id = match self.mint_lease_id(slot_id, incarnation) {
             Ok(id) => id,
             Err(error) => {
-                restore(pre_lease, &mut stash);
+                restore(pre_lease, &mut stash, &mut partial_bytes);
                 return Err(error);
             }
         };
         if let Some(layout) = &request.layout {
             if !valid_slot_name(&layout.profile) {
-                restore(pre_lease, &mut stash);
+                restore(pre_lease, &mut stash, &mut partial_bytes);
                 return Err(LeaseError::InvalidInput("invalid slot profile name"));
             }
         }
+        // Defer dropping partial-observation Barge holds until after the pool
+        // lock drops so `barge::Hold::drop` never runs under the pool lock.
+        self.deferred_hold_drops
+            .extend(partial_bytes.values_mut().filter_map(|obs| obs.hold.take()));
         let (root, hold) = stash.take().expect("fresh root stashed before commit");
         let root_id = Some(root.id.clone());
         let dir = Some(root.folder.clone());
