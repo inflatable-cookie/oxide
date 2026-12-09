@@ -193,7 +193,7 @@ fn adopt(manifest: &Path) -> Result<u8, String> {
     // converted, so there is nothing to report.
     if matches!(placement, Placement::Worktree(_)) {
         if let Some(warning) = crate::outputs::gitignore_diagnostic(&workspace) {
-            eprintln!("oxide: WARNING: {warning}");
+            crate::summary::eprint_warning(&format!("WARNING: {warning}"));
         }
     }
     print_readiness(&workspace, &placement, &guidance);

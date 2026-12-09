@@ -333,17 +333,21 @@ impl WaitAccounting {
             .checked_add(self.totals[WaitCategory::HostLimit.index()])
     }
 
-    pub(crate) fn summary_suffix(&self) -> Option<String> {
+    pub(crate) fn summary_text(&self) -> Option<String> {
         if !self.observed {
             return None;
         }
         if !self.duration_available {
-            return Some(", wait duration unavailable".to_owned());
+            return Some("wait duration unavailable".to_owned());
         }
         Some(format_duration(self.total).map_or_else(
-            || ", wait duration unavailable".to_owned(),
-            |duration| format!(", waited {duration}"),
+            || "wait duration unavailable".to_owned(),
+            |duration| format!("waited {duration}"),
         ))
+    }
+
+    pub(crate) fn summary_suffix(&self) -> Option<String> {
+        self.summary_text().map(|text| format!(", {text}"))
     }
 }
 
@@ -2020,7 +2024,7 @@ impl Store {
 
         if let Ok(Some(leased)) = &outcome {
             if let Some(note) = &leased.admission_note {
-                eprintln!("oxide: warning: {note}");
+                crate::summary::eprint_warning(note);
             }
             if let Some(hold) = leased.hold.as_ref() {
                 hold.set_inheritable(true)

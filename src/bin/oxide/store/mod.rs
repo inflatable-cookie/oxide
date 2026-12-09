@@ -291,7 +291,9 @@ impl Store {
         }
         if !matches!(settings.pool_source, config::Source::Environment(_)) {
             if let Err(error) = config::remember_pool(&Facts::from_env(), &store.pool) {
-                eprintln!("oxide: could not record the pool path for status: {error}");
+                crate::summary::eprint_warning(&format!(
+                    "could not record the pool path for status: {error}"
+                ));
             }
         }
         store.ensure_control()?;

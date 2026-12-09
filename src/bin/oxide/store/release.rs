@@ -130,10 +130,10 @@ impl Store {
                 // Keep the running record and its exact lease/group binding.
                 // Dropping the guard lets ordinary recovery verify closure
                 // and custody before it settles the record and ledger.
-                eprintln!(
-                    "oxide: warning: slot {} release deferred: {error}; a later oxide command will recover it once its writers are confirmed closed",
+                crate::summary::eprint_warning(&format!(
+                    "warning: slot {} release deferred: {error}; a later oxide command will recover it once its writers are confirmed closed",
                     held.slot_id
-                );
+                ));
                 return Ok(ReleaseDisposition::Deferred);
             }
             return Err(lease_error("could not release the slot", &error));
@@ -203,10 +203,10 @@ impl Store {
         match crate::child_temp::discard(scratch) {
             Ok(()) => true,
             Err(reason) => {
-                eprintln!(
-                    "oxide: {reason}; slot {} stays held, and a later oxide command recovers it once its closure and ownership rules pass",
+                crate::summary::eprint_warning(&format!(
+                    "{reason}; slot {} stays held, and a later oxide command recovers it once its closure and ownership rules pass",
                     held.slot_id
-                );
+                ));
                 false
             }
         }

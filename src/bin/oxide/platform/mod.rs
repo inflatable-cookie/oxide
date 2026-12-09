@@ -89,10 +89,10 @@ impl HeldDisplay {
         }
         self.returned = true;
         if let Err(error) = self.barge.machine_return(self.lease.id()) {
-            eprintln!(
-                "oxide: WARNING: could not return host display lease {}: {error}; see `barge run status`",
+            crate::summary::eprint_warning(&format!(
+                "WARNING: could not return host display lease {}: {error}; see `barge run status`",
                 self.lease.id()
-            );
+            ));
         }
     }
 }
@@ -140,18 +140,18 @@ pub(crate) fn select(
     };
     let result_from_env = set(RUN_RESULT_ENV).map(PathBuf::from);
     if !modelled && result_from_env.is_some() {
-        eprintln!(
-            "oxide: {RUN_RESULT_ENV} applies to {}; this command runs as usual",
+        crate::summary::eprint_warning(&format!(
+            "{RUN_RESULT_ENV} applies to {}; this command runs as usual",
             cli::PLATFORM_COMMANDS
-        );
+        ));
     }
     if !modelled && exec.is_none() {
         if remote_requested {
-            eprintln!(
-                "oxide: {} applies to {}; this command runs as usual",
+            crate::summary::eprint_warning(&format!(
+                "{} applies to {}; this command runs as usual",
                 cli::PLATFORM,
                 cli::PLATFORM_COMMANDS
-            );
+            ));
         }
         return Ok(None);
     }
@@ -394,7 +394,10 @@ fn dispatch(
             let barge = account()?;
             match resolve_local_fallback(host, &barge, &request)? {
                 LocalFallback::Eligible(display) => {
-                    let _ = writeln!(host.stderr, "oxide: {reason}; running locally instead");
+                    crate::summary::write_warning(
+                        &mut host.stderr,
+                        &format!("{reason}; running locally instead"),
+                    );
                     let display = display.map(|lease| HeldDisplay::new(barge, lease));
                     if can_place_build {
                         if let Some(path) = &run_result {

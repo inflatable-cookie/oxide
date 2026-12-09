@@ -8,7 +8,7 @@ use crate::store::{Acquired, Admission, Backend, Store};
 use crate::watchdog::Watchdog;
 use crate::{
     budget, capacity, cargo_prune, child_temp, cli, cross, freshness, identity, incremental,
-    outputs, platform, process, removable, store, wrapper, CARGO, MIB,
+    outputs, platform, process, removable, store, summary, wrapper, CARGO, MIB,
 };
 use barge::run::{RunOutcome, RunStage};
 use oxide_storage::lease::ReuseMeasurement;
@@ -51,8 +51,8 @@ fn apply_exec_zigbuild_cache(invocation: &Invocation, command: &mut Command) -> 
         }
         Some(cross::ZigbuildCache::Bypass) => {
             command.env("RUSTC_WRAPPER", "");
-            eprintln!(
-                "oxide: compiler cache: disabled (zigbuild target not explicit or ambiguous)"
+            summary::eprint_warning(
+                "compiler cache: disabled (zigbuild target not explicit or ambiguous)",
             );
             true
         }
@@ -202,16 +202,30 @@ pub(crate) fn run_barge_slot(
     match kache_candidate {
         Ok(kache) => match kache.prepare() {
             Ok(()) => {
-                eprintln!(
-                    "oxide: compiler cache: kache ({}, store {})",
-                    kache.program.display(),
-                    kache.cache.display()
-                );
+                if summary::is_verbose() {
+                    summary::eprint_note(&format!(
+                        "cache: kache ({}, store {})",
+                        kache.program.display(),
+                        kache.cache.display()
+                    ));
+                } else {
+                    summary::eprint_note("cache: kache");
+                }
                 kache.apply(&mut command);
             }
-            Err(reason) => eprintln!("oxide: compiler cache: disabled ({reason})"),
+            Err(reason) => {
+                summary::eprint_warning(&format!("compiler cache: disabled ({reason})"));
+            }
         },
-        Err(reason) => eprintln!("oxide: compiler cache: {reason}"),
+        Err(reason) => {
+            if reason == "disabled (config/env)" || reason == "not installed" {
+                if summary::is_verbose() {
+                    summary::eprint_note(&format!("compiler cache: {reason}"));
+                }
+            } else {
+                summary::eprint_warning(&format!("compiler cache: {reason}"));
+            }
+        }
     }
     if let Some(zigbuild) = &zigbuild {
         zigbuild.apply(&mut command, &cache.join("oxide-cross-cache"));
@@ -358,7 +372,9 @@ fn run_session(
         display.give_back();
     }
     if let Some(summary) = oxide_storage::lease::admission_cost::take_summary() {
-        eprintln!("oxide: {summary}");
+        if summary::is_verbose() {
+            summary::eprint_note(&summary);
+        }
     }
     outcome
 }
@@ -381,10 +397,17 @@ enum Step<T> {
     Exit(u8),
 }
 
+enum KacheOutcome {
+    Off(String),
+    NotInstalled,
+    InheritedOptIn,
+    Disabled(String),
+}
+
 struct PreparedInvocation {
     store: Store,
     kache: Option<wrapper::Kache>,
-    kache_reason: Option<String>,
+    kache_outcome: Option<KacheOutcome>,
     key: SlotKey,
     planned: Option<outputs::Plan>,
     pool_fallback: Option<String>,
@@ -422,7 +445,10 @@ struct BoundSession {
 struct PreparedPrimary {
     cargo: Command,
     chosen_temp: child_temp::Chosen,
-    wrapper_note: Option<String>,
+    zigbuild_cache_bypassed: bool,
+    inherited_wrapper: wrapper::Inherited,
+    wrapper_policy: wrapper::Policy,
+    test_temp: Option<crate::test_temp::Outcome>,
     prune_session: Option<cargo_prune::Session>,
 }
 
@@ -481,8 +507,98 @@ struct SummaryContext<'a> {
     warm: bool,
     measured: Option<&'a ReuseMeasurement>,
     started: Instant,
-    note: Option<&'a str>,
     waits: &'a store::WaitAccounting,
+    cache: OwnedCacheSummary,
+    outputs: OwnedOutputsSummary,
+    freshness_note: Option<String>,
+    zigbuild_glibc: Option<&'a str>,
+    requested_platform: Option<&'a str>,
+    temp_note: String,
+    temp_warning: Option<String>,
+    permanent_fallback: Option<&'a str>,
+}
+
+enum OwnedCacheSummary {
+    Kache {
+        program: PathBuf,
+        store: PathBuf,
+    },
+    Off {
+        reason: String,
+        wrapper_note: Option<String>,
+    },
+    NotInstalled {
+        wrapper_note: Option<String>,
+    },
+    Unqualified {
+        name: Option<String>,
+        warning: String,
+    },
+    Disabled {
+        reason: String,
+        wrapper_note: Option<String>,
+    },
+}
+
+impl OwnedCacheSummary {
+    fn as_summary(&self) -> summary::CacheSummary<'_> {
+        match self {
+            Self::Kache { program, store } => summary::CacheSummary::Kache { program, store },
+            Self::Off {
+                reason,
+                wrapper_note,
+            } => summary::CacheSummary::Off {
+                reason,
+                wrapper_note: wrapper_note.as_deref(),
+            },
+            Self::NotInstalled { wrapper_note } => summary::CacheSummary::NotInstalled {
+                wrapper_note: wrapper_note.as_deref(),
+            },
+            Self::Unqualified { name, warning } => summary::CacheSummary::Unqualified {
+                name: name.clone(),
+                warning: warning.clone(),
+            },
+            Self::Disabled {
+                reason,
+                wrapper_note,
+            } => summary::CacheSummary::Disabled {
+                reason,
+                wrapper_note: wrapper_note.as_deref(),
+            },
+        }
+    }
+}
+
+enum OwnedOutputsSummary {
+    TargetDir {
+        verbose_note: Option<String>,
+    },
+    LeasedSlot,
+    External {
+        root: PathBuf,
+        tag: Option<String>,
+        verbose_note: String,
+    },
+}
+
+impl OwnedOutputsSummary {
+    fn as_summary(&self) -> summary::OutputsSummary<'_> {
+        match self {
+            Self::TargetDir { verbose_note } => summary::OutputsSummary::TargetDir {
+                verbose_note: verbose_note.as_deref(),
+            },
+            Self::LeasedSlot => summary::OutputsSummary::LeasedSlot,
+            Self::External {
+                root,
+                tag,
+                verbose_note,
+            } => summary::OutputsSummary::External {
+                root,
+                tag: tag.as_deref(),
+                verbose_note,
+            },
+        }
+    }
 }
 
 fn run_invocation_inner(
@@ -533,13 +649,10 @@ fn run_invocation_inner(
     // writer (oxide#324).
     trash.kick();
     for warning in &session.binding.outcome.warnings {
-        eprintln!("oxide: WARNING: {warning}");
+        summary::eprint_warning(&format!("WARNING: {warning}"));
     }
-    let output_note = if invocation.uses_slot_test_target() {
-        Some("test outputs: leased slot".to_owned())
-    } else {
-        session.binding.outcome.note.clone()
-    };
+    let output_note = session.binding.outcome.note.clone();
+    let output_tag = session.binding.outcome.summary_tag.clone();
     let output_root = session.binding.outcome.root.clone();
     let (held, mut primary) =
         match prepare_primary_command(&prepared, &invocation, session.held, &waits)? {
@@ -570,16 +683,34 @@ fn run_invocation_inner(
             execution.target_entries_before.as_deref(),
         )
     }) {
-        eprintln!("oxide: {note}");
+        summary::eprint_note(&note);
     }
-    let note = compose_summary_note(
-        &prepared,
-        &session.gate,
-        primary.wrapper_note,
-        output_note,
-        &primary.chosen_temp,
-        requested_platform,
-    );
+    let cache = build_cache_summary(&prepared, &primary);
+    let outputs = if invocation.uses_slot_test_target() {
+        OwnedOutputsSummary::LeasedSlot
+    } else if let Some(root) = output_root.clone() {
+        OwnedOutputsSummary::External {
+            root,
+            tag: output_tag,
+            verbose_note: output_note.unwrap_or_else(|| "owned outputs".to_owned()),
+        }
+    } else {
+        OwnedOutputsSummary::TargetDir {
+            verbose_note: output_note,
+        }
+    };
+    let temp_note = match &primary.test_temp {
+        Some(test_temp) => format!("{}, {}", primary.chosen_temp.note(), test_temp.note),
+        None => primary.chosen_temp.note(),
+    };
+    let temp_warning = primary
+        .test_temp
+        .as_ref()
+        .and_then(|test_temp| test_temp.warning.clone());
+    let permanent_fallback = (prepared.selection_mode == Some(removable::DriveMode::Permanent))
+        .then_some(prepared.fallback_reason.as_deref())
+        .flatten();
+    let freshness_note = session.gate.describe();
     let origin = oxide_storage::release_trace::phase("freshness finish", || {
         timing::timed(Phase::Freshness, || {
             session.gate.finish(&prepared.key.checkout)
@@ -592,8 +723,15 @@ fn run_invocation_inner(
         warm,
         measured: measured.as_ref(),
         started,
-        note: note.as_deref(),
         waits: &waits,
+        cache,
+        outputs,
+        freshness_note,
+        zigbuild_glibc: prepared.zigbuild.as_ref().map(cross::Zigbuild::glibc),
+        requested_platform,
+        temp_note,
+        temp_warning,
+        permanent_fallback,
     };
     let custody = ProgramCustody {
         store: &prepared.store,
@@ -609,7 +747,7 @@ fn run_invocation_inner(
         output_root.as_deref(),
         &primary.chosen_temp,
     ) {
-        print_summary(&summary);
+        print_summary(&summary, None);
         if report_pre_launch_stop {
             if let Some(origin) = budget::origin() {
                 budget::report_stop(origin);
@@ -728,12 +866,20 @@ fn prepare_invocation(
         &store.pool
     };
     let cache_mode = store::settings()?.compiler_cache;
-    let (kache, kache_reason) = match wrapper::kache_candidate(cache_mode, cache_pool) {
+    let (kache, kache_outcome) = match wrapper::kache_candidate(cache_mode, cache_pool) {
         Ok(candidate) => match candidate.prepare() {
             Ok(()) => (Some(candidate), None),
-            Err(reason) => (None, Some(format!("compiler cache disabled ({reason})"))),
+            Err(reason) => (
+                None,
+                Some(KacheOutcome::Disabled(format!("disabled ({reason})"))),
+            ),
         },
-        Err(reason) => (None, Some(format!("compiler cache: {reason}"))),
+        Err(reason) if reason == "disabled (config/env)" => (None, Some(KacheOutcome::Off(reason))),
+        Err(reason) if reason == "not installed" => (None, Some(KacheOutcome::NotInstalled)),
+        Err(reason) if reason == "inherited wrapper explicitly enabled" => {
+            (None, Some(KacheOutcome::InheritedOptIn))
+        }
+        Err(reason) => (None, Some(KacheOutcome::Disabled(reason))),
     };
     // The declaration is pure parsing and is computed BEFORE the reservation:
     // the pre-lease reservation needs the same requested member set binding
@@ -809,18 +955,18 @@ fn prepare_invocation(
     if !selected.removable {
         if selection_mode == Some(removable::DriveMode::Permanent) {
             if let Some(reason) = fallback_reason.as_deref() {
-                eprintln!(
-                    "oxide: WARNING: permanent removable mode fell back to the internal pool ({reason})"
-                );
+                summary::eprint_warning(&format!(
+                    "WARNING: permanent removable mode fell back to the internal pool ({reason})"
+                ));
             }
         } else if let Some(note) = &selected.note {
-            eprintln!("oxide: {note}");
+            summary::eprint_warning(note);
         }
     }
     Ok(Step::Continue(PreparedInvocation {
         store,
         kache,
-        kache_reason,
+        kache_outcome,
         key,
         planned,
         pool_fallback,
@@ -944,22 +1090,11 @@ fn prepare_primary_command(
     } else {
         &[]
     };
-    let mut wrapper_note = if let Some(kache) = &prepared.kache {
-        Some(format!(
-            "compiler cache: kache ({}, store {})",
-            kache.program.display(),
-            kache.cache.display()
-        ))
+    let wrapper_policy = wrapper::Policy::from_env();
+    let inherited_wrapper = if prepared.kache.is_none() {
+        wrapper::inherited(config_args)
     } else {
-        let inherited = wrapper::summary(
-            wrapper::Policy::from_env(),
-            &wrapper::inherited(config_args),
-        );
-        match (&prepared.kache_reason, inherited) {
-            (Some(reason), Some(note)) => Some(format!("{reason}; {note}")),
-            (Some(reason), None) => Some(reason.clone()),
-            (None, note) => note,
-        }
+        wrapper::Inherited::None
     };
     let mut cargo = match invocation.tool.split_first() {
         Some((program, args)) => {
@@ -1004,10 +1139,7 @@ fn prepare_primary_command(
             }
         }
     }
-    if apply_exec_zigbuild_cache(invocation, &mut cargo) {
-        wrapper_note =
-            Some("compiler cache: disabled (zigbuild target not explicit or ambiguous)".to_owned());
-    }
+    let zigbuild_cache_bypassed = apply_exec_zigbuild_cache(invocation, &mut cargo);
     // Where this command's children put temporary files (oxide#136): an
     // inherited `TMPDIR` that is a writable directory on the selected pool's
     // own device is kept for every child; otherwise the command gets one
@@ -1042,10 +1174,7 @@ fn prepare_primary_command(
         }
     };
     chosen_temp.apply(&mut cargo);
-    if let Some(note) = crate::test_temp::apply(invocation, &chosen_temp, &mut cargo) {
-        wrapper_note =
-            Some(wrapper_note.map_or_else(|| note.clone(), |prior| format!("{prior}, {note}")));
-    }
+    let test_temp = crate::test_temp::apply(invocation, &chosen_temp, &mut cargo);
     // This command's result record is its own: a nested Oxide call must not
     // write to the same file.
     if cli::verifies(&invocation.command, &invocation.cargo_args) {
@@ -1076,7 +1205,10 @@ fn prepare_primary_command(
         PreparedPrimary {
             cargo,
             chosen_temp,
-            wrapper_note,
+            zigbuild_cache_bypassed,
+            inherited_wrapper,
+            wrapper_policy,
+            test_temp,
             prune_session,
         },
     )))
@@ -1186,10 +1318,10 @@ fn execute_primary_group<'session>(
             return match error {
                 Unstarted::Record(error) => Err(format!("{error}{also_failed}")),
                 Unstarted::Spawn(error) if prepared.exec => {
-                    eprintln!(
-                        "oxide: could not start {}: {error}{also_failed}",
+                    summary::eprint_error(&format!(
+                        "could not start {}: {error}{also_failed}",
                         wrapper::shown(&invocation.tool[0].to_string_lossy())
-                    );
+                    ));
                     Ok(Step::Exit(code))
                 }
                 Unstarted::Spawn(error) => {
@@ -1291,10 +1423,10 @@ fn execute_primary_group<'session>(
             )?;
             return Ok(Step::Exit(1));
         }
-        eprintln!(
-            "oxide: could not confirm Cargo group {} closed after the stop; slot {} stays held, and a later oxide command recovers it once the group is empty",
+        summary::eprint_error(&format!(
+            "could not confirm Cargo group {} closed after the stop; slot {} stays held, and a later oxide command recovers it once the group is empty",
             group.id, held.slot_id
-        );
+        ));
         return Ok(Step::Exit(1));
     }
     let outcome = outcome.and_then(|result| {
@@ -1326,32 +1458,54 @@ fn arm_broker(broker: Option<&mut SessionBroker>) -> Result<(), String> {
     Ok(())
 }
 
-fn compose_summary_note(
+fn short_program_name(program: &str) -> String {
+    Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(program)
+        .to_owned()
+}
+
+fn build_cache_summary(
     prepared: &PreparedInvocation,
-    gate: &Gate,
-    wrapper_note: Option<String>,
-    output_note: Option<String>,
-    chosen_temp: &child_temp::Chosen,
-    requested_platform: Option<&str>,
-) -> Option<String> {
-    let mut notes = [gate.describe(), wrapper_note, output_note]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
-    notes.push(chosen_temp.note());
-    notes.extend(prepared.zigbuild.as_ref().map(cross::Zigbuild::note));
-    if let Some(platform) = requested_platform {
-        notes.push(format!("platform {platform}"));
+    primary: &PreparedPrimary,
+) -> OwnedCacheSummary {
+    if primary.zigbuild_cache_bypassed {
+        let wrapper_note = wrapper::summary(primary.wrapper_policy, &primary.inherited_wrapper);
+        return OwnedCacheSummary::Disabled {
+            reason: "disabled (zigbuild target not explicit or ambiguous)".to_owned(),
+            wrapper_note,
+        };
     }
-    if prepared.selection_mode == Some(removable::DriveMode::Permanent) {
-        if let Some(reason) = prepared.fallback_reason.as_deref() {
-            notes.push(format!(
-                "permanent removable fallback to internal pool: {reason}"
-            ));
+    if let Some(kache) = &prepared.kache {
+        return OwnedCacheSummary::Kache {
+            program: kache.program.clone(),
+            store: kache.cache.clone(),
+        };
+    }
+    let wrapper_note = wrapper::summary(primary.wrapper_policy, &primary.inherited_wrapper);
+    match &prepared.kache_outcome {
+        Some(KacheOutcome::Off(reason)) => OwnedCacheSummary::Off {
+            reason: reason.clone(),
+            wrapper_note,
+        },
+        Some(KacheOutcome::NotInstalled) | None => OwnedCacheSummary::NotInstalled { wrapper_note },
+        Some(KacheOutcome::InheritedOptIn) => {
+            let name = match &primary.inherited_wrapper {
+                wrapper::Inherited::Named { program, .. } => Some(short_program_name(program)),
+                _ => None,
+            };
+            OwnedCacheSummary::Unqualified {
+                name,
+                warning: wrapper_note.unwrap_or_default(),
+            }
         }
+        Some(KacheOutcome::Disabled(reason)) => OwnedCacheSummary::Disabled {
+            reason: reason.clone(),
+            wrapper_note,
+        },
     }
-    let note = notes.join(", ");
-    (!note.is_empty()).then_some(note)
 }
 
 fn resolve_run_program(
@@ -1478,28 +1632,23 @@ fn finish_released_invocation(
         Ok(parts) => parts,
         Err(reason) => return Err(release_error_after(release, reason)),
     };
-    print_summary(summary);
     let mut retired = false;
-    if store.backend == Backend::ApfsVolume {
+    let flush = if store.backend == Backend::ApfsVolume {
         match store.last_flush() {
             Some(flush) if flush.slot_id == summary.slot => match flush.micros {
-                Some(micros) => eprintln!(
-                    "oxide: flushed the removable volume before releasing slot {} in {:.1} ms",
-                    summary.slot,
-                    micros as f64 / 1000.0
-                ),
-                None if flush.lost => eprintln!(
-                    "oxide: slot {} was lost with the removable volume; the next command uses the internal pool until it returns",
-                    summary.slot
-                ),
+                Some(micros) => Some(summary::FlushSummary::Flushed { micros }),
+                None if flush.lost => Some(summary::FlushSummary::Lost),
                 None => {
                     retired = true;
-                    eprintln!("oxide: slot {} is retired: its flush failed", summary.slot);
+                    Some(summary::FlushSummary::Failed)
                 }
             },
-            _ => {}
+            _ => None,
         }
-    }
+    } else {
+        None
+    };
+    print_summary(summary, flush);
     if let Some(origin) = budget::origin() {
         budget::report_stop(origin);
     }
@@ -1556,7 +1705,7 @@ fn finish_released_invocation(
             if code == 0 {
                 return Err(error);
             }
-            eprintln!("oxide: {error}");
+            summary::eprint_error(&error);
         }
     }
     // A latched budget stop (an expired window) ends the command the same way:
@@ -1569,7 +1718,7 @@ fn finish_released_invocation(
     }
     if budget::has_execution() && budget::origin().is_none() {
         // A bounded `run` never reaches the release-then-exec hand-off.
-        eprintln!("oxide: error: no bounded run target was recorded");
+        summary::eprint_error("error: no bounded run target was recorded");
         return Ok(101);
     }
     match executable.unwrap_or_else(|| Err("no run target was recorded".to_owned())) {
@@ -1589,9 +1738,9 @@ fn finish_released_invocation(
             if let Err(error) =
                 identity::apply_run_environment(&mut command, &target.program, &target.manifest)
             {
-                eprintln!(
-                    "oxide: warning: {error}; the program runs without Cargo's full run environment"
-                );
+                summary::eprint_warning(&format!(
+                    "warning: {error}; the program runs without Cargo's full run environment"
+                ));
             }
             // A signal can arrive while the post-build environment queries run.
             if let Some(signal) = process::received_signal() {
@@ -1606,7 +1755,7 @@ fn finish_released_invocation(
             ))
         }
         Err(message) => {
-            eprintln!("oxide: error: {message}");
+            summary::eprint_error(&format!("error: {message}"));
             Ok(101)
         }
     }
@@ -1841,7 +1990,9 @@ fn run_owned_program(
     if let Err(error) =
         identity::apply_run_environment(&mut command, target.program, target.manifest)
     {
-        eprintln!("oxide: warning: {error}; the program runs without Cargo's full run environment");
+        summary::eprint_warning(&format!(
+            "warning: {error}; the program runs without Cargo's full run environment"
+        ));
     }
     let broker = budget_stop.check_session().and_then(|()| {
         let mut broker = SessionBroker::for_child(custody.child_temp.path(), &mut command)?;
@@ -1950,10 +2101,10 @@ fn run_owned_program(
             )?;
             return Ok(1);
         }
-        eprintln!(
-            "oxide: could not confirm program group {} closed after the stop; slot {} stays held, and a later oxide command recovers it once the group is empty",
+        summary::eprint_error(&format!(
+            "could not confirm program group {} closed after the stop; slot {} stays held, and a later oxide command recovers it once the group is empty",
             group.id, custody.held.slot_id
-        );
+        ));
         return Ok(1);
     }
     if budget::origin().is_none() {
@@ -2020,12 +2171,12 @@ pub(crate) fn report_stop(
     closed: Option<Instant>,
     payload: &Path,
 ) {
-    eprintln!("{}", watchdog.report(group, closed));
+    summary::eprint_error(&watchdog.report(group, closed));
     if closed.is_none() || watchdog.removal() {
         return;
     }
     if let Some(note) = capacity::diagnose(payload) {
-        eprintln!("{note}");
+        summary::eprint_note(&note);
     }
 }
 
@@ -2163,19 +2314,19 @@ fn lease_with_gate(
             } else {
                 "building cold"
             };
-            eprintln!(
-                "oxide: freshness gate refused another checkout's slot ({reason}); {next_step}"
-            );
+            summary::eprint_warning(&format!(
+                "freshness gate refused another checkout's slot ({reason}); {next_step}"
+            ));
             if held.shared_from.is_none() {
                 held.shared_from = foreign;
             }
             request.store.unshare(held)?;
         } else {
             grants.share = false;
-            eprintln!(
-                "oxide: freshness gate cannot vouch for slot {} ({reason}); evicting it and building cold",
+            summary::eprint_warning(&format!(
+                "freshness gate cannot vouch for slot {} ({reason}); evicting it and building cold",
                 held.slot_id
-            );
+            ));
             request.store.discard(held)?;
         }
     }
@@ -2305,36 +2456,40 @@ fn run_artifact(line: &str, selection: Option<&str>) -> Option<(String, PathBuf,
     Some((name.to_owned(), PathBuf::from(executable), manifest))
 }
 
-/// One line: profile, strategy, slot warmth, elapsed time, the slot's size
-/// when leased and this command's budget. It walks nothing: the size is the
-/// library's reuse walk of that exact slot generation, never a walk after
-/// release, when another command may hold the slot.
-fn print_summary(ctx: &SummaryContext<'_>) {
+/// Print the post-build summary using the shared summary formatter.
+///
+/// It walks nothing: any recorded slot size is the library's reuse walk of that
+/// exact slot generation, never a walk after release.
+fn print_summary(ctx: &SummaryContext<'_>, flush: Option<summary::FlushSummary>) {
     let strategy = summary_strategy(ctx.invocation);
-    let size = leased_size(ctx.measured, ctx.warm);
-    let pool = format!(
-        "{size}, {} MiB budget, pool total: see oxide status",
-        ctx.store.command_budget() / MIB
-    );
-    let backend = match ctx.store.backend {
-        Backend::DirectoryBudget => format!(" ({}, budget-only)", ctx.store.backend.tag()),
-        Backend::ApfsVolume => format!(
-            " ({}, budget-only, removable {})",
-            ctx.store.backend.tag(),
-            ctx.store.payload.display()
-        ),
-    };
-    let note = ctx.note.map_or_default(|note| format!(", {note}"));
-    let wait = ctx.waits.summary_suffix().unwrap_or_default();
-    let admission = oxide_storage::lease::admission_cost::take_summary()
-        .map_or_else(String::new, |summary| format!(", {summary}"));
-    eprintln!(
-        "oxide: {} profile, {strategy} strategy, slot {} {}, {:.1}s, {pool}{backend}{note}{wait}{admission}",
-        ctx.invocation.profile.label(),
-        ctx.slot,
-        if ctx.warm { "warm" } else { "cold" },
-        ctx.started.elapsed().as_secs_f64()
-    );
+    let slot_size = leased_size(ctx.measured, ctx.warm);
+    let wait = ctx.waits.summary_text();
+    let admission_cost = oxide_storage::lease::admission_cost::take_summary();
+    let removable_payload =
+        (ctx.store.backend == Backend::ApfsVolume).then_some(ctx.store.payload.as_path());
+    summary::eprint_local(&summary::LocalSummary {
+        profile: ctx.invocation.profile.label(),
+        no_dep_debug: ctx.invocation.no_dep_debug,
+        strategy,
+        slot: ctx.slot,
+        warm: ctx.warm,
+        elapsed: ctx.started.elapsed(),
+        wait: wait.as_deref(),
+        cache: ctx.cache.as_summary(),
+        outputs: ctx.outputs.as_summary(),
+        freshness_note: ctx.freshness_note.as_deref(),
+        zigbuild_glibc: ctx.zigbuild_glibc,
+        requested_platform: ctx.requested_platform,
+        slot_size: &slot_size,
+        budget_mib: ctx.store.command_budget() / MIB,
+        backend_tag: ctx.store.backend.tag(),
+        removable_payload,
+        temp_note: &ctx.temp_note,
+        temp_warning: ctx.temp_warning.as_deref(),
+        permanent_fallback: ctx.permanent_fallback,
+        admission_cost: admission_cost.as_deref(),
+        flush,
+    });
 }
 
 /// How a local run's `RunResult` states what happened.
@@ -2452,7 +2607,7 @@ pub fn hidden_trash_settle() -> Option<u8> {
 
 fn print_trash_diagnostics(pool: &Path) {
     for message in oxide_storage::lease::managed::take_trash_diagnostics(pool) {
-        eprintln!("oxide: {message}");
+        summary::eprint_warning(&message);
     }
 }
 
@@ -3301,8 +3456,15 @@ mod tests {
                 warm: false,
                 measured: None,
                 started: Instant::now(),
-                note: None,
                 waits: &waits,
+                cache: OwnedCacheSummary::NotInstalled { wrapper_note: None },
+                outputs: OwnedOutputsSummary::TargetDir { verbose_note: None },
+                freshness_note: None,
+                zigbuild_glibc: None,
+                requested_platform: None,
+                temp_note: "temp: inherited /tmp".to_owned(),
+                temp_warning: None,
+                permanent_fallback: None,
             };
             let custody = ProgramCustody {
                 store: &store,
@@ -3372,8 +3534,15 @@ mod tests {
                 warm: false,
                 measured: None,
                 started: Instant::now(),
-                note: None,
                 waits: &waits,
+                cache: OwnedCacheSummary::NotInstalled { wrapper_note: None },
+                outputs: OwnedOutputsSummary::TargetDir { verbose_note: None },
+                freshness_note: None,
+                zigbuild_glibc: None,
+                requested_platform: None,
+                temp_note: "temp: inherited /tmp".to_owned(),
+                temp_warning: None,
+                permanent_fallback: None,
             };
             let custody = ProgramCustody {
                 store: &store,

@@ -53,6 +53,7 @@ mod session_broker;
 mod status;
 mod stdout;
 mod store;
+mod summary;
 #[cfg(test)]
 #[path = "../../test_fixture.rs"]
 mod test_fixture;
@@ -153,6 +154,8 @@ OXIDE_ALLOW_RUSTC_WRAPPER=1 keeps it, unqualified for Oxide's interruption
 and toolchain identity.
 OXIDE_POOL_CAP sets a new pool's soft budget (bytes, KB, MB, GB, TB, KiB, MiB,
 GiB or TiB; default 100 GB); an existing pool keeps its recorded budget.
+OXIDE_VERBOSE=1 includes internal pool, cache, temp and flush details in the
+post-build summary; NO_COLOR, CLICOLOR_FORCE=1 and CARGO_TERM_COLOR control colour.
 ";
 
 fn main() -> ExitCode {
@@ -193,7 +196,7 @@ fn main() -> ExitCode {
     runner::print_timing();
     if store::writer_updated() {
         let refusal = oxide_storage::lease::LeaseError::WriterUpdated;
-        eprintln!("oxide: {refusal}");
+        summary::eprint_error(&refusal.to_string());
         return ExitCode::from(refusal.exit_code());
     }
     if stdout::broken_pipe() {
@@ -202,7 +205,7 @@ fn main() -> ExitCode {
     match result {
         Ok(code) => ExitCode::from(code),
         Err(message) => {
-            eprintln!("oxide: {message}");
+            summary::eprint_error(&message);
             ExitCode::from(1)
         }
     }

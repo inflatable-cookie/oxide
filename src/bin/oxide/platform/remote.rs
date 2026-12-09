@@ -148,11 +148,11 @@ impl Held<'_> {
         match self.barge.machine_return(self.lease.id()) {
             Ok(()) => budget::Lease::Released,
             Err(error) => {
-                eprintln!(
-                    "oxide: WARNING: could not return machine lease {} on {}: {error}; see `barge run status`",
+                crate::summary::eprint_warning(&format!(
+                    "WARNING: could not return machine lease {} on {}: {error}; see `barge run status`",
                     self.lease.id(),
                     self.lease.machine()
-                );
+                ));
                 budget::Lease::Held
             }
         }
@@ -223,7 +223,10 @@ pub(super) fn run(
             match super::resolve_local_fallback(host, barge, request)? {
                 super::LocalFallback::Eligible(display) => {
                     held.give_back();
-                    let _ = writeln!(host.stderr, "oxide: {reason}; running locally instead");
+                    crate::summary::write_warning(
+                        &mut host.stderr,
+                        &format!("{reason}; running locally instead"),
+                    );
                     return Ok(Ended::FallBack(display));
                 }
                 super::LocalFallback::Unavailable(_) => {
@@ -274,10 +277,16 @@ pub(super) fn run(
     let mut result = match result {
         Ok(result) => result,
         Err(error) => {
-            let _ = writeln!(
-                host.stderr,
-                "oxide: the result of the remote run on {machine} (tree {}) is unconfirmed: {error}\noxide: check `barge run status` before running it again; Oxide does not repeat the command",
-                short(&request.source.tree)
+            crate::summary::write_error(
+                &mut host.stderr,
+                &format!(
+                    "the result of the remote run on {machine} (tree {}) is unconfirmed: {error}",
+                    short(&request.source.tree)
+                ),
+            );
+            crate::summary::write_warning(
+                &mut host.stderr,
+                "check `barge run status` before running it again; Oxide does not repeat the command",
             );
             if let Some(started) = observed.running {
                 budget::arm_execution(started, budget::Phase::PrimaryCargo);
@@ -304,7 +313,10 @@ pub(super) fn run(
                 code: i32::from(artifacts::NOT_READY),
             });
     if not_ready {
-        let _ = writeln!(host.stderr, "oxide: build readiness refused on {machine}");
+        crate::summary::write_error(
+            &mut host.stderr,
+            &format!("build readiness refused on {machine}"),
+        );
         result.outcome = RunOutcome::Exited { code: 1 };
     } else if let Some((stage, reason)) = &prestart {
         let still_wanted = observed.stop.is_none()
@@ -322,9 +334,8 @@ pub(super) fn run(
             super::LocalFallback::Eligible(display) => (Some(display), None),
             super::LocalFallback::Unavailable(why) => (None, why),
         };
-        let _ = writeln!(
-            host.stderr,
-            "oxide: the remote run on {machine} failed at {}: {}{}",
+        let failed_message = format!(
+            "the remote run on {machine} failed at {}: {}{}",
             stage_name(*stage),
             crate::config::bounded(reason),
             if display.is_some() {
@@ -333,11 +344,19 @@ pub(super) fn run(
                 ""
             }
         );
+        if display.is_some() {
+            crate::summary::write_warning(&mut host.stderr, &failed_message);
+        } else {
+            crate::summary::write_error(&mut host.stderr, &failed_message);
+        }
         if let Some(display) = display {
             return Ok(Ended::FallBack(display));
         }
         if let Some(why) = unavailable {
-            let _ = writeln!(host.stderr, "oxide: local fallback unavailable: {why}");
+            crate::summary::write_warning(
+                &mut host.stderr,
+                &format!("local fallback unavailable: {why}"),
+            );
         }
     }
     // An ending our own cancel caused is reported as what caused it. A command
@@ -412,7 +431,7 @@ pub(super) fn run(
                 )
             });
             if let Err(reason) = returned {
-                let _ = writeln!(host.stderr, "oxide: {reason}");
+                crate::summary::write_error(&mut host.stderr, &reason);
                 code = (host.interrupted)().map_or(1, crate::process::signal_exit_code);
             }
         }
@@ -428,20 +447,17 @@ pub(super) fn run(
             )
         })
     });
-    let _ = writeln!(
-        host.stderr,
-        "{}",
-        summary(
-            run,
-            &request.source.tree,
-            &platform,
-            &machine,
-            slot,
-            requested
-                .as_deref()
-                .unwrap_or("checkout or machine default"),
-            &result
-        )
+    write_summary(
+        host,
+        run,
+        &request.source.tree,
+        &platform,
+        &machine,
+        slot,
+        requested
+            .as_deref()
+            .unwrap_or("checkout or machine default"),
+        &result,
     );
     report_budget(
         &result.outcome,
@@ -455,7 +471,7 @@ pub(super) fn run(
         Ok(()) => {}
         Err(error) if code == 0 => return Err(error),
         Err(error) => {
-            let _ = writeln!(host.stderr, "oxide: {error}");
+            crate::summary::write_error(&mut host.stderr, &error);
         }
     }
     Ok(Ended::Exit(code))
@@ -644,7 +660,12 @@ fn short(tree: &str) -> &str {
     tree.get(..12).unwrap_or(tree)
 }
 
-fn summary(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Remote summary gathers placement, run and result fields"
+)]
+fn write_summary(
+    host: &mut Host<'_>,
     run: &Run<'_>,
     tree: &str,
     platform: &str,
@@ -652,38 +673,52 @@ fn summary(
     slot: u32,
     toolchain: &str,
     result: &RunResult,
-) -> String {
-    let outcome = match (result.failed_stage, &result.outcome) {
+) {
+    let outcome_text_value = match (result.failed_stage, &result.outcome) {
         (Some(stage), _) => format!("failed at {}", stage_name(stage)),
         (None, outcome) => outcome_text(outcome),
     };
-    let wake = result.waking_ms.map_or_else(String::new, |ms| {
-        format!(", wake {:.1}s", Duration::from_millis(ms).as_secs_f64())
-    });
+    let outcome_ok =
+        result.failed_stage.is_none() && matches!(result.outcome, RunOutcome::Exited { code: 0 });
+    let wake = result.waking_ms.map(Duration::from_millis);
     let log = match result.log.location.as_str() {
         "" => "none",
         location => location,
     };
-    let waited = run.waited.map_or_else(String::new, |waited| {
-        format!(", waited {:.1}s", waited.as_secs_f64())
-    });
-    let image = result
-        .image
-        .as_deref()
-        .map_or_else(String::new, |image| format!(", image {image}"));
     let cwd = result
         .cwd
         .as_deref()
         .unwrap_or(".")
         .escape_debug()
         .to_string();
-    format!(
-        "oxide: remote {platform} on {machine} slot {slot}, cwd {cwd}, tree {}, {outcome}, {:.1}s{wake}, log {log}, {} profile, {} strategy, toolchain {toolchain}{image}{waited}",
-        short(tree),
-        run.started.elapsed().as_secs_f64(),
-        run.invocation.profile.label(),
-        crate::runner::summary_strategy(run.invocation),
-    )
+    let environment = &host.environment;
+    crate::summary::write_remote_with_env(
+        &mut host.stderr,
+        &crate::summary::RemoteSummary {
+            profile: run.invocation.profile.label(),
+            no_dep_debug: run.invocation.no_dep_debug,
+            strategy: crate::runner::summary_strategy(run.invocation),
+            platform,
+            machine,
+            slot,
+            outcome: &outcome_text_value,
+            outcome_ok,
+            elapsed: run.started.elapsed(),
+            wake,
+            waited: run.waited,
+            cwd: &cwd,
+            tree: short(tree),
+            toolchain,
+            image: result.image.as_deref(),
+            log,
+        },
+        |name| {
+            environment
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_os_str())
+        },
+    );
 }
 
 /// The typed budget records, written once the outcome is known so that a local

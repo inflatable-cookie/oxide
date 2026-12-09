@@ -722,14 +722,14 @@ pub fn exit_code(child: u8) -> u8 {
 pub fn report_stop(origin: Origin) {
     let (admission, execution) = limits();
     match origin {
-        Origin::Admission => eprintln!(
-            "oxide: stopped by the admission budget ({}ms) before a usable child start",
+        Origin::Admission => crate::summary::eprint_error(&format!(
+            "stopped by the admission budget ({}ms) before a usable child start",
             admission.unwrap_or(0)
-        ),
-        Origin::Execution => eprintln!(
-            "oxide: stopped by the execution budget ({}ms)",
+        )),
+        Origin::Execution => crate::summary::eprint_error(&format!(
+            "stopped by the execution budget ({}ms)",
             execution.unwrap_or(0)
-        ),
+        )),
     }
 }
 

@@ -448,8 +448,10 @@ else:
         slot.touch()
         elapsed, wait, warmth = (CONFIG["warm_ms"], 0, "warm") if warm else (CONFIG["cold_ms"], CONFIG["queue_ns"], "cold")
         print(f"oxide: admission queue wait {wait} ns", file=sys.stderr)
-        print(f"oxide: quick profile, build strategy, slot 9 {warmth}, 0.1s, "
-              "(directory-budget-v1, budget-only), pool lock 2.1 ms", file=sys.stderr)
+        print(f"oxide: quick · slot 9 {warmth} · 0.1s · cache: none", file=sys.stderr)
+        print("oxide: detail: strategy build · slot size unknown · 100 MiB budget · "
+              "pool directory-budget-v1 (budget-only)", file=sys.stderr)
+        print("oxide: pool lock 2.1 ms", file=sys.stderr)
         if not CONFIG["legacy_timing"]:
             locks = 0 if warm else CONFIG["cold_lock_wait_ms"] * 1_000_000
             holds = dict(count=3, total_ms=CONFIG["hold_ms"], longest_ms=CONFIG["hold_ms"])
