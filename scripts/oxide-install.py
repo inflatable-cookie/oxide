@@ -668,6 +668,22 @@ def canary_check(built, crate, environment):
         os.close(reader)
 
 
+# The pool field of the verbose `oxide: detail:` line, as src/bin/oxide/summary.rs
+# renders it: `pool <backend> (budget-only)` for the internal pool and
+# `pool <backend> (budget-only, removable <payload>)` for a removable one. One
+# expectation here keeps the live canary and its synthetic cases on the wording
+# the installed summary actually prints (oxide#483).
+INTERNAL_POOL_DETAIL = "(budget-only)"
+REMOVABLE_POOL_DETAIL = "(budget-only, removable "
+
+
+def pool_detail(payload):
+    """The pool field the verbose detail line must report for `payload`."""
+    if payload is None:
+        return INTERNAL_POOL_DETAIL
+    return f"{REMOVABLE_POOL_DETAIL}{payload})"
+
+
 def assess_canary(label, result, wall, events, expected, payload, limit):
     print(result.stderr, end="", file=sys.stderr)
     print(f"{label}: wall {wall:.3f}s")
@@ -708,9 +724,14 @@ def assess_canary(label, result, wall, events, expected, payload, limit):
     details = [line for line in result.stderr.splitlines() if line.startswith("oxide: detail: ")]
     if len(details) != 1:
         raise Refusal(f"{label}: staged check did not report pool details")
-    marker = ", budget-only, removable "
-    correct_pool = f"{marker}{payload})" in details[0] if payload is not None else marker not in details[0]
-    if not correct_pool or slot[2] != expected:
+    expected_pool = pool_detail(payload)
+    # A removable pool must name this payload exactly; an internal pool must not
+    # look removable. Checked before warmth so a changed summary format is not
+    # reported as the wrong slot warmth.
+    if expected_pool not in details[0] or (
+            payload is None and REMOVABLE_POOL_DETAIL in details[0]):
+        raise Refusal(f"{label}: staged check did not report the selected pool {expected_pool}")
+    if slot[2] != expected:
         raise Refusal(f"{label}: expected a {expected} slot on the selected pool")
     return slot[1], overruns
 
