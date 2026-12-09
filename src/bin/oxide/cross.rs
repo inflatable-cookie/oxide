@@ -23,7 +23,7 @@ USAGE:
 
 Reports the toolchain this directory selects, the targets whose standard
 library it has, and whether the `oxide build --glibc` recipe is available.
-Reads only: no pool, lease or install.
+No pool, lease or install. In a Barge slot, probes the tool caches.
 ";
 
 /// Refuse a `--glibc` that does not fit the command, before any effect.
@@ -552,16 +552,28 @@ fn report() -> Result<Value, String> {
     let targets = installed_targets(&sysroot)?;
     let zig = zig();
     let cargo_zigbuild = cargo_zigbuild();
-    let ready = zig.is_ok() && cargo_zigbuild.is_ok();
+    let cache_problem = match (crate::runner::barge_slot(), cargo_zigbuild.as_ref()) {
+        (Err(reason), _) => Some(reason),
+        (Ok(Some(cache)), Ok(wrapper)) => prepare_cache(&cache, &wrapper.version).err(),
+        _ => None,
+    };
+    let ready = zig.is_ok() && cargo_zigbuild.is_ok() && cache_problem.is_none();
     let glibc_targets: Vec<&String> = targets
         .iter()
         .filter(|target| ready && target.ends_with(GNU_SUFFIX) && linker_override(target).is_none())
         .collect();
-    let missing: Vec<Value> = [zig.as_ref().err(), cargo_zigbuild.as_ref().err()]
+    let mut missing: Vec<Value> = [zig.as_ref().err(), cargo_zigbuild.as_ref().err()]
         .into_iter()
         .flatten()
         .map(|missing| json!({"tool": missing.tool, "reason": missing.reason, "fix": missing.fix}))
         .collect();
+    if let Some(reason) = cache_problem {
+        missing.push(json!({
+            "tool": "cache",
+            "reason": reason,
+            "fix": "make the Barge slot cache writable"
+        }));
+    }
     Ok(json!({
         "schema": SCHEMA,
         "toolchain": {

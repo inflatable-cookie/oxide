@@ -565,7 +565,9 @@ fix. Nothing is installed; the `rustc` queries run with
 
 ### `oxide targets --json`
 
-An inspection command: no pool, lock, lease, session or install. Run it from the
+An inspection command: no pool, lock, lease, session or install. Inside a Barge
+slot it creates and probes the recipe's tool caches; outside one it reads only,
+because the local cache is selected after acquiring a slot. Run it from the
 directory the build would run in. The shape is versioned as `oxide.targets/1`; a
 change that removes or redefines a field changes the version, and consumers
 ignore fields they do not know.
@@ -594,9 +596,10 @@ ignore fields they do not know.
   one rustup installed.
 - `targets` lists, sorted, every target whose standard library the toolchain
   holds, the host included.
-- `zigbuild.available` is true when both tools answer. Otherwise the absent
-  tool is `null`, and `missing` holds `{"tool", "reason", "fix"}` entries, with
-  `tool` being `zig` or `cargo-zigbuild`. `fix` is advice for a person.
+- `zigbuild.available` is true when both tools answer and, in a Barge slot,
+  the tool caches are writable. Otherwise an absent tool is `null`, and
+  `missing` holds `{"tool", "reason", "fix"}` entries, with `tool` being
+  `zig`, `cargo-zigbuild` or `cache`. `fix` is advice for a person.
 - `zigbuild.targets` lists the targets ready for `--glibc`: installed
   `*-linux-gnu` targets with no linker variable set, and empty when unavailable.
   A listed target says nothing about whether the workspace's C dependencies

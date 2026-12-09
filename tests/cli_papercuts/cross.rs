@@ -39,6 +39,21 @@ struct Fixture {
     scratch: Scratch,
 }
 
+struct ReadOnlyDir(PathBuf);
+
+impl ReadOnlyDir {
+    fn new(path: &Path) -> Self {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
+        Self(path.to_owned())
+    }
+}
+
+impl Drop for ReadOnlyDir {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+    }
+}
+
 impl Fixture {
     fn new() -> Self {
         let fixture = Self {
@@ -270,7 +285,7 @@ fn glibc_uses_writable_slot_caches_with_a_read_only_home_cache() {
     let fixture = Fixture::new();
     let home_cache = fixture.root().join("home/.cache");
     fs::create_dir_all(&home_cache).unwrap();
-    fs::set_permissions(&home_cache, fs::Permissions::from_mode(0o555)).unwrap();
+    let _read_only = ReadOnlyDir::new(&home_cache);
     fixture.stub(
         "cargo",
         r#"#!/bin/sh
@@ -295,7 +310,6 @@ esac
         .join("oxide-cross-cache/cargo-zigbuild/probe")
         .is_file());
     assert!(cache.join("oxide-cross-cache/zig/probe").is_file());
-    fs::set_permissions(home_cache, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 #[test]
@@ -305,7 +319,7 @@ fn remote_readiness_refuses_an_unwritable_cross_cache() {
     fs::create_dir_all(cache.join("oxide-cross-cache")).unwrap();
     let blocked = cache.join("oxide-cross-cache/zig");
     fs::create_dir(&blocked).unwrap();
-    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o555)).unwrap();
+    let read_only = ReadOnlyDir::new(&blocked);
     let data = json!({
         "workspace": "", "paths": ["target/debug/app"],
         "args": ["--target", LINUX, "--glibc", "2.35", "--bin", "app"]
@@ -327,9 +341,9 @@ fn remote_readiness_refuses_an_unwritable_cross_cache() {
         "{stderr}"
     );
     assert!(!fixture.root().join("cargo.log").exists());
-    fs::set_permissions(blocked, fs::Permissions::from_mode(0o755)).unwrap();
+    drop(read_only);
     let version = cache.join("oxide-cross-cache/cargo-zigbuild/cargo-zigbuild/0.24.1");
-    fs::set_permissions(&version, fs::Permissions::from_mode(0o555)).unwrap();
+    let _read_only = ReadOnlyDir::new(&version);
     let output = fixture
         .oxide(
             "default",
@@ -346,7 +360,34 @@ fn remote_readiness_refuses_an_unwritable_cross_cache() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(!fixture.root().join("cargo.log").exists());
-    fs::set_permissions(version, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn targets_reports_an_unwritable_barge_cache() {
+    let fixture = Fixture::new();
+    let cache = fixture.root().join("cache");
+    fs::create_dir(&cache).unwrap();
+    let run = || {
+        let mut command = fixture.oxide("default", &["targets", "--json"]);
+        command
+            .env("BARGE_WORK_DIR", fixture.root().join("default"))
+            .env("BARGE_CACHE_DIR", &cache);
+        serde_json::from_slice::<Value>(&succeed(command).stdout).unwrap()
+    };
+    let read_only = ReadOnlyDir::new(&cache);
+    let report = run();
+    assert_eq!(report["zigbuild"]["available"], false);
+    assert_eq!(report["zigbuild"]["targets"], json!([]));
+    assert_eq!(report["zigbuild"]["missing"][0]["tool"], "cache");
+    assert!(report["zigbuild"]["missing"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("cannot write cross-build cache"));
+    drop(read_only);
+    let report = run();
+    assert_eq!(report["zigbuild"]["available"], true);
+    assert_eq!(report["zigbuild"]["targets"], json!([LINUX]));
+    assert_eq!(report["zigbuild"]["missing"], json!([]));
 }
 
 #[test]
