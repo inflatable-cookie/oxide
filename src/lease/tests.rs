@@ -1563,7 +1563,7 @@ fn admission_release_and_status_only_walk_the_roots_they_need() {
 }
 
 #[test]
-fn an_unmeasurable_idle_slot_refuses_byte_admission_without_evicting() {
+fn an_unmeasurable_idle_slot_admits_under_cap_and_refuses_with_detail_when_tight() {
     use std::os::unix::fs::PermissionsExt;
 
     let fixture = Fixture::new("unknown-charge");
@@ -1572,6 +1572,7 @@ fn an_unmeasurable_idle_slot_refuses_byte_admission_without_evicting() {
     let workspace = fixture.dir("workspace");
     populate_barge_owned_slots(&pool, &project, &fixture.dir("recorded"), &workspace, 2);
     let row = &managed::snapshot(&pool).unwrap().slots[0];
+    let unmeasured_id = row.slot_id.clone();
     let path = pool.join("payload/slots").join(row.dir.as_deref().unwrap());
     let blocked = path.join("build/no-access");
     fs::create_dir(&blocked).unwrap();
@@ -1579,22 +1580,105 @@ fn an_unmeasurable_idle_slot_refuses_byte_admission_without_evicting() {
         ledger["slots"][0]["recorded"] = serde_json::Value::Null;
     });
     fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+
+    // Under the pool cap, one unmeasurable idle slot is charged conservatively,
+    // kept un-evicted, and does not block admitting a new slot.
     let other = fixture.dir("other");
     let (outcome, walks) =
         count_pool_walks(|| managed::lease(request(&pool, &other, &workspace, "new")));
-    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(matches!(outcome, Err(LeaseError::Full)), "{outcome:?}");
+    let leased = match outcome {
+        Ok(leased) => leased,
+        Err(error) => {
+            fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+            panic!("expected admission under cap, got {error:?}");
+        }
+    };
     assert_eq!(
         walks
             .iter()
             .filter(|walk| matches!(walk, PoolWalk::Measure(_)))
             .collect::<Vec<_>>(),
-        [&PoolWalk::Measure(path)]
+        [&PoolWalk::Measure(path.clone())]
     );
+    assert_eq!(leased.unmeasured.len(), 1);
+    assert_eq!(leased.unmeasured[0].slot_id, unmeasured_id);
     let snapshot = managed::snapshot(&pool).unwrap();
-    assert_eq!(snapshot.unrecorded_slots, 1);
-    // Cleanup can evict the ungranted fresh root, which never joined the ledger.
-    assert_eq!(snapshot.slots.len(), 2);
+    assert_eq!(snapshot.slots.len(), 3);
+    assert!(snapshot
+        .slots
+        .iter()
+        .any(|slot| slot.slot_id == unmeasured_id));
+
+    // When the conservative charge exceeds a tight budget and no measured idle
+    // slot can bring it below budget, admission refuses with CapacityCharged
+    // naming the unmeasured slot, bytes charged, limit and remedy — and still
+    // never evicts the unmeasured idle slot on a guessed size.
+    let tight_other = fixture.dir("tight");
+    let mut tight = request(&pool, &tight_other, &workspace, "tight");
+    let measured_bytes = snapshot
+        .slots
+        .iter()
+        .filter_map(|slot| slot.recorded.as_ref().map(|fact| fact.logical_bytes))
+        .max()
+        .unwrap_or(1);
+    tight.budget_bytes = Some(measured_bytes);
+    let refusal = managed::lease(tight);
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+    match refusal {
+        Err(
+            ref error @ LeaseError::CapacityCharged {
+                measured: Some(charged),
+                limit: Some(limit),
+                ref unmeasured,
+            },
+        ) => {
+            assert!(charged >= limit, "charged={charged} limit={limit}");
+            assert!(
+                unmeasured.iter().any(|slot| slot.slot_id == unmeasured_id),
+                "{unmeasured:?}"
+            );
+            let message = error.to_string();
+            assert!(message.contains(&unmeasured_id), "{message}");
+            assert!(message.contains(&charged.to_string()), "{message}");
+            assert!(message.contains(&limit.to_string()), "{message}");
+            assert!(message.contains("oxide status --measure"), "{message}");
+            assert!(message.contains("oxide clean"), "{message}");
+        }
+        other => panic!("expected CapacityCharged refusal, got {other:?}"),
+    }
+    let after_refusal = managed::snapshot(&pool).unwrap();
+    assert!(
+        after_refusal
+            .slots
+            .iter()
+            .any(|slot| slot.slot_id == unmeasured_id),
+        "unmeasured idle slot must not be evicted on a guessed size"
+    );
+
+    // Once the unreadable entry is cleared, the next fresh-slot admission
+    // re-measures the previously unmeasured idle slot and persists its size.
+    let remeasure_project = fixture.dir("remeasure");
+    let remeasured =
+        managed::lease(request(&pool, &remeasure_project, &workspace, "remeasure")).unwrap();
+    assert!(
+        !remeasured
+            .unmeasured
+            .iter()
+            .any(|slot| slot.slot_id == unmeasured_id),
+        "previously unmeasured idle slot should be re-measured once readable"
+    );
+    let after_remeasure = managed::snapshot(&pool).unwrap();
+    let slot = after_remeasure
+        .slots
+        .iter()
+        .find(|slot| slot.slot_id == unmeasured_id)
+        .expect("slot still present");
+    assert!(
+        slot.recorded.is_some(),
+        "re-measured idle slot should persist its recorded size"
+    );
+    drop(leased);
+    drop(remeasured);
 }
 
 #[test]

@@ -743,35 +743,10 @@ impl Pool {
                 }
             }
         }
-        let (charges, unmeasured) = match self.admission_charges() {
-            Ok(result) => result,
-            Err(error) => {
-                restore(pre_lease, &mut stash);
-                return Err(error);
-            }
-        };
-        while self
-            .ledger
-            .slots
-            .iter()
-            .map(|slot| charges[&slot.id])
-            .fold(0, u64::saturating_add)
-            >= self.budget
-        {
-            match self.evict_one_idle_listed(Phase::Eviction, |id| {
-                !unmeasured.iter().any(|slot| slot.slot_id == id.to_string())
-            }) {
-                Ok(Evicted::None) => {
-                    restore(pre_lease, &mut stash);
-                    return Err(LeaseError::Full);
-                }
-                Ok(Evicted::Retired) => {}
-                Ok(Evicted::KeptTrash(kept)) => self.note_eviction(Some(kept)),
-                Err(error) => {
-                    restore(pre_lease, &mut stash);
-                    return Err(error);
-                }
-            }
+        let (charges, unmeasured) = self.admission_charges();
+        if let Err(error) = self.evict_for_budget(&charges, &unmeasured) {
+            restore(pre_lease, &mut stash);
+            return Err(error);
         }
         let slot_id = self.ledger.next_slot;
         if slot_id == 0 {
@@ -859,23 +834,8 @@ impl Pool {
         if self.ledger.slots.len() >= MAX_SLOTS {
             admission_cost::in_phase(Phase::Eviction, || self.make_slot_room())?;
         }
-        let (charges, unmeasured) = self.admission_charges()?;
-        while self
-            .ledger
-            .slots
-            .iter()
-            .map(|slot| charges[&slot.id])
-            .fold(0, u64::saturating_add)
-            >= self.budget
-        {
-            match self.evict_one_idle_listed(Phase::Eviction, |id| {
-                !unmeasured.iter().any(|slot| slot.slot_id == id.to_string())
-            })? {
-                Evicted::None => return Err(LeaseError::Full),
-                Evicted::Retired => {}
-                Evicted::KeptTrash(kept) => self.note_eviction(Some(kept)),
-            }
-        }
+        let (charges, unmeasured) = self.admission_charges();
+        self.evict_for_budget(&charges, &unmeasured)?;
         let slot_id = self.ledger.next_slot;
         if slot_id == 0 {
             return Err(LeaseError::UnknownAccounting);
@@ -1023,20 +983,19 @@ impl Pool {
         Ok(())
     }
 
-    /// Charge the ledger after count evictions. An idle slot with no verified
-    /// size could fill the entire budget by itself. Refuse before byte-pressure
-    /// eviction rather than guess its size or evict any slot on that guess.
-    /// Held rows keep the existing estimate for an in-progress build.
-    fn admission_charges(
-        &mut self,
-    ) -> Result<(BTreeMap<u64, u64>, Vec<UnmeasuredSlot>), LeaseError> {
+    /// Charge the ledger after count evictions. Measured slots carry their
+    /// recorded logical bytes. Unmeasured slots — held builds in progress, or
+    /// idle slots whose bounded out-of-lock walk could not complete — carry a
+    /// conservative estimate: the largest currently measured slot in the pool,
+    /// floored at one equal share of the pool budget (`budget / MAX_SLOTS`, at
+    /// least 1 byte). Unmeasured slots are returned so byte-pressure eviction
+    /// never evicts an idle slot on an estimated charge.
+    fn admission_charges(&self) -> (BTreeMap<u64, u64>, Vec<UnmeasuredSlot>) {
         let mut charges = BTreeMap::new();
         let mut missing = Vec::new();
         for slot in &self.ledger.slots {
             if let Some(record) = slot.recorded_size() {
                 charges.insert(slot.id, record.logical_bytes);
-            } else if slot.is_idle() {
-                return Err(LeaseError::Full);
             } else {
                 missing.push((
                     slot.id,
@@ -1048,7 +1007,14 @@ impl Pool {
                 ));
             }
         }
-        let estimate = charges.values().copied().max().unwrap_or(0).max(1);
+        let share = self.budget / (MAX_SLOTS as u64);
+        let estimate = charges
+            .values()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(share)
+            .max(1);
         let unmeasured = missing
             .into_iter()
             .map(|(id, slot)| {
@@ -1056,7 +1022,47 @@ impl Pool {
                 slot
             })
             .collect();
-        Ok((charges, unmeasured))
+        (charges, unmeasured)
+    }
+
+    /// Evict measured idle slots until the conservative total charge fits
+    /// below the pool budget. Unmeasured slots are never evicted on an
+    /// estimated charge; if no evictable measured idle slot remains, refuse
+    /// with [`LeaseError::CapacityCharged`] when unmeasured slots contribute to
+    /// the charge, or [`LeaseError::Full`] otherwise.
+    fn evict_for_budget(
+        &mut self,
+        charges: &BTreeMap<u64, u64>,
+        unmeasured: &[UnmeasuredSlot],
+    ) -> Result<(), LeaseError> {
+        loop {
+            let total = self
+                .ledger
+                .slots
+                .iter()
+                .map(|slot| charges[&slot.id])
+                .fold(0_u64, u64::saturating_add);
+            if total < self.budget {
+                return Ok(());
+            }
+            match self.evict_one_idle_listed(Phase::Eviction, |id| {
+                !unmeasured.iter().any(|slot| slot.slot_id == id.to_string())
+            })? {
+                Evicted::None => {
+                    return Err(if unmeasured.is_empty() {
+                        LeaseError::Full
+                    } else {
+                        LeaseError::CapacityCharged {
+                            measured: Some(total),
+                            limit: Some(self.budget),
+                            unmeasured: unmeasured.to_vec(),
+                        }
+                    });
+                }
+                Evicted::Retired => {}
+                Evicted::KeptTrash(kept) => self.note_eviction(Some(kept)),
+            }
+        }
     }
 
     /// Passive status reads recorded sizes. Explicit measurement supplies the

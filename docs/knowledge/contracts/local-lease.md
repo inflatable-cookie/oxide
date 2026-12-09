@@ -218,9 +218,17 @@ Oxide holder is absent. This includes roots being recovered from a crash. Oxide
 keeps the exclusive Barge hold through the locked recheck of the idle row,
 lease generation and root identity and through the ledger write. A changed
 candidate is retried. Admission prepares its next attempt after releasing
-both locks, so measurement holds cannot change victim selection. If a
-surviving idle slot still has an unknown size, admission refuses before
-byte-pressure eviction. Count and free-space eviction use their own checks.
+both locks, so measurement holds cannot change victim selection. Out-of-lock
+sizing divides the remaining accounting time budget across unrecorded idle
+candidates so one slow unmeasurable root cannot starve later idle slots from
+being re-measured. If a surviving idle slot still has an unknown size, admission
+charges it conservatively (the largest currently measured slot in the pool,
+floored at one equal share of the pool budget and at least 1 byte) and excludes
+it from byte-pressure eviction rather than refusing the whole pool. When the
+conservative total still reaches the budget and no evictable measured idle slot
+remains, admission refuses with `CapacityCharged` naming the unmeasured slot(s),
+bytes charged, budget limit and remedy. Count and free-space eviction use their
+own checks and do not depend on per-slot recorded sizes.
 
 A front-door acquisition prepares the slot and its Barge work outside admission.
 The pool lock then protects the comparison with the selected ledger view and
@@ -309,11 +317,16 @@ reports a capacity refusal.
 
 A size belongs to the lease generation that observed it. A new grant clears the
 old observation. Release samples only the closing root, and new-slot admission
-samples only rows without a current record. A complete observation is persisted
-once per generation and refreshed at release. An incomplete sample carries a
-positive estimate for that admission and stays out of byte-pressure eviction.
-Status reads ledger observations without walking. Explicit measurement makes a
-fresh bounded observation.
+samples only idle rows without a current record (with fair per-slot slicing of
+the remaining accounting deadline). A complete observation is persisted once per
+generation and refreshed at release. An incomplete sample carries a conservative
+positive estimate for that admission — the largest currently measured slot in
+the pool, floored at one equal share of the pool budget and at least 1 byte —
+and stays out of byte-pressure eviction. When the conservative total reaches the
+budget with no evictable measured idle slots left, admission refuses with
+`CapacityCharged`, naming the unmeasured slot(s), charged and limit bytes, and
+remedy. Status reads ledger observations without walking. Explicit measurement
+makes a fresh bounded observation.
 
 ## Limits
 

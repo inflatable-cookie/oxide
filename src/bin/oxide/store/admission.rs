@@ -2482,10 +2482,14 @@ impl Store {
         match error {
             LeaseError::BargeHeld(slot_id) => Ok(Wait::BargeHeld(slot_id.to_string())),
             LeaseError::Busy => Ok(Wait::Uncertain),
-            LeaseError::Full | LeaseError::LedgerExhausted | LeaseError::SlotCeiling(_) => {
+            LeaseError::Full
+            | LeaseError::CapacityCharged { .. }
+            | LeaseError::LedgerExhausted
+            | LeaseError::SlotCeiling(_) => {
                 if choice.busy {
                     let diagnosis = match error {
                         LeaseError::SlotCeiling(diagnosis) => Some(diagnosis.clone()),
+                        LeaseError::CapacityCharged { .. } => Some(error.to_string()),
                         _ => None,
                     };
                     Ok(Wait::Capacity(diagnosis))

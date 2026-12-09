@@ -1447,17 +1447,24 @@ fn local_package_files(
     }
     let files = owned_files(&local, &foreign, &targets, &listed)?;
     // A followed symlink must not reach a registry or Git package's file.
+    // `git ls-files --cached` still lists tracked files deleted in the working
+    // tree; skip absent paths and dangling symlinks here, matching `refresh`,
+    // while keeping refusals for unreadable entries.
     for path in &files {
         let full = top.join(path);
-        let is_link = fs::symlink_metadata(&full)
-            .map_err(|error| format!("cannot read {path}: {error}"))?
-            .file_type()
-            .is_symlink();
+        let is_link = match fs::symlink_metadata(&full) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("cannot read {path}: {error}")),
+            Ok(metadata) => metadata.file_type().is_symlink(),
+        };
         if !is_link {
             continue;
         }
-        let target =
-            fs::canonicalize(&full).map_err(|error| format!("cannot resolve {path}: {error}"))?;
+        let target = match fs::canonicalize(&full) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("cannot resolve {path}: {error}")),
+            Ok(target) => target,
+        };
         for relative in contained(top, &[target])? {
             if deepest_owner(&local, &foreign, &relative).is_some_and(|dir| foreign.contains(dir)) {
                 return Err(format!("{path} links into a registry or Git package"));
@@ -3130,5 +3137,78 @@ mod tests {
             .err()
             .expect("an empty replacement refuses too");
         assert!(message.contains("is tracked as a symlink"), "{message}");
+    }
+
+    /// Deleting a tracked file in the working tree (unstaged, so `git ls-files
+    /// --cached` still lists it) is ordinary checkout state: cross-checkout
+    /// warm reuse succeeds and treats the deletion as changed content, while
+    /// unreadable entries still refuse.
+    #[test]
+    fn deleted_tracked_file_reuses_warm_slot_across_checkouts() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = Fixture::new("deleted-tracked-file");
+        let (first, second) = symlink_checkouts(&root.0, &[]);
+        let tracked = first.join("config/containers.toml");
+        fs::create_dir_all(tracked.parent().expect("config dir")).expect("create config dir");
+        fs::write(&tracked, "image = \"rust:1\"\n").expect("write tracked file");
+        git_in(&first, &["add", "config/containers.toml"]);
+        git_in(&first, &["commit", "-q", "-m", "add config"]);
+        let head = String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&first)
+                .output()
+                .expect("rev-parse")
+                .stdout,
+        )
+        .expect("utf8")
+        .trim()
+        .to_owned();
+        git_in(&second, &["fetch", "-q", first.to_str().expect("first")]);
+        git_in(&second, &["checkout", "-q", &head]);
+
+        let origin = record(&first);
+
+        // Delete the tracked file in the second checkout without staging.
+        fs::remove_file(second.join("config/containers.toml")).expect("delete tracked file");
+        let lib = second.join("src/lib.rs");
+        set_old_mtime(&lib);
+
+        let gate = prepare(
+            &second,
+            &Prior::Known(Built::Content(origin.clone())),
+            &Resolution::default(),
+        )
+        .expect("a deleted tracked file must not refuse cross-checkout warm reuse");
+        assert!(gate.cross);
+        assert!(
+            gate.changed.contains("config/containers.toml"),
+            "deleted path must be recorded as changed: {:?}",
+            gate.changed
+        );
+        assert!(
+            mtime_of(&lib) > origin.anchor_ns,
+            "remaining local package files are refreshed"
+        );
+
+        // An unreadable tracked path (permission denied) still refuses.
+        let secret_dir = second.join("config");
+        fs::write(secret_dir.join("containers.toml"), "restored\n").expect("restore");
+        fs::set_permissions(&secret_dir, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+        let refusal = prepare(
+            &second,
+            &Prior::Known(Built::Content(origin)),
+            &Resolution::default(),
+        );
+        fs::set_permissions(&secret_dir, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+        let Refusal::Unvouched(message) = refusal.err().expect("permission denied must refuse")
+        else {
+            panic!("expected unvouched refusal");
+        };
+        assert!(
+            message.contains("cannot read config/containers.toml"),
+            "{message}"
+        );
     }
 }

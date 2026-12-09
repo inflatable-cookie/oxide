@@ -524,7 +524,9 @@ fn size_root_identity(slot: &SlotRecord, path: &Path) -> Option<(u64, u64)> {
 }
 
 /// Measure unrecorded idle roots only for a fresh admission. An exclusive
-/// hold fences Barge writers from the walk through the ledger commit.
+/// hold fences Barge writers from the walk through the ledger commit. Each
+/// candidate gets a fair share of the remaining accounting budget so one slow
+/// unmeasurable root cannot starve later idle slots from being re-measured.
 fn prepare_sizes(
     request: &LeaseRequest,
     pre: &PreOpen,
@@ -533,7 +535,8 @@ fn prepare_sizes(
     admission_cost::front::count(|sample| sample.sizing_passes += 1);
     let _phase = admission_cost::front::span(admission_cost::front::Phase::Sizing);
     let deadline = Instant::now() + Duration::from_millis(ACCOUNTING_MAX_ELAPSED_MS);
-    pre.planned_ledger
+    let candidates: Vec<&SlotRecord> = pre
+        .planned_ledger
         .slots
         .iter()
         .filter(|slot| {
@@ -541,39 +544,57 @@ fn prepare_sizes(
                 && slot.recorded_size().is_none()
                 && Some(slot.id) != request.replace_slot
         })
-        .take_while(|_| Instant::now() < deadline)
-        .filter_map(|slot| {
-            let path = slot_path_under(&pre.payload_root, slot.id, slot.dir.as_deref()).ok()?;
-            let hold = match slot.root.as_deref().filter(|_| slot.owned) {
-                Some(root)
-                    if !pre.recovered.iter().any(|rec| {
-                        rec.slot_id == slot.id
-                            && rec.incarnation == slot.incarnation
-                            && rec.root_id == root
-                            && rec.lease_id.as_deref() == Some(slot.last_lease_id.as_str())
-                    }) =>
-                {
-                    Some(storage.try_hold_once_in(slot.area_folder(), root).ok()??)
-                }
-                // Recovered roots already have a hold in `pre`.
-                _ => None,
-            };
-            let identity = || size_root_identity(slot, &path);
-            let root_identity = identity()?;
-            let record = observed_size(slot, &path, deadline)?;
-            (identity() == Some(root_identity)).then(|| {
-                (
-                    slot.id,
-                    PreparedSize {
-                        slot: slot.clone(),
-                        root_identity,
-                        hold,
-                        record,
-                    },
-                )
-            })
-        })
-        .collect()
+        .collect();
+    let total = candidates.len();
+    let mut prepared = BTreeMap::new();
+    for (index, slot) in candidates.into_iter().enumerate() {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let remaining_slots = u32::try_from(total - index).unwrap_or(u32::MAX).max(1);
+        let slice = deadline.saturating_duration_since(now) / remaining_slots;
+        let slot_deadline = (now + slice).min(deadline);
+        let Ok(path) = slot_path_under(&pre.payload_root, slot.id, slot.dir.as_deref()) else {
+            continue;
+        };
+        let hold = match slot.root.as_deref().filter(|_| slot.owned) {
+            Some(root)
+                if !pre.recovered.iter().any(|rec| {
+                    rec.slot_id == slot.id
+                        && rec.incarnation == slot.incarnation
+                        && rec.root_id == root
+                        && rec.lease_id.as_deref() == Some(slot.last_lease_id.as_str())
+                }) =>
+            {
+                let Ok(Some(hold)) = storage.try_hold_once_in(slot.area_folder(), root) else {
+                    continue;
+                };
+                Some(hold)
+            }
+            // Recovered roots already have a hold in `pre`.
+            _ => None,
+        };
+        let identity = || size_root_identity(slot, &path);
+        let Some(root_identity) = identity() else {
+            continue;
+        };
+        let Some(record) = observed_size(slot, &path, slot_deadline) else {
+            continue;
+        };
+        if identity() == Some(root_identity) {
+            prepared.insert(
+                slot.id,
+                PreparedSize {
+                    slot: slot.clone(),
+                    root_identity,
+                    hold,
+                    record,
+                },
+            );
+        }
+    }
+    prepared
 }
 
 /// Release any out-of-lock hold or unused fresh root **after** the pool lock

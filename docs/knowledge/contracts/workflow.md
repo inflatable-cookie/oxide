@@ -984,6 +984,8 @@ recorded origin differs from the current checkout:
    writes the lock. Registry, Git and outside-checkout path dependencies stay warm.
    Any metadata failure, oversize output, a local manifest Git cannot see, or two
    packages in one directory refuses sharing, and the command builds cold.
+   Tracked files deleted in the working tree (and dangling symlinks) are treated
+   as changed content rather than read failures; unreadable entries still refuse.
 4. A built-in build command may get a missing `Cargo.lock` generated offline by
    `cargo generate-lockfile`, with its own arguments. A stale lock, an uncertain
    offline answer, or a help request refuses the slot. Cargo's own `--locked` and
