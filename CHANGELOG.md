@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-09
+
+### Changed
+- Shorten, visually separate, and colour Oxide's post-build summary on stderr, with `OXIDE_VERBOSE=1` for internal pool, cache, temp, and flush details.
+- Bump the Barge pin to bd8ddd2a so remote placement reclaims ended machine leases.
+
+### Fixed
+- Avoid holding internal admission while waiting for the removable pool's admission lock.
+- Avoid holding internal admission while waiting for the removable pool during output initialization.
+- Make capacity and retained-pipe deadline tests reliable under host contention.
+- Return remote placement leases if Oxide unwinds before starting the run.
+- Match the live canary's pool check to the shortened verbose detail line, so `effigy oxide:canary` passes on a removable pool again.
+- Charge unmeasured idle slots conservatively during fresh-slot admission with detailed `CapacityCharged` refusals instead of wedging the whole pool, and treat tracked files deleted in the working tree as changed content during cross-checkout warm reuse.
+
 ## [0.9.1] - 2026-12-09
 
 ### Fixed
