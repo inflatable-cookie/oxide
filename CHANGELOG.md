@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-09
+
+### Added
+- `oxide build --target <triple> --glibc <x.y>` builds Linux binaries with a glibc floor in its own slots and cache entries, cross builds with a missing target or tool refuse before taking a slot, and `oxide targets --json` reports readiness.
+- `oxide build --platform` runs on a Barge machine and returns verified, executable build artifacts to the local workspace.
+
+### Changed
+- Pin Barge to `6e5c48c3` (barge#279 via PR #294) so timestamp-only root activity writes replace atomically without a flush; ownership markers, size records, pins and areas stay durable.
+
+### Fixed
+- Make three more load-sensitive tests deterministic: the platform deadline and signal tests close their windows from an injected clock at a point the fake machine reports, the cargo-cache tests drive Cargo's recorded last pass instead of racing its one-second gate, and the timing papercut test releases the slot holder on the waiter's own host-limit announcement. Align `AGENTS.md` with the `rust:barge-adoption` selector's nextest concurrency.
+- Keep the final binaries used by local leased tests in their slot so a concurrent build cannot replace them through the checkout's shared target.
+- Test fixtures now refuse unsafe roots and the Barge adoption contract documents the concurrent nextest suite.
+- Shrink oversized fixtures in `tests/storage_trash_sweep.rs` and `auto_adopt_tests::fresh_auto_adoption_does_not_measure_neighboring_outputs` (relying on Barge's `a_hold_can_be_taken_while_a_sweep_deletes` test for the mid-deletion concurrency check), and locate the built `oxide` binary relative to the running test executable in `test_temp::tests::oxide_test_and_nextest_restore_temp_after_build`.
+- The v2 stray-count test now asserts its exact v2-only file count without depending on scan timing.
+- Allow the ordinary test suite to create isolated fixture pools on small volumes.
+- Preserve a finished child's exit status when slot release times out on the pool lock, and identify the recorded holder in lock wait messages.
+- Unbudgeted commands retry prolonged ticket registration and slot preparation churn instead of failing immediately.
+- Prevent compiler cache reuse across glibc floors for leased zigbuild commands.
+- Retry nested session broker socket connects with bounded backoff when the outer broker backlog is saturated, drain the non-blocking accept loop until `WouldBlock` on each wake-up, and report broker saturation clearly when retries are exhausted.
+
 ## [0.8.0] - 2026-12-07
 
 ### Added
