@@ -2496,6 +2496,7 @@ mod tests {
         fs::remove_dir_all(&dir).expect("remove own fixture");
         let error = result.expect_err("a retained pipe must refuse");
         assert!(error.contains("in time"), "{error}");
+        assert!(elapsed >= Duration::from_millis(400), "{elapsed:?}");
         // Controlled time checks the shared deadline; this generous ceiling
         // catches hangs while allowing the host to deschedule the test.
         assert!(elapsed < Duration::from_secs(15), "{elapsed:?}");

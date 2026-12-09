@@ -834,9 +834,9 @@ mod tests {
         assert!(line.contains("not positively reaped"), "{line}");
         assert_eq!(
             hanging.killed_at,
-            Some((deadline - TERMINATION_RESERVE, deadline))
+            Some((deadline.checked_sub(TERMINATION_RESERVE).unwrap(), deadline))
         );
-        assert!(hanging.receives.is_empty());
+        assert_eq!(hanging.receives, Vec::<Duration>::new());
         hanging.now = start;
         hanging.reaped = true;
         let line = finish_probe(&mut hanging, deadline);
@@ -847,7 +847,13 @@ mod tests {
 
         let mut answering = Fake {
             now: start,
-            answer_at: Some(deadline - TERMINATION_RESERVE - POLL),
+            answer_at: Some(
+                deadline
+                    .checked_sub(TERMINATION_RESERVE)
+                    .unwrap()
+                    .checked_sub(POLL)
+                    .unwrap(),
+            ),
             killed_at: None,
             reaped: false,
             receive_delay: Duration::from_millis(100),
@@ -860,7 +866,9 @@ mod tests {
             answering.receives,
             [
                 TERMINATION_RESERVE + POLL,
-                TERMINATION_RESERVE + POLL - Duration::from_millis(100)
+                (TERMINATION_RESERVE + POLL)
+                    .checked_sub(Duration::from_millis(100))
+                    .unwrap()
             ]
         );
         answering.now = start;
@@ -898,7 +906,7 @@ mod tests {
             || Ok(true),
             || unreachable!()
         ));
-        clock.set(deadline - POLL);
+        clock.set(deadline.checked_sub(POLL).unwrap());
         assert!(wait_for_reap(
             deadline,
             || clock.get(),
@@ -911,7 +919,12 @@ mod tests {
     /// be positively reaped before the deadline depends on host scheduling.
     #[test]
     fn the_probe_is_bounded_and_reported() {
+        let started = Instant::now();
         let line = diagnose_command(&mut script("sleep 60"));
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "the probe hung"
+        );
         assert!(
             line.contains("did not answer within 2 s")
                 && line.contains("the raw reserve decision is unchanged"),
