@@ -183,6 +183,10 @@ pub fn diagnose(path: &Path) -> Option<String> {
 /// real child; the command is a parameter so the bounds themselves are unit
 /// testable with fixed scripts.
 fn diagnose_command(command: &mut Command) -> String {
+    diagnose_command_with_limit(command, LIMIT)
+}
+
+fn diagnose_command_with_limit(command: &mut Command, limit: Duration) -> String {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -190,8 +194,7 @@ fn diagnose_command(command: &mut Command) -> String {
     // One absolute budget, taken before the spawn, so the child's answer, a
     // KILL, its positive reap and the pipe drain all share it. Nothing below
     // adds a window of its own; each phase is given what is left.
-    let deadline = Instant::now() + LIMIT;
-    let answer_by = deadline.checked_sub(TERMINATION_RESERVE).unwrap();
+    let deadline = Instant::now() + limit;
     // The probe is its own process group, so a bounded stop reaches exactly
     // what this run started and nothing else.
     let mut group = match process::start_group(command) {
@@ -217,37 +220,81 @@ fn diagnose_command(command: &mut Command) -> String {
         let (bytes, overflow) = read_bounded(stderr);
         let _ = stderr_sender.send((false, bytes, overflow));
     });
+    let mut probe = RealProbe {
+        group: &mut group,
+        answers,
+    };
+    finish_probe(&mut probe, deadline)
+}
+
+type PipeAnswer = (bool, Vec<u8>, bool);
+
+trait Probe {
+    fn now(&mut self) -> Instant;
+    fn poll(&mut self) -> std::io::Result<Option<bool>>;
+    fn pause(&mut self);
+    fn terminate(&mut self, deadline: Instant) -> bool;
+    fn receive(&mut self, left: Duration) -> Result<PipeAnswer, std::sync::mpsc::RecvTimeoutError>;
+}
+
+struct RealProbe<'a> {
+    group: &'a mut process::Group,
+    answers: std::sync::mpsc::Receiver<PipeAnswer>,
+}
+
+impl Probe for RealProbe<'_> {
+    fn now(&mut self) -> Instant {
+        Instant::now()
+    }
+    fn poll(&mut self) -> std::io::Result<Option<bool>> {
+        self.group
+            .child
+            .try_wait()
+            .map(|status| status.map(|status| status.success()))
+    }
+    fn pause(&mut self) {
+        std::thread::sleep(POLL);
+    }
+    fn terminate(&mut self, deadline: Instant) -> bool {
+        kill_and_reap(self.group, deadline)
+    }
+    fn receive(&mut self, left: Duration) -> Result<PipeAnswer, std::sync::mpsc::RecvTimeoutError> {
+        self.answers.recv_timeout(left)
+    }
+}
+
+fn finish_probe(probe: &mut impl Probe, deadline: Instant) -> String {
+    let answer_by = deadline.checked_sub(TERMINATION_RESERVE).unwrap();
     let mut status = None;
-    while Instant::now() < answer_by {
-        match group.child.try_wait() {
+    while probe.now() < answer_by {
+        match probe.poll() {
             Ok(Some(exit)) => {
                 status = Some(exit);
                 break;
             }
-            Ok(None) => std::thread::sleep(POLL),
+            Ok(None) => probe.pause(),
             Err(error) => {
-                kill_and_reap(&mut group, deadline);
+                probe.terminate(deadline);
                 return unknown_line(&format!("the probe could not be observed ({error})"));
             }
         }
     }
     if status.is_none() {
-        let reaped = kill_and_reap(&mut group, deadline);
+        let reaped = probe.terminate(deadline);
         return unknown_line(if reaped {
             "the probe did not answer within 2 s; it was killed and reaped inside that bound"
         } else {
             "the probe did not answer within 2 s and was not positively reaped inside that bound"
         });
     }
-    // The leader is reaped. Both pipes normally reach end-of-file at once; a
-    // remaining writer is read only with what is left of the same budget.
+    // Both pipe reads use what remains of the same absolute deadline.
     let mut pipes = Vec::new();
     while pipes.len() < 2 {
-        let left = deadline.saturating_duration_since(Instant::now());
+        let left = deadline.saturating_duration_since(probe.now());
         if left.is_zero() {
             return unknown_line("the probe's output did not close inside its 2 s bound");
         }
-        match answers.recv_timeout(left) {
+        match probe.receive(left) {
             Ok(answer) => pipes.push(answer),
             Err(_) => return unknown_line("the probe's output did not close inside its 2 s bound"),
         }
@@ -257,7 +304,7 @@ fn diagnose_command(command: &mut Command) -> String {
     if overflow || total > OUTPUT_CAP {
         return unknown_line("the probe's combined output exceeded its 8 KiB bound");
     }
-    if !status.is_some_and(|status| status.success()) {
+    if status != Some(true) {
         return unknown_line("the probe failed");
     }
     let stdout = pipes
@@ -286,10 +333,24 @@ fn kill_and_reap(group: &mut process::Group, deadline: Instant) -> bool {
             libc::kill(-group.id, libc::SIGKILL);
         }
     }
-    while Instant::now() < deadline {
-        match group.child.try_wait() {
-            Ok(Some(_)) => return true,
-            Ok(None) => std::thread::sleep(POLL),
+    wait_for_reap(
+        deadline,
+        Instant::now,
+        || group.child.try_wait().map(|status| status.is_some()),
+        || std::thread::sleep(POLL),
+    )
+}
+
+fn wait_for_reap(
+    deadline: Instant,
+    mut now: impl FnMut() -> Instant,
+    mut poll: impl FnMut() -> std::io::Result<bool>,
+    mut pause: impl FnMut(),
+) -> bool {
+    while now() < deadline {
+        match poll() {
+            Ok(true) => return true,
+            Ok(false) => pause(),
             Err(_) => return false,
         }
     }
@@ -714,56 +775,170 @@ mod tests {
         command
     }
 
-    /// The parent's bounds: a hang is killed and reaped inside the 2-second
-    /// budget, a flood is capped, a typed answer is rendered, and an explicit
-    /// class stays unknown. The elapsed checks are the contract: the wait, the
-    /// KILL, its reap and the drain all fit inside one [`LIMIT`].
+    #[test]
+    fn probe_waits_use_the_same_deadline() {
+        struct Fake {
+            now: Instant,
+            answer_at: Option<Instant>,
+            killed_at: Option<(Instant, Instant)>,
+            reaped: bool,
+            receive_delay: Duration,
+            receives: Vec<Duration>,
+        }
+        impl Probe for Fake {
+            fn now(&mut self) -> Instant {
+                self.now
+            }
+            fn poll(&mut self) -> std::io::Result<Option<bool>> {
+                Ok(self.answer_at.filter(|at| self.now >= *at).map(|_| true))
+            }
+            fn pause(&mut self) {
+                self.now += POLL;
+            }
+            fn terminate(&mut self, deadline: Instant) -> bool {
+                self.killed_at = Some((self.now, deadline));
+                self.reaped
+            }
+            fn receive(
+                &mut self,
+                left: Duration,
+            ) -> Result<PipeAnswer, std::sync::mpsc::RecvTimeoutError> {
+                self.receives.push(left);
+                self.now += self.receive_delay;
+                if self.receives.len() == 1 {
+                    Ok((
+                        true,
+                        br#"{"important_usage_bytes":1073741824,"opportunistic_usage_bytes":null}"#
+                            .to_vec(),
+                        false,
+                    ))
+                } else {
+                    Ok((false, Vec::new(), false))
+                }
+            }
+        }
+
+        assert_eq!(LIMIT, Duration::from_secs(2));
+        assert_eq!(TERMINATION_RESERVE, Duration::from_millis(250));
+        let start = Instant::now();
+        let deadline = start + LIMIT;
+        let mut hanging = Fake {
+            now: start,
+            answer_at: None,
+            killed_at: None,
+            reaped: false,
+            receive_delay: Duration::from_millis(100),
+            receives: Vec::new(),
+        };
+        let line = finish_probe(&mut hanging, deadline);
+        assert!(line.contains("not positively reaped"), "{line}");
+        assert_eq!(
+            hanging.killed_at,
+            Some((deadline - TERMINATION_RESERVE, deadline))
+        );
+        assert!(hanging.receives.is_empty());
+        hanging.now = start;
+        hanging.reaped = true;
+        let line = finish_probe(&mut hanging, deadline);
+        assert!(
+            line.contains("killed and reaped inside that bound"),
+            "{line}"
+        );
+
+        let mut answering = Fake {
+            now: start,
+            answer_at: Some(deadline - TERMINATION_RESERVE - POLL),
+            killed_at: None,
+            reaped: false,
+            receive_delay: Duration::from_millis(100),
+            receives: Vec::new(),
+        };
+        let line = finish_probe(&mut answering, deadline);
+        assert!(line.contains("important use 1.0 GiB"), "{line}");
+        assert_eq!(answering.killed_at, None);
+        assert_eq!(
+            answering.receives,
+            [
+                TERMINATION_RESERVE + POLL,
+                TERMINATION_RESERVE + POLL - Duration::from_millis(100)
+            ]
+        );
+        answering.now = start;
+        answering.receives.clear();
+        answering.receive_delay = TERMINATION_RESERVE + POLL;
+        let line = finish_probe(&mut answering, deadline);
+        assert!(
+            line.contains("output did not close inside its 2 s bound"),
+            "{line}"
+        );
+        assert_eq!(answering.receives, [TERMINATION_RESERVE + POLL]);
+    }
+
+    #[test]
+    fn reap_stops_at_the_original_deadline() {
+        use std::cell::Cell;
+        let start = Instant::now();
+        let deadline = start + TERMINATION_RESERVE;
+        let clock = Cell::new(start);
+        let count = Cell::new(0);
+        assert!(!wait_for_reap(
+            deadline,
+            || clock.get(),
+            || {
+                count.set(count.get() + 1);
+                Ok(false)
+            },
+            || clock.set(clock.get() + POLL),
+        ));
+        assert_eq!(clock.get(), deadline);
+        assert_eq!(count.get(), 25);
+        assert!(!wait_for_reap(
+            deadline,
+            || clock.get(),
+            || Ok(true),
+            || unreachable!()
+        ));
+        clock.set(deadline - POLL);
+        assert!(wait_for_reap(
+            deadline,
+            || clock.get(),
+            || Ok(true),
+            || unreachable!()
+        ));
+    }
+
+    /// Exercise real child handling and diagnostics. Whether a killed child can
+    /// be positively reaped before the deadline depends on host scheduling.
     #[test]
     fn the_probe_is_bounded_and_reported() {
-        let started = Instant::now();
         let line = diagnose_command(&mut script("sleep 60"));
-        let timeout_elapsed = started.elapsed();
         assert!(
             line.contains("did not answer within 2 s")
-                && line.contains("killed and reaped inside that bound")
                 && line.contains("the raw reserve decision is unchanged"),
             "{line}"
         );
-        assert!(
-            timeout_elapsed <= LIMIT + Duration::from_millis(150),
-            "the timeout path took {timeout_elapsed:?}, past its {LIMIT:?} budget"
-        );
-        // An answer that arrives just inside the answer window still renders,
-        // and the drain that follows stays inside the same budget.
-        let started = Instant::now();
-        let line = diagnose_command(&mut script(
-            "sleep 1.4; printf '{\"important_usage_bytes\":1073741824,\"opportunistic_usage_bytes\":null}'",
-        ));
-        let answer_elapsed = started.elapsed();
-        assert!(line.contains("important use 1.0 GiB"), "{line}");
-        assert!(
-            answer_elapsed <= LIMIT + Duration::from_millis(150),
-            "the slow-answer path took {answer_elapsed:?}, past its {LIMIT:?} budget"
-        );
-        let line = diagnose_command(&mut script("printf '%020000d' 0"));
+        // Successful child startup is not the deadline behavior under test.
+        let run =
+            |source| diagnose_command_with_limit(&mut script(source), Duration::from_secs(30));
+        let line = run("printf '%020000d' 0");
         assert!(line.contains("output exceeded its 8 KiB bound"), "{line}");
-        let line = diagnose_command(&mut script(
+        let line = run(
             "printf '{\"important_usage_bytes\":1073741824,\"opportunistic_usage_bytes\":null}'",
-        ));
+        );
         assert!(
             line.contains("important use 1.0 GiB") && line.contains("opportunistic use unknown"),
             "{line}"
         );
-        let line = diagnose_command(&mut script(
+        let line = run(
             "printf '{\"important_usage_bytes\":null,\"opportunistic_usage_bytes\":null,\"error\":\"no-volume\"}'",
-        ));
+        );
         assert!(
             line.contains("the volume reported no capacity facts"),
             "{line}"
         );
-        let line = diagnose_command(&mut script("exit 3"));
+        let line = run("exit 3");
         assert!(line.contains("the probe failed"), "{line}");
-        let line = diagnose_command(&mut script("printf 'not json'"));
+        let line = run("printf 'not json'");
         assert!(line.contains("no valid answer"), "{line}");
     }
 }
