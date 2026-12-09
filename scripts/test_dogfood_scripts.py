@@ -447,10 +447,14 @@ else:
                 state.write_text(json.dumps(document))
         slot.touch()
         elapsed, wait, warmth = (CONFIG["warm_ms"], 0, "warm") if warm else (CONFIG["cold_ms"], CONFIG["queue_ns"], "cold")
+        # The real post-build summary (src/bin/oxide/summary.rs): a cold lease
+        # reports "new slot", a warm one without a reuse measurement "slot size
+        # unknown", and the pool field comes from one shared expectation.
+        size = "slot size unknown" if warm else "new slot"
         print(f"oxide: admission queue wait {wait} ns", file=sys.stderr)
         print(f"oxide: quick · slot 9 {warmth} · 0.1s · cache: none", file=sys.stderr)
-        print("oxide: detail: strategy build · slot size unknown · 100 MiB budget · "
-              "pool directory-budget-v1 (budget-only)", file=sys.stderr)
+        print(f"oxide: detail: strategy build · {size} · 100 MiB budget · "
+              f"pool {CONFIG['pool_detail']}", file=sys.stderr)
         print("oxide: pool lock 2.1 ms", file=sys.stderr)
         if not CONFIG["legacy_timing"]:
             locks = 0 if warm else CONFIG["cold_lock_wait_ms"] * 1_000_000
@@ -473,6 +477,82 @@ else:
     else:
         assert args == ["status"], args
 '''
+
+# The verbose summary the live canary parses, in the wording an
+# `OXIDE_VERBOSE=1 NO_COLOR=1` run at 4cd64e8f (oxide#483) printed; the payload
+# path and the warm line's figures are neutral stand-ins. `installer.pool_detail`
+# must match this wording: oxide#485 fixed a check that looked for a
+# `, budget-only, removable <payload>)` marker the shortened summary no longer
+# prints.
+REAL_SLOT_COLD = "oxide: quick · slot 13201 cold · 16.7s · cache: kache"
+REAL_SLOT_WARM = "oxide: quick · slot 13201 warm · 1.2s · cache: kache"
+REAL_DETAIL_REMOVABLE = (
+    "oxide: detail: strategy build · new slot · 715255 MiB budget · "
+    "pool apfs-volume-v1 (budget-only, removable /Volumes/Example/builds/oxide/pool)"
+)
+REAL_DETAIL_INTERNAL = (
+    "oxide: detail: strategy build · slot size unknown · 715255 MiB budget · "
+    "pool directory-budget-v1 (budget-only)"
+)
+REAL_PAYLOAD = Path("/Volumes/Example/builds/oxide/pool")
+REAL_QUEUE_WAIT = "oxide: admission queue wait 0 ns"
+# The split timing line src/timing.rs prints; the figures describe a
+# representative healthy run rather than a captured one.
+REAL_TIMING = (
+    'oxide: timing {"v":1,"pid":4242,"wall_ms":16000.123,"phases_ms":{"startup_ms":1.0},'
+    '"attempts":{"total":1,"blocked":0,"blocked_ms":0.0},'
+    '"lock_waits":{"pool_lock":{"count":2,"longest_ms":1.5}},'
+    '"admission_lock_holds":{"count":3,"total_ms":12.5,"longest_ms":8.0},'
+    '"admission":{"elapsed_ns":1000000000,"queue_ns":0,"other_wait_ns":0,'
+    '"lock_wait_ns":0,"work_ns":1000000000,'
+    '"lock_holds":{"count":3,"total_ms":12.5,"longest_ms":8.0}}}'
+)
+
+
+def removable_description(pool, mount, payload):
+    """A `pool describe --json` document selecting a registered removable pool."""
+    return {
+        "schema": "oxide.pool.describe/1",
+        "selected": "removable",
+        "internal": {"pool": str(pool)},
+        "removable": {
+            "available": True,
+            "mount_point": str(mount),
+            "payload": str(payload),
+            "suggested_scratch_root": str(mount / "scratch"),
+            "unavailable_reason": None,
+        },
+    }
+
+
+@contextlib.contextmanager
+def mounted_volume(mount):
+    """Present `mount` as its own volume.
+
+    The fixture lives on one filesystem, so the mount's `stat` reports a
+    distinct device while every other path keeps its real identity.
+    """
+    real_stat = Path.stat
+    device = real_stat(mount).st_dev + 1
+
+    class _MountedStat:
+        def __init__(self, real):
+            self._real = real
+            self.st_dev = device
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    def fake_stat(self, *args, **kwargs):
+        # Forward whatever the caller passes: pathlib on newer Pythons calls
+        # stat with `follow_symlinks=` (oxide#485's Linux CI job found that).
+        real = real_stat(self, *args, **kwargs)
+        if self == mount or mount in self.parents:
+            return _MountedStat(real)
+        return real
+
+    with mock.patch.object(Path, "stat", fake_stat):
+        yield device
 
 
 class CanaryTests(unittest.TestCase):
@@ -511,16 +591,20 @@ class CanaryTests(unittest.TestCase):
 
     def fake_build(self, cold_ms=12_200, warm_ms=200, queue_ns=12_000_000_000, mode="live",
                    mutate_live=False, describe=None, cold_lock_wait_ms=0, hold_ms=25,
-                   legacy_timing=False, missing_split=False, **capabilities):
+                   legacy_timing=False, missing_split=False, payload=None,
+                   scratch_root=None, **capabilities):
         probe = {**self.CAPABILITIES, **capabilities, "test_controls": False}
 
         def build(pin, instance, staging):
             built = staging / "oxide"
+            backend = "apfs-volume-v1" if payload is not None else "directory-budget-v1"
             config = dict(probe=probe, pin=pin, instance=instance, mode=mode, live=str(self.pool),
-                          scratch=str(self.scratch), log=str(self.log), cold_ms=cold_ms,
-                          warm_ms=warm_ms, queue_ns=queue_ns, mutate_live=mutate_live,
+                          scratch=str(scratch_root or self.scratch), log=str(self.log),
+                          cold_ms=cold_ms, warm_ms=warm_ms, queue_ns=queue_ns,
+                          mutate_live=mutate_live,
                           describe=describe, cold_lock_wait_ms=cold_lock_wait_ms,
-                          hold_ms=hold_ms, legacy_timing=legacy_timing, missing_split=missing_split)
+                          hold_ms=hold_ms, legacy_timing=legacy_timing, missing_split=missing_split,
+                          pool_detail=f"{backend} {installer.pool_detail(payload)}")
             built.write_text(FAKE_OXIDE.replace("__PYTHON__", sys.executable)
                              .replace("__CONFIG__", repr(json.dumps(config))))
             built.chmod(0o700)
@@ -780,6 +864,93 @@ class CanaryTests(unittest.TestCase):
         for flags in (["--format-change"], ["--scratch-root", str(self.scratch)]):
             with self.subTest(flags=flags), self.assertRaises(SystemExit):
                 self.invoke(flags, None)
+
+    def test_live_canary_passes_on_a_removable_pools_real_detail_line(self):
+        # oxide#483 shortened the verbose detail line to
+        # `pool apfs-volume-v1 (budget-only, removable <payload>)`. A live
+        # removable pool must pass on that wording (oxide#485).
+        mount = self.root / "mnt"
+        payload = mount / "builds" / "oxide" / "pool"
+        payload.mkdir(parents=True)
+        scratch = mount / "scratch"
+        scratch.mkdir(mode=0o700)
+        build = self.fake_build(describe=removable_description(self.pool, mount, payload),
+                                payload=payload, scratch_root=scratch)
+        with mounted_volume(mount), mock.patch.object(
+                installer, "verify_scratch_dir",
+                side_effect=lambda path, device=None: installer.directory_identity(path)):
+            status, stdout, stderr, _ = self.invoke(["--canary"], build)
+        self.assertEqual(status, 0, stderr)
+        self.assertIn(f"(budget-only, removable {payload})", stderr)
+        self.assertIn("oxide:canary PASS for " + self.PIN + " (live)", stdout)
+        self.assertEqual(list(scratch.iterdir()), [])
+        self.assertTrue((self.pool / "slot-9").is_file())
+        installer.require_canary(self.PIN)
+
+
+class RealSummaryFormatTests(unittest.TestCase):
+    """The live canary parses the summary the installed build really prints.
+
+    `assess_canary` takes captured `OXIDE_VERBOSE=1 NO_COLOR=1` output directly,
+    so a summary format change fails here as well as on the live pool.
+    """
+
+    EVENTS = (
+        dict(v=1, seq=1, invocation="example", event="admitted_child_started",
+             phase="primary_cargo", spawn_late=False, admission_elapsed_ms=1000),
+        dict(v=1, seq=2, invocation="example", event="finished", outcome="child_exit",
+             exit_code=0, drain="complete", lease="released"),
+    )
+
+    def assess(self, *lines, payload=None, expected="cold", wall=1.0):
+        result = subprocess.CompletedProcess([], 0, "", "\n".join(lines) + "\n")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+            value = installer.assess_canary("new slot", result, wall,
+                                            [dict(e) for e in self.EVENTS], expected, payload, 10)
+        return value, output.getvalue()
+
+    def test_one_expectation_matches_both_real_detail_lines(self):
+        self.assertIn(installer.pool_detail(None), REAL_DETAIL_INTERNAL)
+        self.assertIn(installer.pool_detail(REAL_PAYLOAD), REAL_DETAIL_REMOVABLE)
+
+    def test_removable_pool_detail_is_accepted(self):
+        (slot, overruns), _ = self.assess(REAL_SLOT_COLD, REAL_DETAIL_REMOVABLE, payload=REAL_PAYLOAD)
+        self.assertEqual((slot, overruns), ("13201", []))
+
+    def test_internal_pool_detail_is_accepted(self):
+        (slot, overruns), _ = self.assess(REAL_SLOT_WARM, REAL_DETAIL_INTERNAL, expected="warm")
+        self.assertEqual((slot, overruns), ("13201", []))
+
+    def test_real_queue_timing_and_slot_lines_are_parsed(self):
+        (slot, overruns), output = self.assess(
+            REAL_QUEUE_WAIT, REAL_SLOT_COLD, REAL_DETAIL_REMOVABLE, REAL_TIMING,
+            payload=REAL_PAYLOAD, wall=16.0)
+        self.assertEqual((slot, overruns), ("13201", []))
+        self.assertIn("new slot: queue wait 0.000s", output)
+        self.assertIn("new slot: admission work 1.000s, longest admission-lock hold 0.008s", output)
+
+    def test_a_removable_pool_must_name_the_exact_payload(self):
+        for payload in (Path("/Volumes/Example/builds/oxide"),
+                        Path("/Volumes/Example/builds/oxide/pool2")):
+            with self.subTest(payload=payload), self.assertRaisesRegex(
+                    installer.Refusal, "did not report the selected pool"):
+                self.assess(REAL_SLOT_COLD, REAL_DETAIL_REMOVABLE, payload=payload)
+
+    def test_an_internal_pool_must_not_look_removable(self):
+        with self.assertRaisesRegex(installer.Refusal, "did not report the selected pool"):
+            self.assess(REAL_SLOT_COLD, REAL_DETAIL_REMOVABLE)
+        # A detail line that names a removable payload is refused for an
+        # internal pool even when it also reports `(budget-only)`.
+        both = REAL_DETAIL_INTERNAL.replace(
+            "(budget-only)",
+            "(budget-only) (budget-only, removable /Volumes/Example/builds/oxide/pool)")
+        with self.assertRaisesRegex(installer.Refusal, "did not report the selected pool"):
+            self.assess(REAL_SLOT_COLD, both)
+
+    def test_a_missing_detail_line_is_refused(self):
+        with self.assertRaisesRegex(installer.Refusal, "did not report pool details"):
+            self.assess(REAL_SLOT_COLD)
 
 
 class AuthenticatePinTests(unittest.TestCase):
@@ -1180,45 +1351,31 @@ class DocumentAndScratchTests(unittest.TestCase):
         with self.assertRaisesRegex(installer.Refusal, "volume"):
             installer.verify_scratch_dir(scratch, other)
 
+    def test_mounted_volume_forwards_the_arguments_pathlib_passes(self):
+        # pathlib on newer Pythons calls stat with `follow_symlinks=`, so the
+        # fixture's shim must forward its arguments (oxide#485's Linux CI job
+        # caught a shim that took only `self`).
+        mount = self.root / "mnt"
+        mount.mkdir()
+        forwarded = []
+
+        def permissive_stat(path, *args, **kwargs):
+            forwarded.append((path, args, kwargs))
+            return os.stat(path)
+
+        with mock.patch.object(Path, "stat", permissive_stat), mounted_volume(mount) as device:
+            self.assertEqual(Path.stat(mount, follow_symlinks=False).st_dev, device)
+            self.assertEqual(Path.stat(self.root).st_dev, os.stat(self.root).st_dev)
+        self.assertEqual([call[0] for call in forwarded], [mount, mount, self.root])
+        self.assertEqual([call[2] for call in forwarded], [{}, {"follow_symlinks": False}, {}])
+
     def describe_removable(self, mount, payload):
-        return {
-            "schema": "oxide.pool.describe/1",
-            "selected": "removable",
-            "internal": {"pool": str(self.pool)},
-            "removable": {
-                "available": True,
-                "mount_point": str(mount),
-                "payload": str(payload),
-                "suggested_scratch_root": str(mount / "scratch"),
-                "unavailable_reason": None,
-            },
-        }
+        return removable_description(self.pool, mount, payload)
 
     def run_removable_canary(self, description):
-        """Run `canary_scratch` with the fixture mount presented as its own volume.
-
-        The fixture lives on one filesystem, so the mount's `stat` reports a
-        distinct device while every other path keeps its real identity.
-        """
-        real_stat = Path.stat
+        """Run `canary_scratch` with the fixture mount presented as its own volume."""
         mount = Path(description["removable"]["mount_point"])
-        device = real_stat(mount).st_dev + 1
-
-        class _MountedStat:
-            def __init__(self, real):
-                self._real = real
-                self.st_dev = device
-
-            def __getattr__(self, name):
-                return getattr(self._real, name)
-
-        def fake_stat(self):
-            real = real_stat(self)
-            if self == mount or mount in self.parents:
-                return _MountedStat(real)
-            return real
-
-        with mock.patch.object(Path, "stat", fake_stat), \
+        with mounted_volume(mount) as device, \
                 mock.patch.object(installer, "verify_scratch_dir",
                                   return_value="identity") as check:
             result = installer.canary_scratch(description, None)
