@@ -220,11 +220,15 @@ lease generation and root identity and through the ledger write. A changed
 candidate is retried. Admission prepares its next attempt after releasing
 both locks, so measurement holds cannot change victim selection. Out-of-lock
 sizing divides the remaining accounting time budget across unrecorded idle
-candidates, streams `read_dir` in O(depth) memory without buffering or sorting
-directory entries, and checkpoints each incomplete pass's active DFS path stack
-in `oxide-managed/sizing/<slot_id>.json` (bound to store, slot, incarnation,
-lease generation and root identity), so wide directories, large fan-outs, and
-deep trees resume across fresh admissions until their exact size is recorded.
+candidates, reads directories in fixed 4 KiB kernel chunks with O(1) `lseek`
+resumption (never buffering or sorting directory entries and never replaying
+previously visited chunks), and checkpoints each incomplete pass's active
+O(depth) DFS path stack in `oxide-managed/sizing/<slot_id>.json` (bound to
+store, slot, incarnation, lease generation, root identity, and each active
+directory's inode and mtime). If a checkpointed directory changes between
+passes, Oxide removes the stale checkpoint, discards its accumulated bytes, and
+restarts fresh. Wide directories, large fan-outs, and deep trees resume across
+fresh admissions until their exact size is recorded.
 Partial byte counts carried into the locked admission are bound to the same
 slot identity and generation and revalidated under the pool lock (retrying on
 concurrent generation changes). If a surviving idle slot still has an unknown

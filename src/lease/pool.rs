@@ -83,7 +83,7 @@ pub(super) use injected::{
 #[cfg(test)]
 pub(super) use lock::{fail_next_trash_sweep, last_settle_held_no_pool_lock};
 #[cfg(test)]
-pub(super) use sizing::{with_pass_deadline_ms, with_pass_max_entries};
+pub(super) use sizing::{last_pass_skipped_entries, with_pass_deadline_ms, with_pass_max_entries};
 
 /// Where a refused entry sits, for [`LeaseError::UnexpectedEntry`].
 const POOL_PLACE: &str = "pool directory";

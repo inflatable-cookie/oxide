@@ -626,12 +626,30 @@ fn prepare_sizes(
         let Some(root_identity) = identity() else {
             continue;
         };
-        let progress =
-            sizing::load_checkpoint(&pre.pool_root, &pre.config.store_id, slot, root_identity)
-                .unwrap_or_else(|| {
-                    sizing::WalkProgress::fresh(&pre.config.store_id, slot, root_identity)
-                });
-        match sizing::walk_slot_tree_resumable(&path, progress, slot_deadline, max_entries) {
+        let loaded =
+            sizing::load_checkpoint(&pre.pool_root, &pre.config.store_id, slot, root_identity);
+        let resumed = loaded.is_some();
+        let progress = loaded.unwrap_or_else(|| {
+            sizing::WalkProgress::fresh(&pre.config.store_id, slot, root_identity)
+        });
+        let outcome = match sizing::walk_slot_tree_resumable(
+            &path,
+            progress,
+            resumed,
+            slot_deadline,
+            max_entries,
+        ) {
+            sizing::WalkOutcome::StaleCheckpoint => {
+                // The directory changed between passes without a new lease
+                // generation: remove the stale checkpoint, discard its bytes,
+                // and restart fresh within the remaining per-slot deadline.
+                sizing::remove_checkpoint(&pre.pool_root, slot.id);
+                let fresh = sizing::WalkProgress::fresh(&pre.config.store_id, slot, root_identity);
+                sizing::walk_slot_tree_resumable(&path, fresh, false, slot_deadline, max_entries)
+            }
+            other => other,
+        };
+        match outcome {
             sizing::WalkOutcome::Complete {
                 logical_bytes,
                 entries,
@@ -673,8 +691,13 @@ fn prepare_sizes(
                     }
                 }
             }
+            sizing::WalkOutcome::StaleCheckpoint => {
+                sizing::remove_checkpoint(&pre.pool_root, slot.id);
+            }
             sizing::WalkOutcome::Unreadable { observed_bytes } => {
-                if identity() == Some(root_identity) && observed_bytes > 0 {
+                if resumed {
+                    sizing::remove_checkpoint(&pre.pool_root, slot.id);
+                } else if identity() == Some(root_identity) && observed_bytes > 0 {
                     partial_bytes.insert(
                         slot.id,
                         PreparedPartial {

@@ -1829,7 +1829,7 @@ fn wide_directory_and_deadline_resume_in_bounded_passes() {
     let wide = managed::lease(request(&pool, &wide_project, &workspace, "wide")).unwrap();
     let wide_build = wide.grant.env.cargo_build_build_dir.clone();
     let wide_id = wide.grant.slot_id.clone();
-    for index in 0..160_u32 {
+    for index in 0..400_u32 {
         fs::write(
             wide_build.join(format!("f-{index:04}.bin")),
             vec![0_u8; 512],
@@ -1855,12 +1855,14 @@ fn wide_directory_and_deadline_resume_in_bounded_passes() {
         managed::release(&pool, &lease_id).unwrap();
     });
 
-    // Under a 25-entry per-pass cap, the 160-file single directory streams in
-    // O(depth) checkpoints (< 1 KiB on disk) and completes in bounded passes.
+    // Under a 25-entry per-pass cap, the 400-file single directory spans
+    // multiple 4 KiB kernel chunks, seeks in O(1) across passes (never
+    // replaying prior chunks, so skipped entries stay bounded by one chunk),
+    // keeps O(depth) checkpoints (< 1 KiB), and completes in bounded passes.
     super::pool::with_pass_max_entries(25, || {
         let mut saw_small_checkpoint = false;
         let mut completed = false;
-        for attempt in 0..12_u32 {
+        for attempt in 0..24_u32 {
             let grant = managed::lease(request(
                 &pool,
                 &fixture.dir(&format!("wide-p-{attempt}")),
@@ -1872,6 +1874,11 @@ fn wide_directory_and_deadline_resume_in_bounded_passes() {
             drop(grant);
             managed::release(&pool, &lease_id).unwrap();
 
+            let skipped = super::pool::last_pass_skipped_entries();
+            assert!(
+                skipped < 160,
+                "O(1) directory seek must never replay earlier chunks (attempt {attempt} skipped {skipped})"
+            );
             if checkpoint.is_file() {
                 let len = fs::metadata(&checkpoint).unwrap().len();
                 assert!(
@@ -1888,9 +1895,9 @@ fn wide_directory_and_deadline_resume_in_bounded_passes() {
                 .and_then(|slot| slot.recorded.as_ref())
             {
                 assert!(
-                    fact.logical_bytes >= 160 * 512,
+                    fact.logical_bytes >= 400 * 512,
                     "expected >= {} bytes, got {}",
-                    160 * 512,
+                    400 * 512,
                     fact.logical_bytes
                 );
                 completed = true;
@@ -2049,6 +2056,96 @@ fn stale_partial_observation_is_rechecked_under_pool_lock() {
         "expected shrunken slot size < 64 KiB, got {slot0_bytes}"
     );
     drop(leased);
+}
+
+#[test]
+fn directory_change_between_passes_invalidates_stale_checkpoint_and_restarts() {
+    let fixture = Fixture::new("dir-change-invalidate");
+    let pool = fixture.pool();
+    let workspace = fixture.dir("workspace");
+
+    // Slot 1: large idle slot (6 files x 512 KiB = 3 MiB).
+    let large_project = fixture.dir("large");
+    let large = managed::lease(request(&pool, &large_project, &workspace, "large")).unwrap();
+    let large_build = large.grant.env.cargo_build_build_dir.clone();
+    let large_id = large.grant.slot_id.clone();
+    for index in 0..6_u32 {
+        fs::write(
+            large_build.join(format!("big-{index}.bin")),
+            vec![0_u8; 512 << 10],
+        )
+        .unwrap();
+    }
+    let large_lease = large.grant.lease_id.clone();
+    drop(large);
+    managed::release(&pool, &large_lease).unwrap();
+
+    // Slot 2: small measured idle slot (4 KiB).
+    let small_project = fixture.dir("small");
+    let small = managed::lease(request(&pool, &small_project, &workspace, "small")).unwrap();
+    fill(&small, 4 << 10);
+    let small_id = small.grant.slot_id.clone();
+    let small_lease = small.grant.lease_id.clone();
+    drop(small);
+    managed::release(&pool, &small_lease).unwrap();
+
+    update_ledger(&pool, |ledger| {
+        ledger["slots"][0]["recorded"] = serde_json::Value::Null;
+    });
+    let checkpoint = pool.join(format!("oxide-managed/sizing/{large_id}.json"));
+
+    // Pass 1 under a 4-entry cap saves a partial checkpoint with >1 MiB
+    // accumulated for slot 1.
+    super::pool::with_pass_max_entries(4, || {
+        let mut req = request(&pool, &fixture.dir("pass-1"), &workspace, "pass-1");
+        req.budget_bytes = Some(64 << 20);
+        let grant = managed::lease(req).unwrap();
+        let lease_id = grant.grant.lease_id.clone();
+        drop(grant);
+        managed::release(&pool, &lease_id).unwrap();
+    });
+    assert!(
+        checkpoint.is_file(),
+        "pass 1 must persist a partial checkpoint"
+    );
+
+    // Mutate slot 1's build directory externally WITHOUT changing the Oxide
+    // ledger or lease generation: remove all 6 large files and leave one 1 KiB
+    // file (updating directory mtime).
+    for index in 0..6_u32 {
+        fs::remove_file(large_build.join(format!("big-{index}.bin"))).unwrap();
+    }
+    fs::write(large_build.join("tiny.bin"), vec![0_u8; 1024]).unwrap();
+
+    // Pass 2 under a tight 1 MiB budget must detect the directory change,
+    // invalidate and remove the stale checkpoint, discard its old >1 MiB count,
+    // restart fresh, measure the actual ~1 KiB size, keep slot 2 un-evicted,
+    // and admit the new slot.
+    let mut tight = request(&pool, &fixture.dir("pass-2"), &workspace, "pass-2");
+    tight.budget_bytes = Some(1 << 20);
+    let admitted = managed::lease(tight)
+        .expect("stale checkpoint after directory change must be invalidated and restarted");
+    let snap = managed::snapshot(&pool).unwrap();
+    assert!(
+        snap.slots.iter().any(|slot| slot.slot_id == small_id),
+        "stale checkpoint bytes must not evict unrelated measured idle slot"
+    );
+    let recorded = snap
+        .slots
+        .iter()
+        .find(|slot| slot.slot_id == large_id)
+        .and_then(|slot| slot.recorded.as_ref())
+        .expect("restarted walk must complete and persist the current size");
+    assert!(
+        recorded.logical_bytes < (64 << 10),
+        "expected current shrunken size < 64 KiB, got {}",
+        recorded.logical_bytes
+    );
+    assert!(
+        !checkpoint.exists(),
+        "stale checkpoint must be removed once invalidated and restarted"
+    );
+    drop(admitted);
 }
 
 #[test]
