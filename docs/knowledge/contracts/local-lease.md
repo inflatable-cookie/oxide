@@ -225,10 +225,12 @@ no artificial 200,000-entry or depth ceiling) under one continuous exclusive
 Barge hold through the locked commit. Zero byte counts are ever carried across
 separate Barge holds, so a cooperative writer cannot mutate an already-visited
 file or completed subtree between passes and corrupt accounting. If a pass hits
-its per-slot time budget, Oxide records only a small timeout counter in
-`oxide-managed/sizing/<slot_id>.json` (bound to store, slot, incarnation, lease
-generation and root identity) so the next fresh admission prioritizes that slot
-with an escalated single-pass budget (up to 5 minutes) until one fenced walk
+its per-slot time budget, Oxide records only a small timeout counter and
+round-robin sequence in `oxide-managed/sizing/<slot_id>.json` (bound to store,
+slot, incarnation, lease generation and root identity). Each fresh admission
+attempts at most one previously timed-out slot (least-recently-attempted first)
+under one aggregate sizing deadline (capped at 2 minutes across the entire
+admission, or 60 s when no escalated slot is present) until one fenced walk
 completes. Partial byte counts observed within the current fenced pass stay
 held under their exclusive Barge hold and are revalidated under the pool lock
 (retrying on concurrent generation changes). If a surviving idle slot still has

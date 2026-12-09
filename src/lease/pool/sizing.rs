@@ -31,9 +31,10 @@ use std::time::Instant;
 const SIZING_DIR: &str = "sizing";
 const MAX_STATE_BYTES: u64 = 4096;
 const DIR_CHUNK_BYTES: usize = 4096;
-/// Upper bound on an escalated single-pass sizing deadline (5 minutes, well
-/// below the 600 s selector wall-clock limit).
-const MAX_ESCALATED_ELAPSED_MS: u64 = 300_000;
+/// Upper bound on an escalated single-pass sizing deadline (2 minutes,
+/// enforced as an aggregate cap with at most one escalated slot attempted per
+/// admission so multiple slow slots can never stall an admission).
+const MAX_ESCALATED_ELAPSED_MS: u64 = 120_000;
 
 #[cfg(test)]
 std::thread_local! {
@@ -67,7 +68,7 @@ pub(super) fn escalated_budget_ms(timeouts: u32, base_slice_ms: u64) -> u64 {
     if timeouts == 0 {
         return base_slice_ms;
     }
-    let shift = timeouts.min(3);
+    let shift = timeouts.min(1);
     ACCOUNTING_MAX_ELAPSED_MS
         .saturating_mul(1_u64 << shift)
         .min(MAX_ESCALATED_ELAPSED_MS)
@@ -121,6 +122,10 @@ pub(super) struct EscalationState {
     pub(super) root_dev: u64,
     pub(super) root_ino: u64,
     pub(super) timeouts: u32,
+    /// Monotonic round-robin sequence stamped on each timed-out attempt so
+    /// multiple escalated slots take turns fairly across admissions.
+    #[serde(default)]
+    pub(super) last_attempt_seq: u64,
 }
 
 impl EscalationState {
@@ -158,35 +163,36 @@ fn state_path(pool_root: &Path, slot_id: u64) -> PathBuf {
     state_dir(pool_root).join(format!("{slot_id}.json"))
 }
 
-pub(super) fn load_timeouts(
+pub(super) fn load_escalation(
     pool_root: &Path,
     store_id: &str,
     slot: &SlotRecord,
     root_identity: (u64, u64),
-) -> u32 {
+) -> (u32, u64) {
     let path = state_path(pool_root, slot.id);
     let Ok(bytes) = read_private_file(&path) else {
-        return 0;
+        return (0, 0);
     };
     if bytes.len() as u64 > MAX_STATE_BYTES {
-        return 0;
+        return (0, 0);
     }
     let Ok(state) = serde_json::from_slice::<EscalationState>(&bytes) else {
-        return 0;
+        return (0, 0);
     };
     if state.matches(store_id, slot, root_identity) {
-        state.timeouts
+        (state.timeouts, state.last_attempt_seq)
     } else {
-        0
+        (0, 0)
     }
 }
 
-pub(super) fn save_timeouts(
+pub(super) fn save_escalation(
     pool_root: &Path,
     store_id: &str,
     slot: &SlotRecord,
     root_identity: (u64, u64),
     timeouts: u32,
+    last_attempt_seq: u64,
 ) {
     let dir = state_dir(pool_root);
     if ensure_private_dir(&dir).is_err() {
@@ -200,6 +206,7 @@ pub(super) fn save_timeouts(
         root_dev: root_identity.0,
         root_ino: root_identity.1,
         timeouts,
+        last_attempt_seq,
     };
     let Ok(bytes) = serde_json::to_vec(&state) else {
         return;

@@ -566,9 +566,10 @@ fn size_root_identity(slot: &SlotRecord, path: &Path) -> Option<(u64, u64)> {
 
 /// Measure unrecorded idle roots only for a fresh admission. An exclusive
 /// hold fences Barge writers from the walk through the ledger commit (or the
-/// locked admission check for a partial observation). Previously timed-out
-/// slots are prioritized with an escalated single-pass budget; zero bytes are
-/// ever carried across separate Barge holds.
+/// locked admission check for a partial observation). At most one previously
+/// timed-out slot is attempted per admission in round-robin order, and one
+/// aggregate deadline bounds the entire sizing pass; zero bytes are ever
+/// carried across separate Barge holds.
 fn prepare_sizes(
     request: &LeaseRequest,
     pre: &PreOpen,
@@ -580,41 +581,71 @@ fn prepare_sizes(
     let base_budget_ms = sizing::deadline_override_ms().unwrap_or(ACCOUNTING_MAX_ELAPSED_MS);
     #[cfg(not(test))]
     let base_budget_ms = ACCOUNTING_MAX_ELAPSED_MS;
-    let base_deadline = Instant::now() + Duration::from_millis(base_budget_ms);
-    let mut candidates: Vec<(&SlotRecord, PathBuf, (u64, u64), u32)> = pre
-        .planned_ledger
-        .slots
-        .iter()
-        .filter(|slot| {
-            slot.is_idle()
-                && slot.recorded_size().is_none()
-                && Some(slot.id) != request.replace_slot
-        })
-        .filter_map(|slot| {
-            let path = slot_path_under(&pre.payload_root, slot.id, slot.dir.as_deref()).ok()?;
-            let root_identity = size_root_identity(slot, &path)?;
-            let timeouts =
-                sizing::load_timeouts(&pre.pool_root, &pre.config.store_id, slot, root_identity);
-            Some((slot, path, root_identity, timeouts))
-        })
-        .collect();
-    // Prioritize previously timed-out slots so shared slices cannot starve them.
-    candidates.sort_by_key(|(slot, _, _, timeouts)| (std::cmp::Reverse(*timeouts), slot.id));
-    let total = candidates.len();
+
+    let mut escalated = Vec::new();
+    let mut fresh_candidates = Vec::new();
+    let mut max_seq = 0_u64;
+    for slot in &pre.planned_ledger.slots {
+        if !(slot.is_idle()
+            && slot.recorded_size().is_none()
+            && Some(slot.id) != request.replace_slot)
+        {
+            continue;
+        }
+        let Ok(path) = slot_path_under(&pre.payload_root, slot.id, slot.dir.as_deref()) else {
+            continue;
+        };
+        let Some(root_identity) = size_root_identity(slot, &path) else {
+            continue;
+        };
+        let (timeouts, seq) =
+            sizing::load_escalation(&pre.pool_root, &pre.config.store_id, slot, root_identity);
+        max_seq = max_seq.max(seq);
+        if timeouts > 0 {
+            escalated.push((slot, path, root_identity, timeouts, seq));
+        } else {
+            fresh_candidates.push((slot, path, root_identity, 0_u32, 0_u64));
+        }
+    }
+    // Round-robin fairness: attempt at most one previously timed-out slot per
+    // admission (the least-recently-attempted one), then any remaining fresh
+    // candidates within the same aggregate deadline.
+    escalated.sort_by_key(|(slot, _, _, _, seq)| (*seq, slot.id));
+    let mut selected =
+        Vec::with_capacity(fresh_candidates.len() + usize::from(!escalated.is_empty()));
+    let aggregate_budget_ms = if let Some(first) = escalated.into_iter().next() {
+        let budget = sizing::escalated_budget_ms(first.3, base_budget_ms);
+        selected.push(first);
+        budget
+    } else {
+        base_budget_ms
+    };
+    selected.extend(fresh_candidates);
+
+    let started = Instant::now();
+    let aggregate_deadline = started + Duration::from_millis(aggregate_budget_ms);
+    let total = selected.len();
+    let mut next_seq = max_seq.saturating_add(1);
     let mut prepared = BTreeMap::new();
     let mut partial_bytes = BTreeMap::new();
-    for (index, (slot, path, root_identity, timeouts)) in candidates.into_iter().enumerate() {
+    for (index, (slot, path, root_identity, timeouts, _seq)) in selected.into_iter().enumerate() {
         let now = Instant::now();
-        if timeouts == 0 && now >= base_deadline {
+        if now >= aggregate_deadline {
             break;
         }
         let remaining_slots = u32::try_from(total - index).unwrap_or(u32::MAX).max(1);
-        let base_slice_ms = u64::try_from(
-            base_deadline.saturating_duration_since(now).as_millis() / u128::from(remaining_slots),
+        let remaining_ms = u64::try_from(
+            aggregate_deadline
+                .saturating_duration_since(now)
+                .as_millis(),
         )
-        .unwrap_or(ACCOUNTING_MAX_ELAPSED_MS);
-        let slot_budget_ms = sizing::escalated_budget_ms(timeouts, base_slice_ms);
-        let slot_deadline = now + Duration::from_millis(slot_budget_ms);
+        .unwrap_or(aggregate_budget_ms);
+        let slot_deadline = if timeouts > 0 {
+            aggregate_deadline
+        } else {
+            let slice_ms = remaining_ms / u64::from(remaining_slots);
+            (now + Duration::from_millis(slice_ms)).min(aggregate_deadline)
+        };
         let hold = match slot.root.as_deref().filter(|_| slot.owned) {
             Some(root)
                 if !pre.recovered.iter().any(|rec| {
@@ -658,13 +689,15 @@ fn prepare_sizes(
             }
             sizing::WalkOutcome::Partial { observed_bytes } => {
                 if size_root_identity(slot, &path) == Some(root_identity) {
-                    sizing::save_timeouts(
+                    sizing::save_escalation(
                         &pre.pool_root,
                         &pre.config.store_id,
                         slot,
                         root_identity,
                         timeouts.saturating_add(1),
+                        next_seq,
                     );
+                    next_seq = next_seq.saturating_add(1);
                     if observed_bytes > 0 {
                         partial_bytes.insert(
                             slot.id,

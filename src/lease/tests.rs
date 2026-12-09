@@ -2275,6 +2275,126 @@ fn file_truncated_or_completed_subtree_grown_between_passes_never_retains_stale_
 }
 
 #[test]
+fn multiple_timed_out_slots_schedule_at_most_one_escalated_per_admission_round_robin() {
+    let fixture = Fixture::new("multi-escalated-rr");
+    let pool = fixture.pool();
+    let workspace = fixture.dir("workspace");
+
+    let mut slot_ids = Vec::new();
+    let mut slot_paths = Vec::new();
+    for slot_index in 0..3_u32 {
+        let project = fixture.dir(&format!("slow-{slot_index}"));
+        let leased = managed::lease(request(
+            &pool,
+            &project,
+            &workspace,
+            &format!("slow-{slot_index}"),
+        ))
+        .unwrap();
+        let build = leased.grant.env.cargo_build_build_dir.clone();
+        for file_index in 0..12_u32 {
+            fs::write(
+                build.join(format!("f-{file_index:02}.bin")),
+                vec![0_u8; 4096],
+            )
+            .unwrap();
+        }
+        slot_ids.push(leased.grant.slot_id.clone());
+        let lease_id = leased.grant.lease_id.clone();
+        drop(leased);
+        managed::release(&pool, &lease_id).unwrap();
+    }
+    let snap_before = managed::snapshot(&pool).unwrap();
+    for slot_id in &slot_ids {
+        let row = snap_before
+            .slots
+            .iter()
+            .find(|slot| slot.slot_id == *slot_id)
+            .unwrap();
+        slot_paths.push(pool.join("payload/slots").join(row.dir.as_deref().unwrap()));
+    }
+    update_ledger(&pool, |ledger| {
+        for index in 0..3 {
+            ledger["slots"][index]["recorded"] = serde_json::Value::Null;
+        }
+    });
+
+    super::pool::with_pass_max_entries(4, || {
+        // Admission 1: all 3 fresh candidates hit the 4-entry cap and record
+        // `timeouts = 1` with ascending round-robin sequence numbers.
+        let (grant, walks) = count_pool_walks(|| {
+            managed::lease(request(&pool, &fixture.dir("adm-0"), &workspace, "adm-0")).unwrap()
+        });
+        let walked: Vec<_> = walks
+            .iter()
+            .filter_map(|walk| match walk {
+                PoolWalk::Measure(path) => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(walked.len(), 3, "initial pass tries all 3 fresh candidates");
+        let lease_id = grant.grant.lease_id.clone();
+        drop(grant);
+        managed::release(&pool, &lease_id).unwrap();
+
+        // Admissions 2..=4: all 3 slots are escalated (`timeouts = 1`, cap 8 <
+        // 14 entries). Each admission must attempt AT MOST ONE escalated slot,
+        // rotating strictly round-robin across slots 0 -> 1 -> 2.
+        for (turn, expected_path) in slot_paths.iter().enumerate() {
+            let (grant, walks) = count_pool_walks(|| {
+                managed::lease(request(
+                    &pool,
+                    &fixture.dir(&format!("rr-{turn}")),
+                    &workspace,
+                    &format!("rr-{turn}"),
+                ))
+                .unwrap()
+            });
+            let walked: Vec<_> = walks
+                .iter()
+                .filter_map(|walk| match walk {
+                    PoolWalk::Measure(path) => Some(path.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                walked,
+                vec![expected_path.clone()],
+                "admission {turn} must attempt only escalated slot {turn} in round-robin order"
+            );
+            let lease_id = grant.grant.lease_id.clone();
+            drop(grant);
+            managed::release(&pool, &lease_id).unwrap();
+        }
+
+        // Admissions 5..=7: now `timeouts = 2` (cap 16 >= 14 entries), so each
+        // slot completes in turn and persists its exact size.
+        for turn in 0..3_usize {
+            let grant = managed::lease(request(
+                &pool,
+                &fixture.dir(&format!("finish-{turn}")),
+                &workspace,
+                &format!("finish-{turn}"),
+            ))
+            .unwrap();
+            let lease_id = grant.grant.lease_id.clone();
+            drop(grant);
+            managed::release(&pool, &lease_id).unwrap();
+        }
+        let snap_after = managed::snapshot(&pool).unwrap();
+        for slot_id in &slot_ids {
+            let fact = snap_after
+                .slots
+                .iter()
+                .find(|slot| slot.slot_id == *slot_id)
+                .and_then(|slot| slot.recorded.as_ref())
+                .expect("every timed-out slot must eventually complete via round-robin escalation");
+            assert!(fact.logical_bytes >= 12 * 4096);
+        }
+    });
+}
+
+#[test]
 fn barge_pruning_retires_workflow_rows_and_uses_fresh_successor_paths() {
     for ledger_write_completed in [true, false] {
         let fixture = Fixture::new(if ledger_write_completed {
