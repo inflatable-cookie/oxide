@@ -543,8 +543,10 @@ def mounted_volume(mount):
         def __getattr__(self, name):
             return getattr(self._real, name)
 
-    def fake_stat(self):
-        real = real_stat(self)
+    def fake_stat(self, *args, **kwargs):
+        # Forward whatever the caller passes: pathlib on newer Pythons calls
+        # stat with `follow_symlinks=` (oxide#485's Linux CI job found that).
+        real = real_stat(self, *args, **kwargs)
         if self == mount or mount in self.parents:
             return _MountedStat(real)
         return real
@@ -1348,6 +1350,24 @@ class DocumentAndScratchTests(unittest.TestCase):
         other = scratch.stat().st_dev + 1
         with self.assertRaisesRegex(installer.Refusal, "volume"):
             installer.verify_scratch_dir(scratch, other)
+
+    def test_mounted_volume_forwards_the_arguments_pathlib_passes(self):
+        # pathlib on newer Pythons calls stat with `follow_symlinks=`, so the
+        # fixture's shim must forward its arguments (oxide#485's Linux CI job
+        # caught a shim that took only `self`).
+        mount = self.root / "mnt"
+        mount.mkdir()
+        forwarded = []
+
+        def permissive_stat(path, *args, **kwargs):
+            forwarded.append((path, args, kwargs))
+            return os.stat(path)
+
+        with mock.patch.object(Path, "stat", permissive_stat), mounted_volume(mount) as device:
+            self.assertEqual(Path.stat(mount, follow_symlinks=False).st_dev, device)
+            self.assertEqual(Path.stat(self.root).st_dev, os.stat(self.root).st_dev)
+        self.assertEqual([call[0] for call in forwarded], [mount, mount, self.root])
+        self.assertEqual([call[2] for call in forwarded], [{}, {"follow_symlinks": False}, {}])
 
     def describe_removable(self, mount, payload):
         return removable_description(self.pool, mount, payload)
