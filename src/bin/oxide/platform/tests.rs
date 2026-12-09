@@ -4101,6 +4101,49 @@ fn a_panic_after_placement_returns_the_lease() {
 }
 
 #[test]
+fn a_panic_after_container_placement_returns_the_lease() {
+    use barge::container::{
+        ContainerClass, ContainerLeaseOutcome, ContainerLeaseRequest, ContainerOwner,
+    };
+
+    let fixture = Fixture::new();
+    std::fs::write(
+        fixture.barge.state_dir().join("container-profiles.json"),
+        serde_json::json!({"profiles": [{"name": "linux-box", "max": 1}]}).to_string(),
+    )
+    .unwrap();
+    let request = ContainerLeaseRequest {
+        profile: "linux-box".to_owned(),
+        project: "fixture".to_owned(),
+        owner: ContainerOwner::Checkout(fixture.repo.clone()),
+        class: ContainerClass::Worker,
+        hold: true,
+        wait: None,
+    };
+    let ContainerLeaseOutcome::Leased(lease) = fixture.barge.container_lease(&request).unwrap()
+    else {
+        panic!("fixture container lease was not granted");
+    };
+    assert_eq!(fixture.barge.container_status().unwrap().len(), 1);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _placement = GuardedResolution::new(
+            &fixture.barge,
+            Resolution::LocalContainer {
+                lease,
+                why: String::new(),
+                candidates: Vec::new(),
+            },
+        );
+        panic!("placement reporting panicked");
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(
+        fixture.barge.container_status().unwrap(),
+        [] as [barge::container::ContainerLeaseStatus; 0]
+    );
+}
+
+#[test]
 fn termination_signals_cancel_remote_builds_and_return_leases() {
     let fixture = Fixture::new();
     fixture.machine(FOREIGN);

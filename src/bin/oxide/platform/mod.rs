@@ -742,21 +742,26 @@ impl GuardedResolution {
 
 impl Drop for GuardedResolution {
     fn drop(&mut self) {
-        let id = match self.resolution.as_ref() {
-            Some(Resolution::Remote { lease, .. }) => Some(lease.id()),
-            Some(Resolution::LocalDisplay { lease, .. }) => Some(lease.id()),
+        let returned = match self.resolution.as_ref() {
+            Some(Resolution::Remote { lease, .. }) => {
+                Some((lease.id(), self.barge.machine_return(lease.id())))
+            }
+            Some(Resolution::LocalDisplay { lease, .. }) => {
+                Some((lease.id(), self.barge.machine_return(lease.id())))
+            }
+            Some(Resolution::LocalContainer { lease, .. }) => {
+                Some((lease.id(), self.barge.container_return(lease.id())))
+            }
             _ => None,
         };
-        if let Some(id) = id {
-            if let Err(error) = self.barge.machine_return(id) {
-                eprintln!("oxide: WARNING: could not return placement lease {id}: {error}; see `barge run status`");
-            }
+        if let Some((id, Err(error))) = returned {
+            eprintln!("oxide: WARNING: could not return placement lease {id}: {error}; see `barge run status`");
         }
     }
 }
 
 enum Resolved {
-    Placed(GuardedResolution, Option<Box<ReservedLocal>>),
+    Placed(Box<GuardedResolution>, Option<Box<ReservedLocal>>),
     Interrupted(i32),
     /// The admission window closed while waiting for a machine.
     Expired(Option<(DenyReason, String)>),
@@ -899,7 +904,7 @@ fn resolve(
                     let selected = pool.ok_or("the platform host pool was lost")?;
                     let permit = capacity.adopt(reservation)?;
                     return Ok(Resolved::Placed(
-                        guarded,
+                        Box::new(guarded),
                         Some(Box::new(ReservedLocal {
                             pool: selected,
                             permit,
@@ -931,7 +936,7 @@ fn resolve(
             }
             _ => {}
         }
-        return Ok(Resolved::Placed(guarded, None));
+        return Ok(Resolved::Placed(Box::new(guarded), None));
     }
 }
 
