@@ -12,7 +12,7 @@ use crate::store::{Acquired, Admission, Lease, WaitAccounting};
 use barge::run::{
     DisplayLock, LockState, LogRef, MachineLease, NoRemoteStateProbe, Platform, RemoteLiveState,
     RemoteLoad, RemoteStateProbe, RunOutcome, RunResult, RunSourceMode, RunStage, RunVersion,
-    SubmoduleMode,
+    SubmoduleMode, UserActivitySource,
 };
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
@@ -946,6 +946,72 @@ fn a_live_state_denial_keeps_the_filter_detail() {
     assert!(wait_lines[0].contains("fake"), "{}", ran.stderr);
     assert!(wait_lines[0].contains("1 GiB"), "{}", ran.stderr);
     assert!(wait_lines[0].contains("Ctrl-C cancels"), "{}", ran.stderr);
+    assert!(ran.stderr.contains("were filtered"), "{}", ran.stderr);
+    assert_eq!(ran.stderr.matches("oxide: placement: ").count(), 1);
+}
+
+/// A probe reporting an active seated user whose presence file named the real
+/// preserving cause, with the compatibility `idle_monitor` activity source.
+struct ActivePresence<'a> {
+    presence: &'a str,
+    probed: &'a AtomicBool,
+}
+
+impl RemoteStateProbe for ActivePresence<'_> {
+    fn probe(&self, _: &str) -> RemoteLiveState {
+        self.probed.store(true, Ordering::SeqCst);
+        RemoteLiveState::Awake {
+            labels: Vec::new(),
+            load: Some(RemoteLoad {
+                user_active: Some(true),
+                user_active_source: UserActivitySource::IdleMonitor,
+                presence_source: Some(self.presence.to_owned()),
+                ..RemoteLoad::default()
+            }),
+            run_capabilities: Vec::new(),
+            run_images: Vec::new(),
+        }
+    }
+}
+
+#[test]
+fn a_user_active_wait_line_names_the_presence_source() {
+    let fixture = Fixture::new();
+    fixture.targets(&serde_json::json!({
+        "remote": [{"machine": "fake", "platform": FOREIGN, "max": 1}]
+    }));
+    let fake = Fake::exits(0);
+    let mut setup = Setup::new(&fake);
+    let probed = AtomicBool::new(false);
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(1);
+    let expire_filtered = || {
+        if probed.load(Ordering::SeqCst) {
+            deadline
+        } else {
+            start
+        }
+    };
+    let probe = ActivePresence {
+        presence: "inhibitor",
+        probed: &probed,
+    };
+    setup.probe = &probe;
+    setup.windows.admission = Some(deadline);
+    setup.clock = &expire_filtered;
+    let ran = setup.run(&fixture, &invocation("check", &["--platform", FOREIGN]));
+    assert_eq!(ran.code(), 124);
+    let wait_lines: Vec<&str> = ran
+        .stderr
+        .lines()
+        .filter(|line| line.contains("waiting for a remote machine to qualify"))
+        .collect();
+    assert_eq!(wait_lines.len(), 1, "{}", ran.stderr);
+    assert!(
+        wait_lines[0].contains("user active, source: idle_monitor (presence: inhibitor)"),
+        "{}",
+        ran.stderr
+    );
     assert!(ran.stderr.contains("were filtered"), "{}", ran.stderr);
     assert_eq!(ran.stderr.matches("oxide: placement: ").count(), 1);
 }
