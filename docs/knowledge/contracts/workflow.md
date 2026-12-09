@@ -869,7 +869,8 @@ unconfirmed-result guidance and never repeats the command. If a confirmed
 result's log holds more than arrived live, the whole log follows on stderr.
 Ctrl-C or a termination signal cancels. Oxide returns the machine lease on
 normal completion, errors and unwinding. SIGKILL cannot run cleanup; Barge
-reclaims leases whose holders have ended at placement.
+reclaims leases whose holders have ended at placement. An operator can free a
+stuck reservation explicitly with `barge run return <id>`.
 
 ### Outcomes
 
@@ -929,7 +930,7 @@ in the local summary note and `requested_platform` in `--run-result`.
   separate zigbuild recipe identities. Barge collects the requested files and
   their executable flags after the build. Each file is limited to 256 MiB and
   the collection to 768 MiB for up to 32 requested files. See the pinned
-  [Barge output contract](https://github.com/inflatable-cookie/barge/blob/6e5c48c3d4384edb8992313d9d22e005ebd87fcf/docs/knowledge/runs.md#declared-outputs).
+  [Barge output contract](https://github.com/inflatable-cookie/barge/blob/bd8ddd2afc2f8ad670383017274991319166a44a/docs/knowledge/runs.md#declared-outputs).
 - Every requested file must be collected and pass Barge's size and digest
   verification before Oxide publishes any of them. Oxide restores executable
   permissions and atomically renames each verified file into place. Publication
