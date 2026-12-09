@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-09
+
+### Fixed
+- Remote placement waits now name each candidate machine and why it doesn't qualify yet, and print a new wait line only when those reasons change.
+- Fix glibc builds in Barge containers by giving zig and cargo-zigbuild writable per-slot caches.
+
 ## [0.9.0] - 2026-12-09
 
 ### Added
