@@ -607,20 +607,45 @@ fn prepare_sizes(
             fresh_candidates.push((slot, path, root_identity, 0_u32, 0_u64));
         }
     }
-    // Round-robin fairness: attempt at most one previously timed-out slot per
-    // admission (the least-recently-attempted one), then any remaining fresh
-    // candidates within the same aggregate deadline.
+    // Round-robin fairness: scan previously timed-out candidates in
+    // least-recently-attempted order, skipping any that are currently
+    // Barge-held or whose root identity changed, and select at most one
+    // available escalated slot per admission under one aggregate deadline.
     escalated.sort_by_key(|(slot, _, _, _, seq)| (*seq, slot.id));
-    let mut selected =
-        Vec::with_capacity(fresh_candidates.len() + usize::from(!escalated.is_empty()));
-    let aggregate_budget_ms = if let Some(first) = escalated.into_iter().next() {
-        let budget = sizing::escalated_budget_ms(first.3, base_budget_ms);
-        selected.push(first);
-        budget
-    } else {
-        base_budget_ms
+    let acquire_hold = |slot: &SlotRecord| -> Option<Option<barge::Hold>> {
+        match slot.root.as_deref().filter(|_| slot.owned) {
+            Some(root)
+                if !pre.recovered.iter().any(|rec| {
+                    rec.slot_id == slot.id
+                        && rec.incarnation == slot.incarnation
+                        && rec.root_id == root
+                        && rec.lease_id.as_deref() == Some(slot.last_lease_id.as_str())
+                }) =>
+            {
+                let hold = storage.try_hold_once_in(slot.area_folder(), root).ok()??;
+                Some(Some(hold))
+            }
+            // Recovered roots already have a hold in `pre`.
+            _ => Some(None),
+        }
     };
-    selected.extend(fresh_candidates);
+
+    let mut selected = Vec::with_capacity(fresh_candidates.len() + 1);
+    let mut aggregate_budget_ms = base_budget_ms;
+    for (slot, path, root_identity, timeouts, seq) in escalated {
+        let Some(hold) = acquire_hold(slot) else {
+            continue;
+        };
+        if size_root_identity(slot, &path) != Some(root_identity) {
+            continue;
+        }
+        aggregate_budget_ms = sizing::escalated_budget_ms(timeouts, base_budget_ms);
+        selected.push((slot, path, root_identity, timeouts, seq, Some(hold)));
+        break;
+    }
+    for (slot, path, root_identity, timeouts, seq) in fresh_candidates {
+        selected.push((slot, path, root_identity, timeouts, seq, None));
+    }
 
     let started = Instant::now();
     let aggregate_deadline = started + Duration::from_millis(aggregate_budget_ms);
@@ -628,7 +653,9 @@ fn prepare_sizes(
     let mut next_seq = max_seq.saturating_add(1);
     let mut prepared = BTreeMap::new();
     let mut partial_bytes = BTreeMap::new();
-    for (index, (slot, path, root_identity, timeouts, _seq)) in selected.into_iter().enumerate() {
+    for (index, (slot, path, root_identity, timeouts, _seq, pre_hold)) in
+        selected.into_iter().enumerate()
+    {
         let now = Instant::now();
         if now >= aggregate_deadline {
             break;
@@ -646,26 +673,17 @@ fn prepare_sizes(
             let slice_ms = remaining_ms / u64::from(remaining_slots);
             (now + Duration::from_millis(slice_ms)).min(aggregate_deadline)
         };
-        let hold = match slot.root.as_deref().filter(|_| slot.owned) {
-            Some(root)
-                if !pre.recovered.iter().any(|rec| {
-                    rec.slot_id == slot.id
-                        && rec.incarnation == slot.incarnation
-                        && rec.root_id == root
-                        && rec.lease_id.as_deref() == Some(slot.last_lease_id.as_str())
-                }) =>
-            {
-                let Ok(Some(hold)) = storage.try_hold_once_in(slot.area_folder(), root) else {
-                    continue;
-                };
-                Some(hold)
+        let hold = if let Some(hold) = pre_hold {
+            hold
+        } else {
+            let Some(hold) = acquire_hold(slot) else {
+                continue;
+            };
+            if size_root_identity(slot, &path) != Some(root_identity) {
+                continue;
             }
-            // Recovered roots already have a hold in `pre`.
-            _ => None,
+            hold
         };
-        if size_root_identity(slot, &path) != Some(root_identity) {
-            continue;
-        }
         let max_entries = sizing::pass_max_entries(timeouts);
         match sizing::walk_slot_tree_fenced(&path, root_identity, slot_deadline, max_entries) {
             sizing::WalkOutcome::Complete {

@@ -2395,6 +2395,123 @@ fn multiple_timed_out_slots_schedule_at_most_one_escalated_per_admission_round_r
 }
 
 #[test]
+fn held_escalated_slot_does_not_starve_later_escalated_slot() {
+    let fixture = Fixture::new("held-escalated");
+    let pool = fixture.pool();
+    let workspace = fixture.dir("workspace");
+
+    let mut slot_ids = Vec::new();
+    let mut slot_paths = Vec::new();
+    for slot_index in 0..2_u32 {
+        let project = fixture.dir(&format!("esc-{slot_index}"));
+        let leased = managed::lease(request(
+            &pool,
+            &project,
+            &workspace,
+            &format!("esc-{slot_index}"),
+        ))
+        .unwrap();
+        let build = leased.grant.env.cargo_build_build_dir.clone();
+        for file_index in 0..5_u32 {
+            fs::write(
+                build.join(format!("f-{file_index:02}.bin")),
+                vec![0_u8; 4096],
+            )
+            .unwrap();
+        }
+        slot_ids.push(leased.grant.slot_id.clone());
+        let lease_id = leased.grant.lease_id.clone();
+        drop(leased);
+        managed::release(&pool, &lease_id).unwrap();
+    }
+    let snap_before = managed::snapshot(&pool).unwrap();
+    for slot_id in &slot_ids {
+        let row = snap_before
+            .slots
+            .iter()
+            .find(|slot| slot.slot_id == *slot_id)
+            .unwrap();
+        slot_paths.push(pool.join("payload/slots").join(row.dir.as_deref().unwrap()));
+    }
+    update_ledger(&pool, |ledger| {
+        ledger["slots"][0]["recorded"] = serde_json::Value::Null;
+        ledger["slots"][1]["recorded"] = serde_json::Value::Null;
+    });
+
+    let storage = fixture_storage(&pool);
+    let first_root_id = storage
+        .all_roots()
+        .unwrap()
+        .into_iter()
+        .find(|(_, root)| root.path == slot_paths[0])
+        .expect("first slot root")
+        .1
+        .id;
+
+    super::pool::with_pass_max_entries(4, || {
+        // Pass 1: both slots hit the 4-entry cap and become escalated
+        // (`timeouts = 1`, cap 8 -> enough to finish a 6-file slot on pass 2!).
+        let grant = managed::lease(request(&pool, &fixture.dir("p1"), &workspace, "p1")).unwrap();
+        let lease_id = grant.grant.lease_id.clone();
+        drop(grant);
+        managed::release(&pool, &lease_id).unwrap();
+
+        // Another cooperative Barge user holds the first escalated slot.
+        let external_hold = storage
+            .try_hold_once_in(None, &first_root_id)
+            .unwrap()
+            .expect("external Barge hold on first escalated slot");
+
+        // Admission 2 must skip the held first escalated slot and measure the
+        // second escalated slot instead.
+        let (grant2, walks) = count_pool_walks(|| {
+            managed::lease(request(&pool, &fixture.dir("p2"), &workspace, "p2")).unwrap()
+        });
+        let walked: Vec<_> = walks
+            .iter()
+            .filter_map(|walk| match walk {
+                PoolWalk::Measure(path) => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            walked,
+            vec![slot_paths[1].clone()],
+            "held first escalated slot must be skipped so the second escalated slot is measured"
+        );
+        let lease_id2 = grant2.grant.lease_id.clone();
+        drop(grant2);
+        managed::release(&pool, &lease_id2).unwrap();
+
+        let snap_mid = managed::snapshot(&pool).unwrap();
+        let second = snap_mid
+            .slots
+            .iter()
+            .find(|slot| slot.slot_id == slot_ids[1])
+            .and_then(|slot| slot.recorded.as_ref())
+            .expect("second escalated slot must be measured while first is held");
+        assert!(second.logical_bytes >= 5 * 4096);
+
+        // Once the external hold drops, the first escalated slot is measured on
+        // the next fresh admission.
+        drop(external_hold);
+        let grant3 = managed::lease(request(&pool, &fixture.dir("p3"), &workspace, "p3")).unwrap();
+        let lease_id3 = grant3.grant.lease_id.clone();
+        drop(grant3);
+        managed::release(&pool, &lease_id3).unwrap();
+
+        let snap_after = managed::snapshot(&pool).unwrap();
+        let first = snap_after
+            .slots
+            .iter()
+            .find(|slot| slot.slot_id == slot_ids[0])
+            .and_then(|slot| slot.recorded.as_ref())
+            .expect("first escalated slot must be measured once its hold clears");
+        assert!(first.logical_bytes >= 5 * 4096);
+    });
+}
+
+#[test]
 fn barge_pruning_retires_workflow_rows_and_uses_fresh_successor_paths() {
     for ledger_write_completed in [true, false] {
         let fixture = Fixture::new(if ledger_write_completed {
