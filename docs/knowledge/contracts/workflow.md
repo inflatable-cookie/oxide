@@ -867,8 +867,9 @@ advertise keepalives. On timeout it tries cancellation when requested, then a
 short result fetch. If neither confirms the outcome, Oxide returns 76 with the
 unconfirmed-result guidance and never repeats the command. If a confirmed
 result's log holds more than arrived live, the whole log follows on stderr.
-Ctrl-C or a termination signal cancels. The machine lease is returned however
-the call ends.
+Ctrl-C or a termination signal cancels. Oxide returns the machine lease on
+normal completion, errors and unwinding. SIGKILL cannot run cleanup; Barge
+reclaims leases whose holders have ended at placement.
 
 ### Outcomes
 

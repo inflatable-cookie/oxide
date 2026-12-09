@@ -239,6 +239,7 @@ struct Fake {
     failed_stage: Option<RunStage>,
     artifacts: Vec<(barge::run::OutputStatus, &'static [u8])>,
     fetch_fault: Option<FetchFault>,
+    signal_marker: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy)]
@@ -264,6 +265,7 @@ impl Fake {
             failed_stage: None,
             artifacts: Vec::new(),
             fetch_fault: None,
+            signal_marker: None,
         }
     }
 
@@ -319,6 +321,9 @@ impl Transport for Fake {
                 if *started {
                     events(Event::Stage(RunStage::Running));
                     self.reported_start.store(true, Ordering::SeqCst);
+                    if let Some(marker) = &self.signal_marker {
+                        std::fs::write(marker, "running").unwrap();
+                    }
                 }
                 let limit = Instant::now() + Duration::from_secs(20);
                 while !cancelled.load(Ordering::SeqCst) {
@@ -390,6 +395,14 @@ impl Transport for Fake {
         destination: &Path,
     ) -> Result<barge_machine::FetchedOutput, String> {
         assert_eq!(log.location, LOG);
+        if let Some(marker) = &self.signal_marker {
+            std::fs::write(marker, "fetching").unwrap();
+            let limit = Instant::now() + Duration::from_secs(20);
+            while crate::process::received_signal().is_none() {
+                assert!(Instant::now() < limit, "signal did not arrive during fetch");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
         let requests = self.requests.borrow();
         let index = requests
             .last()
@@ -3982,6 +3995,167 @@ fn an_ended_outer_session_cancels_the_machine() {
         ran.result
     );
     assert_eq!(fixture.leases(), 0);
+}
+
+#[test]
+#[allow(unsafe_code, reason = "Sends a signal to the test child")]
+fn real_signals_return_remote_leases() {
+    const MARKER: &str = "OXIDE_TEST_REMOTE_SIGNAL_MARKER";
+    const PHASE: &str = "OXIDE_TEST_REMOTE_SIGNAL_PHASE";
+    if let Some(marker) = std::env::var_os(MARKER) {
+        crate::process::install_signal_handlers().unwrap();
+        let fixture = Fixture::new();
+        fixture.machine(FOREIGN);
+        let phase = std::env::var(PHASE).unwrap();
+        let occupied = (phase == "placement").then(|| fixture.occupy());
+        let mut fake = if phase == "running" {
+            Fake::new(Script::UntilCancelled { started: true })
+        } else {
+            Fake::exits(0)
+        };
+        fake.signal_marker = Some(marker.into());
+        if phase == "fetching" {
+            use barge::run::OutputStatus::Collected;
+            fixture.write("src/main.rs", "fn main() {}\n");
+            fake.artifacts = vec![(Collected, b"binary"), (Collected, b"1")];
+        }
+        let polls = AtomicUsize::new(0);
+        let interrupted = || {
+            if phase == "placement" && polls.fetch_add(1, Ordering::SeqCst) == 1 {
+                std::fs::write(fake.signal_marker.as_ref().unwrap(), "placement").unwrap();
+            }
+            crate::process::received_signal()
+        };
+        let mut setup = Setup::new(&fake);
+        setup.interrupted = &interrupted;
+        let command = if phase == "fetching" {
+            invocation("build", &["--platform", FOREIGN, "--bin", "app"])
+        } else {
+            invocation("check", &["--platform", FOREIGN])
+        };
+        let ran = setup.run(&fixture, &command);
+        assert_ne!(ran.code(), 0, "{}", ran.stderr);
+        assert_eq!(fixture.leases(), usize::from(occupied.is_some()));
+        if let Some(lease) = occupied {
+            fixture.barge.machine_return(lease.id()).unwrap();
+        }
+        return;
+    }
+    let root =
+        crate::test_fixture::temp_dir().join(format!("remote-signals-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    for phase in ["placement", "running", "fetching"] {
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            let marker = root.join(format!("{phase}-{signal}"));
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "platform::tests::real_signals_return_remote_leases",
+                    "--nocapture",
+                ])
+                .env(MARKER, &marker)
+                .env(PHASE, phase)
+                .spawn()
+                .unwrap();
+            let limit = Instant::now() + Duration::from_secs(30);
+            while !marker.exists() {
+                assert!(
+                    Instant::now() < limit,
+                    "{phase}: child did not reach its marker"
+                );
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "{phase}: child exited early"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // SAFETY: the child is alive and its PID belongs to this test.
+            assert_eq!(
+                unsafe { libc::kill(child.id().try_into().unwrap(), signal) },
+                0
+            );
+            assert!(child.wait().unwrap().success(), "{phase}: signal {signal}");
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_panic_after_placement_returns_the_lease() {
+    let fixture = Fixture::new();
+    fixture.machine(FOREIGN);
+    let lease = fixture.occupy();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _placement = GuardedResolution::new(
+            &fixture.barge,
+            Resolution::Remote {
+                lease,
+                why: String::new(),
+                candidates: Vec::new(),
+            },
+        );
+        panic!("placement reporting panicked");
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(fixture.leases(), 0);
+}
+
+#[test]
+fn a_panic_after_container_placement_returns_the_lease() {
+    use barge::container::{
+        ContainerClass, ContainerLeaseOutcome, ContainerLeaseRequest, ContainerOwner,
+    };
+
+    let fixture = Fixture::new();
+    std::fs::write(
+        fixture.barge.state_dir().join("container-profiles.json"),
+        serde_json::json!({"profiles": [{"name": "linux-box", "max": 1}]}).to_string(),
+    )
+    .unwrap();
+    let request = ContainerLeaseRequest {
+        profile: "linux-box".to_owned(),
+        project: "fixture".to_owned(),
+        owner: ContainerOwner::Checkout(fixture.repo.clone()),
+        class: ContainerClass::Worker,
+        hold: true,
+        wait: None,
+    };
+    let ContainerLeaseOutcome::Leased(lease) = fixture.barge.container_lease(&request).unwrap()
+    else {
+        panic!("fixture container lease was not granted");
+    };
+    assert_eq!(fixture.barge.container_status().unwrap().len(), 1);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _placement = GuardedResolution::new(
+            &fixture.barge,
+            Resolution::LocalContainer {
+                lease,
+                why: String::new(),
+                candidates: Vec::new(),
+            },
+        );
+        panic!("placement reporting panicked");
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(
+        fixture.barge.container_status().unwrap(),
+        [] as [barge::container::ContainerLeaseStatus; 0]
+    );
+}
+
+#[test]
+fn termination_signals_cancel_remote_builds_and_return_leases() {
+    let fixture = Fixture::new();
+    fixture.machine(FOREIGN);
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        let fake = Fake::new(Script::UntilCancelled { started: true });
+        let interrupted = || fake.reported_start.load(Ordering::SeqCst).then_some(signal);
+        let mut setup = Setup::new(&fake);
+        setup.interrupted = &interrupted;
+        let ran = setup.run(&fixture, &invocation("check", &["--platform", FOREIGN]));
+        assert_eq!(ran.code(), 130, "signal {signal}: {}", ran.stderr);
+        assert_eq!(fixture.leases(), 0, "signal {signal}");
+    }
 }
 
 #[test]
