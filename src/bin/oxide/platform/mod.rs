@@ -459,7 +459,7 @@ fn dispatch(
     };
     request.submodules = snapshot.submodules.then_some(SubmoduleMode::Checkout);
     let mut waited = None;
-    let (resolution, reserved) = match resolve(host, &barge, &request, &mut waited)? {
+    let (mut resolution, reserved) = match resolve(host, &barge, &request, &mut waited)? {
         Resolved::Placed(resolution, reserved) => (resolution, reserved),
         Resolved::Interrupted(signal) => {
             return Ok(Dispatch::Exit(process::signal_exit_code(signal)))
@@ -474,11 +474,20 @@ fn dispatch(
             )));
         }
     };
-    let why = placement_why(&resolution);
+    let why = placement_why(
+        resolution
+            .resolution
+            .as_ref()
+            .expect("placement is present"),
+    );
     let _ = writeln!(host.stderr, "oxide: placement: {why}");
     let waited = waited.map(|since: Instant| since.elapsed());
     if let Some(waited) = waited {
-        let (capacity, ending) = match &resolution {
+        let (capacity, ending) = match resolution
+            .resolution
+            .as_ref()
+            .expect("placement is present")
+        {
             Resolution::Remote { .. } => ("remote", "remote slot ready"),
             Resolution::LocalNative { .. } | Resolution::LocalDisplay { .. } => {
                 ("placement", "host ready")
@@ -491,7 +500,7 @@ fn dispatch(
             waited.as_secs_f64()
         );
     }
-    match resolution {
+    match resolution.take() {
         Resolution::LocalNative { .. } => {
             finish_local_dispatch(run_result, invocation, &directory, text, reserved, None)
         }
@@ -710,8 +719,44 @@ fn placement_why(resolution: &Resolution) -> String {
     }
 }
 
+/// Owns a placement until its lease has been handed to the execution guard.
+struct GuardedResolution {
+    barge: Barge,
+    resolution: Option<Resolution>,
+}
+
+impl GuardedResolution {
+    fn new(barge: &Barge, resolution: Resolution) -> Self {
+        Self {
+            barge: barge.clone(),
+            resolution: Some(resolution),
+        }
+    }
+
+    fn take(&mut self) -> Resolution {
+        self.resolution
+            .take()
+            .expect("placement is present until handoff")
+    }
+}
+
+impl Drop for GuardedResolution {
+    fn drop(&mut self) {
+        let id = match self.resolution.as_ref() {
+            Some(Resolution::Remote { lease, .. }) => Some(lease.id()),
+            Some(Resolution::LocalDisplay { lease, .. }) => Some(lease.id()),
+            _ => None,
+        };
+        if let Some(id) = id {
+            if let Err(error) = self.barge.machine_return(id) {
+                eprintln!("oxide: WARNING: could not return placement lease {id}: {error}; see `barge run status`");
+            }
+        }
+    }
+}
+
 enum Resolved {
-    Placed(Resolution, Option<Box<ReservedLocal>>),
+    Placed(GuardedResolution, Option<Box<ReservedLocal>>),
     Interrupted(i32),
     /// The admission window closed while waiting for a machine.
     Expired(Option<(DenyReason, String)>),
@@ -784,7 +829,7 @@ fn resolve(
                 shown = Some(waiting);
             }
         };
-        let mut resolution = resolve_slice(
+        let resolution = resolve_slice(
             barge,
             request,
             slice,
@@ -794,8 +839,10 @@ fn resolve(
             display_lock,
         )
         .map_err(|error| format!("Barge could not resolve the platform: {error}"))?;
-        let expired_why = placement_why(&resolution);
-        match &mut resolution {
+        let mut guarded = GuardedResolution::new(barge, resolution);
+        let resolution = guarded.resolution.as_mut().expect("placement is present");
+        let expired_why = placement_why(resolution);
+        match resolution {
             Resolution::Denied {
                 reason: DenyReason::MachinesFull,
                 ..
@@ -852,7 +899,7 @@ fn resolve(
                     let selected = pool.ok_or("the platform host pool was lost")?;
                     let permit = capacity.adopt(reservation)?;
                     return Ok(Resolved::Placed(
-                        resolution,
+                        guarded,
                         Some(Box::new(ReservedLocal {
                             pool: selected,
                             permit,
@@ -884,7 +931,7 @@ fn resolve(
             }
             _ => {}
         }
-        return Ok(Resolved::Placed(resolution, None));
+        return Ok(Resolved::Placed(guarded, None));
     }
 }
 

@@ -192,18 +192,18 @@ pub(super) fn run(
     request: &mut RunRequest,
     run: &Run<'_>,
 ) -> Result<Ended, String> {
-    let machine = lease.machine().to_owned();
-    let slot = lease.slot();
-    let platform = constraint::shown(lease.platform());
-    let platform = if run.requested_platform == platform {
-        platform
-    } else {
-        format!("{platform} ({})", run.requested_platform)
-    };
     let mut held = Held {
         barge,
         lease,
         returned: false,
+    };
+    let machine = held.lease.machine().to_owned();
+    let slot = held.lease.slot();
+    let platform = constraint::shown(held.lease.platform());
+    let platform = if run.requested_platform == platform {
+        platform
+    } else {
+        format!("{platform} ({})", run.requested_platform)
     };
     let transport = host.transport;
     let uploaded = source::Tree::new(run.root, &request.source.tree);
