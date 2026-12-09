@@ -1609,19 +1609,20 @@ fn an_unmeasurable_idle_slot_admits_under_cap_and_refuses_with_detail_when_tight
         .iter()
         .any(|slot| slot.slot_id == unmeasured_id));
 
-    // When the conservative charge exceeds a tight budget and no measured idle
-    // slot can bring it below budget, admission refuses with CapacityCharged
-    // naming the unmeasured slot, bytes charged, limit and remedy — and still
-    // never evicts the unmeasured idle slot on a guessed size.
+    // When real observed bytes fit below budget (`measured_bytes < budget`)
+    // but adding the soft-budget reserve for the unmeasured slot reaches
+    // budget, admission refuses with CapacityCharged naming the unmeasured
+    // slot, bytes charged, limit and remedy — and evicts NEITHER the
+    // unmeasured slot NOR the measured idle slot on a guessed size.
     let tight_other = fixture.dir("tight");
     let mut tight = request(&pool, &tight_other, &workspace, "tight");
     let measured_bytes = snapshot
         .slots
         .iter()
         .filter_map(|slot| slot.recorded.as_ref().map(|fact| fact.logical_bytes))
-        .max()
-        .unwrap_or(1);
-    tight.budget_bytes = Some(measured_bytes);
+        .sum::<u64>()
+        .max(1);
+    tight.budget_bytes = Some(measured_bytes * 3);
     let refusal = managed::lease(tight);
     fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
     match refusal {
@@ -1647,6 +1648,11 @@ fn an_unmeasurable_idle_slot_admits_under_cap_and_refuses_with_detail_when_tight
         other => panic!("expected CapacityCharged refusal, got {other:?}"),
     }
     let after_refusal = managed::snapshot(&pool).unwrap();
+    assert_eq!(
+        after_refusal.slots.len(),
+        snapshot.slots.len(),
+        "neither unmeasured nor measured idle slots may be evicted on a soft-budget reserve"
+    );
     assert!(
         after_refusal
             .slots
@@ -1679,6 +1685,138 @@ fn an_unmeasurable_idle_slot_admits_under_cap_and_refuses_with_detail_when_tight
     );
     drop(leased);
     drop(remeasured);
+}
+
+#[test]
+fn persistent_entry_bound_resumes_across_admissions_and_bounds_large_unknown_slot() {
+    let fixture = Fixture::new("resumable-sizing");
+    let pool = fixture.pool();
+    let workspace = fixture.dir("workspace");
+
+    // Slot 1: large idle slot (10 files x 512 KiB = 5 MiB) that exceeds a
+    // tight per-pass entry bound and is much larger than the measured slot.
+    let large_project = fixture.dir("large");
+    let large = managed::lease(request(&pool, &large_project, &workspace, "large")).unwrap();
+    let large_build = large.grant.env.cargo_build_build_dir.clone();
+    let large_id = large.grant.slot_id.clone();
+    for index in 0..10_u32 {
+        let dir = large_build.join(format!("dir-{index}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("blob.bin"), vec![0_u8; 512 << 10]).unwrap();
+    }
+    let large_lease = large.grant.lease_id.clone();
+    drop(large);
+    managed::release(&pool, &large_lease).unwrap();
+
+    // Slot 2: tiny measured idle slot (4 KiB), far smaller than slot 1.
+    let small_project = fixture.dir("small");
+    let small = managed::lease(request(&pool, &small_project, &workspace, "small")).unwrap();
+    fill(&small, 4 << 10);
+    let small_id = small.grant.slot_id.clone();
+    let small_lease = small.grant.lease_id.clone();
+    drop(small);
+    managed::release(&pool, &small_lease).unwrap();
+
+    // Clear slot 1's recorded size so it must be re-measured under a persistent
+    // per-pass entry bound of 4 entries.
+    update_ledger(&pool, |ledger| {
+        ledger["slots"][0]["recorded"] = serde_json::Value::Null;
+    });
+
+    let checkpoint = pool.join(format!("oxide-managed/sizing/{large_id}.json"));
+
+    // Pass 1 under a tight 1 MiB budget: the large unknown slot exceeds every
+    // measured slot (4 KiB), and once its partial walk observes real bytes
+    // (or the soft reserve exceeds budget), admission refuses with
+    // CapacityCharged instead of blindly admitting under a tiny guess.
+    super::pool::with_pass_max_entries(4, || {
+        let mut refused = false;
+        for attempt in 0..6_u32 {
+            let mut req = request(
+                &pool,
+                &fixture.dir(&format!("tight-{attempt}")),
+                &workspace,
+                &format!("tight-{attempt}"),
+            );
+            req.budget_bytes = Some(1 << 20);
+            match managed::lease(req) {
+                Err(LeaseError::CapacityCharged {
+                    measured: Some(charged),
+                    limit: Some(limit),
+                    unmeasured,
+                }) => {
+                    assert!(charged >= limit);
+                    assert!(unmeasured.iter().any(|slot| slot.slot_id == large_id));
+                    refused = true;
+                    break;
+                }
+                Ok(grant) => {
+                    let lease_id = grant.grant.lease_id.clone();
+                    drop(grant);
+                    managed::release(&pool, &lease_id).unwrap();
+                }
+                Err(other) => panic!("unexpected error on tight admission: {other:?}"),
+            }
+        }
+        assert!(
+            refused,
+            "large unknown slot must trigger CapacityCharged once real partial bytes + reserve reach the 1 MiB cap"
+        );
+        assert!(
+            checkpoint.is_file(),
+            "partial resumable checkpoint should be persisted on disk"
+        );
+        // The tiny measured slot (4 KiB) was NOT evicted until real observed
+        // bytes exceeded the 1 MiB cap.
+        let snap = managed::snapshot(&pool).unwrap();
+        assert!(
+            snap.slots.iter().any(|slot| slot.slot_id == large_id),
+            "unmeasured idle slot must never be evicted on a guessed size"
+        );
+        let _ = &small_id;
+
+        // Under an ample budget (64 MiB), repeated fresh admissions under the
+        // SAME persistent 4-entry per-pass bound resume from the checkpoint
+        // and eventually complete measuring the entire 5 MiB slot.
+        let mut measured = false;
+        for attempt in 0..16_u32 {
+            let mut req = request(
+                &pool,
+                &fixture.dir(&format!("resume-{attempt}")),
+                &workspace,
+                &format!("resume-{attempt}"),
+            );
+            req.budget_bytes = Some(64 << 20);
+            let grant = managed::lease(req).unwrap();
+            let lease_id = grant.grant.lease_id.clone();
+            drop(grant);
+            managed::release(&pool, &lease_id).unwrap();
+
+            let snap = managed::snapshot(&pool).unwrap();
+            if let Some(fact) = snap
+                .slots
+                .iter()
+                .find(|slot| slot.slot_id == large_id)
+                .and_then(|slot| slot.recorded.as_ref())
+            {
+                assert!(
+                    fact.logical_bytes >= 5 << 20,
+                    "completed resumable walk must record full 5 MiB size, got {}",
+                    fact.logical_bytes
+                );
+                measured = true;
+                break;
+            }
+        }
+        assert!(
+            measured,
+            "persistent per-pass entry bound must eventually complete via resumable checkpoints"
+        );
+        assert!(
+            !checkpoint.exists(),
+            "checkpoint file must be removed once measurement completes"
+        );
+    });
 }
 
 #[test]

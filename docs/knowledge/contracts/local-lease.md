@@ -220,15 +220,22 @@ lease generation and root identity and through the ledger write. A changed
 candidate is retried. Admission prepares its next attempt after releasing
 both locks, so measurement holds cannot change victim selection. Out-of-lock
 sizing divides the remaining accounting time budget across unrecorded idle
-candidates so one slow unmeasurable root cannot starve later idle slots from
-being re-measured. If a surviving idle slot still has an unknown size, admission
-charges it conservatively (the largest currently measured slot in the pool,
-floored at one equal share of the pool budget and at least 1 byte) and excludes
-it from byte-pressure eviction rather than refusing the whole pool. When the
-conservative total still reaches the budget and no evictable measured idle slot
-remains, admission refuses with `CapacityCharged` naming the unmeasured slot(s),
-bytes charged, budget limit and remedy. Count and free-space eviction use their
-own checks and do not depend on per-slot recorded sizes.
+candidates and checkpoints each incomplete pass's unvisited directory frontier
+in `oxide-managed/sizing/<slot_id>.json` (bound to store, slot, incarnation,
+lease generation and root identity), so a large idle slot that exceeds one
+pass's entry or time bound resumes across fresh admissions until its exact size
+is recorded. If a surviving idle slot still has an unknown size, byte-pressure
+eviction runs only on real observed bytes (recorded sizes plus real partial
+walk bytes) and never evicts any slot — measured or unmeasured — on a guessed
+size. Admission then checks soft-budget headroom by adding a soft admission
+reserve (`max(max_measured, budget / 12, 1)` for unmeasured idle slots,
+`max(max_measured, 1)` for held slots) on top of real observed bytes — a soft
+admission policy, not a physical upper bound on unreadable directories, while
+real free-space safety remains with the host-reserve watchdog and filesystem.
+When real observed bytes or the soft-budget reserve reach the budget, admission
+refuses with `CapacityCharged` naming the unmeasured slot(s), bytes charged,
+budget limit and remedy. Count and free-space eviction use their own checks and
+do not depend on per-slot recorded sizes.
 
 A front-door acquisition prepares the slot and its Barge work outside admission.
 The pool lock then protects the comparison with the selected ledger view and
@@ -318,15 +325,18 @@ reports a capacity refusal.
 A size belongs to the lease generation that observed it. A new grant clears the
 old observation. Release samples only the closing root, and new-slot admission
 samples only idle rows without a current record (with fair per-slot slicing of
-the remaining accounting deadline). A complete observation is persisted once per
-generation and refreshed at release. An incomplete sample carries a conservative
-positive estimate for that admission — the largest currently measured slot in
-the pool, floored at one equal share of the pool budget and at least 1 byte —
-and stays out of byte-pressure eviction. When the conservative total reaches the
-budget with no evictable measured idle slots left, admission refuses with
-`CapacityCharged`, naming the unmeasured slot(s), charged and limit bytes, and
-remedy. Status reads ledger observations without walking. Explicit measurement
-makes a fresh bounded observation.
+the remaining accounting deadline and resumable checkpoints in
+`oxide-managed/sizing/<slot_id>.json`). A complete observation is persisted
+once per generation, removes its checkpoint, and is refreshed at release. An
+incomplete walk contributes its real observed partial bytes to byte-pressure
+eviction, never triggers eviction on a guessed size, stays out of byte-pressure
+eviction itself, and carries a soft-budget admission reserve
+(`max(max_measured, budget / 12, 1)` for unmeasured idle slots) during the
+post-eviction headroom check. When real observed bytes or the soft-budget
+reserve reach the budget, admission refuses with `CapacityCharged`, naming the
+unmeasured slot(s), charged and limit bytes, and remedy. Status reads ledger
+observations without walking. Explicit measurement makes a fresh bounded
+observation.
 
 ## Limits
 
