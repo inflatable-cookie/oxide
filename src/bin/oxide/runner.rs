@@ -214,7 +214,7 @@ pub(crate) fn run_barge_slot(
         Err(reason) => eprintln!("oxide: compiler cache: {reason}"),
     }
     if let Some(zigbuild) = &zigbuild {
-        zigbuild.apply(&mut command);
+        zigbuild.apply(&mut command, &cache.join("oxide-cross-cache"));
     }
     apply_exec_zigbuild_cache(&invocation, &mut command);
     let mut group = match timing::timed(Phase::Spawn, || process::start_group(&mut command)) {
@@ -988,7 +988,21 @@ fn prepare_primary_command(
         kache.apply(&mut cargo);
     }
     if let Some(zigbuild) = &prepared.zigbuild {
-        zigbuild.apply(&mut cargo);
+        let cache = held
+            .build_dir
+            .parent()
+            .ok_or_else(|| "the held slot path has no directory".to_owned())
+            .and_then(|base| zigbuild.prepare_cache(base));
+        match cache {
+            Ok(cache) => zigbuild.apply(&mut cargo, &cache),
+            Err(reason) => {
+                let origin = held.prior.unchanged();
+                return match prepared.store.release(held, origin) {
+                    Ok(_) => Err(reason),
+                    Err(released) => Err(release_failed(released)),
+                };
+            }
+        }
     }
     if apply_exec_zigbuild_cache(invocation, &mut cargo) {
         wrapper_note =

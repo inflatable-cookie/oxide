@@ -528,6 +528,10 @@ return those files from a Barge machine.
   host build scripts and procedural macros included.
 - zig is `CARGO_ZIGBUILD_ZIG_PATH`, else `zig` on `PATH`. Oxide pins it for
   cargo-zigbuild, which would otherwise prefer `python -m ziglang`.
+- The recipe sets `CARGO_ZIGBUILD_CACHE_DIR` and `ZIG_GLOBAL_CACHE_DIR` to
+  persistent directories inside the held slot. Barge runs use its per-slot
+  cache. This keeps cargo-zigbuild's in-place wrapper writes apart across
+  slots, without changing the build's XDG cache.
 - `oxide exec -- cargo zigbuild` and `oxide zigbuild` are ordinary leased tools.
   Explicit GNU targets with floors partition Kache by the complete target list.
   If targets are implicit, lack a floor, or arguments are ambiguous or not
@@ -553,6 +557,9 @@ fix. Nothing is installed; the `rustc` queries run with
   version. cargo-zigbuild is searched for as Cargo does: `$CARGO_HOME/bin`
   first when `PATH` does not name it. `CARGO_TARGET_<TRIPLE>_LINKER` must be
   unset, because cargo-zigbuild would keep that linker and drop the floor.
+- The recipe creates and probes both tool cache directories before Cargo
+  starts. Remote build preparation probes the same Barge slot cache before
+  fetching; local builds probe the selected cache after taking its slot.
 - JSON target specifications, target paths, `CARGO_BUILD_TARGET` alone and
   commands other than `build` are not checked.
 

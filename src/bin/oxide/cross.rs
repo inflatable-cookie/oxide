@@ -222,10 +222,12 @@ impl Zigbuild {
 
     /// Pin the recipe in the child's environment. Apply after the compiler
     /// cache, which clears inherited `KACHE_*` variables.
-    pub fn apply(&self, command: &mut Command) {
+    pub fn apply(&self, command: &mut Command, cache: &Path) {
         // cargo-zigbuild otherwise prefers `python -m ziglang` over the zig
         // that was checked and keyed.
         command
+            .env("CARGO_ZIGBUILD_CACHE_DIR", cache.join("cargo-zigbuild"))
+            .env("ZIG_GLOBAL_CACHE_DIR", cache.join("zig"))
             .env("CARGO_ZIGBUILD_ZIG_COMMAND", &self.zig.path)
             .env_remove("CARGO_ZIGBUILD_ZIG_COMMAND_ARGS")
             .env_remove("CARGO_ZIGBUILD_ZIG_VERSION")
@@ -238,6 +240,36 @@ impl Zigbuild {
     pub fn note(&self) -> String {
         format!("zigbuild, glibc {}", self.glibc)
     }
+
+    pub fn prepare_cache(&self, base: &Path) -> Result<PathBuf, String> {
+        prepare_cache(base, &self.wrapper.version)
+    }
+}
+
+/// Each held slot has its own persistent tool caches. cargo-zigbuild writes
+/// wrappers in place, so they must not be shared by concurrent slots.
+fn prepare_cache(base: &Path, version: &str) -> Result<PathBuf, String> {
+    if !matches!(
+        Path::new(version)
+            .components()
+            .collect::<Vec<_>>()
+            .as_slice(),
+        [std::path::Component::Normal(_)]
+    ) {
+        return Err("cargo-zigbuild reported an invalid cache version".to_owned());
+    }
+    let cache = base.join("oxide-cross-cache");
+    for path in [
+        cache.join("cargo-zigbuild/cargo-zigbuild").join(version),
+        cache.join("zig"),
+    ] {
+        fs::create_dir_all(&path)
+            .and_then(|()| tempfile::NamedTempFile::new_in(&path).map(|_| ()))
+            .map_err(|error| {
+                format!("cannot write cross-build cache {}: {error}", path.display())
+            })?;
+    }
+    Ok(cache)
 }
 
 /// Refuse a `build --target` that cannot succeed, before any pool or slot
@@ -279,6 +311,11 @@ pub fn check(invocation: &Invocation) -> Result<Option<Zigbuild>, String> {
             .flatten()
             .map(Missing::describe),
     );
+    if let (Some(cache), Ok(wrapper)) = (crate::runner::barge_slot()?, &wrapper) {
+        if let Err(reason) = prepare_cache(&cache, &wrapper.version) {
+            problems.push(reason);
+        }
+    }
     match (zig, wrapper) {
         (Ok(zig), Ok(wrapper)) if problems.is_empty() => Ok(Some(Zigbuild {
             glibc: glibc.to_owned(),
