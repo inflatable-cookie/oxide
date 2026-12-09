@@ -1463,6 +1463,47 @@ fn active_records_omit_barriers_but_keep_commands() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn paired_admission_does_not_hold_internal_while_waiting_for_removable() {
+    let (root, internal, removable) = paired_controls("paired-admission-contention");
+    let holder = open_admission_file(&removable.control).unwrap().unwrap();
+    flock_blocking(&holder).unwrap();
+    std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            oxide_storage::timing::start_lock_trace();
+            removable
+                .checkout_custody(Path::new("/checkout"), 0)
+                .unwrap();
+            oxide_storage::timing::take_line().unwrap()
+        });
+        std::thread::sleep(Duration::from_millis(400));
+        let available = (0..20).any(|_| {
+            let probe = open_admission_file(&internal.control).unwrap().unwrap();
+            let available = flock_nonblocking(&probe).unwrap();
+            if !available {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            available
+        });
+        drop(holder);
+        let line = waiter.join().unwrap();
+        let report: serde_json::Value =
+            serde_json::from_str(line.strip_prefix("oxide: timing ").unwrap()).unwrap();
+        assert!(
+            report["lock_waits"]["admission_lock"]["longest_ms"]
+                .as_f64()
+                .unwrap()
+                >= 200.0,
+            "{line}"
+        );
+        assert!(
+            available,
+            "internal admission remained held while removable admission was busy: {line}"
+        );
+    });
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// The `lock_admission` messages: an absent control directory names
 /// itself, and an unusable lock path reports the precise error rather than
 /// the absence of a lock.

@@ -16,10 +16,11 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use super::admission::{Wait, WaitAccounting, WAIT_POLL};
+#[cfg(test)]
+use super::control_io::lock_named_admission;
 use super::control_io::{
-    ensure_private_dir, flock_shared_nonblocking, lock_admission, lock_named_admission,
-    observe_lock, private_file, probe_lock, publish_writer_generation,
-    read_control_state_if_present, Probe,
+    ensure_private_dir, flock_shared_nonblocking, lock_admission, observe_lock, private_file,
+    probe_lock, publish_writer_generation, read_control_state_if_present, Probe,
 };
 use super::recovery::{boot_session, closed_by_boot};
 
@@ -255,8 +256,8 @@ impl Store {
     /// never positively closed is unknown custody, not activity: it blocks
     /// every relink and clean until it is resolved.
     pub fn checkout_custody(&self, checkout: &Path, own: u64) -> Result<CheckoutCustody, String> {
-        let _sibling = self.sibling_admission()?;
-        let _admission = self.admission()?;
+        let _admission = self.admission_gates()?;
+        self.fence_admission_state()?;
         let own_state = read_control_state_if_present(&self.control)?;
         // A sibling with no state file has no records; any failure to read or
         // parse one is unknown custody, never "clear".
@@ -274,6 +275,7 @@ impl Store {
 
     /// The sibling pool's admission lock, when this store is the removable
     /// one. Always internal first, as slot attempts and cleans do.
+    #[cfg(test)]
     pub(super) fn sibling_admission(&self) -> Result<Option<timing::AdmissionLock>, String> {
         let Some(sibling) = self.sibling.as_ref().filter(|sibling| sibling.barrier) else {
             return Ok(None);
@@ -359,8 +361,8 @@ impl Store {
                 // the internal admission lock first (the same order slot
                 // attempts and cleans use) and checks the sibling's live state
                 // under it.
-                let _sibling = self.sibling_admission()?;
-                let _admission = self.admission()?;
+                let _admission = self.admission_gates()?;
+                self.fence_admission_state()?;
                 let mut state = self.load()?;
                 let tickets_dropped = self.drop_dead_tickets(&mut state)?;
                 let (records_changed, flush_deferred) =
