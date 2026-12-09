@@ -941,7 +941,7 @@ records `platform <requested>` in the local summary and `requested_platform` in
   separate zigbuild recipe identities. Barge collects the requested files and
   their executable flags after the build. Each file is limited to 256 MiB and
   the collection to 768 MiB for up to 32 requested files. See the pinned
-  [Barge output contract](https://github.com/inflatable-cookie/barge/blob/bd8ddd2afc2f8ad670383017274991319166a44a/docs/knowledge/runs.md#declared-outputs).
+  [Barge output contract](https://github.com/inflatable-cookie/barge/blob/3c5721eec25b5e7cd6296692b380d7f2f2a5f29f/docs/knowledge/runs.md#declared-outputs).
 - Every requested file must be collected and pass Barge's size and digest
   verification before Oxide publishes any of them. Oxide restores executable
   permissions and atomically renames each verified file into place. Publication
