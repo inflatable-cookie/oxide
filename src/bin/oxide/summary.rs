@@ -31,10 +31,9 @@ pub(crate) fn use_color() -> bool {
 
 /// Evaluate colour rules with explicit inputs:
 /// 1. `NO_COLOR` (non-empty) disables colour.
-/// 2. `CARGO_TERM_COLOR=never` disables colour.
-/// 3. `CLICOLOR_FORCE=1` (non-empty and not `0`) or `CARGO_TERM_COLOR=always` forces colour.
-/// 4. `CLICOLOR=0` disables colour.
-/// 5. Otherwise colour only when `stderr_is_terminal` is true.
+/// 2. `CLICOLOR_FORCE=1` (non-empty and not `0`) or `CARGO_TERM_COLOR=always` forces colour.
+/// 3. `CARGO_TERM_COLOR=never` or `CLICOLOR=0` disables colour.
+/// 4. Otherwise colour only when `stderr_is_terminal` is true.
 pub(crate) fn should_color_with(
     no_color: Option<&OsStr>,
     clicolor_force: Option<&OsStr>,
@@ -45,15 +44,14 @@ pub(crate) fn should_color_with(
     if no_color.is_some_and(|value| !value.is_empty()) {
         return false;
     }
-    if cargo_term_color.is_some_and(|value| value == "never") {
-        return false;
-    }
     if clicolor_force.is_some_and(|value| !value.is_empty() && value != "0")
         || cargo_term_color.is_some_and(|value| value == "always")
     {
         return true;
     }
-    if clicolor.is_some_and(|value| value == "0") {
+    if cargo_term_color.is_some_and(|value| value == "never")
+        || clicolor.is_some_and(|value| value == "0")
+    {
         return false;
     }
     stderr_is_terminal
@@ -65,12 +63,11 @@ struct Painter {
 }
 
 impl Painter {
+    /// Keep the literal `oxide:` prefix at byte 0 so coloured lines stay greppable
+    /// with `^oxide`, and apply colour to subsequent fields instead.
     fn tag(self) -> &'static str {
-        if self.color {
-            "\x1b[1;36moxide:\x1b[0m"
-        } else {
-            "oxide:"
-        }
+        let _ = self;
+        "oxide:"
     }
 
     fn sep(self) -> &'static str {
@@ -85,8 +82,12 @@ impl Painter {
         self.paint("\x1b[2m", text)
     }
 
-    fn bold(self, text: &str) -> String {
-        self.paint("\x1b[1m", text)
+    fn section_label(self, text: &str) -> String {
+        self.paint("\x1b[36m", text)
+    }
+
+    fn accent_bold(self, text: &str) -> String {
+        self.paint("\x1b[1;36m", text)
     }
 
     fn ok(self, text: &str) -> String {
@@ -150,7 +151,7 @@ pub(crate) fn format_error(message: &str, color: bool) -> String {
 pub(crate) fn format_note(message: &str, color: bool) -> String {
     let message = message.strip_prefix("oxide: ").unwrap_or(message);
     let painter = Painter { color };
-    format!("{} {message}", painter.tag())
+    format!("{} {}", painter.tag(), painter.section_label(message))
 }
 
 pub(crate) fn eprint_warning(message: &str) {
@@ -237,6 +238,7 @@ pub(crate) struct LocalSummary<'a> {
     pub backend_tag: &'static str,
     pub removable_payload: Option<&'a Path>,
     pub temp_note: &'a str,
+    pub temp_warning: Option<&'a str>,
     pub permanent_fallback: Option<&'a str>,
     pub admission_cost: Option<&'a str>,
     pub flush: Option<FlushSummary>,
@@ -281,7 +283,7 @@ pub(crate) fn render_local(summary: &LocalSummary<'_>, verbose: bool, color: boo
     let mut lines = Vec::new();
 
     let mut core = Vec::new();
-    core.push(painter.bold(&profile_label(summary.profile, summary.no_dep_debug)));
+    core.push(painter.accent_bold(&profile_label(summary.profile, summary.no_dep_debug)));
     let warmth = if summary.warm {
         painter.ok("warm")
     } else {
@@ -340,14 +342,14 @@ pub(crate) fn render_local(summary: &LocalSummary<'_>, verbose: bool, color: boo
             lines.push(format!(
                 "{} {} {verbose_note}",
                 painter.tag(),
-                painter.label("outputs:")
+                painter.section_label("outputs:")
             ));
         } else {
             let suffix = tag.map_or_else(String::new, |tag| format!(" ({tag})"));
             lines.push(format!(
                 "{} {} {}{suffix}",
                 painter.tag(),
-                painter.label("outputs:"),
+                painter.section_label("outputs:"),
                 root.display()
             ));
         }
@@ -357,7 +359,7 @@ pub(crate) fn render_local(summary: &LocalSummary<'_>, verbose: bool, color: boo
                 lines.push(format!(
                     "{} {} {}",
                     painter.tag(),
-                    painter.label("outputs:"),
+                    painter.section_label("outputs:"),
                     verbose_note.unwrap_or("target/")
                 ));
             }
@@ -365,7 +367,7 @@ pub(crate) fn render_local(summary: &LocalSummary<'_>, verbose: bool, color: boo
                 lines.push(format!(
                     "{} {} test outputs: leased slot",
                     painter.tag(),
-                    painter.label("outputs:")
+                    painter.section_label("outputs:")
                 ));
             }
             OutputsSummary::External { .. } => {}
@@ -407,6 +409,10 @@ pub(crate) fn render_local(summary: &LocalSummary<'_>, verbose: bool, color: boo
         }
     }
 
+    if let Some(warning) = summary.temp_warning {
+        lines.push(format_warning(warning, color));
+    }
+
     if verbose {
         let pool = match summary.removable_payload {
             Some(payload) => format!(
@@ -425,7 +431,7 @@ pub(crate) fn render_local(summary: &LocalSummary<'_>, verbose: bool, color: boo
         lines.push(format!(
             "{} {} {}",
             painter.tag(),
-            painter.label("detail:"),
+            painter.section_label("detail:"),
             detail.join(&format!(" {} ", painter.sep()))
         ));
 
@@ -449,7 +455,7 @@ pub(crate) fn render_local(summary: &LocalSummary<'_>, verbose: bool, color: boo
         lines.push(format!(
             "{} {} {cache_detail}",
             painter.tag(),
-            painter.label("cache:")
+            painter.section_label("cache:")
         ));
 
         lines.push(format!(
@@ -481,7 +487,7 @@ pub(crate) fn render_local(summary: &LocalSummary<'_>, verbose: bool, color: boo
             lines.push(format!(
                 "{} {} flushed the removable volume before releasing slot {} in {ms:.1} ms",
                 painter.tag(),
-                painter.label("flush:"),
+                painter.section_label("flush:"),
                 summary.slot
             ));
         }
@@ -516,7 +522,7 @@ pub(crate) fn render_remote(
     let mut lines = Vec::new();
 
     let mut core = Vec::new();
-    core.push(painter.bold(&profile_label(summary.profile, summary.no_dep_debug)));
+    core.push(painter.accent_bold(&profile_label(summary.profile, summary.no_dep_debug)));
     core.push(format!(
         "remote {} on {} slot {}",
         summary.platform, summary.machine, summary.slot
@@ -550,13 +556,13 @@ pub(crate) fn render_remote(
         lines.push(format!(
             "{} {} {}",
             painter.tag(),
-            painter.label("detail:"),
+            painter.section_label("detail:"),
             detail.join(&format!(" {} ", painter.sep()))
         ));
         lines.push(format!(
             "{} {} {}",
             painter.tag(),
-            painter.label("log:"),
+            painter.section_label("log:"),
             summary.log
         ));
     }
@@ -573,7 +579,7 @@ fn format_reason_with_wrapper(reason: &str, wrapper_note: Option<&str>) -> Strin
 
 fn style_prefixed_label(painter: Painter, text: &str, prefix: &str) -> String {
     if let Some(rest) = text.strip_prefix(prefix) {
-        format!("{}{rest}", painter.label(prefix))
+        format!("{}{rest}", painter.section_label(prefix))
     } else {
         text.to_owned()
     }
@@ -634,6 +640,7 @@ mod tests {
             backend_tag: "apfs-volume-v1",
             removable_payload: Some(Path::new("/Volumes/Stash/builds/oxide/pool")),
             temp_note: "temp: inherited /Volumes/Stash/scratch/effigy/effigy/fxxcxwak",
+            temp_warning: None,
             permanent_fallback: None,
             admission_cost: None,
             flush,
@@ -665,16 +672,17 @@ mod tests {
         // Empty NO_COLOR does not disable per no-color.org.
         assert!(should_color_with(Some(empty), None, None, None, true));
 
-        // CLICOLOR_FORCE=1 and CARGO_TERM_COLOR=always force colour when not a TTY.
+        // CLICOLOR_FORCE=1 and CARGO_TERM_COLOR=always force colour even on non-TTY
+        // or when CARGO_TERM_COLOR=never is also set.
         assert!(should_color_with(None, Some(one), None, None, false));
         assert!(should_color_with(None, None, None, Some(always), false));
+        assert!(should_color_with(None, Some(one), None, Some(never), false));
         assert!(!should_color_with(None, Some(zero), None, None, false));
         assert!(!should_color_with(None, None, None, Some(auto), false));
         assert!(should_color_with(None, None, None, Some(auto), true));
 
-        // CARGO_TERM_COLOR=never and CLICOLOR=0 disable colour on a TTY.
+        // CARGO_TERM_COLOR=never and CLICOLOR=0 disable colour on a TTY when not forced.
         assert!(!should_color_with(None, None, None, Some(never), true));
-        assert!(!should_color_with(None, Some(one), None, Some(never), true));
         assert!(!should_color_with(None, None, Some(zero), None, true));
     }
 
@@ -778,10 +786,27 @@ mod tests {
         assert!(plain[1].starts_with("oxide: warning: slot 12890 was lost"));
 
         let coloured = render_local(&lost, false, true);
-        assert!(coloured[0].contains("\x1b[1;36moxide:\x1b[0m"));
+        assert!(coloured.iter().all(|line| line.starts_with("oxide: ")));
+        assert!(coloured[0].contains("\x1b[1;36mrelease\x1b[0m"));
         assert!(coloured[0].contains("\x1b[32mwarm\x1b[0m"));
         assert!(coloured[0].contains("\x1b[33mwaited 1.4s\x1b[0m"));
-        assert!(coloured[1].contains("\x1b[1;33mwarning:\x1b[0m"));
+        assert!(coloured[1].starts_with("oxide: \x1b[1;33mwarning:\x1b[0m"));
+
+        let mut with_temp_warning = sample_local(
+            OutputsSummary::TargetDir { verbose_note: None },
+            CacheSummary::Kache {
+                program: &program,
+                store: &store,
+            },
+            None,
+            None,
+        );
+        with_temp_warning.temp_warning =
+            Some("tests keep slot temp: a Cargo runner is configured or cannot be ruled out");
+        let temp_warn_lines = render_local(&with_temp_warning, false, true);
+        assert_eq!(temp_warn_lines.len(), 2, "{temp_warn_lines:?}");
+        assert!(temp_warn_lines[1].starts_with("oxide: \x1b[1;33mwarning:\x1b[0m"));
+        assert!(temp_warn_lines[1].contains("tests keep slot temp:"));
 
         let retired = sample_local(
             OutputsSummary::TargetDir { verbose_note: None },
@@ -793,7 +818,7 @@ mod tests {
             None,
         );
         let retired_coloured = render_local(&retired, false, true);
-        assert!(retired_coloured[1].contains("\x1b[1;31merror:\x1b[0m"));
+        assert!(retired_coloured[1].starts_with("oxide: \x1b[1;31merror:\x1b[0m"));
         assert!(retired_coloured[1].contains("retired: its flush failed"));
     }
 

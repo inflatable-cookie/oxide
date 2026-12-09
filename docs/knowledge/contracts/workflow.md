@@ -497,12 +497,15 @@ other threads counts only while the command waits for it.
    trash](local-lease.md#deferred-eviction-oxide324) is handed off to a detached
    worker without delaying exit, so neither this command nor any other build
    waits for deletion. Print a short, visually separated summary starting with
-   `oxide:`: profile, slot and warmth, elapsed time, wait duration when
-   significant, compiler cache by name, and outputs location only when outputs
-   go somewhere other than `target/` (plus any warnings, refusals, errors or
-   actionable cache/freshness notices). Colour follows standard stderr rules:
-   `NO_COLOR` disables colour, `CLICOLOR_FORCE=1` or `CARGO_TERM_COLOR=always`
-   force it, and otherwise colour is enabled only when stderr is a terminal.
+   `oxide:` at column 0 (colour applies only to subsequent fields so `^oxide`
+   remains greppable): profile, slot and warmth, elapsed time, wait duration
+   when significant, compiler cache by name, and outputs location only when
+   outputs go somewhere other than `target/` (plus any warnings, refusals,
+   errors or actionable cache/freshness/temp-fallback notices). Colour follows
+   standard stderr rules: `NO_COLOR` disables colour even when forced,
+   `CLICOLOR_FORCE=1` (even if `CARGO_TERM_COLOR=never` is also set) or
+   `CARGO_TERM_COLOR=always` forces it, and otherwise colour is enabled only
+   when stderr is a terminal.
    `OXIDE_VERBOSE=1` prints internal details (strategy, slot size, soft budget,
    pool backend and mode, full paths, temp source, flush timings and pool-lock
    hold diagnostics). The verbose strategy is `build+execute` for Cargo
@@ -1172,9 +1175,10 @@ in a short private fallback when its socket path would be too long. With
 `temp: oxide <path>`. For `test`,
 `nextest run` and their direct Cargo forms under `exec`, when Oxide moves build
 temp to the slot, it restores each usable caller temp variable for test binaries
-through a target runner. If any Cargo runner is configured or a configuration
-layer cannot be inspected, tests keep slot temp and the verbose summary
-explains why;
+through a target runner. If caller `TMPDIR` is unusable, any Cargo runner is
+configured, or a configuration layer or host target cannot be inspected, tests
+keep slot temp and Oxide emits a default warning explaining why (while routine
+`temp:` paths appear with `OXIDE_VERBOSE=1`);
 Oxide does not replace or chain that runner. Doc-test execution also uses the
 caller temp when the runner is injected. Doc-test compilation, build scripts,
 proc macros and `oxide run` programs keep the selected build temp.

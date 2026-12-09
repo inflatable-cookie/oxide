@@ -47,25 +47,38 @@ fn default_vs_verbose_summary_hides_internals_by_default() {
     let default_out = run_oxide(root, &bin, &["build", "--release"], &[]);
     let default_stderr = String::from_utf8_lossy(&default_out.stderr);
     assert!(default_out.status.success(), "{default_stderr}");
+    // One-time pool creation announces `directory-budget-v1`; check the post-build summary lines.
+    let summary_lines: Vec<&str> = default_stderr
+        .lines()
+        .filter(|line| !line.starts_with("oxide: creating "))
+        .collect();
+    let default_summary = summary_lines.join("\n");
     assert!(
-        default_stderr.contains("oxide: release · slot "),
-        "{default_stderr}"
+        default_summary.contains("oxide: release · slot "),
+        "{default_summary}"
     );
-    assert!(default_stderr.contains("cache: kache"), "{default_stderr}");
     assert!(
-        !default_stderr.contains('\x1b'),
-        "non-TTY should be plain: {default_stderr}"
+        default_summary.contains("cache: kache"),
+        "{default_summary}"
     );
-    assert!(!default_stderr.contains("MiB budget"), "{default_stderr}");
     assert!(
-        !default_stderr.contains("directory-budget-v1"),
-        "{default_stderr}"
+        !default_summary.contains('\x1b'),
+        "non-TTY should be plain: {default_summary}"
     );
-    assert!(!default_stderr.contains("temp:"), "{default_stderr}");
-    assert!(!default_stderr.contains("outputs:"), "{default_stderr}");
+    assert!(!default_summary.contains("MiB budget"), "{default_summary}");
     assert!(
-        !default_stderr.contains("oxide-kache-cache-v1"),
-        "{default_stderr}"
+        !default_summary.contains("directory-budget-v1"),
+        "{default_summary}"
+    );
+    assert!(
+        !default_summary.contains("oxide: detail:"),
+        "{default_summary}"
+    );
+    assert!(!default_summary.contains("temp:"), "{default_summary}");
+    assert!(!default_summary.contains("outputs:"), "{default_summary}");
+    assert!(
+        !default_summary.contains("oxide-kache-cache-v1"),
+        "{default_summary}"
     );
 
     let verbose_out = run_oxide(
@@ -110,13 +123,13 @@ fn color_env_vars_control_ansi_sequences_on_non_tty() {
     let root = scratch.path();
     let bin = setup_fake_project(root);
 
-    // CLICOLOR_FORCE=1 forces colour even when stderr is a pipe.
+    // CLICOLOR_FORCE=1 forces colour even when stderr is a pipe, keeping literal `oxide:` prefixes.
     let clicolor = run_oxide(root, &bin, &["check"], &[("CLICOLOR_FORCE", "1")]);
     let clicolor_stderr = String::from_utf8_lossy(&clicolor.stderr);
     assert!(clicolor.status.success(), "{clicolor_stderr}");
     assert!(
-        clicolor_stderr.contains("\x1b[1;36moxide:\x1b[0m"),
-        "{clicolor_stderr:?}"
+        clicolor_stderr.lines().any(|line| line.starts_with("oxide: \x1b[1;36mquick\x1b[0m")),
+        "forced-colour lines must start with literal `oxide:` and colour fields: {clicolor_stderr:?}"
     );
 
     // CARGO_TERM_COLOR=always forces colour even when stderr is a pipe.
@@ -124,8 +137,26 @@ fn color_env_vars_control_ansi_sequences_on_non_tty() {
     let cargo_stderr = String::from_utf8_lossy(&cargo_always.stderr);
     assert!(cargo_always.status.success(), "{cargo_stderr}");
     assert!(
-        cargo_stderr.contains("\x1b[1;36moxide:\x1b[0m"),
+        cargo_stderr
+            .lines()
+            .any(|line| line.starts_with("oxide: \x1b[1;36mquick\x1b[0m")),
         "{cargo_stderr:?}"
+    );
+
+    // CLICOLOR_FORCE=1 overrides CARGO_TERM_COLOR=never when NO_COLOR is unset.
+    let forced_over_cargo_never = run_oxide(
+        root,
+        &bin,
+        &["check"],
+        &[("CLICOLOR_FORCE", "1"), ("CARGO_TERM_COLOR", "never")],
+    );
+    let forced_stderr = String::from_utf8_lossy(&forced_over_cargo_never.stderr);
+    assert!(forced_over_cargo_never.status.success(), "{forced_stderr}");
+    assert!(
+        forced_stderr
+            .lines()
+            .any(|line| line.starts_with("oxide: \x1b[1;36mquick\x1b[0m")),
+        "CLICOLOR_FORCE=1 should override CARGO_TERM_COLOR=never: {forced_stderr:?}"
     );
 
     // NO_COLOR overrides forced colour.
@@ -146,7 +177,7 @@ fn color_env_vars_control_ansi_sequences_on_non_tty() {
         "NO_COLOR must suppress escapes: {no_color_stderr:?}"
     );
 
-    // Errors are coloured when colour is forced.
+    // Errors keep literal `oxide:` at column 0 and colour `error:` when forced.
     let error_out = run_oxide(
         root,
         &bin,
@@ -156,7 +187,9 @@ fn color_env_vars_control_ansi_sequences_on_non_tty() {
     let error_stderr = String::from_utf8_lossy(&error_out.stderr);
     assert!(!error_out.status.success());
     assert!(
-        error_stderr.contains("\x1b[1;31merror:\x1b[0m"),
+        error_stderr
+            .lines()
+            .any(|line| line.starts_with("oxide: \x1b[1;31merror:\x1b[0m")),
         "{error_stderr:?}"
     );
 }

@@ -448,7 +448,7 @@ struct PreparedPrimary {
     zigbuild_cache_bypassed: bool,
     inherited_wrapper: wrapper::Inherited,
     wrapper_policy: wrapper::Policy,
-    test_temp_note: Option<String>,
+    test_temp: Option<crate::test_temp::Outcome>,
     prune_session: Option<cargo_prune::Session>,
 }
 
@@ -514,6 +514,7 @@ struct SummaryContext<'a> {
     zigbuild_glibc: Option<&'a str>,
     requested_platform: Option<&'a str>,
     temp_note: String,
+    temp_warning: Option<String>,
     permanent_fallback: Option<&'a str>,
 }
 
@@ -698,10 +699,14 @@ fn run_invocation_inner(
             verbose_note: output_note,
         }
     };
-    let temp_note = match &primary.test_temp_note {
-        Some(test_note) => format!("{}, {test_note}", primary.chosen_temp.note()),
+    let temp_note = match &primary.test_temp {
+        Some(test_temp) => format!("{}, {}", primary.chosen_temp.note(), test_temp.note),
         None => primary.chosen_temp.note(),
     };
+    let temp_warning = primary
+        .test_temp
+        .as_ref()
+        .and_then(|test_temp| test_temp.warning.clone());
     let permanent_fallback = (prepared.selection_mode == Some(removable::DriveMode::Permanent))
         .then_some(prepared.fallback_reason.as_deref())
         .flatten();
@@ -725,6 +730,7 @@ fn run_invocation_inner(
         zigbuild_glibc: prepared.zigbuild.as_ref().map(cross::Zigbuild::glibc),
         requested_platform,
         temp_note,
+        temp_warning,
         permanent_fallback,
     };
     let custody = ProgramCustody {
@@ -1168,7 +1174,7 @@ fn prepare_primary_command(
         }
     };
     chosen_temp.apply(&mut cargo);
-    let test_temp_note = crate::test_temp::apply(invocation, &chosen_temp, &mut cargo);
+    let test_temp = crate::test_temp::apply(invocation, &chosen_temp, &mut cargo);
     // This command's result record is its own: a nested Oxide call must not
     // write to the same file.
     if cli::verifies(&invocation.command, &invocation.cargo_args) {
@@ -1202,7 +1208,7 @@ fn prepare_primary_command(
             zigbuild_cache_bypassed,
             inherited_wrapper,
             wrapper_policy,
-            test_temp_note,
+            test_temp,
             prune_session,
         },
     )))
@@ -2479,6 +2485,7 @@ fn print_summary(ctx: &SummaryContext<'_>, flush: Option<summary::FlushSummary>)
         backend_tag: ctx.store.backend.tag(),
         removable_payload,
         temp_note: &ctx.temp_note,
+        temp_warning: ctx.temp_warning.as_deref(),
         permanent_fallback: ctx.permanent_fallback,
         admission_cost: admission_cost.as_deref(),
         flush,
@@ -3456,6 +3463,7 @@ mod tests {
                 zigbuild_glibc: None,
                 requested_platform: None,
                 temp_note: "temp: inherited /tmp".to_owned(),
+                temp_warning: None,
                 permanent_fallback: None,
             };
             let custody = ProgramCustody {
@@ -3533,6 +3541,7 @@ mod tests {
                 zigbuild_glibc: None,
                 requested_platform: None,
                 temp_note: "temp: inherited /tmp".to_owned(),
+                temp_warning: None,
                 permanent_fallback: None,
             };
             let custody = ProgramCustody {

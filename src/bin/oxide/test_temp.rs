@@ -118,12 +118,54 @@ fn files_configured(files: &[std::path::PathBuf]) -> bool {
         .any(|file| cargo_home::read_config(file).map_or(true, |doc| has_runner(&doc)))
 }
 
+/// Outcome of configuring the test-only temp runner.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct Outcome {
+    /// Detail for `OXIDE_VERBOSE=1` `temp:` summary output.
+    pub(crate) note: String,
+    /// Actionable fallback warning kept visible in default summary output.
+    pub(crate) warning: Option<String>,
+}
+
+impl Outcome {
+    fn inherited(temp: &Path, unusable_alias: bool) -> Self {
+        let shown = wrapper::shown(&temp.to_string_lossy());
+        if unusable_alias {
+            let reason = "unusable caller temp values keep slot temp";
+            Self {
+                note: format!("tests inherit {shown}; {reason}"),
+                warning: Some(reason.to_owned()),
+            }
+        } else {
+            Self {
+                note: format!("tests inherit {shown}"),
+                warning: None,
+            }
+        }
+    }
+
+    fn kept_slot_routine(reason: &str) -> Self {
+        Self {
+            note: format!("tests keep slot temp: {reason}"),
+            warning: None,
+        }
+    }
+
+    fn kept_slot_warning(reason: &str) -> Self {
+        let text = format!("tests keep slot temp: {reason}");
+        Self {
+            warning: Some(text.clone()),
+            note: text,
+        }
+    }
+}
+
 /// Configure the test-only runner, or explain why the slot temp is retained.
 pub(crate) fn apply(
     invocation: &cli::Invocation,
     chosen: &child_temp::Chosen,
     command: &mut Command,
-) -> Option<String> {
+) -> Option<Outcome> {
     if invocation.test_args().is_none() || !matches!(chosen, child_temp::Chosen::Oxide(_)) {
         return None;
     }
@@ -142,15 +184,15 @@ fn apply_with(
     command: &mut Command,
     values: [Option<OsString>; 3],
     runner_configured: bool,
-) -> Option<String> {
+) -> Option<Outcome> {
     if invocation.test_args().is_none() || !matches!(chosen, child_temp::Chosen::Oxide(_)) {
         return None;
     }
     let Some(value) = values[0].as_deref() else {
-        return Some("tests keep slot temp: caller TMPDIR is unset".into());
+        return Some(Outcome::kept_slot_routine("caller TMPDIR is unset"));
     };
     let Some(temp) = usable(value) else {
-        return Some("tests keep slot temp: caller TMPDIR is unusable".into());
+        return Some(Outcome::kept_slot_warning("caller TMPDIR is unusable"));
     };
     let args = if invocation.command == "exec" {
         &invocation.tool[..]
@@ -158,9 +200,9 @@ fn apply_with(
         &invocation.cargo_args[..]
     };
     if runner_configured {
-        return Some(
-            "tests keep slot temp: a Cargo runner is configured or cannot be ruled out".into(),
-        );
+        return Some(Outcome::kept_slot_warning(
+            "a Cargo runner is configured or cannot be ruled out",
+        ));
     }
     // Cargo resolves the host when --target is absent. Refuse ambiguous target
     // configurations rather than silently injecting a runner for the wrong one.
@@ -168,11 +210,11 @@ fn apply_with(
     rustc.arg("-vV");
     let Ok(output) = cargo_home::bounded_stdout(rustc, std::time::Duration::from_secs(10), 4096)
     else {
-        return Some("tests keep slot temp: cannot determine the Rust host".into());
+        return Some(Outcome::kept_slot_warning("cannot determine the Rust host"));
     };
     let text = String::from_utf8_lossy(&output);
     let Some(host) = text.lines().find_map(|line| line.strip_prefix("host: ")) else {
-        return Some("tests keep slot temp: cannot determine the Rust host".into());
+        return Some(Outcome::kept_slot_warning("cannot determine the Rust host"));
     };
     #[cfg(test)]
     let exe = std::env::var_os("OXIDE_TEST_TEMP_RUNNER_EXE")
@@ -181,12 +223,12 @@ fn apply_with(
     #[cfg(not(test))]
     let exe = std::env::current_exe();
     let Ok(exe) = exe else {
-        return Some("tests keep slot temp: cannot find Oxide runner".into());
+        return Some(Outcome::kept_slot_warning("cannot find Oxide runner"));
     };
     let Some(exe) = exe.to_str().filter(|v| !v.chars().any(char::is_whitespace)) else {
-        return Some(
-            "tests keep slot temp: Oxide runner path contains whitespace or is not UTF-8".into(),
-        );
+        return Some(Outcome::kept_slot_warning(
+            "Oxide runner path contains whitespace or is not UTF-8",
+        ));
     };
     let mut targets = invocation.targets.clone();
     let mut iter = args.iter();
@@ -196,7 +238,7 @@ fn apply_with(
         }
         if arg == "--target" {
             let Some(target) = iter.next().and_then(|v| v.to_str()) else {
-                return Some("tests keep slot temp: unknown Cargo target".into());
+                return Some(Outcome::kept_slot_warning("unknown Cargo target"));
             };
             targets.push(target.to_owned());
         } else if let Some(target) = arg.to_str().and_then(|v| v.strip_prefix("--target=")) {
@@ -205,7 +247,7 @@ fn apply_with(
     }
     if let Some(target) = std::env::var_os("CARGO_BUILD_TARGET") {
         let Some(target) = target.to_str() else {
-            return Some("tests keep slot temp: unknown Cargo target".into());
+            return Some(Outcome::kept_slot_warning("unknown Cargo target"));
         };
         targets.push(target.to_owned());
     }
@@ -215,7 +257,7 @@ fn apply_with(
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         {
-            return Some("tests keep slot temp: unsupported Cargo target".into());
+            return Some(Outcome::kept_slot_warning("unsupported Cargo target"));
         }
     }
     for target in targets {
@@ -236,15 +278,7 @@ fn apply_with(
             command.env_remove(saved);
         }
     }
-    let suffix = if unusable_alias {
-        "; unusable caller temp values keep slot temp"
-    } else {
-        ""
-    };
-    Some(format!(
-        "tests inherit {}{suffix}",
-        wrapper::shown(&temp.to_string_lossy())
-    ))
+    Some(Outcome::inherited(&temp, unusable_alias))
 }
 
 #[cfg(test)]
@@ -352,10 +386,44 @@ mod tests {
         let invocation = cli::parse_leased("test", &[]).unwrap();
         let mut command = Command::new("cargo");
         let values = [Some(fixture.0.clone().into_os_string()), None, None];
-        let note = apply_with(&invocation, &chosen, &mut command, values, false).unwrap();
-        assert!(note.starts_with("tests inherit "), "{note}");
+        let outcome = apply_with(&invocation, &chosen, &mut command, values, false).unwrap();
+        assert!(outcome.note.starts_with("tests inherit "), "{outcome:?}");
+        assert_eq!(outcome.warning, None);
         assert!(command.get_envs().any(|(name, value)| runner_env(name)
             && value.is_some_and(|v| v.to_string_lossy().contains(RUNNER_ARG))));
+
+        // Actionable fallback reasons surface as default warnings.
+        let mut blocked_command = Command::new("cargo");
+        let blocked = apply_with(
+            &invocation,
+            &chosen,
+            &mut blocked_command,
+            [Some(fixture.0.clone().into_os_string()), None, None],
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            blocked.warning.as_deref(),
+            Some("tests keep slot temp: a Cargo runner is configured or cannot be ruled out")
+        );
+
+        let mut unusable_command = Command::new("cargo");
+        let unusable = apply_with(
+            &invocation,
+            &chosen,
+            &mut unusable_command,
+            [
+                Some(OsString::from("/nonexistent-oxide-tmpdir")),
+                None,
+                None,
+            ],
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            unusable.warning.as_deref(),
+            Some("tests keep slot temp: caller TMPDIR is unusable")
+        );
     }
 
     fn test_profile_dir(exe: &Path) -> Option<&Path> {
@@ -687,7 +755,7 @@ mod tests {
         let invocation = cli::parse_leased("test", &[]).unwrap();
         let mut command = Command::new("cargo");
         let missing = fixture.0.join("missing").into_os_string();
-        let note = apply_with(
+        let outcome = apply_with(
             &invocation,
             &owned,
             &mut command,
@@ -695,9 +763,16 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(note.contains("caller TMPDIR is unusable"), "{note}");
+        assert!(
+            outcome.note.contains("caller TMPDIR is unusable"),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            outcome.warning.as_deref(),
+            Some("tests keep slot temp: caller TMPDIR is unusable")
+        );
         assert!(!command.get_envs().any(|(name, _)| runner_env(name)));
-        let note = apply_with(
+        let outcome = apply_with(
             &invocation,
             &owned,
             &mut command,
@@ -705,17 +780,93 @@ mod tests {
             true,
         )
         .unwrap();
-        assert!(note.contains("Cargo runner is configured"), "{note}");
+        assert!(
+            outcome.note.contains("Cargo runner is configured"),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            outcome.warning.as_deref(),
+            Some("tests keep slot temp: a Cargo runner is configured or cannot be ruled out")
+        );
         assert!(!command.get_envs().any(|(name, _)| runner_env(name)));
-        let note = apply_with(
+        let outcome = apply_with(
             &invocation,
             &inherited,
             &mut command,
             [Some(fixture.0.clone().into_os_string()), None, None],
             false,
         );
-        assert!(note.is_none());
+        assert!(outcome.is_none());
         assert!(!command.get_envs().any(|(name, _)| runner_env(name)));
+    }
+
+    #[test]
+    fn configured_cargo_runner_warns_by_default_without_verbose() {
+        use crate::cargo_layout::support::Fixture;
+        let exe = std::env::current_exe().unwrap();
+        let fixture = Fixture::new("oxide-test-temp-runner-warning");
+        let root = &fixture.0;
+        let app = root.join("app");
+        let caller = root.join("caller");
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        std::fs::create_dir(&caller).unwrap();
+        std::fs::create_dir(root.join("home")).unwrap();
+        std::fs::write(
+            app.join("Cargo.toml"),
+            "[package]\nname='temp-runner-warn'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        std::fs::write(app.join("src/lib.rs"), "#[test] fn noop() {}\n").unwrap();
+        let mut child = Command::new(&exe);
+        child
+            .args([
+                "--exact",
+                "test_temp::tests::oxide_fixture_child",
+                "--nocapture",
+            ])
+            .current_dir(&app)
+            .env("OXIDE_TEST_TEMP_CHILD", "test")
+            .env("OXIDE_TEST_TEMP_OTHER_DEVICE", "1")
+            .env("OXIDE_TEST_HOME_FROM_ENV", "1")
+            .env_remove("OXIDE_VERBOSE")
+            .env("HOME", root.join("home"))
+            .env("OXIDE_CONFIG", root.join("config.toml"))
+            .env("OXIDE_POOL", root.join("pool"))
+            .env("OXIDE_POOL_CREATE", "1")
+            .env("OXIDE_POOL_CAP", "512MiB")
+            .env("OXIDE_TEST_INTERNAL_ROOT", root)
+            .env("TMPDIR", &caller)
+            .env("TMP", &caller)
+            .env("TEMP", &caller)
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .env_remove("CARGO_BUILD_TARGET")
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove("BARGE_WORK_DIR")
+            .env_remove("BARGE_CACHE_DIR");
+        for (name, _) in std::env::vars_os().filter(|(name, _)| runner_env(name)) {
+            child.env_remove(name);
+        }
+        child.env("CARGO_BUILD_RUNNER", "true");
+        let output = child.output().unwrap();
+        assert!(
+            output.status.success(),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(
+                "oxide: warning: tests keep slot temp: a Cargo runner is configured or cannot be ruled out"
+            ),
+            "expected default fallback warning without OXIDE_VERBOSE: {stderr}"
+        );
+        assert!(
+            !stderr.contains("oxide: detail:") && !stderr.contains("oxide: temp:"),
+            "routine verbose detail must stay hidden by default: {stderr}"
+        );
     }
 
     #[test]
