@@ -418,7 +418,7 @@ impl std::fmt::Display for LeaseError {
                 if let Some(more) = unmeasured.len().checked_sub(named.len()).filter(|n| *n > 0) {
                     write!(formatter, " and {more} more")?;
                 }
-                formatter.write_str(" are kept and never evicted on a partial walk")
+                formatter.write_str(" are kept and never evicted on a partial walk; run `oxide status --measure` to inspect or `oxide clean` to remove idle slots")
             }
             Self::HolderConflict => {
                 formatter.write_str("holder is already bound to a different lease")

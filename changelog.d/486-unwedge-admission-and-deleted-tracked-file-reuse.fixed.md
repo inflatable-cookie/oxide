@@ -1,0 +1,1 @@
+Charge unmeasured idle slots conservatively during fresh-slot admission with detailed `CapacityCharged` refusals instead of wedging the whole pool, and treat tracked files deleted in the working tree as changed content during cross-checkout warm reuse.

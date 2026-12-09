@@ -118,10 +118,13 @@ These surfaces were deliberately kept in the 2026-12-04 red-pen pass:
 3. **Conservative recovery.** Current generations recover under cooperative
    Barge holds. A newly created lock proves nothing about a legacy writer
    that never held it; uncertain legacy generations remain retained.
-4. **Finite capacity.** Admission respects the soft budget and refuses when
-   only held slots remain or capacity or ownership cannot be established. Capacity pressure
-   produces an actionable refusal and inventory; never delete active or
-   uncertain storage or consumer-retained evidence to make room.
+4. **Finite capacity.** Admission respects the soft budget, evicts measured
+   idle slots only on real observed bytes (never on a guessed size), reserves
+   soft-budget headroom for unmeasured slots while resuming bounded sizing
+   walks across admissions, and refuses with actionable detail when only held,
+   pinned, or unmeasured slots remain or when ownership cannot be established.
+   Capacity pressure produces an actionable refusal and inventory; never delete
+   active or uncertain storage or consumer-retained evidence to make room.
 5. **Private test outputs.** Local leased test runs with Oxide-managed
    placement keep `CARGO_TARGET_DIR` in the held slot. Commands that publish
    final outputs for a checkout use its shared target and output links.

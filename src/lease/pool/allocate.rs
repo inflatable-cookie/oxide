@@ -161,6 +161,13 @@ pub(in crate::lease) fn check_ample_reserve(pool: &Path, account: &Path) -> Resu
     opened.evict_for_reserve(None)
 }
 
+/// Real observed bytes and soft-budget unmeasured reserves for one admission.
+struct AdmissionCharges {
+    observed: BTreeMap<u64, u64>,
+    unmeasured_reserve: BTreeMap<u64, u64>,
+    unmeasured: Vec<UnmeasuredSlot>,
+}
+
 /// Result of probing idle compatible owned slots for a `(project, profile)` pair.
 enum IdleCompatible {
     Ready {
@@ -419,6 +426,7 @@ impl Pool {
                 root,
                 hold,
                 ceiling_victim,
+                partial_bytes,
             } => {
                 let has_compatible_owned = self.ledger.slots.iter().any(|slot| {
                     slot.is_idle()
@@ -432,6 +440,7 @@ impl Pool {
                         root,
                         hold,
                         ceiling_victim,
+                        partial_bytes,
                     };
                     if allow_retry {
                         return Ok(prelock::LockedOutcome::Retry);
@@ -452,6 +461,7 @@ impl Pool {
                         root,
                         hold,
                         ceiling_victim,
+                        partial_bytes,
                     };
                     return Err(if legacy_writer_absent(&legacy.holder) {
                         LeaseError::LegacyAdoptionPending(legacy.id)
@@ -471,6 +481,7 @@ impl Pool {
                             root,
                             hold,
                             ceiling_victim,
+                            partial_bytes,
                         };
                         return Err(error);
                     }
@@ -483,6 +494,7 @@ impl Pool {
                         root,
                         hold,
                         ceiling_victim,
+                        partial_bytes,
                     };
                     return Err(error);
                 }
@@ -493,6 +505,7 @@ impl Pool {
                     root,
                     hold,
                     ceiling_victim,
+                    partial_bytes,
                     pre_lease,
                     allow_retry,
                 )
@@ -705,25 +718,29 @@ impl Pool {
         root: barge::Root,
         hold: barge::Hold,
         ceiling_victim: Option<prelock::VictimCandidate>,
+        mut partial_bytes: BTreeMap<u64, prelock::PreparedPartial>,
         pre_lease: &mut prelock::PreLease,
         allow_retry: bool,
     ) -> Result<prelock::LockedOutcome<Leased>, LeaseError> {
         let mut stash = Some((root, hold));
-        let restore = |pre_lease: &mut prelock::PreLease,
-                       stash: &mut Option<(barge::Root, barge::Hold)>| {
-            if let Some((root, hold)) = stash.take() {
-                *pre_lease = prelock::PreLease::Fresh {
-                    root,
-                    hold,
-                    ceiling_victim: None,
-                };
-            }
-        };
+        let restore =
+            |pre_lease: &mut prelock::PreLease,
+             stash: &mut Option<(barge::Root, barge::Hold)>,
+             partial: &mut BTreeMap<u64, prelock::PreparedPartial>| {
+                if let Some((root, hold)) = stash.take() {
+                    *pre_lease = prelock::PreLease::Fresh {
+                        root,
+                        hold,
+                        ceiling_victim: None,
+                        partial_bytes: std::mem::take(partial),
+                    };
+                }
+            };
         if let Some(victim) = request.replace_slot {
             match self.retire_idle_slot(victim) {
                 Ok(kept) => self.note_eviction(kept),
                 Err(error) => {
-                    restore(pre_lease, &mut stash);
+                    restore(pre_lease, &mut stash, &mut partial_bytes);
                     return Err(error);
                 }
             }
@@ -734,64 +751,53 @@ impl Pool {
             }) {
                 Ok(prelock::LockedOutcome::Done(())) => {}
                 Ok(prelock::LockedOutcome::Retry) => {
-                    restore(pre_lease, &mut stash);
+                    restore(pre_lease, &mut stash, &mut partial_bytes);
                     return Ok(prelock::LockedOutcome::Retry);
                 }
                 Err(error) => {
-                    restore(pre_lease, &mut stash);
+                    restore(pre_lease, &mut stash, &mut partial_bytes);
                     return Err(error);
                 }
             }
         }
-        let (charges, unmeasured) = match self.admission_charges() {
-            Ok(result) => result,
-            Err(error) => {
-                restore(pre_lease, &mut stash);
-                return Err(error);
-            }
-        };
-        while self
-            .ledger
-            .slots
-            .iter()
-            .map(|slot| charges[&slot.id])
-            .fold(0, u64::saturating_add)
-            >= self.budget
+        if allow_retry
+            && partial_bytes.iter().any(|(id, obs)| {
+                self.slot(*id)
+                    .is_some_and(|slot| !obs.still_current(slot, self.backing.payload_root()))
+            })
         {
-            match self.evict_one_idle_listed(Phase::Eviction, |id| {
-                !unmeasured.iter().any(|slot| slot.slot_id == id.to_string())
-            }) {
-                Ok(Evicted::None) => {
-                    restore(pre_lease, &mut stash);
-                    return Err(LeaseError::Full);
-                }
-                Ok(Evicted::Retired) => {}
-                Ok(Evicted::KeptTrash(kept)) => self.note_eviction(Some(kept)),
-                Err(error) => {
-                    restore(pre_lease, &mut stash);
-                    return Err(error);
-                }
-            }
+            restore(pre_lease, &mut stash, &mut partial_bytes);
+            return Ok(prelock::LockedOutcome::Retry);
         }
+        let charges = self.admission_charges(&partial_bytes);
+        if let Err(error) = self.evict_for_budget(&charges) {
+            restore(pre_lease, &mut stash, &mut partial_bytes);
+            return Err(error);
+        }
+        let unmeasured = charges.unmeasured;
         let slot_id = self.ledger.next_slot;
         if slot_id == 0 {
-            restore(pre_lease, &mut stash);
+            restore(pre_lease, &mut stash, &mut partial_bytes);
             return Err(LeaseError::UnknownAccounting);
         }
         let incarnation = 1_u64;
         let lease_id = match self.mint_lease_id(slot_id, incarnation) {
             Ok(id) => id,
             Err(error) => {
-                restore(pre_lease, &mut stash);
+                restore(pre_lease, &mut stash, &mut partial_bytes);
                 return Err(error);
             }
         };
         if let Some(layout) = &request.layout {
             if !valid_slot_name(&layout.profile) {
-                restore(pre_lease, &mut stash);
+                restore(pre_lease, &mut stash, &mut partial_bytes);
                 return Err(LeaseError::InvalidInput("invalid slot profile name"));
             }
         }
+        // Defer dropping partial-observation Barge holds until after the pool
+        // lock drops so `barge::Hold::drop` never runs under the pool lock.
+        self.deferred_hold_drops
+            .extend(partial_bytes.values_mut().filter_map(|obs| obs.hold.take()));
         let (root, hold) = stash.take().expect("fresh root stashed before commit");
         let root_id = Some(root.id.clone());
         let dir = Some(root.folder.clone());
@@ -826,6 +832,7 @@ impl Pool {
                 root,
                 hold,
                 ceiling_victim: None,
+                partial_bytes: BTreeMap::new(),
             };
             return Err(error);
         }
@@ -859,23 +866,9 @@ impl Pool {
         if self.ledger.slots.len() >= MAX_SLOTS {
             admission_cost::in_phase(Phase::Eviction, || self.make_slot_room())?;
         }
-        let (charges, unmeasured) = self.admission_charges()?;
-        while self
-            .ledger
-            .slots
-            .iter()
-            .map(|slot| charges[&slot.id])
-            .fold(0, u64::saturating_add)
-            >= self.budget
-        {
-            match self.evict_one_idle_listed(Phase::Eviction, |id| {
-                !unmeasured.iter().any(|slot| slot.slot_id == id.to_string())
-            })? {
-                Evicted::None => return Err(LeaseError::Full),
-                Evicted::Retired => {}
-                Evicted::KeptTrash(kept) => self.note_eviction(Some(kept)),
-            }
-        }
+        let charges = self.admission_charges(&BTreeMap::new());
+        self.evict_for_budget(&charges)?;
+        let unmeasured = charges.unmeasured;
         let slot_id = self.ledger.next_slot;
         if slot_id == 0 {
             return Err(LeaseError::UnknownAccounting);
@@ -1023,23 +1016,46 @@ impl Pool {
         Ok(())
     }
 
-    /// Charge the ledger after count evictions. An idle slot with no verified
-    /// size could fill the entire budget by itself. Refuse before byte-pressure
-    /// eviction rather than guess its size or evict any slot on that guess.
-    /// Held rows keep the existing estimate for an in-progress build.
+    /// Charge the ledger after count evictions.
+    ///
+    /// Accounting separates real observed bytes from soft-budget reserves:
+    /// - `observed`: recorded logical bytes for measured slots, real bytes
+    ///   already counted by a partial resumable walk for partially-walked idle
+    ///   slots, and `0` for unwalked slots. Only `observed` bytes can trigger
+    ///   byte-pressure eviction of measured idle slots; no slot is ever evicted
+    ///   on a guessed size.
+    /// - `unmeasured_reserve`: a soft-budget admission reserve added on top of
+    ///   `observed` during the post-eviction headroom check. It is a soft
+    ///   admission policy (not a physical upper bound on unreadable directories;
+    ///   real free-space safety comes from the host-reserve watchdog and the
+    ///   filesystem). Unmeasured idle slots reserve `max(max_measured, budget /
+    ///   12, 1)` on top of their real partial bytes; held in-progress slots
+    ///   reserve `max(max_measured, 1)`.
     fn admission_charges(
-        &mut self,
-    ) -> Result<(BTreeMap<u64, u64>, Vec<UnmeasuredSlot>), LeaseError> {
-        let mut charges = BTreeMap::new();
+        &self,
+        partial_bytes: &BTreeMap<u64, prelock::PreparedPartial>,
+    ) -> AdmissionCharges {
+        const UNMEASURED_IDLE_RESERVE_DIVISOR: u64 = 12;
+        let mut observed = BTreeMap::new();
         let mut missing = Vec::new();
+        let mut max_measured = 0_u64;
         for slot in &self.ledger.slots {
             if let Some(record) = slot.recorded_size() {
-                charges.insert(slot.id, record.logical_bytes);
-            } else if slot.is_idle() {
-                return Err(LeaseError::Full);
+                observed.insert(slot.id, record.logical_bytes);
+                max_measured = max_measured.max(record.logical_bytes);
             } else {
+                let partial = if slot.is_idle() {
+                    partial_bytes
+                        .get(&slot.id)
+                        .filter(|obs| obs.still_current(slot, self.backing.payload_root()))
+                        .map_or(0, |obs| obs.observed_bytes)
+                } else {
+                    0
+                };
+                observed.insert(slot.id, partial);
                 missing.push((
                     slot.id,
+                    slot.is_idle(),
                     UnmeasuredSlot {
                         slot_id: slot.id.to_string(),
                         incarnation: slot.incarnation.to_string(),
@@ -1048,15 +1064,90 @@ impl Pool {
                 ));
             }
         }
-        let estimate = charges.values().copied().max().unwrap_or(0).max(1);
+        let idle_share = self.budget / UNMEASURED_IDLE_RESERVE_DIVISOR;
+        let idle_reserve = max_measured.max(idle_share).max(1);
+        let held_estimate = max_measured.max(1);
+        let mut unmeasured_reserve = BTreeMap::new();
         let unmeasured = missing
             .into_iter()
-            .map(|(id, slot)| {
-                charges.insert(id, estimate);
+            .map(|(id, is_idle, slot)| {
+                if is_idle {
+                    unmeasured_reserve.insert(id, idle_reserve);
+                } else {
+                    // Held builds in progress keep the oxide#186 estimate in
+                    // the eviction charge so idle slots can still make room
+                    // for active builds.
+                    observed.insert(id, held_estimate);
+                }
                 slot
             })
             .collect();
-        Ok((charges, unmeasured))
+        AdmissionCharges {
+            observed,
+            unmeasured_reserve,
+            unmeasured,
+        }
+    }
+
+    /// Evict measured idle slots only when real observed bytes reach the pool
+    /// budget, then verify soft-budget headroom including unmeasured-slot
+    /// reserves without evicting any slot on a guessed size.
+    fn evict_for_budget(&mut self, charges: &AdmissionCharges) -> Result<(), LeaseError> {
+        loop {
+            let observed_total = self
+                .ledger
+                .slots
+                .iter()
+                .map(|slot| charges.observed[&slot.id])
+                .fold(0_u64, u64::saturating_add);
+            if observed_total < self.budget {
+                break;
+            }
+            match self.evict_one_idle_listed(Phase::Eviction, |id| {
+                !charges
+                    .unmeasured
+                    .iter()
+                    .any(|slot| slot.slot_id == id.to_string())
+            })? {
+                Evicted::None => {
+                    return Err(if charges.unmeasured.is_empty() {
+                        LeaseError::Full
+                    } else {
+                        LeaseError::CapacityCharged {
+                            measured: Some(observed_total),
+                            limit: Some(self.budget),
+                            unmeasured: charges.unmeasured.clone(),
+                        }
+                    });
+                }
+                Evicted::Retired => {}
+                Evicted::KeptTrash(kept) => self.note_eviction(Some(kept)),
+            }
+        }
+        if !charges.unmeasured.is_empty() {
+            let total = self
+                .ledger
+                .slots
+                .iter()
+                .map(|slot| {
+                    charges.observed[&slot.id].saturating_add(
+                        charges
+                            .unmeasured_reserve
+                            .get(&slot.id)
+                            .copied()
+                            .unwrap_or(0),
+                    )
+                })
+                .fold(0_u64, u64::saturating_add);
+            if total >= self.budget {
+                return Err(LeaseError::CapacityCharged {
+                    measured: Some(total),
+                    limit: Some(self.budget),
+                    unmeasured: charges.unmeasured.clone(),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Passive status reads recorded sizes. Explicit measurement supplies the

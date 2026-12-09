@@ -11,8 +11,8 @@
 use super::{
     admission_cost, barge_label, canonical_existing_dir, check_control_writer, current_uid,
     describe_pins, ensure_private_dir, fs, legacy_writer_absent, max_barge_label_bytes,
-    observed_size, pool_storage, read_consistent_pair, read_ledger, refuse_foreign_pool_entries,
-    refuse_retired_image_pool, require_holder, split_slot_dir, valid_slot_name, BTreeMap,
+    pool_storage, read_consistent_pair, read_ledger, refuse_foreign_pool_entries,
+    refuse_retired_image_pool, require_holder, sizing, split_slot_dir, valid_slot_name, BTreeMap,
     BackingPaths, Duration, Instant, LeaseError, LeaseRequest, Ledger, MetadataExt, Path, PathBuf,
     PoolConfig, Profile, SlotPersistState, SlotRecord, ACCOUNTING_MAX_ELAPSED_MS,
     BUDGET_BACKEND_DIRECTORY_V1, MANAGED_NAME, MAX_SLOTS, SLOTS_NAME, VOLUME_BACKEND_APFS_V1,
@@ -44,6 +44,7 @@ pub(super) struct MissingIdle {
 
 /// Out-of-lock preparation for a reconciling pool open.
 pub(super) struct PreOpen {
+    pub(super) pool_root: PathBuf,
     pub(super) config: PoolConfig,
     pub(super) payload_root: PathBuf,
     pub(super) storage: Option<crate::storage::PoolStorage>,
@@ -95,6 +96,41 @@ impl PreparedSize {
     }
 }
 
+/// A real lower-bound byte count from an incomplete out-of-lock walk, bound to
+/// the exact slot generation and root identity and fenced by its exclusive
+/// Barge hold through the locked admission check so no cooperative writer can
+/// mutate the slot before the bytes are used.
+pub(super) struct PreparedPartial {
+    incarnation: u64,
+    last_lease_id: String,
+    dir: Option<String>,
+    root: Option<String>,
+    owned: bool,
+    root_identity: (u64, u64),
+    /// A recovered root's hold is already carried by `PreOpen`.
+    pub(super) hold: Option<barge::Hold>,
+    pub(super) observed_bytes: u64,
+}
+
+impl PreparedPartial {
+    pub(super) fn still_current(&self, slot: &SlotRecord, payload: &Path) -> bool {
+        if !slot.is_idle()
+            || slot.recorded_size().is_some()
+            || slot.incarnation != self.incarnation
+            || slot.last_lease_id != self.last_lease_id
+            || slot.dir != self.dir
+            || slot.root != self.root
+            || slot.owned != self.owned
+        {
+            return false;
+        }
+        let Ok(path) = slot_path_under(payload, slot.id, slot.dir.as_deref()) else {
+            return false;
+        };
+        size_root_identity(slot, &path) == Some(self.root_identity)
+    }
+}
+
 /// Out-of-lock preparation for [`managed::lease_measured`].
 pub(super) enum PreLease {
     /// A compatible idle owned slot whose Barge hold was already acquired.
@@ -113,11 +149,14 @@ pub(super) enum PreLease {
     /// preparing the next attempt's eviction and fresh root.
     RecordSizes(BTreeMap<u64, PreparedSize>),
     /// A fresh Barge root created and held out-of-lock, with an optional
-    /// pre-selected ceiling victim.
+    /// pre-selected ceiling victim and any real observed bytes from partial
+    /// resumable walks of unrecorded idle slots (bound to slot identity and
+    /// generation for under-lock revalidation).
     Fresh {
         root: barge::Root,
         hold: barge::Hold,
         ceiling_victim: Option<VictimCandidate>,
+        partial_bytes: BTreeMap<u64, PreparedPartial>,
     },
     /// Every slot at `MAX_SLOTS` was held or pinned when diagnosed out-of-lock.
     CeilingRefusal {
@@ -290,6 +329,7 @@ pub(super) fn prepare_open(root: &Path, releasing: Option<&str>) -> Option<PreOp
     }
 
     Some(PreOpen {
+        pool_root: root,
         config,
         payload_root,
         storage,
@@ -478,7 +518,7 @@ pub(super) fn prepare_lease(
     if !slots_dir.is_dir() {
         return Ok(PreLease::None);
     }
-    let sizes = prepare_sizes(request, pre_open, storage);
+    let (sizes, partial_bytes) = prepare_sizes(request, pre_open, storage);
     if !sizes.is_empty() {
         return Ok(PreLease::RecordSizes(sizes));
     }
@@ -495,6 +535,7 @@ pub(super) fn prepare_lease(
             root,
             hold,
             ceiling_victim,
+            partial_bytes,
         }),
         Err(error) => {
             let _ = storage.evict_in(None, &root.id);
@@ -524,56 +565,195 @@ fn size_root_identity(slot: &SlotRecord, path: &Path) -> Option<(u64, u64)> {
 }
 
 /// Measure unrecorded idle roots only for a fresh admission. An exclusive
-/// hold fences Barge writers from the walk through the ledger commit.
+/// hold fences Barge writers from the walk through the ledger commit (or the
+/// locked admission check for a partial observation). At most one previously
+/// timed-out slot is attempted per admission in round-robin order, and one
+/// aggregate deadline bounds the entire sizing pass; zero bytes are ever
+/// carried across separate Barge holds.
 fn prepare_sizes(
     request: &LeaseRequest,
     pre: &PreOpen,
     storage: &crate::storage::PoolStorage,
-) -> BTreeMap<u64, PreparedSize> {
+) -> (BTreeMap<u64, PreparedSize>, BTreeMap<u64, PreparedPartial>) {
     admission_cost::front::count(|sample| sample.sizing_passes += 1);
     let _phase = admission_cost::front::span(admission_cost::front::Phase::Sizing);
-    let deadline = Instant::now() + Duration::from_millis(ACCOUNTING_MAX_ELAPSED_MS);
-    pre.planned_ledger
-        .slots
-        .iter()
-        .filter(|slot| {
-            slot.is_idle()
-                && slot.recorded_size().is_none()
-                && Some(slot.id) != request.replace_slot
-        })
-        .take_while(|_| Instant::now() < deadline)
-        .filter_map(|slot| {
-            let path = slot_path_under(&pre.payload_root, slot.id, slot.dir.as_deref()).ok()?;
-            let hold = match slot.root.as_deref().filter(|_| slot.owned) {
-                Some(root)
-                    if !pre.recovered.iter().any(|rec| {
-                        rec.slot_id == slot.id
-                            && rec.incarnation == slot.incarnation
-                            && rec.root_id == root
-                            && rec.lease_id.as_deref() == Some(slot.last_lease_id.as_str())
-                    }) =>
-                {
-                    Some(storage.try_hold_once_in(slot.area_folder(), root).ok()??)
-                }
-                // Recovered roots already have a hold in `pre`.
-                _ => None,
+    #[cfg(test)]
+    let base_budget_ms = sizing::deadline_override_ms().unwrap_or(ACCOUNTING_MAX_ELAPSED_MS);
+    #[cfg(not(test))]
+    let base_budget_ms = ACCOUNTING_MAX_ELAPSED_MS;
+
+    let mut escalated = Vec::new();
+    let mut fresh_candidates = Vec::new();
+    let mut max_seq = 0_u64;
+    for slot in &pre.planned_ledger.slots {
+        if !(slot.is_idle()
+            && slot.recorded_size().is_none()
+            && Some(slot.id) != request.replace_slot)
+        {
+            continue;
+        }
+        let Ok(path) = slot_path_under(&pre.payload_root, slot.id, slot.dir.as_deref()) else {
+            continue;
+        };
+        let Some(root_identity) = size_root_identity(slot, &path) else {
+            continue;
+        };
+        let (timeouts, seq) =
+            sizing::load_escalation(&pre.pool_root, &pre.config.store_id, slot, root_identity);
+        max_seq = max_seq.max(seq);
+        if timeouts > 0 {
+            escalated.push((slot, path, root_identity, timeouts, seq));
+        } else {
+            fresh_candidates.push((slot, path, root_identity, 0_u32, 0_u64));
+        }
+    }
+    // Round-robin fairness: scan previously timed-out candidates in
+    // least-recently-attempted order, skipping any that are currently
+    // Barge-held or whose root identity changed, and select at most one
+    // available escalated slot per admission under one aggregate deadline.
+    escalated.sort_by_key(|(slot, _, _, _, seq)| (*seq, slot.id));
+    let acquire_hold = |slot: &SlotRecord| -> Option<Option<barge::Hold>> {
+        match slot.root.as_deref().filter(|_| slot.owned) {
+            Some(root)
+                if !pre.recovered.iter().any(|rec| {
+                    rec.slot_id == slot.id
+                        && rec.incarnation == slot.incarnation
+                        && rec.root_id == root
+                        && rec.lease_id.as_deref() == Some(slot.last_lease_id.as_str())
+                }) =>
+            {
+                let hold = storage.try_hold_once_in(slot.area_folder(), root).ok()??;
+                Some(Some(hold))
+            }
+            // Recovered roots already have a hold in `pre`.
+            _ => Some(None),
+        }
+    };
+
+    let mut selected = Vec::with_capacity(fresh_candidates.len() + 1);
+    let mut aggregate_budget_ms = base_budget_ms;
+    for (slot, path, root_identity, timeouts, seq) in escalated {
+        let Some(hold) = acquire_hold(slot) else {
+            continue;
+        };
+        if size_root_identity(slot, &path) != Some(root_identity) {
+            continue;
+        }
+        aggregate_budget_ms = sizing::escalated_budget_ms(timeouts, base_budget_ms);
+        selected.push((slot, path, root_identity, timeouts, seq, Some(hold)));
+        break;
+    }
+    for (slot, path, root_identity, timeouts, seq) in fresh_candidates {
+        selected.push((slot, path, root_identity, timeouts, seq, None));
+    }
+
+    let started = Instant::now();
+    let aggregate_deadline = started + Duration::from_millis(aggregate_budget_ms);
+    let total = selected.len();
+    let mut next_seq = max_seq.saturating_add(1);
+    let mut prepared = BTreeMap::new();
+    let mut partial_bytes = BTreeMap::new();
+    for (index, (slot, path, root_identity, timeouts, _seq, pre_hold)) in
+        selected.into_iter().enumerate()
+    {
+        let now = Instant::now();
+        if now >= aggregate_deadline {
+            break;
+        }
+        let remaining_slots = u32::try_from(total - index).unwrap_or(u32::MAX).max(1);
+        let remaining_ms = u64::try_from(
+            aggregate_deadline
+                .saturating_duration_since(now)
+                .as_millis(),
+        )
+        .unwrap_or(aggregate_budget_ms);
+        let slot_deadline = if timeouts > 0 {
+            aggregate_deadline
+        } else {
+            let slice_ms = remaining_ms / u64::from(remaining_slots);
+            (now + Duration::from_millis(slice_ms)).min(aggregate_deadline)
+        };
+        let hold = if let Some(hold) = pre_hold {
+            hold
+        } else {
+            let Some(hold) = acquire_hold(slot) else {
+                continue;
             };
-            let identity = || size_root_identity(slot, &path);
-            let root_identity = identity()?;
-            let record = observed_size(slot, &path, deadline)?;
-            (identity() == Some(root_identity)).then(|| {
-                (
-                    slot.id,
-                    PreparedSize {
-                        slot: slot.clone(),
+            if size_root_identity(slot, &path) != Some(root_identity) {
+                continue;
+            }
+            hold
+        };
+        let max_entries = sizing::pass_max_entries(timeouts);
+        match sizing::walk_slot_tree_fenced(&path, root_identity, slot_deadline, max_entries) {
+            sizing::WalkOutcome::Complete {
+                logical_bytes,
+                entries,
+            } => {
+                if size_root_identity(slot, &path) == Some(root_identity) {
+                    sizing::remove_escalation(&pre.pool_root, slot.id);
+                    if let Some(record) = sizing::observed_record(slot, logical_bytes, entries) {
+                        prepared.insert(
+                            slot.id,
+                            PreparedSize {
+                                slot: slot.clone(),
+                                root_identity,
+                                hold,
+                                record,
+                            },
+                        );
+                    }
+                }
+            }
+            sizing::WalkOutcome::Partial { observed_bytes } => {
+                if size_root_identity(slot, &path) == Some(root_identity) {
+                    sizing::save_escalation(
+                        &pre.pool_root,
+                        &pre.config.store_id,
+                        slot,
                         root_identity,
-                        hold,
-                        record,
-                    },
-                )
-            })
-        })
-        .collect()
+                        timeouts.saturating_add(1),
+                        next_seq,
+                    );
+                    next_seq = next_seq.saturating_add(1);
+                    if observed_bytes > 0 {
+                        partial_bytes.insert(
+                            slot.id,
+                            PreparedPartial {
+                                incarnation: slot.incarnation,
+                                last_lease_id: slot.last_lease_id.clone(),
+                                dir: slot.dir.clone(),
+                                root: slot.root.clone(),
+                                owned: slot.owned,
+                                root_identity,
+                                hold,
+                                observed_bytes,
+                            },
+                        );
+                    }
+                }
+            }
+            sizing::WalkOutcome::Unreadable { observed_bytes } => {
+                sizing::remove_escalation(&pre.pool_root, slot.id);
+                if size_root_identity(slot, &path) == Some(root_identity) && observed_bytes > 0 {
+                    partial_bytes.insert(
+                        slot.id,
+                        PreparedPartial {
+                            incarnation: slot.incarnation,
+                            last_lease_id: slot.last_lease_id.clone(),
+                            dir: slot.dir.clone(),
+                            root: slot.root.clone(),
+                            owned: slot.owned,
+                            root_identity,
+                            hold,
+                            observed_bytes,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    (prepared, partial_bytes)
 }
 
 /// Release any out-of-lock hold or unused fresh root **after** the pool lock
