@@ -744,14 +744,7 @@ mod tests {
             lease_id: "lease".into(),
         };
         let owned = child_temp::choose_with(None, &pool, &slot, &identity, usize::MAX).unwrap();
-        let inherited = child_temp::choose_with(
-            Some(fixture.0.clone().into_os_string()),
-            &pool,
-            &slot,
-            &identity,
-            usize::MAX,
-        )
-        .unwrap();
+        let inherited = child_temp::Chosen::Inherited(std::fs::canonicalize(&fixture.0).unwrap());
         let invocation = cli::parse_leased("test", &[]).unwrap();
         let mut command = Command::new("cargo");
         let missing = fixture.0.join("missing").into_os_string();

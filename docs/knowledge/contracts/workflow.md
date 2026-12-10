@@ -1164,8 +1164,14 @@ Before any writer starts, a leased command decides
 once for its whole child tree:
 
 - An inherited `TMPDIR` is kept, as its canonical path, when it is an existing
-  directory this user can write on the same device as the selected pool's payload.
-  Oxide creates nothing in it and never cleans it.
+  directory this user can write on neither the root filesystem nor the account-home
+  filesystem. Root covers the boot filesystem; account home also covers macOS's
+  separate data volume and a separate Linux home filesystem. If either device
+  cannot be identified, Oxide uses slot scratch. This device check is a
+  conservative proxy for internal storage, not physical-drive detection. Oxide
+  creates nothing in the inherited directory and never cleans it.
+  Cargo and rustc have no Oxide-imposed same-device temp requirement; the
+  session broker's short-socket fallback handles long inherited paths.
 - Otherwise the command gets one Oxide-owned `0700` directory, `<slot>/scratch`,
   removed at release. Its marker is bound to the slot's incarnation. A later lease
   of the same slot reconciles it. Any other leftover is kept and reported.
