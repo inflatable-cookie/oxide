@@ -250,8 +250,9 @@ operator instruction; the general lean reset is not deletion authority.
   controls exist only in debug builds; any other build refuses them.
 - **Temporary files off the internal drive:** a leased command's children
   (tests, run programs, build scripts, `oxide exec` tools) put temporary files
-  off the root and account-home filesystems. An inherited `TMPDIR` is kept,
-  as its canonical directory, when it is writable and on neither filesystem;
+  on the selected pool or a caller-chosen external filesystem. A writable
+  inherited `TMPDIR` is kept as its canonical directory when it is on the pool
+  device or on neither the root nor account-home filesystem;
   external owners retain cleanup of their inherited paths and Oxide never
   writes to or removes one. Otherwise Oxide owns one short per-command
   directory inside the slot, removed at release after writer closure; a `run`

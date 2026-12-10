@@ -4,7 +4,8 @@
 //! One rule decides the whole child tree's temporary directory:
 //!
 //! - an inherited `TMPDIR` that canonically resolves to an existing,
-//!   user-writable directory off the root and account-home devices is
+//!   user-writable directory on the pool device or off the root and account-home
+//!   devices is
 //!   retained for every child as that **canonical** directory, and nothing of
 //!   Oxide's is created or cleaned;
 //! - otherwise the command gets one Oxide-owned directory inside the held
@@ -164,18 +165,18 @@ pub(crate) fn choose(
     if std::env::var_os("OXIDE_TEST_TEMP_INTERNAL_DEVICE").is_some() {
         // Only this test build models an internal device; all filesystem
         // operations still use the real pool device under task scratch.
-        let device = inherited
-            .as_deref()
-            .and_then(|value| fs::metadata(value).ok())
-            .map(|meta| meta.dev());
+        let simulated = fs::metadata(pool)
+            .map_err(|error| error.to_string())?
+            .dev()
+            .wrapping_add(1);
         return choose_for_device(
             inherited,
             pool,
             slot,
             identity,
             4096,
-            device.map(|dev| [dev, dev]),
-            MetadataExt::dev,
+            Some([simulated; 2]),
+            |_| simulated,
         );
     }
     choose_with(inherited, pool, slot, identity, MAX_SCRATCH_PATH_BYTES)
@@ -214,8 +215,8 @@ fn choose_for_device(
     let pool_dev = fs::metadata(pool)
         .map_err(|error| format!("cannot read the selected pool {}: {error}", pool.display()))?
         .dev();
-    if let (Some(value), Some(internal)) = (inherited, internal) {
-        if let Some(canonical) = inheritable_with(&value, &internal, device_of) {
+    if let Some(value) = inherited {
+        if let Some(canonical) = inheritable_with(&value, pool_dev, internal, device_of) {
             return Ok(Chosen::Inherited(canonical));
         }
     }
@@ -223,17 +224,19 @@ fn choose_for_device(
 }
 
 /// The inherited directory to keep, resolved canonically, when it is an
-/// existing directory this user can write outside the internal devices. The
-/// canonical form is what children are given, so a relative or symlinked
+/// existing directory this user can write on the pool device or outside the
+/// internal devices. The canonical form is what children are given, so a
+/// relative or symlinked
 /// `TMPDIR` can never be re-resolved against a child's own working
 /// directory. No prefix comparison, no mount mutation.
-fn inheritable(value: &OsStr, internal: &[u64; 2]) -> Option<PathBuf> {
-    inheritable_with(value, internal, MetadataExt::dev)
+fn inheritable(value: &OsStr, pool_dev: u64, internal: Option<[u64; 2]>) -> Option<PathBuf> {
+    inheritable_with(value, pool_dev, internal, MetadataExt::dev)
 }
 
 fn inheritable_with(
     value: &OsStr,
-    internal: &[u64; 2],
+    pool_dev: u64,
+    internal: Option<[u64; 2]>,
     device_of: impl Fn(&fs::Metadata) -> u64,
 ) -> Option<PathBuf> {
     if value.is_empty() {
@@ -241,12 +244,15 @@ fn inheritable_with(
     }
     let canonical = fs::canonicalize(value).ok()?;
     let meta = fs::metadata(&canonical).ok()?;
-    (meta.is_dir() && !internal.contains(&device_of(&meta)) && writable(&canonical))
-        .then_some(canonical)
+    let dev = device_of(&meta);
+    (meta.is_dir()
+        && (dev == pool_dev || internal.is_some_and(|devices| !devices.contains(&dev)))
+        && writable(&canonical))
+    .then_some(canonical)
 }
 // Root covers the boot filesystem; the account home covers macOS's separate
 // data volume and Linux systems with a separate home filesystem. If either
-// cannot be identified, conservatively use slot scratch.
+// cannot be identified, only the same-device rule can retain caller temp.
 pub(crate) fn internal_devices() -> Option<[u64; 2]> {
     let root = fs::metadata("/").ok()?.dev();
     let home = crate::config::passwd_home().ok()?;
@@ -808,8 +814,12 @@ fn remove_contents(dir: &Dir, dev: u64, label: &std::path::Path) -> Result<(), S
 }
 
 /// The temp decision for status, without creating anything.
-pub(crate) fn describe(inherited: Option<&OsStr>, internal: Option<[u64; 2]>) -> String {
-    match internal.and_then(|devices| inherited.and_then(|value| inheritable(value, &devices))) {
+pub(crate) fn describe(
+    inherited: Option<&OsStr>,
+    pool_dev: u64,
+    internal: Option<[u64; 2]>,
+) -> String {
+    match inherited.and_then(|value| inheritable(value, pool_dev, internal)) {
         Some(path) => format!(
             "temp: inherited {}",
             wrapper::shown(&path.to_string_lossy())
@@ -1030,7 +1040,7 @@ mod tests {
         let slot = Fixture::slot(&pool);
         let caller = fixture.0.join("caller");
         fs::create_dir(&caller).expect("caller");
-        let dev = device(&caller);
+        let dev = device(&pool).wrapping_add(1);
         for internal in [Some([dev, u64::MAX]), Some([u64::MAX, dev]), None] {
             let chosen = choose_for_device(
                 Some(caller.clone().into_os_string()),
@@ -1039,7 +1049,7 @@ mod tests {
                 &identity("1", "lease-a"),
                 4096,
                 internal,
-                MetadataExt::dev,
+                |_| dev,
             )
             .expect("choice");
             assert!(
@@ -1053,6 +1063,32 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    #[test]
+    fn internal_pool_keeps_usable_same_device_temp_even_when_internal_is_unknown() {
+        let fixture = Fixture::new("internal-pool");
+        let pool = fixture.pool();
+        let slot = Fixture::slot(&pool);
+        let caller = fixture.0.join("caller");
+        fs::create_dir(&caller).expect("caller");
+        let dev = device(&pool);
+        for internal in [Some([dev, dev]), None] {
+            let chosen = choose_for_device(
+                Some(caller.clone().into_os_string()),
+                &pool,
+                &slot,
+                &identity("1", "lease-a"),
+                MAX_SCRATCH_PATH_BYTES,
+                internal,
+                MetadataExt::dev,
+            )
+            .expect("same-device temp does not need owned scratch");
+            assert!(
+                matches!(chosen, Chosen::Inherited(path) if path == fs::canonicalize(&caller).unwrap())
+            );
+            assert!(!slot.join(SCRATCH_NAME).exists());
+        }
     }
 
     #[test]
@@ -1095,7 +1131,7 @@ mod tests {
         let link = fixture.0.join("link");
         std::os::unix::fs::symlink(&real, &link).expect("symlink");
         assert_eq!(
-            inheritable(link.as_os_str(), &[u64::MAX; 2]),
+            inheritable(link.as_os_str(), u64::MAX, Some([u64::MAX; 2])),
             Some(fs::canonicalize(&real).expect("canonical"))
         );
         let chosen = pick(
@@ -1120,7 +1156,7 @@ mod tests {
         let path = pool.join("write-only");
         fs::create_dir(&path).expect("directory");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o200)).expect("chmod");
-        let result = inheritable(path.as_os_str(), &[u64::MAX; 2]);
+        let result = inheritable(path.as_os_str(), u64::MAX, Some([u64::MAX; 2]));
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("restore");
         assert_eq!(result, Some(fs::canonicalize(path).unwrap()));
     }
@@ -1130,22 +1166,32 @@ mod tests {
         let fixture = Fixture::new("replaced");
         let pool = fixture.pool();
         let slot = Fixture::slot(&pool);
-        assert_eq!(inheritable(OsStr::new(""), &[u64::MAX; 2]), None);
         assert_eq!(
-            inheritable(&pool.join("missing").into_os_string(), &[u64::MAX; 2]),
+            inheritable(OsStr::new(""), u64::MAX, Some([u64::MAX; 2])),
             None
         );
         assert_eq!(
-            inheritable(OsStr::new("relative/tmp"), &[u64::MAX; 2]),
+            inheritable(
+                &pool.join("missing").into_os_string(),
+                u64::MAX,
+                Some([u64::MAX; 2])
+            ),
+            None
+        );
+        assert_eq!(
+            inheritable(OsStr::new("relative/tmp"), u64::MAX, Some([u64::MAX; 2])),
             None
         );
         let file = pool.join("not-a-dir");
         fs::write(&file, b"file").expect("file");
-        assert_eq!(inheritable(file.as_os_str(), &[u64::MAX; 2]), None);
+        assert_eq!(
+            inheritable(file.as_os_str(), u64::MAX, Some([u64::MAX; 2])),
+            None
+        );
         let closed = fixture.0.join("closed");
         fs::create_dir_all(&closed).expect("closed");
         fs::set_permissions(&closed, fs::Permissions::from_mode(0o500)).expect("chmod");
-        let unwritable = inheritable(closed.as_os_str(), &[u64::MAX; 2]);
+        let unwritable = inheritable(closed.as_os_str(), u64::MAX, Some([u64::MAX; 2]));
         fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).expect("chmod");
         assert_eq!(
             unwritable, None,
@@ -1153,7 +1199,10 @@ mod tests {
         );
         let escaped = fixture.0.join("escaped");
         std::os::unix::fs::symlink(pool.join("absent"), &escaped).expect("symlink");
-        assert_eq!(inheritable(escaped.as_os_str(), &[u64::MAX; 2]), None);
+        assert_eq!(
+            inheritable(escaped.as_os_str(), u64::MAX, Some([u64::MAX; 2])),
+            None
+        );
         for value in [
             pool.join("missing").into_os_string(),
             OsString::from("relative/tmp"),
@@ -1338,7 +1387,11 @@ mod tests {
         let inherited = pool.join("effigy-run");
         fs::create_dir_all(&inherited).expect("inherited");
         assert_eq!(
-            describe(Some(inherited.as_os_str()), Some([u64::MAX; 2])),
+            describe(
+                Some(inherited.as_os_str()),
+                device(&pool),
+                Some([u64::MAX; 2])
+            ),
             format!(
                 "temp: inherited {}",
                 wrapper::shown(
@@ -1349,8 +1402,11 @@ mod tests {
             )
         );
         assert_eq!(fs::read_dir(&inherited).expect("read").count(), 0);
-        assert!(describe(None, Some([u64::MAX; 2])).starts_with("temp: oxide"));
-        assert!(describe(Some(OsStr::new("")), Some([u64::MAX; 2])).starts_with("temp: oxide"));
+        assert!(describe(None, device(&pool), Some([u64::MAX; 2])).starts_with("temp: oxide"));
+        assert!(
+            describe(Some(OsStr::new("")), device(&pool), Some([u64::MAX; 2]))
+                .starts_with("temp: oxide")
+        );
     }
 
     #[test]

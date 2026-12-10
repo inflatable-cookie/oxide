@@ -7,6 +7,7 @@ use crate::{
 };
 use oxide_storage::lease::{AccountingCoverage, PoolStatus, SlotOccupancy};
 use std::ffi::OsString;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -323,7 +324,7 @@ fn temp_line(
     measured: bool,
 ) -> String {
     if !measured {
-        return "temp: chosen per leased command (a writable inherited TMPDIR off the root and account-home devices, else owned per-command scratch in the slot); --measure names it".to_owned();
+        return "temp: chosen per leased command (a writable inherited TMPDIR on the pool device or off the root and account-home devices, else owned per-command scratch in the slot); --measure names it".to_owned();
     }
     let selected = match removable {
         Some(status) if reason.is_none() => status.recorded.as_ref().ok(),
@@ -331,8 +332,9 @@ fn temp_line(
     };
     let store = selected.unwrap_or(internal);
     match std::fs::metadata(&store.payload) {
-        Ok(_) => child_temp::describe(
+        Ok(meta) => child_temp::describe(
             std::env::var_os("TMPDIR").as_deref(),
+            meta.dev(),
             child_temp::internal_devices(),
         ),
         Err(error) => format!(
