@@ -332,6 +332,7 @@ pub(crate) struct Entry {
     pub(crate) uid: u32,
     pub(crate) dir: bool,
     pub(crate) regular: bool,
+    pub(crate) symlink: bool,
 }
 
 /// Open flags for a directory handle: a link at the last component is refused.
@@ -386,6 +387,7 @@ impl Dir {
             uid: stat.st_uid,
             dir: stat.st_mode & libc::S_IFMT == libc::S_IFDIR,
             regular: stat.st_mode & libc::S_IFMT == libc::S_IFREG,
+            symlink: stat.st_mode & libc::S_IFMT == libc::S_IFLNK,
         })
     }
 

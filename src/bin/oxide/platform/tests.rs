@@ -454,6 +454,7 @@ struct Setup<'a> {
     outer_ended: &'a (dyn Fn() -> bool + Sync),
     environment: Vec<(OsString, OsString)>,
     open_pool: Option<&'a dyn Fn() -> Result<Selected, String>>,
+    output_store: Option<&'a dyn Fn() -> Result<Option<crate::store::Store>, String>>,
     probe: &'a dyn RemoteStateProbe,
     display_lock: Option<&'a dyn DisplayLock>,
     clock: &'a (dyn Fn() -> Instant + Sync),
@@ -470,6 +471,7 @@ impl<'a> Setup<'a> {
             outer_ended: &|| false,
             environment: Vec::new(),
             open_pool: None,
+            output_store: None,
             probe: &NoRemoteStateProbe,
             display_lock: None,
             clock: &Instant::now,
@@ -479,6 +481,14 @@ impl<'a> Setup<'a> {
 
     fn in_directory(mut self, cwd: &Path) -> Self {
         self.cwd = Some(cwd.to_path_buf());
+        self
+    }
+
+    fn with_output_store(
+        mut self,
+        output_store: &'a dyn Fn() -> Result<Option<crate::store::Store>, String>,
+    ) -> Self {
+        self.output_store = Some(output_store);
         self
     }
 
@@ -510,7 +520,7 @@ impl<'a> Setup<'a> {
                 outer_ended: self.outer_ended,
                 nested: false,
                 open_pool: self.open_pool,
-                output_store: &|| Ok(None),
+                output_store: self.output_store.unwrap_or(&|| Ok(None)),
                 probe: Some(self.probe),
                 display_lock: self.display_lock,
                 clock: self.clock,
@@ -5344,4 +5354,132 @@ fn misplaced_cross_build_is_an_ordinary_refusal_even_when_the_host_matches() {
     );
     assert!(!ran.stderr.contains("running locally"), "{}", ran.stderr);
     assert_eq!(fixture.leases(), 0);
+}
+
+#[test]
+fn a_platform_cross_build_publishes_into_converted_root_checkout_cross_target_link() {
+    use barge::run::OutputStatus::Collected;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    const TARGET: &str = "aarch64-unknown-linux-gnu";
+    let fixture = Fixture::new();
+    fixture.write(".gitignore", "ignored.txt\n/target\n/.oxide-outputs/\n");
+    fixture.write("src/main.rs", "fn main() {}\n");
+    fixture.commit();
+    fixture.machine(FOREIGN);
+
+    let pool_dir = fixture.root.join("pool");
+    let pool = crate::store::Store::for_tests(&pool_dir);
+    let registration = crate::removable::Registration {
+        payload_dir: "oxide-pool".to_owned(),
+        outputs_dir: "oxide-outputs".to_owned(),
+        version: crate::removable::REGISTRATION_VERSION,
+        mount_point: fixture.root.join("absent-volume"),
+        volume_uuid: "11111111-2222-3333-4444-555555555555".to_owned(),
+        container_uuid: "66666666-7777-8888-9999-000000000000".to_owned(),
+        reserve_bytes: 1,
+        cap_bytes: 1 << 30,
+        quota_bytes: None,
+        capacity_bytes: None,
+        registered_ms: 1,
+        mode: crate::removable::DriveMode::Permanent,
+    };
+    let reg_path = pool.control().join("removable.json");
+    std::fs::write(&reg_path, serde_json::to_vec(&registration).unwrap()).unwrap();
+    std::fs::set_permissions(&reg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        crate::outputs::adopt_checkout_for_tests(&pool, &fixture.repo).unwrap(),
+        0
+    );
+
+    let open_store = || Ok(Some(crate::store::Store::for_tests(&pool_dir)));
+
+    // First remote cross build on the converted checkout: creates the new
+    // cross-target member link into the owned root and publishes there.
+    let mut fake = Fake::exits(0);
+    fake.artifacts = vec![(Collected, b"first-cross"), (Collected, b"1")];
+    let ran = Setup::new(&fake).with_output_store(&open_store).run(
+        &fixture,
+        &invocation(
+            "build",
+            &[
+                "--platform",
+                FOREIGN,
+                "--release",
+                "--target",
+                TARGET,
+                "--glibc",
+                "2.35",
+                "--bin",
+                "app",
+            ],
+        ),
+    );
+    assert_eq!(ran.code(), 0, "{}", ran.stderr);
+    let owned_dir = fixture
+        .repo
+        .join(".oxide-outputs/local")
+        .join(TARGET)
+        .join("release");
+    let link = fixture.repo.join("target").join(TARGET).join("release");
+    assert_eq!(std::fs::read_link(&link).unwrap(), owned_dir);
+    let binary = owned_dir.join("app");
+    assert_eq!(std::fs::read(&binary).unwrap(), b"first-cross");
+    assert_eq!(
+        std::fs::metadata(&binary).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+
+    // Second remote cross build with the cross-target member link already in
+    // place: publishes through the existing owned link without ENOTDIR.
+    let mut fake = Fake::exits(0);
+    fake.artifacts = vec![(Collected, b"second-cross"), (Collected, b"1")];
+    let ran = Setup::new(&fake).with_output_store(&open_store).run(
+        &fixture,
+        &invocation(
+            "build",
+            &[
+                "--platform",
+                FOREIGN,
+                "--release",
+                "--target",
+                TARGET,
+                "--glibc",
+                "2.35",
+                "--bin",
+                "app",
+            ],
+        ),
+    );
+    assert_eq!(ran.code(), 0, "{}", ran.stderr);
+    assert_eq!(std::fs::read(&binary).unwrap(), b"second-cross");
+
+    // Foreign symlink at another cross-target member refuses clearly without
+    // following it or returning a bare ENOTDIR.
+    let foreign = fixture.root.join("foreign");
+    std::fs::create_dir(&foreign).unwrap();
+    let foreign_link = fixture.repo.join("target/x86_64-unknown-linux-gnu/release");
+    std::fs::create_dir_all(foreign_link.parent().unwrap()).unwrap();
+    symlink(&foreign, &foreign_link).unwrap();
+    let mut fake = Fake::exits(0);
+    fake.artifacts = vec![(Collected, b"blocked"), (Collected, b"1")];
+    let ran = Setup::new(&fake).with_output_store(&open_store).run(
+        &fixture,
+        &invocation(
+            "build",
+            &[
+                "--platform",
+                FOREIGN,
+                "--release",
+                "--target",
+                "x86_64-unknown-linux-gnu",
+                "--bin",
+                "app",
+            ],
+        ),
+    );
+    assert_eq!(ran.code(), 1, "{}", ran.stderr);
+    assert!(ran.stderr.contains("symlink"), "{}", ran.stderr);
+    assert!(!ran.stderr.contains("Not a directory"), "{}", ran.stderr);
+    assert!(!foreign.join("app").exists());
 }
