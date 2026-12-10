@@ -88,7 +88,7 @@ pub const TEST_HOME_FROM_ENV: &str = "OXIDE_TEST_HOME_FROM_ENV";
 
 /// The account's real home directory from its passwd entry, looked up once
 /// per process so every resolution in one invocation sees the same fact.
-fn passwd_home() -> Result<OsString, String> {
+pub(crate) fn passwd_home() -> Result<OsString, String> {
     static HOME: std::sync::OnceLock<Result<OsString, String>> = std::sync::OnceLock::new();
     HOME.get_or_init(lookup_passwd_home).clone()
 }

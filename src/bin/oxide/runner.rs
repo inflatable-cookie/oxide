@@ -1141,8 +1141,8 @@ fn prepare_primary_command(
     }
     let zigbuild_cache_bypassed = apply_exec_zigbuild_cache(invocation, &mut cargo);
     // Where this command's children put temporary files (oxide#136): an
-    // inherited `TMPDIR` that is a writable directory on the selected pool's
-    // own device is kept for every child; otherwise the command gets one
+    // inherited `TMPDIR` that is a writable directory on the pool device or
+    // off the root and account-home devices is kept for every child; otherwise the command gets one
     // Oxide-owned directory inside the held slot. The choice is made before
     // any writer starts and published through the shared child environment.
     // The slot directory is the build directory's parent; a command whose

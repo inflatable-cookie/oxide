@@ -324,7 +324,7 @@ fn temp_line(
     measured: bool,
 ) -> String {
     if !measured {
-        return "temp: chosen per leased command (an inherited TMPDIR only on the selected pool's volume, else owned per-command scratch in the slot); --measure names it".to_owned();
+        return "temp: chosen per leased command (a writable inherited TMPDIR on the pool device or off the root and account-home devices, else owned per-command scratch in the slot); --measure names it".to_owned();
     }
     let selected = match removable {
         Some(status) if reason.is_none() => status.recorded.as_ref().ok(),
@@ -332,7 +332,11 @@ fn temp_line(
     };
     let store = selected.unwrap_or(internal);
     match std::fs::metadata(&store.payload) {
-        Ok(meta) => child_temp::describe(std::env::var_os("TMPDIR").as_deref(), meta.dev()),
+        Ok(meta) => child_temp::describe(
+            std::env::var_os("TMPDIR").as_deref(),
+            meta.dev(),
+            child_temp::internal_devices(),
+        ),
         Err(error) => format!(
             "temp: unknown (cannot read {}: {error})",
             store.payload.display()

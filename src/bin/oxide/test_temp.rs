@@ -667,7 +667,7 @@ mod tests {
                 ])
                 .current_dir(&app)
                 .env("OXIDE_TEST_TEMP_CHILD", mode)
-                .env("OXIDE_TEST_TEMP_OTHER_DEVICE", "1")
+                .env("OXIDE_TEST_TEMP_INTERNAL_DEVICE", "1")
                 .env("OXIDE_TEST_TEMP_RUNNER_EXE", &runner_exe)
                 .env("OXIDE_TEST_HOME_FROM_ENV", "1")
                 .env("OXIDE_VERBOSE", "1")
@@ -744,14 +744,7 @@ mod tests {
             lease_id: "lease".into(),
         };
         let owned = child_temp::choose_with(None, &pool, &slot, &identity, usize::MAX).unwrap();
-        let inherited = child_temp::choose_with(
-            Some(fixture.0.clone().into_os_string()),
-            &pool,
-            &slot,
-            &identity,
-            usize::MAX,
-        )
-        .unwrap();
+        let inherited = child_temp::Chosen::Inherited(std::fs::canonicalize(&fixture.0).unwrap());
         let invocation = cli::parse_leased("test", &[]).unwrap();
         let mut command = Command::new("cargo");
         let missing = fixture.0.join("missing").into_os_string();
@@ -826,7 +819,7 @@ mod tests {
             ])
             .current_dir(&app)
             .env("OXIDE_TEST_TEMP_CHILD", "test")
-            .env("OXIDE_TEST_TEMP_OTHER_DEVICE", "1")
+            .env("OXIDE_TEST_TEMP_INTERNAL_DEVICE", "1")
             .env("OXIDE_TEST_HOME_FROM_ENV", "1")
             .env_remove("OXIDE_VERBOSE")
             .env("HOME", root.join("home"))
