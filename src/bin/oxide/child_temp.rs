@@ -150,7 +150,7 @@ impl Chosen {
 /// Choose the child temporary directory for one leased command, or refuse.
 ///
 /// `inherited` is the caller's `TMPDIR`, `pool` the selected pool's payload
-/// root (its device is the pool's) and `slot` the held slot directory. There
+/// root (used to validate owned scratch) and `slot` the held slot directory. There
 /// is no third answer on purpose: a command whose children can be given
 /// neither qualified directory refuses before it spawns, rather than quietly
 /// leaving them on the machine default this decision rejected.
@@ -161,7 +161,7 @@ pub(crate) fn choose(
     identity: &Identity,
 ) -> Result<Chosen, String> {
     #[cfg(test)]
-    if std::env::var_os("OXIDE_TEST_TEMP_OTHER_DEVICE").is_some() {
+    if std::env::var_os("OXIDE_TEST_TEMP_INTERNAL_DEVICE").is_some() {
         // Only this test build models an internal device; all filesystem
         // operations still use the real pool device under task scratch.
         let device = inherited
@@ -175,7 +175,7 @@ pub(crate) fn choose(
             identity,
             4096,
             device.map(|dev| [dev, dev]),
-            |meta| meta.dev(),
+            MetadataExt::dev,
         );
     }
     choose_with(inherited, pool, slot, identity, MAX_SCRATCH_PATH_BYTES)
@@ -198,7 +198,7 @@ pub(crate) fn choose_with(
         identity,
         bound,
         internal_devices(),
-        |meta| meta.dev(),
+        MetadataExt::dev,
     )
 }
 
@@ -228,7 +228,7 @@ fn choose_for_device(
 /// `TMPDIR` can never be re-resolved against a child's own working
 /// directory. No prefix comparison, no mount mutation.
 fn inheritable(value: &OsStr, internal: &[u64; 2]) -> Option<PathBuf> {
-    inheritable_with(value, internal, |meta| meta.dev())
+    inheritable_with(value, internal, MetadataExt::dev)
 }
 
 fn inheritable_with(
@@ -807,8 +807,7 @@ fn remove_contents(dir: &Dir, dev: u64, label: &std::path::Path) -> Result<(), S
     }
 }
 
-/// The status line for the selected pool's device, without creating
-/// anything: the decision `choose` would make for a leased command there.
+/// The temp decision for status, without creating anything.
 pub(crate) fn describe(inherited: Option<&OsStr>, internal: Option<[u64; 2]>) -> String {
     match internal.and_then(|devices| inherited.and_then(|value| inheritable(value, &devices))) {
         Some(path) => format!(
@@ -879,7 +878,7 @@ mod tests {
             identity,
             4096,
             Some([u64::MAX; 2]),
-            |meta| meta.dev(),
+            MetadataExt::dev,
         )
     }
 
@@ -906,7 +905,7 @@ mod tests {
             identity,
             MAX_SCRATCH_PATH_BYTES,
             Some([u64::MAX; 2]),
-            |meta| meta.dev(),
+            MetadataExt::dev,
         )
     }
 
@@ -1017,6 +1016,14 @@ mod tests {
     }
 
     #[test]
+    fn internal_devices_cover_root_and_passwd_home() {
+        let devices = internal_devices().expect("root and passwd home devices");
+        assert!(devices.contains(&device(std::path::Path::new("/"))));
+        let home = crate::config::passwd_home().expect("passwd home");
+        assert!(devices.contains(&device(std::path::Path::new(&home))));
+    }
+
+    #[test]
     fn internal_or_unknown_devices_replace_inherited_temp() {
         let fixture = Fixture::new("internal-device");
         let pool = fixture.pool();
@@ -1032,7 +1039,7 @@ mod tests {
                 &identity("1", "lease-a"),
                 4096,
                 internal,
-                |meta| meta.dev(),
+                MetadataExt::dev,
             )
             .expect("choice");
             assert!(
