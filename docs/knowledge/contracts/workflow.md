@@ -191,18 +191,24 @@ it as it refuses an unstamped build, and the installer's checks are unchanged.
   `--profile dev`.
 - External tools receive the default quick recipe through the inherited `dev`
   settings. Use `oxide nextest run` for that.
-- A `nextest run` Oxide can see shares the slot class with `oxide test` under
-  the same profile: `oxide nextest run` with no `--cargo-profile`, or with
+- A building `nextest` invocation Oxide can see shares the slot class with
+  `oxide test` under the same profile: `oxide nextest run|list|archive`
+  (directly, with global options before the subcommand, or as
+  `oxide exec -- cargo nextest …`) with no `--cargo-profile`, or with
   `--cargo-profile dev|test|release|bench`, `-r`/`--release` (which selects
-  the release profile), and `oxide exec -- cargo nextest run` in the same
-  shape, resolve the effective incremental setting the same way `test` does
-  (the same `--config`, config-file and environment layers, with
-  `CARGO_INCREMENTAL` winning). A run that selects configuration Oxide
-  cannot model keeps the unknown-setting slot: `--cargo-profile` naming any
-  other profile, `--release` combined with `--cargo-profile`, an explicit
-  nextest profile (`--profile`/`-P` or `NEXTEST_PROFILE`), or an explicit
-  nextest config file (`--config-file`, or `--user-config-file` naming a
-  file). Every other external tool keeps its unknown-setting slot.
+  the release profile), resolves the effective incremental setting the same
+  way `test` does (the same `--config`, config-file and environment layers,
+  with `CARGO_INCREMENTAL` winning). The nextest profile
+  (`--profile`/`-P` or `NEXTEST_PROFILE`) and the nextest config files
+  (`--config-file`, `--user-config-file`, `--tool-config-file`) never change
+  the slot: they select test-execution settings only, because nextest's
+  repository-configuration schema has no Cargo build setting — its profile
+  keys cover filters, timeouts, retries, thread counts, reporting, archive
+  includes, scripts and test groups, and the build is chosen by
+  `--cargo-profile` alone (oxide#491). A run that selects configuration
+  Oxide cannot model keeps the unknown-setting slot: `--cargo-profile`
+  naming any other profile, or `--release` combined with `--cargo-profile`.
+  Every other external tool keeps its unknown-setting slot.
 - Cargo's own `--profile debug` is not Oxide's `debug`. A tool argument such as
   `--cargo-profile debug` passes through and selects Cargo's profile. On Cargo
   1.97.1 and 1.98.1 Cargo itself rejects `--profile debug`; on Cargo 1.99.1 and
@@ -254,9 +260,11 @@ At the project slot cap, Oxide first prefers taking over an idle compatible slot
 - **Incremental:** `CARGO_INCREMENTAL`, then Cargo's build and profile
   configuration, determines the setting. The recipe default has an empty
   discriminator; the opposite setting and an unknown setting have separate
-  discriminators. A modelable `nextest run` resolves like `test`, so it agrees
-  with check and clippy when the effective test and dev settings agree. A
-  genuine difference or an unmodelled external tool stays separate.
+  discriminators. A modelable building `nextest` invocation (`run`, `list`
+  or `archive`, with any nextest profile or config file) resolves like
+  `test`, so it agrees with check and clippy when the effective test and dev
+  settings agree. A genuine difference or an unmodelled external tool stays
+  separate.
 - **Destination:** an unconverted or detached checkout adds no destination.
   An owned whole-target root keys its nonce, kind, path, volume and generation;
   a profile layout keys those facts and each declared member, or `real` plus
@@ -512,7 +520,8 @@ other threads counts only while the command waits for it.
    `run`, `test` and `bench`, `exec`, `nextest run`/`r`, `llvm-cov`'s default,
    `test`, `run` and `nextest`, and `miri run`/`test`; `build` for known
    compilation commands and reporting commands such as `nextest list` and
-   `llvm-cov report`/`show`; and `tool` for unclassified leased tools.
+   `nextest archive`, and `llvm-cov report`/`show`; and `tool` for
+   unclassified leased tools.
    `OXIDE_TRACE_RELEASE=1` adds phase lines on stderr for closeout diagnosis.
 
 ## Cross builds

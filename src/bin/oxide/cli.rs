@@ -184,6 +184,53 @@ pub(crate) fn verifies(command: &str, cargo_args: &[OsString]) -> bool {
     }
 }
 
+/// The building subcommand of a `cargo nextest` invocation (`args[0]` is
+/// `nextest`): `run`/`r`, `list` or `archive`, which compile test binaries.
+/// Global nextest options may precede the subcommand
+/// (`cargo nextest --profile ci run …`), so their values are skipped; an
+/// unrecognised first positional is not a building subcommand.
+pub(crate) fn nextest_build_subcommand(args: &[OsString]) -> Option<&'static str> {
+    const GLOBAL_VALUE_FLAGS: &[&str] = &[
+        "--color",
+        "--manifest-path",
+        "--config-file",
+        "--user-config-file",
+        "--tool-config-file",
+        "--profile",
+    ];
+    let mut iter = args.iter().skip(1);
+    while let Some(argument) = iter.next() {
+        let text = argument.to_str()?;
+        if text == "--" {
+            return None;
+        }
+        if GLOBAL_VALUE_FLAGS.contains(&text) {
+            iter.next();
+            continue;
+        }
+        if text.starts_with('-') && !text.starts_with("--") {
+            // A short cluster: `-P` is the only global short that takes a
+            // value. It ends the cluster (`-P ci`) or carries it (`-Pci`).
+            if let Some(position) = text.find('P') {
+                if position == text.len() - 1 {
+                    iter.next();
+                }
+            }
+            continue;
+        }
+        if text.starts_with('-') {
+            continue;
+        }
+        return match text {
+            "run" | "r" => Some("run"),
+            "list" => Some("list"),
+            "archive" => Some("archive"),
+            _ => None,
+        };
+    }
+    None
+}
+
 /// The refusal for Oxide's platform flags on a command that cannot take them.
 fn platform_flag_refusal(flag: &str, command: &str) -> String {
     format!(
@@ -332,6 +379,25 @@ impl Invocation {
 
     /// The arguments of a test command whose Cargo invocation is visible.
     pub(crate) fn test_args(&self) -> Option<&[OsString]> {
+        let args = self.visible_cargo_args()?;
+        let command = args.first()?.to_str()?;
+        (command == "test" || (command == "nextest" && verifies(command, args))).then_some(args)
+    }
+
+    /// The arguments of a building `nextest` invocation (`run`, `list` or
+    /// `archive`) whose Cargo invocation is visible, direct or under `exec`.
+    pub(crate) fn nextest_build_args(&self) -> Option<&[OsString]> {
+        let args = self.visible_cargo_args()?;
+        if args.first().and_then(|arg| arg.to_str()) != Some("nextest") {
+            return None;
+        }
+        nextest_build_subcommand(args)?;
+        Some(args)
+    }
+
+    /// The visible Cargo arguments: this command's own, or the `cargo`
+    /// command `exec` was given (with its optional `+toolchain`).
+    fn visible_cargo_args(&self) -> Option<&[OsString]> {
         let args = if self.command == "exec" {
             let (program, args) = self.tool.split_first()?;
             if std::path::Path::new(program).file_name() != Some(OsStr::new("cargo")) {
@@ -352,8 +418,7 @@ impl Invocation {
         } else {
             &self.cargo_args
         };
-        let command = args.first()?.to_str()?;
-        (command == "test" || (command == "nextest" && verifies(command, args))).then_some(args)
+        Some(args)
     }
 
     /// Running tests need the same final binaries throughout the lease.

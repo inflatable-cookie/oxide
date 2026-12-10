@@ -2525,9 +2525,9 @@ pub(crate) fn summary_strategy(invocation: &Invocation) -> &'static str {
     match invocation.command.as_str() {
         "run" | "test" | "bench" | "exec" => "build+execute",
         "check" | "build" | "clippy" | "doc" | "rustc" | "rustdoc" | "fix" => "build",
-        "nextest" => match subcommand {
-            Some("run" | "r") => "build+execute",
-            Some("list") => "build",
+        "nextest" => match cli::nextest_build_subcommand(&invocation.cargo_args) {
+            Some("run") => "build+execute",
+            Some("list" | "archive") => "build",
             _ => "tool",
         },
         "llvm-cov" => match subcommand {
@@ -2851,6 +2851,12 @@ mod tests {
             ("nextest", &["run"][..], "build+execute"),
             ("nextest", &["r"][..], "build+execute"),
             ("nextest", &["list"][..], "build"),
+            (
+                "nextest",
+                &["archive", "--archive-file", "a.tar.zst"][..],
+                "build",
+            ),
+            ("nextest", &["--profile", "ci", "run"][..], "build+execute"),
             ("llvm-cov", &[][..], "build+execute"),
             ("llvm-cov", &["--workspace"][..], "build+execute"),
             ("llvm-cov", &["--html"][..], "build+execute"),

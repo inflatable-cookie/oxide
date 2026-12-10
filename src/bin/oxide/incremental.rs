@@ -97,26 +97,97 @@ fn resolve(checkout: &Path, invocation: &cli::Invocation) -> Result<bool, String
     })
 }
 
-/// A `nextest run` whose Cargo configuration Oxide can see (oxide#439):
-/// either `oxide nextest run` itself or `oxide exec -- cargo nextest run`.
-/// Anything else (another command, another tool, or a nextest subcommand
-/// other than `run`) is `None` and keeps the existing slot behaviour.
+/// A building `nextest` invocation (`run`, `list` or `archive`) whose Cargo
+/// configuration Oxide can see (oxide#439, oxide#491): either
+/// `oxide nextest …` itself or `oxide exec -- cargo nextest …`. Anything
+/// else (another command, another tool, or a non-building nextest
+/// subcommand such as `bench` or `show-config`) is `None` and keeps the
+/// existing slot behaviour.
 fn nextest_args(invocation: &cli::Invocation) -> Option<&[OsString]> {
-    invocation.test_args().filter(|args| args[0] == "nextest")
+    invocation.nextest_build_args()
 }
 
-/// The Cargo profile a modelable `nextest run` builds (oxide#439): the
-/// default is the `test` profile, so the run shares the `test` slot class;
-/// `-r`/`--release` selects the `release` profile, and an explicit
-/// `--cargo-profile` Oxide maps resolves the same way. Anything the run
-/// selects that Oxide cannot model keeps the unknown-setting slot.
-fn nextest_cargo_profile(
-    args: &[OsString],
-    variable: &impl Fn(&str) -> Option<OsString>,
-) -> Result<&'static str, String> {
+/// Options of the building nextest subcommands whose separate value must not
+/// be mistaken for a build flag (`-r`, `--release`, `--cargo-profile …`).
+/// Most of them only change test execution; `--target` is keyed in the slot
+/// key itself and `--config` is read as a Cargo layer by
+/// [`resolve_for_profile`].
+const NEXTEST_VALUE_FLAGS: &[&str] = &[
+    "--archive-file",
+    "--archive-format",
+    "--bin",
+    "--build-jobs",
+    "--color",
+    "--config",
+    "--config-file",
+    "--cargo-metadata",
+    "--build-dir-remap",
+    "--binaries-metadata",
+    "--debugger",
+    "--exclude",
+    "--extract-to",
+    "--failure-output",
+    "--final-status-level",
+    "--flaky-result",
+    "--features",
+    "-F",
+    "--manifest-path",
+    "--max-fail",
+    "--message-format",
+    "-T",
+    "--no-tests",
+    "--package",
+    "-p",
+    "--partition",
+    "--platform-filter",
+    "--profile",
+    "-P",
+    "--retries",
+    "--rerun",
+    "-R",
+    "--run-ignored",
+    "--show-progress",
+    "--status-level",
+    "--success-output",
+    "--target",
+    "--target-dir",
+    "--target-dir-remap",
+    "--bench",
+    "--example",
+    "--test",
+    "--test-threads",
+    "-j",
+    "--jobs",
+    "--tool-config-file",
+    "--tracer",
+    "--user-config-file",
+    "--workspace-remap",
+    "--zstd-level",
+    "-E",
+    "--filterset",
+    "-Z",
+];
+
+/// The Cargo profile a modelable building `nextest` invocation builds
+/// (oxide#439): the default is the `test` profile, so the run shares the
+/// `test` slot class; `-r`/`--release` selects the `release` profile, and an
+/// explicit `--cargo-profile` Oxide maps resolves the same way.
+///
+/// The nextest profile (`--profile`/`-P`, or `NEXTEST_PROFILE`) and the
+/// nextest config files (`--config-file`, `--user-config-file`,
+/// `--tool-config-file`) are ignored here (oxide#491): they select
+/// test-execution settings only. Nextest's repository-configuration schema
+/// (`CustomProfileImpl`, `additionalProperties: false`, verified against
+/// cargo-nextest 0.9.145 `help repo-config` and `self schema repo-config`)
+/// has no Cargo build setting at all — its profile keys cover filters,
+/// timeouts, retries, thread counts, reporting, archive includes, scripts
+/// and test groups. The build is chosen by `--cargo-profile` and its
+/// `-r`/`--release` alias alone. Anything else the run selects that Oxide
+/// cannot model keeps the unknown-setting slot.
+fn nextest_cargo_profile(args: &[OsString]) -> Result<&'static str, String> {
     let mut cargo_profile = None;
     let mut release = false;
-    let mut rest = args.iter().skip(2);
+    let mut rest = args.iter().skip(1);
     while let Some(argument) = rest.next() {
         let Some(text) = argument.to_str() else {
             continue;
@@ -142,41 +213,12 @@ fn nextest_cargo_profile(
             cargo_profile = Some(map_nextest_cargo_profile(value)?);
             continue;
         }
-        // Nextest's own profile and config file may change the Cargo build
-        // in ways Oxide does not model. `--user-config-file none` only
-        // declines the user config, so it stays modelable.
-        if text == "--profile"
-            || text.starts_with("--profile=")
-            || text.starts_with("-P")
-            || text == "--config-file"
-            || text.starts_with("--config-file=")
-        {
-            return Err(
-                "nextest profile or config file chooses a Cargo configuration Oxide cannot model"
-                    .into(),
-            );
+        // Execution-only options: consume a separate value so it cannot be
+        // mistaken for a build flag. `--flag=value` forms and attached
+        // short values (`-Pci`) need no consumption.
+        if NEXTEST_VALUE_FLAGS.contains(&text) {
+            rest.next();
         }
-        if text == "--user-config-file" {
-            let value = rest
-                .next()
-                .and_then(|value| value.to_str())
-                .ok_or_else(|| "nextest --user-config-file needs a value".to_owned())?;
-            if value != "none" {
-                return Err("nextest profile or config file chooses a Cargo configuration Oxide cannot model".into());
-            }
-            continue;
-        }
-        if let Some(value) = text.strip_prefix("--user-config-file=") {
-            if value != "none" {
-                return Err("nextest profile or config file chooses a Cargo configuration Oxide cannot model".into());
-            }
-        }
-    }
-    if variable("NEXTEST_PROFILE").is_some_and(|value| !value.is_empty()) {
-        return Err(
-            "nextest profile or config file chooses a Cargo configuration Oxide cannot model"
-                .into(),
-        );
     }
     match (cargo_profile, release) {
         (Some(profile), false) => Ok(profile),
@@ -206,9 +248,10 @@ fn map_nextest_cargo_profile(value: &str) -> Result<&'static str, String> {
 
 fn resolve_lower(checkout: &Path, invocation: &cli::Invocation) -> Result<bool, String> {
     if let Some(args) = nextest_args(invocation) {
-        // A `nextest run` Oxide can see resolves its Cargo configuration the
-        // same way `test` does; anything it cannot model keeps the unknown slot.
-        return match nextest_cargo_profile(args, &|name| std::env::var_os(name)) {
+        // A building `nextest` invocation Oxide can see resolves its Cargo
+        // configuration the same way `test` does; anything it cannot model
+        // keeps the unknown slot.
+        return match nextest_cargo_profile(args) {
             Ok(profile) => resolve_for_profile(checkout, args, profile),
             Err(reason) => Err(reason),
         };
@@ -381,32 +424,53 @@ mod tests {
         args.iter().map(OsString::from).collect()
     }
 
-    fn no_env(_: &str) -> Option<OsString> {
-        None
-    }
-
-    /// oxide#439: only `run` (and its `r` alias) is modelable, whether run
-    /// directly or through `exec -- cargo nextest run`. Anything else keeps
-    /// the existing unknown-setting slot.
+    /// oxide#439, oxide#491: the building subcommands (`run`/`r`, `list`,
+    /// `archive`) are modelable, whether run directly (including with
+    /// global options before the subcommand) or through
+    /// `exec -- cargo nextest …`. Anything else keeps the existing
+    /// unknown-setting slot behaviour.
     #[test]
-    fn nextest_detection_covers_direct_and_exec_runs_only() {
-        let run = cli::parse_leased("nextest", &nextest_os(&["run"])).unwrap();
-        assert!(nextest_args(&run).is_some());
-        let alias = cli::parse_leased("nextest", &nextest_os(&["r"])).unwrap();
-        assert!(nextest_args(&alias).is_some());
-        let list = cli::parse_leased("nextest", &nextest_os(&["list"])).unwrap();
-        assert!(nextest_args(&list).is_none());
-        let exec = cli::parse_exec(&nextest_os(&["--", "cargo", "nextest", "run"]))
-            .unwrap()
-            .unwrap();
-        assert!(nextest_args(&exec).is_some());
-        let toolchain = cli::parse_exec(&nextest_os(&["--", "cargo", "+nightly", "nextest", "r"]))
-            .unwrap()
-            .unwrap();
-        assert!(nextest_args(&toolchain).is_some());
+    fn nextest_detection_covers_direct_and_exec_build_subcommands() {
+        for given in [
+            &["run"][..],
+            &["r"],
+            &["list"],
+            &["archive", "--archive-file", "a.tar.zst"],
+            &["--profile", "ci", "run"],
+            &["-Pci", "list"],
+            &[
+                "--config-file",
+                "nextest.toml",
+                "archive",
+                "--archive-file",
+                "a.tar.zst",
+            ],
+        ] {
+            let invocation = cli::parse_leased("nextest", &nextest_os(given)).unwrap();
+            assert!(nextest_args(&invocation).is_some(), "{given:?}");
+        }
+        for given in [
+            nextest_os(&["--", "cargo", "nextest", "run"]),
+            nextest_os(&["--", "cargo", "+nightly", "nextest", "r"]),
+            nextest_os(&["--", "cargo", "nextest", "list", "--profile", "ci"]),
+            nextest_os(&["--", "cargo", "nextest", "archive", "--profile", "ci"]),
+            nextest_os(&["--", "cargo", "nextest", "--profile", "ci", "run"]),
+        ] {
+            let exec = cli::parse_exec(&given).unwrap().unwrap();
+            assert!(nextest_args(&exec).is_some(), "{given:?}");
+        }
+        for given in [
+            &["bench"][..],
+            &["b"],
+            &["show-config", "test-profiles"],
+            &["unknown"],
+        ] {
+            let invocation = cli::parse_leased("nextest", &nextest_os(given)).unwrap();
+            assert!(nextest_args(&invocation).is_none(), "{given:?}");
+        }
         for other in [
             nextest_os(&["--", "cargo", "test"]),
-            nextest_os(&["--", "cargo", "nextest", "list"]),
+            nextest_os(&["--", "cargo", "nextest", "bench"]),
             nextest_os(&["--", "npm", "run", "nextest"]),
         ] {
             let exec = cli::parse_exec(&other).unwrap().unwrap();
@@ -416,15 +480,23 @@ mod tests {
         assert!(nextest_args(&check).is_none());
     }
 
-    /// oxide#439: no `--cargo-profile`, or one Oxide maps, resolves; a
-    /// custom profile, an explicit nextest profile or config file, or
-    /// `NEXTEST_PROFILE` keeps the unknown slot. Flags after `--` belong
-    /// to the test binary.
+    /// oxide#439, oxide#491: the Cargo profile comes from `--cargo-profile`
+    /// (or `-r`/`--release`) alone. The nextest profile
+    /// (`--profile`/`-P`) and the nextest config files select
+    /// test-execution settings only, so they never change the mapping; an
+    /// unmapped `--cargo-profile`, a missing value, or `--release` combined
+    /// with `--cargo-profile` keeps the unknown slot. Flags after `--`
+    /// belong to the test binary.
     #[test]
     fn nextest_profile_mapping_and_unknown_triggers() {
-        let profile = |args: &[&str]| nextest_cargo_profile(&nextest_os(args), &no_env);
-        assert_eq!(profile(&["nextest", "run"]), Ok("test"));
-        assert_eq!(profile(&["nextest", "r"]), Ok("test"));
+        let profile = |args: &[&str]| nextest_cargo_profile(&nextest_os(args));
+        for subcommand in ["run", "r", "list", "archive"] {
+            assert_eq!(
+                profile(&["nextest", subcommand]),
+                Ok("test"),
+                "{subcommand}"
+            );
+        }
         for mapped in ["dev", "test", "release", "bench"] {
             assert_eq!(
                 profile(&["nextest", "run", "--cargo-profile", mapped]),
@@ -432,6 +504,14 @@ mod tests {
             );
             assert_eq!(
                 profile(&["nextest", "run", &format!("--cargo-profile={mapped}")]),
+                Ok(mapped)
+            );
+            assert_eq!(
+                profile(&["nextest", "list", "--cargo-profile", mapped]),
+                Ok(mapped)
+            );
+            assert_eq!(
+                profile(&["nextest", "archive", &format!("--cargo-profile={mapped}")]),
                 Ok(mapped)
             );
         }
@@ -444,10 +524,15 @@ mod tests {
         // slot. A `-r` after `--` belongs to the test binary.
         assert_eq!(profile(&["nextest", "run", "--release"]), Ok("release"));
         assert_eq!(profile(&["nextest", "run", "-r"]), Ok("release"));
+        assert_eq!(profile(&["nextest", "list", "--release"]), Ok("release"));
+        assert_eq!(profile(&["nextest", "archive", "-r"]), Ok("release"));
         assert!(profile(&["nextest", "run", "--release", "--cargo-profile", "dev"]).is_err());
         assert!(profile(&["nextest", "run", "-r", "--cargo-profile=release"]).is_err());
         assert_eq!(profile(&["nextest", "run", "--", "-r"]), Ok("test"));
-        for trigger in [
+        // oxide#491: an explicit nextest profile or config file is
+        // execution-only, in every position and spelling, for every
+        // building subcommand.
+        for execution in [
             nextest_os(&["nextest", "run", "--profile", "ci"]),
             nextest_os(&["nextest", "run", "--profile=ci"]),
             nextest_os(&["nextest", "run", "-P", "ci"]),
@@ -455,36 +540,94 @@ mod tests {
             nextest_os(&["nextest", "run", "--config-file", "nextest.toml"]),
             nextest_os(&["nextest", "run", "--config-file=nextest.toml"]),
             nextest_os(&["nextest", "run", "--user-config-file", "user.toml"]),
+            nextest_os(&["nextest", "run", "--user-config-file=none"]),
+            nextest_os(&[
+                "nextest",
+                "run",
+                "--tool-config-file",
+                "tool:/abs/path.toml",
+            ]),
+            nextest_os(&["nextest", "list", "--profile", "ci"]),
+            nextest_os(&[
+                "nextest",
+                "archive",
+                "--profile",
+                "ci",
+                "--archive-file",
+                "a.zst",
+            ]),
+            nextest_os(&["nextest", "--profile", "ci", "run"]),
+            nextest_os(&["nextest", "-P", "ci", "list"]),
         ] {
-            assert!(
-                nextest_cargo_profile(&trigger, &no_env).is_err(),
-                "{trigger:?}"
+            assert_eq!(
+                nextest_cargo_profile(&execution),
+                Ok("test"),
+                "{execution:?}"
             );
         }
-        // Declining the user config and flags after `--` stay modelable.
+        // The nextest profile never overrides the Cargo profile: with
+        // `--cargo-profile release` the build is still the release build.
         assert_eq!(
-            profile(&["nextest", "run", "--user-config-file", "none"]),
-            Ok("test")
+            profile(&[
+                "nextest",
+                "run",
+                "--profile",
+                "ci",
+                "--cargo-profile",
+                "release"
+            ]),
+            Ok("release")
         );
         assert_eq!(
-            profile(&["nextest", "run", "--user-config-file=none"]),
-            Ok("test")
+            profile(&["nextest", "run", "--profile=ci", "--cargo-profile=dev"]),
+            Ok("dev")
         );
+        assert_eq!(
+            profile(&["nextest", "list", "-P", "ci", "--release"]),
+            Ok("release")
+        );
+        assert!(profile(&[
+            "nextest",
+            "run",
+            "--profile",
+            "ci",
+            "--cargo-profile",
+            "custom"
+        ])
+        .is_err());
+        assert!(profile(&[
+            "nextest",
+            "run",
+            "--profile",
+            "ci",
+            "--release",
+            "--cargo-profile",
+            "dev"
+        ])
+        .is_err());
+        // Flags after `--` belong to the test binary.
         assert_eq!(
             profile(&["nextest", "run", "--", "--profile", "ci"]),
             Ok("test")
         );
-        // A lowercase `-p` selects packages, not a nextest profile.
+        // A lowercase `-p` selects packages, not a nextest profile, and its
+        // value is never a build flag.
         assert_eq!(profile(&["nextest", "run", "-p", "app"]), Ok("test"));
-        let selected = |_: &str| Some(OsString::from("ci"));
-        assert!(nextest_cargo_profile(&nextest_os(&["nextest", "run"]), &selected).is_err());
+        assert_eq!(profile(&["nextest", "run", "-p", "release"]), Ok("test"));
+        assert_eq!(
+            profile(&["nextest", "run", "--profile", "release"]),
+            Ok("test")
+        );
     }
 
-    /// oxide#439: plain `nextest run` and `exec -- cargo nextest run` share
-    /// the `test` slot component; a custom `--cargo-profile` keeps
-    /// `unknown`; `--release` records its own known release component;
-    /// `CARGO_INCREMENTAL` still wins. The fixture runs in a
-    /// subprocess with a clean environment, like the precedence test above.
+    /// oxide#439, oxide#491: plain `nextest run` and
+    /// `exec -- cargo nextest run` share the `test` slot component, and so
+    /// do `run --profile ci`, `list`, `archive` and a run under
+    /// `NEXTEST_PROFILE`; a custom `--cargo-profile` keeps `unknown`;
+    /// `--cargo-profile release` (with or without a nextest profile)
+    /// records its own known release component; `CARGO_INCREMENTAL` still
+    /// wins. The fixture runs in a subprocess with a clean environment,
+    /// like the precedence test above.
     #[test]
     fn nextest_run_shares_the_test_slot_class() {
         use std::fs;
@@ -534,6 +677,64 @@ mod tests {
                 assert!(!resolve(&root, &run).unwrap());
                 assert_ne!(key_component(&root, &run), expected);
                 assert_eq!(key_component(&root, &run), "false");
+            } else if case == "profile" || case == "env-profile" {
+                // oxide#491: an explicit nextest profile (flag here, or
+                // `NEXTEST_PROFILE` in the environment for `env-profile`)
+                // leases the same shared test slot as a plain run.
+                let run = cli::parse_leased(
+                    "nextest",
+                    &nextest_os(if case == "profile" {
+                        &["run", "--profile", "ci"][..]
+                    } else {
+                        &["run"][..]
+                    }),
+                )
+                .unwrap();
+                assert_eq!(
+                    resolve(&root, &run).unwrap(),
+                    resolve(&root, &test).unwrap()
+                );
+                assert_eq!(key_component(&root, &run), expected);
+            } else if case == "profile-release" || case == "cargo-profile-release" {
+                // `--cargo-profile release` still selects the release slot,
+                // with or without an explicit nextest profile.
+                let given: &[&str] = if case == "profile-release" {
+                    &["run", "--profile", "ci", "--cargo-profile", "release"]
+                } else {
+                    &["run", "--cargo-profile", "release"]
+                };
+                let run = cli::parse_leased("nextest", &nextest_os(given)).unwrap();
+                assert!(!resolve(&root, &run).unwrap());
+                assert_ne!(key_component(&root, &run), expected);
+                assert_eq!(key_component(&root, &run), "false");
+            } else if case == "list-profile" || case == "archive-profile" {
+                let given: &[&str] = if case == "list-profile" {
+                    &["list", "--profile", "ci"]
+                } else {
+                    &["archive", "--profile", "ci", "--archive-file", "a.tar.zst"]
+                };
+                let run = cli::parse_leased("nextest", &nextest_os(given)).unwrap();
+                assert_eq!(
+                    resolve(&root, &run).unwrap(),
+                    resolve(&root, &test).unwrap()
+                );
+                assert_eq!(key_component(&root, &run), expected);
+            } else if case == "exec-profile" {
+                let exec = cli::parse_exec(&nextest_os(&[
+                    "--",
+                    "cargo",
+                    "nextest",
+                    "run",
+                    "--profile",
+                    "ci",
+                ]))
+                .unwrap()
+                .unwrap();
+                assert_eq!(
+                    resolve(&root, &exec).unwrap(),
+                    resolve(&root, &test).unwrap()
+                );
+                assert_eq!(key_component(&root, &exec), expected);
             } else {
                 panic!("unknown slot case: {case:?}");
             }
@@ -553,7 +754,20 @@ mod tests {
             "[profile.dev]\nincremental = true\n",
         )
         .unwrap();
-        for case in ["plain", "exec", "custom", "env", "release"] {
+        for case in [
+            "plain",
+            "exec",
+            "custom",
+            "env",
+            "release",
+            "profile",
+            "env-profile",
+            "profile-release",
+            "cargo-profile-release",
+            "list-profile",
+            "archive-profile",
+            "exec-profile",
+        ] {
             let mut child = Command::new(std::env::current_exe().unwrap());
             child
                 .args([
@@ -568,6 +782,9 @@ mod tests {
                 .env("OXIDE_TEST_NEXTEST_SLOT", case);
             if case == "env" {
                 child.env("CARGO_INCREMENTAL", "0");
+            }
+            if case == "env-profile" {
+                child.env("NEXTEST_PROFILE", "ci");
             }
             let status = child.status().unwrap();
             assert!(status.success(), "slot case {case}: {status}");
