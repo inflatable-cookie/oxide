@@ -850,7 +850,9 @@ fn returned_artifact_lands_in_its_committed_profile_member() {
     fs::remove_file(&link).unwrap();
     symlink(&foreign, &link).unwrap();
     let result = super::returned::publish(&context, &artifacts, None);
-    assert!(result.unwrap_err().contains("cannot place output"));
+    let error = result.unwrap_err();
+    assert!(error.contains("cannot place output"), "{error}");
+    assert!(!error.contains("Not a directory"), "{error}");
     assert!(!foreign.join("app").exists());
     fs::remove_file(&link).unwrap();
     symlink(binary.parent().unwrap(), &link).unwrap();
@@ -865,6 +867,231 @@ fn returned_artifact_lands_in_its_committed_profile_member() {
         }],
         None,
     );
-    assert!(result.unwrap_err().contains("cannot stage output"));
+    let error = result.unwrap_err();
+    assert!(error.contains("cannot stage output"), "{error}");
+    assert!(error.contains("symlink"), "{error}");
+    assert!(!error.contains("Not a directory"), "{error}");
     assert!(!foreign.join("app").exists());
+}
+
+#[test]
+fn returned_artifact_binds_unrecorded_cross_target_member_like_local_build() {
+    let fixture = Fixture::new();
+    register(&fixture, DriveMode::Permanent);
+    let (context, _, root) = placed_profile(&fixture, &["debug", "release"], &[]);
+    let member = "aarch64-unknown-linux-gnu/release";
+    let path = format!("target/{member}/effigy");
+    let staged = fixture.root.join("received");
+    fs::write(&staged, b"cross binary").unwrap();
+    let artifacts = [ReturnedArtifact {
+        path: &path,
+        staged: &staged,
+        executable: true,
+    }];
+
+    super::returned::publish(&context, &artifacts, None).unwrap();
+
+    let expected_dir = root.join(member);
+    let link = fixture.checkout.join("target").join(member);
+    assert_eq!(fs::read_link(&link).unwrap(), expected_dir);
+    let binary = expected_dir.join("effigy");
+    assert_eq!(fs::read(&binary).unwrap(), b"cross binary");
+    assert_eq!(
+        fs::metadata(&binary).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    let updated = context.receipt().unwrap().unwrap();
+    assert_eq!(
+        updated.selected_for(member).map(Selected::root),
+        Some(root.as_path())
+    );
+}
+
+#[test]
+fn returned_artifact_keeps_real_or_ephemeral_unrecorded_member_local() {
+    // Permanent mode keeps an already-existing real cross-target directory local.
+    let permanent_fixture = Fixture::new();
+    register(&permanent_fixture, DriveMode::Permanent);
+    let (context, _, root) = placed_profile(&permanent_fixture, &["debug", "release"], &[]);
+    let member = "aarch64-unknown-linux-gnu/release";
+    let real_dir = permanent_fixture.checkout.join("target").join(member);
+    fs::create_dir_all(&real_dir).unwrap();
+    let staged = permanent_fixture.root.join("received");
+    fs::write(&staged, b"local cross").unwrap();
+    let path = format!("target/{member}/effigy");
+    super::returned::publish(
+        &context,
+        &[ReturnedArtifact {
+            path: &path,
+            staged: &staged,
+            executable: true,
+        }],
+        None,
+    )
+    .unwrap();
+    assert!(!os_symlink_exists(&real_dir));
+    assert_eq!(fs::read(real_dir.join("effigy")).unwrap(), b"local cross");
+    assert!(!root.join(member).exists());
+    assert!(context
+        .receipt()
+        .unwrap()
+        .unwrap()
+        .selected_for(member)
+        .is_none());
+
+    // Ephemeral mode keeps an unrecorded cross-target member local too.
+    let ephemeral_fixture = Fixture::new();
+    let (context, _, root) = placed_profile(&ephemeral_fixture, &["debug", "release"], &[]);
+    register(&ephemeral_fixture, DriveMode::Ephemeral);
+    let staged = ephemeral_fixture.root.join("received");
+    fs::write(&staged, b"ephemeral cross").unwrap();
+    super::returned::publish(
+        &context,
+        &[ReturnedArtifact {
+            path: &path,
+            staged: &staged,
+            executable: true,
+        }],
+        None,
+    )
+    .unwrap();
+    let local_dir = ephemeral_fixture.checkout.join("target").join(member);
+    assert!(!os_symlink_exists(&local_dir));
+    assert_eq!(
+        fs::read(local_dir.join("effigy")).unwrap(),
+        b"ephemeral cross"
+    );
+    assert!(!root.join(member).exists());
+}
+
+#[test]
+fn returned_artifact_refuses_foreign_symlinks_with_clear_message() {
+    let member = "aarch64-unknown-linux-gnu/release";
+    let path = format!("target/{member}/effigy");
+
+    // Plain checkout (no receipt): foreign symlink at member or ancestor refuses clearly.
+    for symlink_rel in [
+        "target/aarch64-unknown-linux-gnu/release",
+        "target/aarch64-unknown-linux-gnu",
+        "target",
+    ] {
+        let fixture = Fixture::new();
+        let foreign = fixture.root.join("foreign");
+        fs::create_dir(&foreign).unwrap();
+        let link = fixture.checkout.join(symlink_rel);
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink(&foreign, &link).unwrap();
+        let staged = fixture.root.join("received");
+        fs::write(&staged, b"binary").unwrap();
+        let context = Context::new(None, fixture.checkout.clone());
+        let error = super::returned::publish(
+            &context,
+            &[ReturnedArtifact {
+                path: &path,
+                staged: &staged,
+                executable: true,
+            }],
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("symlink"), "{symlink_rel}: {error}");
+        assert!(
+            error.contains(&link.display().to_string()),
+            "{symlink_rel}: {error}"
+        );
+        assert!(
+            error.contains("remove it or restore a real directory"),
+            "{symlink_rel}: {error}"
+        );
+        assert!(!error.contains("Not a directory"), "{symlink_rel}: {error}");
+        assert!(!foreign.join("effigy").exists());
+    }
+
+    // Converted checkout: foreign symlink at target/<triple> refuses before following it.
+    let fixture = Fixture::new();
+    register(&fixture, DriveMode::Permanent);
+    let (context, _, root) = placed_profile(&fixture, &["debug", "release"], &[]);
+    let foreign = fixture.root.join("foreign");
+    fs::create_dir(&foreign).unwrap();
+    let triple_link = fixture.checkout.join("target/aarch64-unknown-linux-gnu");
+    symlink(&foreign, &triple_link).unwrap();
+    let staged = fixture.root.join("received");
+    fs::write(&staged, b"binary").unwrap();
+    let error = super::returned::publish(
+        &context,
+        &[ReturnedArtifact {
+            path: &path,
+            staged: &staged,
+            executable: true,
+        }],
+        None,
+    )
+    .unwrap_err();
+    assert!(error.contains("symlink"), "{error}");
+    assert!(
+        error.contains(&triple_link.display().to_string()),
+        "{error}"
+    );
+    assert!(
+        error.contains("remove it or restore a real directory"),
+        "{error}"
+    );
+    assert!(!error.contains("Not a directory"), "{error}");
+    assert!(!foreign.join("release/effigy").exists());
+    assert!(!root.join(member).exists());
+
+    // Converted checkout: link pointing to a different owned-looking directory refuses.
+    let wrong_target = fixture.root.join("other-root");
+    fs::create_dir(&wrong_target).unwrap();
+    fs::remove_file(&triple_link).unwrap();
+    fs::create_dir(&triple_link).unwrap();
+    let member_link = triple_link.join("release");
+    symlink(&wrong_target, &member_link).unwrap();
+    let error = super::returned::publish(
+        &context,
+        &[ReturnedArtifact {
+            path: &path,
+            staged: &staged,
+            executable: true,
+        }],
+        None,
+    )
+    .unwrap_err();
+    assert!(error.contains("symlink"), "{error}");
+    assert!(
+        error.contains(&member_link.display().to_string()),
+        "{error}"
+    );
+    assert!(!wrong_target.join("effigy").exists());
+}
+
+#[test]
+fn returned_artifact_in_plain_checkout_is_unchanged() {
+    let fixture = Fixture::new();
+    let context = Context::new(None, fixture.checkout.clone());
+    let staged = fixture.root.join("received");
+    fs::write(&staged, b"plain cross").unwrap();
+    let path = "target/aarch64-unknown-linux-gnu/release/effigy";
+    super::returned::publish(
+        &context,
+        &[ReturnedArtifact {
+            path,
+            staged: &staged,
+            executable: true,
+        }],
+        None,
+    )
+    .unwrap();
+    let binary = fixture.checkout.join(path);
+    assert_eq!(fs::read(&binary).unwrap(), b"plain cross");
+    assert_eq!(
+        fs::metadata(&binary).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert!(!os_symlink_exists(&fixture.checkout.join("target")));
+    assert!(!os_symlink_exists(
+        &fixture
+            .checkout
+            .join("target/aarch64-unknown-linux-gnu/release")
+    ));
 }

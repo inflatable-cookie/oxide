@@ -73,7 +73,14 @@ impl Plan {
             .map_err(|_| "the selected manifest path must be UTF-8")?,
         };
         let workspace = workspace::root_of(uploaded, &selected)?;
-        let checkout = root.join(&workspace);
+        // Avoid `root.join("")`, which appends a trailing slash and changes
+        // the checkout digest used to look up owned-output receipts and locks.
+        let checkout = if workspace.is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(&workspace)
+        };
+        let checkout = fs::canonicalize(&checkout).unwrap_or(checkout);
         let inferred_target = if invocation.artifacts.is_empty() && invocation.targets.is_empty() {
             let nested = cwd
                 .strip_prefix(root)

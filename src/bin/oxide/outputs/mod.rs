@@ -64,6 +64,16 @@ pub use receipt::{RootKind, Selected};
 pub(crate) use returned::{publish_returned, ReturnedArtifact};
 pub(crate) use root::is_real_dir_path;
 
+#[cfg(test)]
+pub(crate) fn adopt_checkout_for_tests(store: &Store, checkout: &Path) -> Result<u8, String> {
+    let context = Context::new(
+        Some(store.owner_control().to_path_buf()),
+        checkout.to_path_buf(),
+    );
+    let pool = store.clone();
+    adopt::adopt_at(&context, move || Ok(Some(pool)))
+}
+
 use crate::identity;
 use crate::removable::{self, DriveMode};
 use crate::store::{self, CheckoutCustody, CleanGuard, Cleaning, Store, WaitAccounting};

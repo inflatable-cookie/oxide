@@ -946,8 +946,17 @@ records `platform <requested>` in the local summary and `requested_platform` in
   verification before Oxide publishes any of them. Oxide restores executable
   permissions and atomically renames each verified file into place. Publication
   uses checkout custody and verifies existing owned roots and their links.
-  A placement that would need a new or changed link refuses. Bind that member
-  with a local Oxide command before retrying.
+  In permanent mode on a profile-layout checkout, an unrecorded `target/<member>/…`
+  member (such as `<triple>/<profile>` before any local cross build) whose path
+  under `target/` is absent binds and creates its member link into the selected
+  owned root under checkout custody (checking Git's ignore prerequisite first,
+  matching a local build) and publishes through it; an existing real directory
+  there, or an unrecorded member in ephemeral mode, stays local in `target/`.
+  A placement that would move an existing recorded member link to another root,
+  or whose link does not resolve to its committed root, refuses (`bind it with a
+  local Oxide command` or `oxide outputs adopt`). Traversing any unowned
+  symlink or non-directory refuses without following it, naming the path and
+  remedy.
 
 ### Run result
 
@@ -1319,7 +1328,12 @@ proc macros and `oxide run` programs keep the selected build temp.
 Final outputs are the binaries and artifacts Cargo writes under
 `CARGO_TARGET_DIR`. Checkout outputs stay in `<workspace>/target` in
 `ephemeral` mode. In `permanent` mode, Oxide's profile links point at the
-registered drive.
+registered drive. Remote `--platform` builds follow the same member-link rules
+when returning verified artifacts: existing owned links (including
+`<triple>/<profile>`) are verified and written through, absent unrecorded
+profile members are linked in permanent mode just as a local build would,
+existing real directories stay local, and unowned symlinks refuse without
+being followed.
 
 Local leased `oxide test` and `oxide nextest run` put final test artifacts
 in `<slot>/test-target`, protected by the same exclusive hold as their test

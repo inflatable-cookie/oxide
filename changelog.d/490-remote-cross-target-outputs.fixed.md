@@ -1,0 +1,1 @@
+Fix remote build artifact publication for converted checkouts with cross-target member links (`target/<triple>/<profile>`), bind absent unrecorded profile members like local cross builds, and refuse unowned symlinks with clear path-and-remedy diagnostics instead of bare `ENOTDIR`.
