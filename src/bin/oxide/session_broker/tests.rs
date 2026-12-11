@@ -294,6 +294,59 @@ fn an_unsafe_fallback_is_refused_and_the_error_names_both_paths() {
     fs::remove_dir(root).unwrap();
 }
 
+#[test]
+fn an_untrusted_root_falls_back_to_a_trusted_base() {
+    let fixture = fixture_dir();
+    let shared = writable_shared_dir(&fixture);
+    let root = shared.join("root");
+    fs::create_dir(&root).unwrap();
+    let safe = fixture.path.join("safe");
+    fs::create_dir(&safe).unwrap();
+
+    let directory = SocketDirectory::create(&root, std::slice::from_ref(&safe)).unwrap();
+    assert_eq!(
+        directory.path.parent().unwrap(),
+        safe.canonicalize().unwrap()
+    );
+    assert_eq!(
+        fs::metadata(&directory.path).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    drop(directory);
+    fs::remove_dir(safe).unwrap();
+    fs::remove_dir(root).unwrap();
+    fs::set_permissions(&shared, Permissions::from_mode(0o700)).unwrap();
+    fs::remove_dir(shared).unwrap();
+}
+
+#[test]
+fn an_untrusted_root_and_unsafe_fallback_report_both_reasons() {
+    let fixture = fixture_dir();
+    let shared = writable_shared_dir(&fixture);
+    let root = shared.join("root");
+    fs::create_dir(&root).unwrap();
+    let unsafe_base = shared.join("fallback");
+    fs::create_dir(&unsafe_base).unwrap();
+
+    let error = SocketDirectory::create(&root, std::slice::from_ref(&unsafe_base))
+        .err()
+        .expect("both locations are untrusted");
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    let message = error.to_string();
+    assert!(message.contains(&shared.display().to_string()), "{message}");
+    assert!(
+        message.contains(&unsafe_base.display().to_string()),
+        "{message}"
+    );
+    assert_eq!(fs::read_dir(&unsafe_base).unwrap().count(), 0);
+
+    fs::remove_dir(unsafe_base).unwrap();
+    fs::remove_dir(root).unwrap();
+    fs::set_permissions(&shared, Permissions::from_mode(0o700)).unwrap();
+    fs::remove_dir(shared).unwrap();
+}
+
 /// A link is refused as a fallback even when it names a safe directory.
 #[test]
 fn a_link_as_the_fallback_is_refused_even_to_a_safe_directory() {
@@ -356,8 +409,8 @@ fn a_root_whose_socket_fits_hosts_the_socket_inside_it() {
 /// Tests the ancestor check, `socket_root::verify`, on the root directly. It
 /// does not go through `bind`, so the result does not depend on how long the
 /// temporary root is. `SocketDirectory::create` canonicalises the root and
-/// verifies it before it decides between the default and a fallback location,
-/// so `bind` refuses an unsafe root at any length. This test keeps the check
+/// verifies it before it decides between the default and a fallback location.
+/// This test keeps the check
 /// direct and needs no fixture at a deep scratch root.
 #[test]
 fn refuses_a_private_root_beneath_a_writable_nonsticky_ancestor() {
@@ -419,7 +472,7 @@ fn refuses_an_ancestor_with_an_acl_grant() {
         0o700
     );
 
-    let result = SessionBroker::bind(&root, PermitMode::Inherited, DenyBorrowing);
+    let result = SessionBroker::bind_with(&root, &[], PermitMode::Inherited, DenyBorrowing);
     let error = result.err().expect("the ACL grant should refuse binding");
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     assert!(error.to_string().contains("ACL grants access"));
@@ -488,7 +541,7 @@ fn refuses_an_ancestor_that_grants_write() {
         ],
     );
 
-    let result = SessionBroker::bind(&root, PermitMode::Inherited, DenyBorrowing);
+    let result = SessionBroker::bind_with(&root, &[], PermitMode::Inherited, DenyBorrowing);
     let error = result
         .err()
         .expect("the writable ACL should refuse binding");

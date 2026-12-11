@@ -170,22 +170,30 @@ struct SocketDirectory {
 }
 
 impl SocketDirectory {
-    /// The default directory inside the caller's root. The root is verified
-    /// first, so an unsafe root still refuses. Only a derived socket path that
-    /// is too long moves the directory to a fallback base.
+    /// Use the caller's root when trusted and short enough, or try fallback bases.
     fn create(root: &Path, fallbacks: &[PathBuf]) -> io::Result<Self> {
         let root = root.canonicalize()?;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        socket_root::verify(&root)?;
+        if let Err(error) = socket_root::verify(&root) {
+            return Self::fallback(fallbacks, &error.to_string());
+        }
         if socket_fits(&root, DEFAULT_PREFIX) {
             return Self::make(&root, DEFAULT_PREFIX);
         }
-        Self::fallback(&root, fallbacks)
+        let derived = root
+            .join(format!("{DEFAULT_PREFIX}XXXXXX"))
+            .join(SOCKET_NAME);
+        let reason = format!(
+            "session broker cannot bind {} ({} bytes, over the {MAX_SOCKET_PATH_BYTES}-byte limit)",
+            derived.display(),
+            derived.as_os_str().len()
+        );
+        Self::fallback(fallbacks, &reason)
     }
 
     /// The first base that yields a verified private directory whose socket
-    /// fits. A refusal names the derived path and every base it tried.
-    fn fallback(root: &Path, bases: &[PathBuf]) -> io::Result<Self> {
+    /// fits. A refusal names the root reason and every base it tried.
+    fn fallback(bases: &[PathBuf], reason: &str) -> io::Result<Self> {
         let mut refusals = Vec::new();
         for base in bases {
             match Self::in_fallback(base) {
@@ -193,17 +201,9 @@ impl SocketDirectory {
                 Err(error) => refusals.push(format!("{}: {error}", base.display())),
             }
         }
-        let derived = root
-            .join(format!("{DEFAULT_PREFIX}XXXXXX"))
-            .join(SOCKET_NAME);
         Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!(
-                "session broker cannot bind {} ({} bytes, over the {MAX_SOCKET_PATH_BYTES}-byte limit) and no fallback is safe: {}",
-                derived.display(),
-                derived.as_os_str().len(),
-                refusals.join("; ")
-            ),
+            format!("{reason} and no fallback is safe: {}", refusals.join("; ")),
         ))
     }
 
@@ -275,8 +275,8 @@ fn fallback_prefix() -> String {
     format!("oxide-{}-", crate::process::effective_uid())
 }
 
-/// Places a socket directory may go when the caller's root makes the socket
-/// path too long, tried in order. `/tmp` is a link on macOS, and links are
+/// Places a socket directory may go when the caller's root is untrusted or
+/// makes the socket path too long, tried in order. `/tmp` is a link on macOS, and links are
 /// refused, so macOS names its real directory.
 #[cfg(target_os = "macos")]
 fn fallback_bases() -> Vec<PathBuf> {
@@ -519,7 +519,7 @@ impl SessionBroker {
     }
 
     /// Bind inside a caller-selected temporary directory with trusted ancestors,
-    /// or in a private fallback when the derived socket path is too long.
+    /// or in a private fallback when the root is untrusted or the path is too long.
     pub(super) fn bind(
         root: &Path,
         permit_mode: PermitMode,
