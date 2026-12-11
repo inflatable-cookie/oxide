@@ -199,7 +199,9 @@ pub(crate) fn run_barge_slot(
     )
     .map(std::option::Option::unwrap_or_default)
     .and_then(wrapper::kache_barge_candidate);
-    match kache_candidate {
+    // oxide#494: only Oxide's own shim reports the incomplete-response
+    // message, so only it gets a sentinel path.
+    let kache_hint = match kache_candidate {
         Ok(kache) => match kache.prepare() {
             Ok(()) => {
                 if summary::is_verbose() {
@@ -212,9 +214,13 @@ pub(crate) fn run_barge_slot(
                     summary::eprint_note("cache: kache");
                 }
                 kache.apply(&mut command);
+                let hint = kache_hint_path();
+                command.env(wrapper::KACHE_HINT_ENV, &hint);
+                Some(hint)
             }
             Err(reason) => {
                 summary::eprint_warning(&format!("compiler cache: disabled ({reason})"));
+                None
             }
         },
         Err(reason) => {
@@ -225,8 +231,9 @@ pub(crate) fn run_barge_slot(
             } else {
                 summary::eprint_warning(&format!("compiler cache: {reason}"));
             }
+            None
         }
-    }
+    };
     if let Some(zigbuild) = &zigbuild {
         zigbuild.apply(&mut command, &cache.join("oxide-cross-cache"));
     }
@@ -293,6 +300,11 @@ pub(crate) fn run_barge_slot(
     };
     let code = process::received_signal().map_or(code, process::signal_exit_code);
     let code = budget::exit_code(code);
+    // oxide#494: an in-slot command prints no post-build summary, so the
+    // incomplete-response hint follows the child's own output directly.
+    if take_kache_hint_hit(kache_hint.as_deref()) && code != 0 {
+        summary::eprint_warning(wrapper::KACHE_INCOMPLETE_HINT);
+    }
     let outcome = if !closed {
         budget::Outcome::UnconfirmedClosure
     } else if budget::origin() == Some(budget::Origin::Execution) {
@@ -450,6 +462,11 @@ struct PreparedPrimary {
     wrapper_policy: wrapper::Policy,
     test_temp: Option<crate::test_temp::Outcome>,
     prune_session: Option<cargo_prune::Session>,
+    /// Per-command sentinel the Kache shim creates when its compiler output
+    /// carries the daemon's incomplete-response message (oxide#494). Set as
+    /// `OXIDE_KACHE_HINT_FILE` on the child only when Oxide's own Kache shim
+    /// wraps this command's compilers. Checked after the group closes.
+    kache_hint: Option<PathBuf>,
 }
 
 struct PrimaryExecution<'session> {
@@ -458,6 +475,9 @@ struct PrimaryExecution<'session> {
     budget_stop: process::Stop<'session>,
     watchdog: Option<Watchdog>,
     target_entries_before: Option<Vec<String>>,
+    /// Whether the shim saw Kache's incomplete-response message during this
+    /// command's compilers (oxide#494). The sentinel file is already removed.
+    kache_hint_hit: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -509,6 +529,11 @@ struct SummaryContext<'a> {
     started: Instant,
     waits: &'a store::WaitAccounting,
     cache: OwnedCacheSummary,
+    /// Whether Oxide's own Kache shim wrapped this command's compilers.
+    /// Together with the shim's sentinel this decides the incomplete-response
+    /// hint (oxide#494): the hint fires only for Oxide-managed Kache, never
+    /// for an inherited wrapper or a bypassed cache.
+    kache_active: bool,
     outputs: OwnedOutputsSummary,
     freshness_note: Option<String>,
     zigbuild_glibc: Option<&'a str>,
@@ -725,6 +750,7 @@ fn run_invocation_inner(
         started,
         waits: &waits,
         cache,
+        kache_active: prepared.kache.is_some(),
         outputs,
         freshness_note,
         zigbuild_glibc: prepared.zigbuild.as_ref().map(cross::Zigbuild::glibc),
@@ -1122,6 +1148,14 @@ fn prepare_primary_command(
     if let Some(kache) = &prepared.kache {
         kache.apply(&mut cargo);
     }
+    // oxide#494: only Oxide's own shim reports the incomplete-response
+    // message, so only it gets a sentinel path. An inherited wrapper keeps
+    // its environment untouched.
+    let kache_hint = prepared.kache.as_ref().map(|_| {
+        let hint = kache_hint_path();
+        cargo.env(wrapper::KACHE_HINT_ENV, &hint);
+        hint
+    });
     if let Some(zigbuild) = &prepared.zigbuild {
         let cache = held
             .build_dir
@@ -1210,6 +1244,7 @@ fn prepare_primary_command(
             wrapper_policy,
             test_temp,
             prune_session,
+            kache_hint,
         },
     )))
 }
@@ -1409,6 +1444,11 @@ fn execute_primary_group<'session>(
         }),
     };
     drop(closing);
+    // oxide#494: read the shim's incomplete-response sentinel now that the
+    // whole group is observed closed, so every compiler invocation had its
+    // say. The file is removed either way; without a summary there is no
+    // hint to attach, so an unconfirmed closure just drops the observation.
+    let kache_hint_hit = take_kache_hint_hit(primary.kache_hint.as_deref());
     let stopped = watchdog.as_ref().filter(|watchdog| watchdog.stopped());
     if let Some(watchdog) = stopped {
         report_stop(watchdog, group.id, closed, &prepared.store.payload);
@@ -1454,6 +1494,7 @@ fn execute_primary_group<'session>(
             budget_stop,
             watchdog,
             target_entries_before,
+            kache_hint_hit,
         },
     )))
 }
@@ -1474,6 +1515,33 @@ fn short_program_name(program: &str) -> String {
         .filter(|name| !name.is_empty())
         .unwrap_or(program)
         .to_owned()
+}
+
+/// A unique per-command path for the Kache incomplete-response sentinel
+/// (oxide#494). The file is never pre-created: only the shim creates it, and
+/// only when its compiler output carries Kache's message. A leaked path from
+/// a killed command is one empty file under the temp directory at worst.
+fn kache_hint_path() -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    std::env::temp_dir().join(format!(
+        ".oxide-kache-hint-{}-{nanos}-{nonce}",
+        std::process::id()
+    ))
+}
+
+/// Whether the shim saw Kache's incomplete-response message during this
+/// command: the sentinel exists. Removes the file either way.
+fn take_kache_hint_hit(hint: Option<&Path>) -> bool {
+    hint.is_some_and(|sentinel| {
+        let seen = sentinel.exists();
+        let _ = std::fs::remove_file(sentinel);
+        seen
+    })
 }
 
 fn build_cache_summary(
@@ -1632,7 +1700,14 @@ fn finish_released_invocation(
     // builds (oxide#390, oxide#438).
     trash.finish();
     // A failed wait or a missing status is this command's own error, reported
-    // after its terminal record rather than past it.
+    // after its terminal record rather than past it. The non-zero-exit
+    // observation is kept for the incomplete-response hint below (oxide#494).
+    let child_failed = execution
+        .outcome
+        .as_ref()
+        .ok()
+        .and_then(|(status, _, _)| *status)
+        .is_some_and(|status| !status.success());
     let outcome = execution.outcome.and_then(|(status, executable, drained)| {
         let status = status.ok_or_else(|| "Cargo ended without a status".to_owned())?;
         Ok((status, executable, drained))
@@ -1658,6 +1733,14 @@ fn finish_released_invocation(
         None
     };
     print_summary(summary, flush);
+    // oxide#494: the lease summary is already printed, so a failed child
+    // whose compiler output carried Kache's incomplete-response message
+    // gets one hint line after it. The shim only reports while Oxide's own
+    // Kache shim wrapped the compilers, and a success never hints. Oxide
+    // never retries automatically.
+    if summary.kache_active && execution.kache_hint_hit && child_failed {
+        summary::eprint_warning(wrapper::KACHE_INCOMPLETE_HINT);
+    }
     if let Some(origin) = budget::origin() {
         budget::report_stop(origin);
     }
@@ -3488,6 +3571,7 @@ mod tests {
                 started: Instant::now(),
                 waits: &waits,
                 cache: OwnedCacheSummary::NotInstalled { wrapper_note: None },
+                kache_active: false,
                 outputs: OwnedOutputsSummary::TargetDir { verbose_note: None },
                 freshness_note: None,
                 zigbuild_glibc: None,
@@ -3514,6 +3598,7 @@ mod tests {
                 budget_stop: process::Stop::new(),
                 watchdog: None,
                 target_entries_before: None,
+                kache_hint_hit: false,
             };
             assert_eq!(
                 finish_released_invocation(custody, &summary, execution, None, &mut idle_settler())
@@ -3566,6 +3651,7 @@ mod tests {
                 started: Instant::now(),
                 waits: &waits,
                 cache: OwnedCacheSummary::NotInstalled { wrapper_note: None },
+                kache_active: false,
                 outputs: OwnedOutputsSummary::TargetDir { verbose_note: None },
                 freshness_note: None,
                 zigbuild_glibc: None,
@@ -3588,6 +3674,7 @@ mod tests {
                 budget_stop: process::Stop::new(),
                 watchdog: None,
                 target_entries_before: None,
+                kache_hint_hit: false,
             };
             set_admission_deadline(Some(Instant::now() + Duration::from_secs(1)));
             let result =
