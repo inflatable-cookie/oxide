@@ -16,6 +16,7 @@
 //! [verified Cargo release](VERIFIED_CARGO) shares a slot; any other keeps it
 //! with one checkout.
 
+use crate::cargo_lock;
 use crate::cli::Resolution;
 use crate::MIB;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -95,6 +96,11 @@ pub enum Refusal {
     /// Plain Cargo fails the same way, so the command ends with Cargo's
     /// message and exit code instead of building cold.
     Lock { code: u8, message: String },
+    /// The gate's metadata call timed out while another process held Cargo's
+    /// package-cache lock exclusively. The slot is not vouched for, and no
+    /// other slot that shares this Cargo home is tried: they wait on the same
+    /// lock. The command ends with this report.
+    CacheLock(String),
 }
 
 impl From<String> for Refusal {
@@ -1621,15 +1627,16 @@ struct LockRefused {
 fn probe(
     checkout: &Path,
     request: &Resolution,
-) -> Result<Result<serde_json::Value, LockRefused>, String> {
-    let output = run_cargo(
-        cargo_command(
-            checkout,
-            &["metadata", "--format-version", "1"],
-            &probe_args(request),
-        ),
-        MAX_METADATA_BYTES,
-    )?;
+) -> Result<Result<serde_json::Value, LockRefused>, Refusal> {
+    let command = cargo_command(
+        checkout,
+        &["metadata", "--format-version", "1"],
+        &probe_args(request),
+    );
+    let lock = cargo_lock::home_of(&command).map(|home| cargo_lock::package_cache(&home));
+    let timeout = crate::budget::clamp(METADATA_TIME);
+    let output = run_cargo_bounded(command, MAX_METADATA_BYTES, timeout, lock.as_deref())
+        .map_err(|error| timed_out_refusal(error, lock.as_deref(), timeout))?;
     if !output.status.success() {
         if output.status.code().is_some() && output.stderr.contains(LOCK_REFUSAL) {
             return Ok(Err(LockRefused {
@@ -1637,14 +1644,25 @@ fn probe(
                 message: output.stderr,
             }));
         }
-        return Err(format!("cargo metadata failed: {}", output.stderr.trim()));
+        return Err(format!("cargo metadata failed: {}", output.stderr.trim()).into());
     }
     if output.overflow {
-        return Err("cargo metadata output exceeds the gate's limit".to_owned());
+        return Err("cargo metadata output exceeds the gate's limit".into());
     }
     serde_json::from_slice(&output.stdout)
         .map(Ok)
-        .map_err(|error| format!("Cargo metadata is not JSON: {error}"))
+        .map_err(|error| format!("Cargo metadata is not JSON: {error}").into())
+}
+
+/// A timed-out probe while another process holds the package-cache lock is
+/// that lock's refusal. Any other failure keeps its ordinary reason.
+fn timed_out_refusal(error: String, lock: Option<&Path>, waited: Duration) -> Refusal {
+    if error == TIMED_OUT {
+        if let Some(report) = lock.and_then(|lock| cargo_lock::blocked_report(lock, waited)) {
+            return Refusal::CacheLock(report);
+        }
+    }
+    Refusal::Unvouched(error)
 }
 
 pub(crate) struct CargoOutput {
@@ -1656,15 +1674,25 @@ pub(crate) struct CargoOutput {
 
 /// Run one Cargo call, bounded in output and lifetime.
 pub(crate) fn run_cargo(command: Command, stdout_cap: u64) -> Result<CargoOutput, String> {
-    run_cargo_bounded(command, stdout_cap, crate::budget::clamp(METADATA_TIME))
+    run_cargo_bounded(
+        command,
+        stdout_cap,
+        crate::budget::clamp(METADATA_TIME),
+        None,
+    )
 }
 
+/// The message when a Cargo call outlives its clock.
+const TIMED_OUT: &str = "Cargo did not finish in time";
+
 /// `run_cargo` with an explicit lifetime bound, so the deadline and the group
-/// stop can be exercised directly.
+/// stop can be exercised directly. With `lock`, the call's process group is
+/// watched while it runs: a wait on that lock is named as it happens.
 fn run_cargo_bounded(
     mut command: Command,
     stdout_cap: u64,
     timeout: Duration,
+    lock: Option<&Path>,
 ) -> Result<CargoOutput, String> {
     use std::os::unix::process::CommandExt;
     let mut child = command
@@ -1676,6 +1704,14 @@ fn run_cargo_bounded(
         .process_group(0)
         .spawn()
         .map_err(|error| format!("could not start Cargo: {error}"))?;
+    let _watch = lock.and_then(|lock| {
+        let group = i32::try_from(child.id()).ok()?;
+        Some(cargo_lock::Watch::start(
+            group,
+            lock.to_path_buf(),
+            "the freshness check",
+        ))
+    });
     let stdout = child.stdout.take().ok_or("Cargo stdout was not captured")?;
     let stderr = child.stderr.take().ok_or("Cargo stderr was not captured")?;
     // Readers settle through a channel so a descendant that keeps a pipe open
@@ -1699,7 +1735,7 @@ fn run_cargo_bounded(
                 // closes its pipes unless something it started still holds
                 // them. Those readers are detached.
                 crate::describe::stop_group_and_reap(&mut child);
-                break Err("Cargo did not finish in time".to_owned());
+                break Err(TIMED_OUT.to_owned());
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
             Err(error) => {
@@ -2905,11 +2941,75 @@ mod tests {
             "oxide-test",
             pidfile.to_str().expect("UTF-8 path"),
         ]);
-        let error = run_cargo_bounded(command, 1024, Duration::from_millis(300))
+        let error = run_cargo_bounded(command, 1024, Duration::from_millis(300), None)
             .err()
             .expect("a timed-out call is refused");
-        assert_eq!(error, "Cargo did not finish in time", "{error}");
+        assert_eq!(error, TIMED_OUT, "{error}");
         assert_gone(read_pid(&pidfile));
+        fs::remove_dir_all(&dir).expect("remove own fixture");
+    }
+
+    /// A metadata call blocked on another process's exclusive package-cache
+    /// lock ends as the lock's refusal. An ordinary timeout would send the
+    /// command to a slot that waits on the same lock.
+    #[test]
+    fn a_metadata_call_blocked_on_the_package_cache_lock_is_a_lock_refusal() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        let dir = crate::test_fixture::temp_dir().join(format!(
+            "oxide-freshness-cache-lock-{}-{nonce}",
+            std::process::id()
+        ));
+        let home = dir.join("home");
+        fs::create_dir_all(dir.join("src")).expect("fixture project");
+        fs::create_dir_all(&home).expect("fixture Cargo home");
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"lock\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .expect("manifest");
+        fs::write(
+            dir.join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"lock\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("lock file");
+        fs::write(dir.join("src/lib.rs"), "").expect("target");
+        let lock = home.join(".package-cache");
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock)
+            .expect("fixture package-cache lock");
+        assert!(crate::store::flock_nonblocking(&held).expect("exclusive lock"));
+
+        let mut command = Command::new(crate::CARGO);
+        command
+            .args([
+                "metadata",
+                "--offline",
+                "--locked",
+                "--format-version",
+                "1",
+                "--manifest-path",
+            ])
+            .arg(dir.join("Cargo.toml"))
+            .env("CARGO_HOME", &home);
+        let waited = Duration::from_secs(3);
+        let error = run_cargo_bounded(command, MAX_METADATA_BYTES, waited, Some(&lock))
+            .err()
+            .expect("the held lock stalls the call");
+        assert_eq!(error, TIMED_OUT, "{error}");
+        match timed_out_refusal(error, Some(&lock), waited) {
+            Refusal::CacheLock(message) => {
+                assert!(message.contains("held exclusively"), "{message}");
+                assert!(message.contains("no other slot was tried"), "{message}");
+            }
+            other => panic!("expected the lock refusal, got {other:?}"),
+        }
+        drop(held);
         fs::remove_dir_all(&dir).expect("remove own fixture");
     }
 

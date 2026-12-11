@@ -28,6 +28,7 @@ mod budget;
 mod capacity;
 mod cargo_home;
 mod cargo_layout;
+mod cargo_lock;
 mod cargo_prune;
 mod child_temp;
 mod clean;

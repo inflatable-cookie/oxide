@@ -866,7 +866,7 @@ pub(crate) fn flock_nonblocking(file: &File) -> Result<bool, String> {
     flock_try(file, libc::LOCK_EX)
 }
 
-pub(super) fn flock_shared_nonblocking(file: &File) -> Result<bool, String> {
+pub(crate) fn flock_shared_nonblocking(file: &File) -> Result<bool, String> {
     flock_try(file, libc::LOCK_SH)
 }
 
