@@ -1,0 +1,1 @@
+- Bump the Barge pin to `09c12abd` so a remote run requires a paired daemon that MAC-signs `/v1/state` and its replies, reporting an unsigned or badly signed daemon by machine and reason.
