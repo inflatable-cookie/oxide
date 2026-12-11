@@ -468,6 +468,97 @@ fn barge_kache_overrides_cargo_forced_settings_and_caps_the_store() {
 }
 
 #[test]
+fn incomplete_kache_response_prints_retry_hint_after_the_summary() {
+    let scratch = Scratch::new("cli-papercuts");
+    let root = scratch.path();
+    fixture(root);
+    // Real Cargo so the shim actually wraps a compiler; the fake Kache fails
+    // the way the daemon does when it drops a response (oxide#494).
+    fs::remove_file(root.join("bin/cargo")).unwrap();
+    fs::create_dir_all(root.join("app/src")).unwrap();
+    fs::write(root.join("app/src/lib.rs"), "pub fn probe() {}\n").unwrap();
+    fs::write(
+        root.join("bin/kache"),
+        "#!/bin/sh\necho 'kache: incomplete compiler execution response' >&2\nexit 1\n",
+    )
+    .unwrap();
+    let rustup_home = std::env::var_os("RUSTUP_HOME").map_or_else(
+        || std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".rustup"),
+        std::path::PathBuf::from,
+    );
+    let out = command(root)
+        .args(["check", "--offline"])
+        .env("RUSTUP_HOME", rustup_home)
+        .env("RUSTUP_TOOLCHAIN", "1.100.0")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("incomplete compiler execution response"),
+        "{stderr}"
+    );
+    let lines: Vec<&str> = stderr.lines().collect();
+    let summary = lines
+        .iter()
+        .position(|line| line.starts_with("oxide:") && line.contains("slot "))
+        .expect("a post-build summary: {stderr}");
+    let hint = lines
+        .iter()
+        .position(|line| line.contains("compiler cache daemon dropped a response"))
+        .expect("the daemon hint: {stderr}");
+    assert!(hint > summary, "the hint follows the summary: {stderr}");
+    let line = lines[hint];
+    assert!(
+        line.starts_with("oxide:")
+            && line.contains("retrying the command usually passes")
+            && line.contains("OXIDE_COMPILER_CACHE=off"),
+        "{line}"
+    );
+}
+
+#[test]
+fn failing_kache_without_the_daemon_message_prints_no_hint() {
+    let scratch = Scratch::new("cli-papercuts");
+    let root = scratch.path();
+    fixture(root);
+    fs::remove_file(root.join("bin/cargo")).unwrap();
+    fs::create_dir_all(root.join("app/src")).unwrap();
+    fs::write(root.join("app/src/lib.rs"), "pub fn probe() {}\n").unwrap();
+    fs::write(
+        root.join("bin/kache"),
+        "#!/bin/sh\necho 'some other compiler failure' >&2\nexit 1\n",
+    )
+    .unwrap();
+    let rustup_home = std::env::var_os("RUSTUP_HOME").map_or_else(
+        || std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".rustup"),
+        std::path::PathBuf::from,
+    );
+    let out = command(root)
+        .args(["check", "--offline"])
+        .env("RUSTUP_HOME", rustup_home)
+        .env("RUSTUP_TOOLCHAIN", "1.100.0")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("compiler cache daemon dropped a response"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn nested_oxide_exec_preserves_managed_kache_and_rejects_foreign_options() {
     let scratch = Scratch::new("cli-papercuts");
     let root = scratch.path();

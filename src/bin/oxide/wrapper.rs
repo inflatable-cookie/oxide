@@ -179,6 +179,27 @@ fn kache_program() -> Result<PathBuf, String> {
     Ok(program)
 }
 
+/// Environment variable naming the per-command sentinel file the Kache shim
+/// creates when its compiler output carries the daemon's incomplete-response
+/// message (oxide#494). Set by Oxide on the leased child only; the shim
+/// creates the file, Oxide checks it after the child exits and removes it.
+pub(crate) const KACHE_HINT_ENV: &str = "OXIDE_KACHE_HINT_FILE";
+/// The Kache daemon failure Oxide hints on: the daemon dropped a compiler
+/// execution response, so the wrapped compiler failed without compiling.
+/// Matches the message the Kache client prints to the compiler's stderr.
+pub(crate) const KACHE_INCOMPLETE_RESPONSE: &str = "incomplete compiler execution response";
+/// What Oxide prints after the summary when a leased child exits non-zero
+/// after the shim saw the incomplete-response message (oxide#494): the
+/// daemon dropped a response, a retry usually passes, and
+/// `OXIDE_COMPILER_CACHE=off` bypasses Kache for one run. Oxide never
+/// retries automatically.
+pub(crate) const KACHE_INCOMPLETE_HINT: &str = "the compiler cache daemon dropped a response (kache: incomplete compiler execution response); retrying the command usually passes, or run once with OXIDE_COMPILER_CACHE=off to bypass kache";
+/// Bump when the shim script changes: the filename keys the verified private
+/// file, so a new script gets a new file instead of failing closed against
+/// the previous version's content (oxide#494). Old shims are left for any
+/// running previous-version build; they claim nothing new.
+const SHIM_VERSION: &str = "2";
+
 fn candidate_for(
     program: PathBuf,
     cache: PathBuf,
@@ -194,7 +215,7 @@ fn candidate_for(
     let config = runtime.join("kache.toml");
     let socket = runtime.join("k.sock");
     let shim = runtime.join(format!(
-        "shim-{}",
+        "shim-v{SHIM_VERSION}-{}",
         short_tag(program.as_os_str().as_bytes())
     ));
     if (!runtime.is_absolute() && !root.relative)
@@ -331,7 +352,20 @@ impl Kache {
         if let Some(max_size) = self.max_size {
             let _ = writeln!(script, "KACHE_MAX_SIZE={max_size}; export KACHE_MAX_SIZE");
         }
-        let _ = writeln!(script, "exec {} \"$@\"", quote(&self.program)?);
+        // oxide#494: when Oxide names a per-command sentinel file, tap the
+        // wrapped compiler's stderr through a temp file: forward it unchanged
+        // so Cargo's own output and TTY detection keep working, and create
+        // the sentinel when Kache reports it dropped a response. A temp-file
+        // tap delays one compiler invocation's stderr until that invocation
+        // exits (rustc prints diagnostics at the end anyway) instead of
+        // changing what Cargo inherits. Any tap failure falls back to a
+        // direct exec so the build never depends on the hint.
+        let program = quote(&self.program)?;
+        let tap_template = quote(&self.runtime.join(".oxide-shim-err-XXXXXX"))?;
+        let _ = writeln!(
+            script,
+            "if [ -n \"$OXIDE_KACHE_HINT_FILE\" ]; then\ntap=\"$(mktemp {tap_template} 2>/dev/null)\" || exec {program} \"$@\"\ntrap 'rm -f \"$tap\"' EXIT HUP INT TERM\n{program} \"$@\" 2>\"$tap\"\nstatus=$?\ncat \"$tap\" >&2\nif grep -q '{KACHE_INCOMPLETE_RESPONSE}' \"$tap\" 2>/dev/null; then\n: > \"$OXIDE_KACHE_HINT_FILE\" 2>/dev/null || true\nfi\nrm -f \"$tap\"\ntrap - EXIT HUP INT TERM\nexit $status\nelse\nexec {program} \"$@\"\nfi"
+        );
         Ok(script)
     }
 
@@ -990,6 +1024,79 @@ mod tests {
         }
         candidate.inspect().unwrap();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn shim_reports_incomplete_daemon_responses_without_changing_output() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = Fixture::new("hint");
+        let runtime = root.path().join("runtime");
+        std::fs::create_dir(&runtime).unwrap();
+        let program = root.path().join("kache");
+        let write_program = |text: &str| {
+            std::fs::write(&program, text).unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        // A fake compiler that fails the way the Kache client does when its
+        // daemon drops a response.
+        write_program("#!/bin/sh\necho 'stdout line'\necho 'kache: incomplete compiler execution response' >&2\nexit 3\n");
+        let candidate = Kache {
+            program: program.clone(),
+            cache: root.path().join("cache"),
+            runtime: runtime.clone(),
+            config: runtime.join("kache.toml"),
+            socket: runtime.join("k.sock"),
+            shim: runtime.join("shim-hint-test"),
+            max_size: None,
+        };
+        let text = candidate.shim_text().unwrap();
+        assert!(text.contains(KACHE_INCOMPLETE_RESPONSE), "{text}");
+        assert!(text.contains(KACHE_HINT_ENV), "{text}");
+        let shim = root.path().join("run-shim.sh");
+        std::fs::write(&shim, &text).unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // With a sentinel path: stdout and stderr are forwarded unchanged,
+        // the exit status is preserved, and the sentinel is created.
+        let hint = root.path().join("hint-file");
+        let out = Command::new(&shim)
+            .env(KACHE_HINT_ENV, &hint)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.stdout, b"stdout line\n");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(KACHE_INCOMPLETE_RESPONSE),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(hint.exists(), "the sentinel is created on a match");
+        // A failure without the message forwards everything but creates no
+        // sentinel, and a success never hints either.
+        std::fs::remove_file(&hint).unwrap();
+        write_program("#!/bin/sh\necho 'stdout line'\necho 'some other failure' >&2\nexit 5\n");
+        let out = Command::new(&shim)
+            .env(KACHE_HINT_ENV, &hint)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(5));
+        assert_eq!(out.stdout, b"stdout line\n");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("some other failure"));
+        assert!(!hint.exists(), "no sentinel without the message");
+        // Without a sentinel path the shim execs the program directly.
+        write_program(
+            "#!/bin/sh\necho 'kache: incomplete compiler execution response' >&2\nexit 3\n",
+        );
+        let out = Command::new(&shim)
+            .env_remove(KACHE_HINT_ENV)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3));
+        assert!(!hint.exists(), "no sentinel without a sentinel path");
     }
 
     #[test]

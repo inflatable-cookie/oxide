@@ -1176,6 +1176,8 @@ explicit recovery.
 
 Otherwise Oxide sets `RUSTC_WRAPPER=""`, bypassing inherited wrappers such as sccache. The override beats Cargo config and child Cargo calls inherit it. Plain Cargo is untouched. `RUSTC_WORKSPACE_WRAPPER` and the clippy driver are untouched. `OXIDE_ALLOW_RUSTC_WRAPPER=1` keeps the inherited wrapper instead; interruption and toolchain identity for that path remain unqualified.
 
+When the Kache daemon drops a compiler execution response (its client reports `incomplete compiler execution response` and the unit fails), the build fails the way the two exit-101 cases in oxide#494 did: a retry with no change usually passes. Oxide does not retry automatically. When a leased child exits non-zero and its compiler output carried that message, Oxide prints one line after the post-build summary saying the compiler cache daemon dropped a response, that retrying usually passes, and that `OXIDE_COMPILER_CACHE=off` bypasses Kache for one run.
+
 ## Child temporary files
 
 Before any writer starts, a leased command decides
