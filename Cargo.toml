@@ -21,12 +21,12 @@ test-fixture-pools = []
 # byte-pressure pruning, idle LRU eviction, marker-checked trash and scratch;
 # Oxide keeps its Cargo front door, slots, leases, recipes and output member
 # links.
-barge = { version = "0.1.0", git = "https://github.com/inflatable-cookie/barge", rev = "3c5721eec25b5e7cd6296692b380d7f2f2a5f29f" }
+barge = { version = "0.1.0", git = "https://github.com/inflatable-cookie/barge", rev = "09c12abda27f9333f08ad06bcbd3d05ee4de970c" }
 # Platform runs (oxide#384): the machine registry and the remote run client,
 # at the same revision as `barge`. The `async` feature (Tokio-backed service
 # tunnel and forward task) is disabled: Oxide uses only the sync run-placement
 # APIs (`run_remote_with_cancel`, `fetch_log`, `RunEvent`, `RunOutputStream`).
-barge-machine = { version = "0.1.0", git = "https://github.com/inflatable-cookie/barge", rev = "3c5721eec25b5e7cd6296692b380d7f2f2a5f29f", default-features = false }
+barge-machine = { version = "0.1.0", git = "https://github.com/inflatable-cookie/barge", rev = "09c12abda27f9333f08ad06bcbd3d05ee4de970c", default-features = false }
 toml = { version = "=1.2.1", default-features = false, features = ["parse", "serde", "std"] }
 libc = "=0.2.191"
 longhorn-storage-layout = { version = "0.7.0", git = "https://github.com/inflatable-cookie/longhorn.git", tag = "v0.7.0" }
@@ -36,7 +36,7 @@ sha2 = "=0.11.3"
 tempfile = "=3.27.0"
 
 [dev-dependencies]
-barge = { version = "0.1.0", git = "https://github.com/inflatable-cookie/barge", rev = "3c5721eec25b5e7cd6296692b380d7f2f2a5f29f", features = ["testing"] }
+barge = { version = "0.1.0", git = "https://github.com/inflatable-cookie/barge", rev = "09c12abda27f9333f08ad06bcbd3d05ee4de970c", features = ["testing"] }
 
 [[bin]]
 name = "oxide"

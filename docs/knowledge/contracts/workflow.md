@@ -657,6 +657,10 @@ and executes a remote run; Oxide builds the request and maps the result
   `run-targets.json` ignores unknown top-level keys and skips target entries
   that carry unknown fields, and `machines.json` ignores unknown fields and
   keeps them when rewritten.
+- Barge authenticates daemon replies, so a remote run requires a paired daemon
+  that signs `/v1/state` and every reply. An unsigned or badly signed daemon is
+  refused at the connecting stage, and Oxide reports the machine and the reason
+  (`remote runs require a paired daemon with signed responses`).
 - Other commands need their output here: they refuse the flags, and a leased
   one ignores the variables with a note, except that `local` needs no note.
   An external subcommand keeps a `--platform` whose value is not a platform
@@ -952,7 +956,7 @@ records `platform <requested>` in the local summary and `requested_platform` in
   separate zigbuild recipe identities. Barge collects the requested files and
   their executable flags after the build. Each file is limited to 256 MiB and
   the collection to 768 MiB for up to 32 requested files. See the pinned
-  [Barge output contract](https://github.com/inflatable-cookie/barge/blob/3c5721eec25b5e7cd6296692b380d7f2f2a5f29f/docs/knowledge/runs.md#declared-outputs).
+  [Barge output contract](https://github.com/inflatable-cookie/barge/blob/09c12abda27f9333f08ad06bcbd3d05ee4de970c/docs/knowledge/runs.md#declared-outputs).
 - Every requested file must be collected and pass Barge's size and digest
   verification before Oxide publishes any of them. Oxide restores executable
   permissions and atomically renames each verified file into place. Publication
