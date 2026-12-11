@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.9.4] - 2026-12-11
+
+### Added
+- Print a one-line retry hint after the summary when a leased build fails after Kache's daemon drops a compiler execution response.
+
+### Changed
+- Name Cargo's package-cache lock holder and wait in the freshness check and leased builds; a lock-caused freshness timeout no longer tries other slots sharing that Cargo home; `oxide status` shows a held lock with its holder.
+
+### Fixed
+- Fall back to a trusted session broker socket directory when the temporary root is untrusted.
+
 ## [0.9.3] - 2026-12-11
 
 ### Changed
