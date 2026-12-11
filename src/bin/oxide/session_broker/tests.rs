@@ -472,7 +472,7 @@ fn refuses_an_ancestor_with_an_acl_grant() {
         0o700
     );
 
-    let result = SessionBroker::bind(&root, PermitMode::Inherited, DenyBorrowing);
+    let result = SessionBroker::bind_with(&root, &[], PermitMode::Inherited, DenyBorrowing);
     let error = result.err().expect("the ACL grant should refuse binding");
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     assert!(error.to_string().contains("ACL grants access"));
@@ -541,7 +541,7 @@ fn refuses_an_ancestor_that_grants_write() {
         ],
     );
 
-    let result = SessionBroker::bind(&root, PermitMode::Inherited, DenyBorrowing);
+    let result = SessionBroker::bind_with(&root, &[], PermitMode::Inherited, DenyBorrowing);
     let error = result
         .err()
         .expect("the writable ACL should refuse binding");
