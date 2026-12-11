@@ -10,7 +10,7 @@ for the command budgets.
 
 The outer process binds a Unix domain socket inside a fresh, per-session
 directory with mode `0700` under the leased child's [chosen temporary root](workflow.md#child-temporary-files),
-or in a private fallback directory when that path is too long (see
+or in a private fallback directory when that root is untrusted or the path is too long (see
 [socket path length](#socket-path-length)).
 Before creating it, Oxide checks the canonical path from `/` down. Each
 directory must be owned by the current user or root on a volume that enforces
@@ -42,10 +42,9 @@ by another user.
 103 bytes for the path, and 108 bytes on Linux, which leaves at most 107. The
 derived path is `<chosen root>/ox.XXXXXX/s`.
 
-The root is always verified first, so an unsafe root refuses as above. A root
-whose derived path fits keeps its default directory. A root whose path is over
-the bound moves the directory to the first fallback base that passes, tried in
-order:
+The root is verified first. A trusted root whose derived path fits keeps its
+default directory. An untrusted root or one whose path is over the bound moves
+the directory to the first fallback base that passes, tried in order:
 
 - Linux: `$XDG_RUNTIME_DIR`, when it is absolute, then `/tmp`.
 - macOS: `/private/tmp`, because `/tmp` is a link there.
@@ -54,7 +53,8 @@ A fallback base that is a symbolic link is refused. The canonical base gets the
 same ownership, mode, ancestor and ACL checks as the root. The broker then
 creates a fresh `0700` directory named `oxide-<uid>-XXXXXX` in it and binds
 there. The length of that path is checked too. If no base is safe and fits, the
-launch refuses, and the message names the derived path and every base tried.
+launch refuses, and the message names the root refusal or overlong derived path
+and every base tried. The child temporary root does not change.
 
 The fallback is removed when the broker ends, as the default directory is. A
 process death may leave it on disk, as it may leave the default, and each new
