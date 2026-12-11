@@ -1,1 +1,0 @@
-Name Cargo's package-cache lock holder and wait in the freshness check and leased builds; a lock-caused freshness timeout no longer tries other slots sharing that Cargo home; `oxide status` shows a held lock with its holder.
