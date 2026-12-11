@@ -1,1 +1,0 @@
-Fixed an explicit nextest profile (`--profile`/`-P` or `NEXTEST_PROFILE`) leasing an unknown-setting slot: building `nextest run`, `list` and `archive` invocations now share the `test` slot class, classified by `--cargo-profile` alone.
