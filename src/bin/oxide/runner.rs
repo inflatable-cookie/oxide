@@ -7,8 +7,8 @@ use crate::session_broker::{BorrowStop, JoinedSession, PermitMode, SessionBroker
 use crate::store::{Acquired, Admission, Backend, Store};
 use crate::watchdog::Watchdog;
 use crate::{
-    budget, capacity, cargo_prune, child_temp, cli, cross, freshness, identity, incremental,
-    outputs, platform, process, removable, store, summary, wrapper, CARGO, MIB,
+    budget, capacity, cargo_lock, cargo_prune, child_temp, cli, cross, freshness, identity,
+    incremental, outputs, platform, process, removable, store, summary, wrapper, CARGO, MIB,
 };
 use barge::run::{RunOutcome, RunStage};
 use oxide_storage::lease::ReuseMeasurement;
@@ -1330,6 +1330,15 @@ fn execute_primary_group<'session>(
             };
         }
     };
+    // While this command's Cargo runs, name another process that holds the
+    // package-cache lock exclusively while this command waits behind it.
+    let _cache_watch = cargo_lock::home_of(&primary.cargo).map(|home| {
+        cargo_lock::Watch::start(
+            group.id,
+            cargo_lock::package_cache(&home),
+            "this command's Cargo",
+        )
+    });
     // The execution window arms once here, at the observed start. A start
     // after the admission deadline is recorded truthfully and stopped at
     // once: it never receives a fresh usable interval.
@@ -2289,6 +2298,21 @@ fn lease_with_gate(
                 return Ok(Ok((held, gate)));
             }
             Err(Refusal::Unvouched(reason)) => reason,
+            // Another process holds Cargo's package-cache lock, and every slot
+            // sharing this Cargo home waits on it: report the lock and end the
+            // command instead of trying the next slot.
+            Err(Refusal::CacheLock(message)) => {
+                if held.shared_from.is_none() && foreign.is_some() {
+                    held.shared_from = foreign;
+                }
+                if held.shared_from.is_some() {
+                    request.store.unshare(held)?;
+                } else {
+                    let origin = held.prior.unchanged();
+                    request.store.release(held, origin)?;
+                }
+                return Err(message);
+            }
             Err(Refusal::Lock { code, message }) => {
                 eprint!("{message}");
                 if held.shared_from.is_none() && foreign.is_some() {

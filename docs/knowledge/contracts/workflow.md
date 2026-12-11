@@ -313,7 +313,9 @@ both paths.
    instead of evicting it and rebuilding cold while preserving active checkouts'
    affinity), and below the cap prefers the most-recently-used slot. A per-slot
    freshness refusal unshares that slot and tries remaining compatible idle
-   slots before falling back to a new slot or cap replacement.
+   slots before falling back to a new slot or cap replacement. A freshness
+   timeout caused by Cargo's package-cache lock is the exception: it ends the
+   command with the lock report (see [Cargo's package-cache lock](#cargos-package-cache-lock)).
 3. A new slot, within the caps and the soft budget.
 4. Otherwise wait in FIFO order among unblocked commands (commands blocked on a
    per-checkout or per-slot wait step aside so unrelated checkouts do not
@@ -1021,6 +1023,10 @@ recorded origin differs from the current checkout:
    200,000 listed files. Each Git call runs with `submodule.recurse=0` and
    `core.fsmonitor=false`. Any bound refuses the slot without a partial fingerprint.
    Deadline accounting cannot prevent host descheduling from delaying the actual return.
+8. Cargo's package-cache lock is `<CARGO_HOME>/.package-cache`. Every slot that
+   shares a Cargo home waits on the same lock, so trying another such slot after a
+   stall cannot help. This rule is the one place a freshness refusal does not move
+   on to the next slot.
 
 Symlinks are covered as follows. A link to a file is digested by its target's
 content, and a refresh reaches the target, as Cargo does. A link to a directory
@@ -1565,13 +1571,41 @@ environment it would delete the shared build directory.
 - A clean refuses while a relink is pending or writer custody is unknown.
   `--include-foreign` cannot override that.
 
+## Cargo's package-cache lock
+
+Cargo holds `<CARGO_HOME>/.package-cache` while it works on the registry, and a
+Cargo waiting for the lock says so only on its own error output. Oxide watches
+the lock for the two commands that can wait on it, the freshness probe
+(`cargo metadata`) and a leased command's Cargo, and does three things:
+
+- While the command's process group has the lock file open and another process
+  holds the lock exclusively, Oxide prints one wait line naming the holders: each
+  process's pid, its command (cut to 100 characters) and how long it has run, plus
+  how long the waiter has waited. The line repeats when the holders change and
+  every 30 s after that. When the lock is released, a line says so.
+- A freshness probe that times out (60 s) while the lock is still held exclusively
+  ends the command. The message names the lock and its holders, and says no other
+  slot was tried, because every slot sharing the Cargo home waits on the same lock.
+  Other timeouts keep the ordinary refusal and try the next slot.
+- `oxide status` prints the lock state under the Cargo home: `free`, or `held
+  exclusively` with each process that has the file open, its command and its
+  run time.
+
+Holders come from `lsof` and `ps`. A process neither can name is reported as an
+unknown holder, never guessed. Shared readers do not count as a stall, and Oxide
+never creates the lock file. A holder's run time is the process's age, not the
+time the lock was taken. When the command itself holds the lock exclusively while
+another Cargo waits on it, the line can name that waiter, since `lsof` cannot tell
+an owner from a waiter.
+
 ## Cargo home hygiene
 
 The Cargo home is `CARGO_HOME`, or `$HOME/.cargo` when that is unset or empty.
 Oxide reports it and offers one explicit cleanup request. It never deletes there
 itself.
 
-- `oxide status` prints the path and says it is not measured. `oxide status
+- `oxide status` prints the path, the [package-cache lock](#cargos-package-cache-lock)
+  state, and says the path is not measured. `oxide status
   --measure` adds an allocation figure from one bounded walk that counts each inode
   once. Symlinks are not followed and mounts are not crossed. The walk shares the
   60-second measurement budget.

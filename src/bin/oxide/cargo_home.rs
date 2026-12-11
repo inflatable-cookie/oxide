@@ -7,7 +7,7 @@
 //! a closed loopback port, and reports the outcome Cargo's `gc` trace
 //! shows. Routes the proxy cannot contain refuse before Cargo runs.
 
-use crate::{cargo_layout, freshness, guidance, identity, process, CARGO, MIB};
+use crate::{cargo_layout, cargo_lock, freshness, guidance, identity, process, CARGO, MIB};
 use oxide_storage::inventory::{inventory_directory, InventoryLimits};
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read};
@@ -176,6 +176,7 @@ pub fn report_status(measured: bool, remaining_ms: u64) {
             home.display()
         );
     }
+    println!("  {}", cargo_lock::status_line(&home));
     println!(
         "  Cargo cleans it itself only at the end of an online build or fetch, at most once a day; --offline, --frozen or net.offline, a held cache lock or an earlier failure skip it. `oxide clean --cargo-cache` asks for one pass"
     );
