@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.9.3] - 2026-12-11
+
+### Changed
+- Bump the Barge pin to 3c5721ee so a user-active placement wait names the presence file's real source, such as `inhibitor`, alongside the compatibility activity source.
+- Keep a writable caller TMPDIR on an external or RAM filesystem for leased commands.
+
+### Fixed
+- Fix remote build artifact publication for converted checkouts with cross-target member links (`target/<triple>/<profile>`), bind absent unrecorded profile members like local cross builds, and refuse unowned symlinks with clear path-and-remedy diagnostics instead of bare `ENOTDIR`.
+- Fixed an explicit nextest profile (`--profile`/`-P` or `NEXTEST_PROFILE`) leasing an unknown-setting slot: building `nextest run`, `list` and `archive` invocations now share the `test` slot class, classified by `--cargo-profile` alone.
+
 ## [0.9.2] - 2026-12-09
 
 ### Changed
