@@ -263,6 +263,19 @@ fn writable_shared_dir(fixture: &SocketDirectory) -> PathBuf {
     shared.canonicalize().unwrap()
 }
 
+/// A trusted fallback base directly under the scratch root, not inside the
+/// socket fixture. Each level under the fixture costs bytes against the
+/// `sun_path` bound, so a nested base stops fitting at deep scratch roots
+/// and `in_fallback` refuses it by design. Names are caller-chosen, short for
+/// the same reason, and unique per test because tests run in parallel.
+fn shallow_trusted_base(name: &str) -> PathBuf {
+    let base = scratch_root().join(name);
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir(&base).unwrap();
+    fs::set_permissions(&base, Permissions::from_mode(0o700)).unwrap();
+    base.canonicalize().unwrap()
+}
+
 #[test]
 fn an_unsafe_fallback_is_refused_and_the_error_names_both_paths() {
     let fixture = fixture_dir();
@@ -300,14 +313,10 @@ fn an_untrusted_root_falls_back_to_a_trusted_base() {
     let shared = writable_shared_dir(&fixture);
     let root = shared.join("root");
     fs::create_dir(&root).unwrap();
-    let safe = fixture.path.join("safe");
-    fs::create_dir(&safe).unwrap();
+    let safe = shallow_trusted_base("safe1");
 
     let directory = SocketDirectory::create(&root, std::slice::from_ref(&safe)).unwrap();
-    assert_eq!(
-        directory.path.parent().unwrap(),
-        safe.canonicalize().unwrap()
-    );
+    assert_eq!(directory.path.parent().unwrap(), safe);
     assert_eq!(
         fs::metadata(&directory.path).unwrap().permissions().mode() & 0o777,
         0o700
@@ -351,9 +360,7 @@ fn an_untrusted_root_and_unsafe_fallback_report_both_reasons() {
 #[test]
 fn a_link_as_the_fallback_is_refused_even_to_a_safe_directory() {
     let fixture = fixture_dir();
-    let safe = fixture.path.join("safe");
-    fs::create_dir(&safe).unwrap();
-    fs::set_permissions(&safe, Permissions::from_mode(0o700)).unwrap();
+    let safe = shallow_trusted_base("safe2");
     let planted = fixture.path.join("planted");
     std::os::unix::fs::symlink(&safe, &planted).unwrap();
     let root = overlong_root(&fixture);
