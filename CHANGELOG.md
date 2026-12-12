@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.9.6] - 2026-12-12
+
+### Added
+- Name the holder of an admission-lock hold of two seconds or more: the process that held it records its pid, command, phase and duration on release, and `oxide status` shows the longest. The canary's hold figure already excludes the wait for the lock; the wait is reported separately.
+
+### Fixed
+- Include sibling executables and shared libraries in released `oxide run` snapshots, within bounded preparation limits.
+- Wait for Cargo's package-cache lock under the command's admission budget (120 s when unbudgeted) in the freshness check instead of spending the 60 s probe allowance on the wait; observed waits pause the probe allowance, and a wait that still ends names the lock, its holder and the measured wait.
+
 ## [0.9.5] - 2026-12-12
 
 ### Changed
