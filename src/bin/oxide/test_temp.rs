@@ -370,6 +370,45 @@ mod tests {
     }
 
     #[test]
+    fn only_commands_without_checkout_test_units_share_a_slot_with_tests() {
+        let args = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
+        let shares = |command: &str, options: &[&str]| {
+            cli::parse_leased(command, &args(options))
+                .unwrap()
+                .shares_test_slot()
+        };
+        for (command, options) in [
+            ("test", vec![]),
+            ("nextest", vec!["run"]),
+            ("build", vec![]),
+            ("build", vec!["--workspace", "--release", "--", "--tests"]),
+            ("run", vec!["--bin", "app", "--", "--all-targets"]),
+            ("check", vec!["--all-targets"]),
+            ("clippy", vec!["--workspace", "--tests"]),
+        ] {
+            assert!(shares(command, &options), "{command} {options:?}");
+        }
+        for (command, options) in [
+            ("build", vec!["--tests"]),
+            ("build", vec!["--test", "spawn"]),
+            ("build", vec!["--test=spawn"]),
+            ("build", vec!["--benches"]),
+            ("build", vec!["--bench=speed"]),
+            ("build", vec!["--all-targets"]),
+            ("test", vec!["--no-run"]),
+            ("bench", vec![]),
+            ("doc", vec![]),
+            ("custom-tool", vec![]),
+        ] {
+            assert!(!shares(command, &options), "{command} {options:?}");
+        }
+        let exec = cli::parse_exec(&args(&["--", "cargo", "build", "--all-targets"]))
+            .unwrap()
+            .unwrap();
+        assert!(!exec.shares_test_slot());
+    }
+
+    #[test]
     fn owned_temp_configures_a_runner_for_a_test() {
         use crate::cargo_layout::support::Fixture;
         let fixture = Fixture::new("test-temp");

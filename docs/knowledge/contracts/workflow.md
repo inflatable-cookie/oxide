@@ -257,6 +257,10 @@ At the project slot cap, Oxide first prefers taking over an idle compatible slot
   host; the `default` codegen backend; output destination facts; and the
   effective incremental discriminator. Oxide does not select or pin a
   toolchain. `rustup` does.
+- **Test sharing:** the destination facts also carry a marker for a command that
+  shares a slot with leased tests (see [final outputs](#final-outputs)). Slots
+  keyed before the marker existed never match, so the first such command after
+  an upgrade starts one cold slot.
 - **Incremental:** `CARGO_INCREMENTAL`, then Cargo's build and profile
   configuration, determines the setting. The recipe default has an empty
   discriminator; the opposite setting and an unknown setting have separate
@@ -1360,10 +1364,20 @@ Local leased `oxide test` and `oxide nextest run` put final test artifacts
 in `<slot>/test-target`, protected by the same exclusive hold as their test
 executables. Cargo can unlink a checkout binary when it publishes a replacement
 from another slot, so integration tests need their own copy for the whole run.
-Test slots are keyed separately from checkout-output slots because test
-executables can embed the path in `CARGO_BIN_EXE_<name>`. Slot eviction reclaims
-these artifacts along with the intermediates. Compile-only `--no-run` keeps
-publishing to the checkout.
+Slot eviction reclaims these artifacts along with the intermediates.
+Compile-only `--no-run` keeps publishing to the checkout.
+
+Test executables embed their binary path in `CARGO_BIN_EXE_<name>`, and Cargo
+calls a compiled test unit fresh when only the target directory changed. A
+slot therefore serves a leased test only if no command has compiled a test
+unit in it against the checkout target. Leased tests share a slot with the
+commands that provably compile none: `check` and `clippy` (which record a
+placeholder path and are never reused by a test), and `build` and `run`
+without `--tests`, `--test`, `--benches`, `--bench` or `--all-targets`. After
+such a `build`, `test` reuses the build's slot and its dependency and
+workspace units; only the test profile's units compile, and their binaries
+land in `<slot>/test-target`. Every other command (`test --no-run`, `bench`,
+`build --all-targets`, `exec`, an external subcommand) keeps slots of its own.
 
 - **Layouts.** The current (profile) layout keeps `<checkout>/target` as a real
   directory. Oxide-owned links sit at its profile members (`debug`, `release`,

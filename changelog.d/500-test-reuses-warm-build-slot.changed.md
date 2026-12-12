@@ -1,0 +1,1 @@
+`oxide test` and `nextest run` now reuse the warm slot of a preceding plain `build`, `check` or `clippy` instead of recompiling dependencies in a cold slot; commands that compile test units against the checkout keep separate slots.
