@@ -547,8 +547,8 @@ pub fn start_foreground_group(
     }
     // SAFETY: getpgrp has no preconditions.
     let previous = unsafe { libc::getpgrp() };
-    let group = start_group_with(command, true)?;
     let guard = Foreground { previous };
+    let group = start_group_with(command, true)?;
     // The parent hands the foreground over too, so whichever runs first wins
     // the race and the program never reads the terminal from the background.
     hand_terminal_to(group.id);

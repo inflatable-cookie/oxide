@@ -47,6 +47,7 @@ mod platform;
 mod process;
 mod prune;
 mod removable;
+mod run_snapshot;
 mod runner;
 mod scratch_admission;
 mod scratch_io;

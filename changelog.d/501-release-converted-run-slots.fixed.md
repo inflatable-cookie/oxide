@@ -1,0 +1,1 @@
+Standalone, unbudgeted `oxide run` commands with converted outputs release their build slot before starting the program from a private executable snapshot. If snapshot preparation fails, Oxide warns and runs the original executable under the held lease.

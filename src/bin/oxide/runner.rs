@@ -3,6 +3,7 @@
 use crate::cli::{Invocation, Profile};
 use crate::freshness::{Gate, Refusal};
 use crate::identity::{RunPick, SlotKey};
+use crate::run_snapshot::Snapshot;
 use crate::session_broker::{BorrowStop, JoinedSession, PermitMode, SessionBroker, SUPPORTED};
 use crate::store::{Acquired, Admission, Backend, Store};
 use crate::watchdog::Watchdog;
@@ -767,30 +768,57 @@ fn run_invocation_inner(
         child_temp: &primary.chosen_temp,
         prune_session: primary.prune_session,
     };
-    if let Some((program, report_pre_launch_stop)) = resolve_run_program(
-        &prepared,
-        &execution,
-        output_root.as_deref(),
-        &primary.chosen_temp,
-    ) {
-        print_summary(&summary, None);
-        if report_pre_launch_stop {
-            if let Some(origin) = budget::origin() {
-                budget::report_stop(origin);
+    let mut snapshot = None;
+    if let Some(target) = successful_run_target(&execution) {
+        let joined = execution.budget_stop.is_joined();
+        let bounded = budget::has_execution();
+        let converted = output_root.is_some();
+        let owned_temp = matches!(&primary.chosen_temp, child_temp::Chosen::Oxide(_));
+        let keep_lease = converted || bounded || joined;
+        let program = output_root
+            .as_deref()
+            .and_then(|root| {
+                oxide_storage::release_trace::phase("program target resolution", || {
+                    outputs::program_target(&prepared.key.checkout, root, &target.program)
+                })
+            })
+            .unwrap_or_else(|| target.program.clone());
+        // Keep the existing custody for all budget options, including an
+        // admission-only budget or budget events.
+        if converted && !invocation.budget.any() && !bounded && !joined {
+            // Capture the image while the checkout's lease still fences clean
+            // and relink. The saved image and any run temp outlive slot reuse.
+            match Snapshot::prepare(program.clone(), owned_temp) {
+                Ok(prepared) => snapshot = Some(prepared),
+                Err(error) => summary::eprint_warning(&format!(
+                    "warning: {error}; falling back to the original executable under the held slot lease"
+                )),
             }
         }
-        return run_owned_program(
-            custody,
-            OwnedProgram {
-                program: &program.program,
-                manifest: &program.manifest,
-                args: &invocation.program_args,
-            },
-            &mut execution.budget_stop,
-            &mut trash,
-        );
+        if snapshot.is_none() && (keep_lease || owned_temp) && process::received_signal().is_none()
+        {
+            // Unconverted runs with slot-owned temp also keep their lease
+            // until the last writer to that directory has exited.
+            let manifest = target.manifest.clone();
+            print_summary(&summary, None);
+            if keep_lease {
+                if let Some(origin) = budget::origin() {
+                    budget::report_stop(origin);
+                }
+            }
+            return run_owned_program(
+                custody,
+                OwnedProgram {
+                    program: &program,
+                    manifest: &manifest,
+                    args: &invocation.program_args,
+                },
+                &mut execution.budget_stop,
+                &mut trash,
+            );
+        }
     }
-    finish_released_invocation(custody, &summary, execution, record, &mut trash)
+    finish_released_invocation(custody, &summary, execution, record, snapshot, &mut trash)
 }
 
 fn prepare_invocation(
@@ -1587,79 +1615,19 @@ fn build_cache_summary(
     }
 }
 
-fn resolve_run_program(
-    prepared: &PreparedInvocation,
-    execution: &PrimaryExecution<'_>,
-    output_root: Option<&Path>,
-    chosen_temp: &child_temp::Chosen,
-) -> Option<(RunProgram, bool)> {
-    let stopped = execution
-        .watchdog
-        .as_ref()
-        .filter(|watchdog| watchdog.stopped());
-    // A converted checkout's `run` keeps its lease through the program: the
-    // program runs as this command's own process group from the real root
-    // it bound, under the same custody (a relink waits, a clean waits),
-    // removal watchdog and positive group closure as Cargo, and the slot is
-    // released only once that group is empty.
-    // A bounded `run` keeps the lease through the program with ONE cumulative
-    // execution deadline: no fresh clock at release or program launch. The
-    // unbudgeted path keeps today's release-then-exec hand-off.
-    let bounded_run = prepared.run && budget::has_execution();
-    if let (Ok((Some(status), Some(Ok(target)), _drained)), root) =
-        (&execution.outcome, output_root)
+fn successful_run_target<'a>(execution: &'a PrimaryExecution<'_>) -> Option<&'a RunProgram> {
+    let Ok((Some(status), Some(Ok(target)), _)) = &execution.outcome else {
+        return None;
+    };
+    if status.success()
+        && !execution.watchdog.as_ref().is_some_and(Watchdog::stopped)
+        && budget::origin().is_none()
+        && process::received_signal().is_none()
     {
-        if prepared.run
-            && status.success()
-            && stopped.is_none()
-            && budget::origin().is_none()
-            && process::received_signal().is_none()
-            && (root.is_some() || bounded_run || execution.budget_stop.is_joined())
-        {
-            // #133 maps only a linked member beneath its owned root and
-            // requires the mapped file to be a real executable; #140 keeps the
-            // Cargo path when no root was bound (a bounded run without a
-            // converted checkout).
-            let program = match root {
-                Some(root) => {
-                    oxide_storage::release_trace::phase("program target resolution", || {
-                        outputs::program_target(&prepared.key.checkout, root, &target.program)
-                    })
-                    .unwrap_or_else(|| target.program.clone())
-                }
-                None => target.program.clone(),
-            };
-            return Some((
-                RunProgram {
-                    program,
-                    manifest: target.manifest.clone(),
-                },
-                true,
-            ));
-        }
+        Some(target)
+    } else {
+        None
     }
-    // An unconverted `run` program is an Oxide-launched child too, and when
-    // this command owns a temporary directory the program is still its
-    // writer. The lease is the only fence that keeps a competing lease or
-    // whole-slot eviction from reconciling that directory, so such a program
-    // runs under the same custody as a converted checkout's program
-    // (`run_owned_program`): its own group, the record naming it, forwarded
-    // signals, and release — which removes the owned directory — only after
-    // the group is observed empty. A program with no owned directory to
-    // protect keeps the plain release-then-exec path.
-    if let (Ok((Some(status), Some(Ok(target)), _drained)), Some(_)) =
-        (&execution.outcome, chosen_temp.owned())
-    {
-        if prepared.run
-            && status.success()
-            && stopped.is_none()
-            && budget::origin().is_none()
-            && process::received_signal().is_none()
-        {
-            return Some((target.clone(), false));
-        }
-    }
-    None
 }
 
 #[allow(
@@ -1671,6 +1639,7 @@ fn finish_released_invocation(
     summary: &SummaryContext<'_>,
     execution: PrimaryExecution<'_>,
     record: Option<Box<platform::LocalRecord>>,
+    snapshot: Option<Snapshot>,
     trash: &mut TrashSettler<'_>,
 ) -> Result<u8, String> {
     let stopped = execution
@@ -1697,6 +1666,7 @@ fn finish_released_invocation(
         .ok()
         .and_then(|(status, _, _)| *status);
     let release = custody.finish_and_release(successful, finished_status);
+    let deferred = release == Ok(store::ReleaseDisposition::Deferred);
     // The slot and its permit are back before non-blocking trash closeout,
     // which concerns another root and never delays this command or other
     // builds (oxide#390, oxide#438).
@@ -1823,14 +1793,25 @@ fn finish_released_invocation(
             if let Some(signal) = process::received_signal() {
                 return Ok(process::signal_exit_code(signal));
             }
-            // Lease released and this command owns no temporary directory,
-            // so the program runs from the private target dir with the kept
-            // inherited directory, in the environment `cargo run` gives it.
-            let mut command = Command::new(&target.program);
+            if snapshot.is_some() && deferred {
+                return Err(format!(
+                    "slot {slot} release was deferred; the program did not start"
+                ));
+            }
+            let original = snapshot
+                .as_ref()
+                .map_or(target.program.as_path(), Snapshot::original);
+            let mut command = snapshot
+                .as_ref()
+                .map_or_else(|| Command::new(original), Snapshot::command);
             command.args(&summary.invocation.program_args);
             child_temp.apply(&mut command);
+            if let Some(snapshot) = &snapshot {
+                snapshot.apply_temp(&mut command);
+            }
+            // Keep Cargo's loader paths rooted at the published artifact.
             if let Err(error) =
-                identity::apply_run_environment(&mut command, &target.program, &target.manifest)
+                identity::apply_run_environment(&mut command, original, &target.manifest)
             {
                 summary::eprint_warning(&format!(
                     "warning: {error}; the program runs without Cargo's full run environment"
@@ -1840,8 +1821,10 @@ fn finish_released_invocation(
             if let Some(signal) = process::received_signal() {
                 return Ok(process::signal_exit_code(signal));
             }
-            // This process is about to become the program.
             print_timing();
+            if let Some(snapshot) = snapshot {
+                return snapshot.run(command);
+            }
             let error = std::os::unix::process::CommandExt::exec(&mut command);
             Err(format!(
                 "could not execute {}: {error}",
@@ -2062,7 +2045,7 @@ fn fail_unstarted(custody: ProgramCustody<'_>, error: String) -> Result<u8, Stri
     }
 }
 
-/// Run a converted checkout's program under the held lease, as `oxide exec`
+/// Run a program that still needs the held lease, as `oxide exec`
 /// runs a tool: its own process group, the record naming that group (so a
 /// crash leaves the slot held until the group is empty), signals forwarded,
 /// the removable pool's removal watchdog polled, and the slot released only
@@ -3603,8 +3586,15 @@ mod tests {
                 kache_hint_hit: false,
             };
             assert_eq!(
-                finish_released_invocation(custody, &summary, execution, None, &mut idle_settler())
-                    .unwrap(),
+                finish_released_invocation(
+                    custody,
+                    &summary,
+                    execution,
+                    None,
+                    None,
+                    &mut idle_settler()
+                )
+                .unwrap(),
                 0
             );
             let expected = if deferred { "held" } else { "released" };
@@ -3679,8 +3669,14 @@ mod tests {
                 kache_hint_hit: false,
             };
             set_admission_deadline(Some(Instant::now() + Duration::from_secs(1)));
-            let result =
-                finish_released_invocation(custody, &summary, execution, None, &mut idle_settler());
+            let result = finish_released_invocation(
+                custody,
+                &summary,
+                execution,
+                None,
+                None,
+                &mut idle_settler(),
+            );
             set_admission_deadline(None);
             assert_eq!(result.unwrap(), code);
             let records = drain_event_records(&mut reader);
