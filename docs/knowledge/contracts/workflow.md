@@ -1661,7 +1661,9 @@ the lock for the two commands that can wait on it, the freshness probe
   exclusively` with each process that has the file open, its command and its
   run time.
 
-Holders come from `lsof` and `ps`. A process neither can name is reported as an
+Holders come from `lsof` and `ps`, reached only past a cheap gate: a
+nonblocking exclusive attempt on a separate descriptor (which briefly holds the
+lock when it succeeds). A process neither can name is reported as an
 unknown holder, never guessed. Cargo acquires the cache exclusively, so a shared
 holder stalls a waiter just as an exclusive one does, and the freshness probe
 counts either mode as blocking; `oxide status` still reports only exclusive

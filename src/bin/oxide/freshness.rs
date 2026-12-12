@@ -3354,6 +3354,46 @@ mod tests {
         fs::remove_dir_all(&dir).expect("remove own fixture");
     }
 
+    /// The failure path for a shared holder: Cargo acquires the cache
+    /// exclusively, so a shared hold blocks it past the lock deadline and
+    /// ends as the lock's refusal, naming the shared mode and the holder.
+    #[test]
+    fn a_metadata_call_blocked_on_a_shared_lock_is_a_lock_refusal() {
+        let (dir, home, lock) = lock_fixture("cache-lock-shared");
+        let held = hold_lock(&lock, Duration::from_secs(3600), true);
+
+        let command = lock_metadata_command(&dir, &home);
+        let started = Instant::now();
+        let (error, waited) = run_cargo_bounded_inner(
+            command,
+            MAX_METADATA_BYTES,
+            Duration::from_secs(60),
+            Some(&lock),
+            Some(started + Duration::from_secs(3)),
+        )
+        .err()
+        .expect("the held lock stalls the call");
+        assert_eq!(error, TIMED_OUT, "{error}");
+        assert!(
+            waited > Duration::from_secs(1),
+            "the refusal must report a measured wait, got {waited:?}"
+        );
+        match timed_out_refusal(error, Some(&lock), waited) {
+            Refusal::CacheLock(message) => {
+                assert!(
+                    message.contains("package-cache lock blocked the freshness check"),
+                    "{message}"
+                );
+                assert!(message.contains("held under a shared lock"), "{message}");
+                assert!(message.contains("open by pid "), "{message}");
+                assert!(message.contains("no other slot was tried"), "{message}");
+            }
+            other => panic!("expected the lock refusal, got {other:?}"),
+        }
+        drop(held);
+        fs::remove_dir_all(&dir).expect("remove own fixture");
+    }
+
     /// Regression (oxide#505): a lock hold longer than the probe's work
     /// allowance no longer spends that allowance. The fixture holder keeps
     /// the lock past the allowance and then frees it; the call waits it out
