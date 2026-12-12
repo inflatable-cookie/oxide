@@ -506,12 +506,17 @@ other threads counts only while the command waits for it.
    outputs snapshots the executable, releases the lease, then starts the
    program. Other commands can reuse the slot while it runs. `argv[0]` stays
    at the original executable path. `current_exe()` names the private
-   snapshot instead of `target/<profile>/<bin>`. If the program finds sibling
-   binaries or assets beside its executable, use `--execution-budget <duration>`
-   to keep the lease and launch from the original path, with the stated
-   deadline. The snapshot and any run-owned temp live in the private `runs`
-   directory under Oxide's state root. Oxide removes both when the program group exits.
-   Each new snapshot sweeps leftovers whose program groups are gone.
+   snapshot instead of `target/<profile>/<bin>`. The snapshot also includes
+   top-level executable files and shared libraries (`.dylib`, `.dll`, `.so`
+   and versioned `.so` files) alongside the selected binary. Preparation is
+   bounded to 4,096 directory entries, 256 files, 2 GiB of logical file size
+   and a 10-second checked deadline; filesystem calls can exceed that deadline.
+   Copies use filesystem clones when available. Other assets and subdirectories
+   are not included; use `--execution-budget <duration>` to run from the
+   original path when those are needed. The snapshot and any run-owned temp
+   live in the private `runs` directory under Oxide's state root. Oxide removes
+   both when the program group exits. Each new snapshot sweeps leftovers whose
+   program groups are gone.
    Nested commands started by the released program acquire their own permits.
    If snapshot preparation fails, Oxide warns and runs the original executable
    while keeping the lease through program execution.
