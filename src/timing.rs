@@ -341,6 +341,9 @@ impl Holds {
 
 thread_local! {
     static RECORDER: RefCell<Option<Recorder>> = const { RefCell::new(None) };
+    /// The open phases and lock holds on this thread, kept whether or not
+    /// timing records, so a lock holder can be named (oxide#502).
+    static OPEN: RefCell<OpenStack> = const { RefCell::new(OpenStack::new()) };
 }
 
 fn with<R>(action: impl FnOnce(&mut Recorder) -> R) -> Option<R> {
@@ -376,8 +379,16 @@ pub fn start_lock_trace() {
 /// timing phases. The descriptor is closed before the hold is recorded.
 #[derive(Debug)]
 pub struct AdmissionLock {
-    _file: File,
-    _sample: Option<LockSample>,
+    /// Released first in `drop`, so recording a long hold never extends it.
+    file: Option<File>,
+    /// When the lock was taken, not when the wait for it began.
+    acquired: Instant,
+    /// Where a long hold is named. Absent for a lock taken without a control
+    /// directory.
+    control: Option<std::path::PathBuf>,
+    /// Names the phase that held most of this hold; see [`begin_hold`].
+    hold: u64,
+    sample: Option<LockSample>,
     cost: Option<crate::lease::admission_cost::front::Hold>,
 }
 
@@ -394,13 +405,14 @@ impl AdmissionLock {
         let cost = crate::lease::admission_cost::front::Hold::start(control);
         let mut lock = Self::acquired(file, waiting);
         lock.cost = cost;
+        lock.control = Some(control.to_owned());
         lock
     }
 
     #[must_use]
     pub fn acquired(file: File, waiting: Instant) -> Self {
+        let acquired = Instant::now();
         let sample = with(|recorder| {
-            let acquired = Instant::now();
             let identity = recorder.lock_trace.as_ref().and_then(|_| {
                 let metadata = file.metadata().ok()?;
                 Some((metadata.dev(), metadata.ino()))
@@ -412,9 +424,34 @@ impl AdmissionLock {
             }
         });
         Self {
-            _file: file,
-            _sample: sample,
+            file: Some(file),
+            acquired,
+            control: None,
+            hold: begin_hold(),
+            sample,
             cost: None,
+        }
+    }
+}
+
+impl Drop for AdmissionLock {
+    fn drop(&mut self) {
+        // Every timer stops at the unlock instant. Naming a long hold writes
+        // history under its own lock, which must not lengthen this hold.
+        self.file.take();
+        let released = Instant::now();
+        let held = released.saturating_duration_since(self.acquired);
+        let phase = end_hold(self.hold);
+        self.sample.take();
+        self.cost.take();
+        if held < crate::lease::admission_cost::holder::SLOW_HOLD {
+            return;
+        }
+        if let Some(control) = self.control.take() {
+            if let Err(error) = crate::lease::admission_cost::holder::record(&control, held, phase)
+            {
+                eprintln!("oxide: admission lock holder could not be recorded ({error})");
+            }
         }
     }
 }
@@ -459,12 +496,16 @@ pub fn take_line() -> Option<String> {
 #[must_use = "a phase ends when its span is dropped"]
 pub struct Span {
     depth: Option<usize>,
+    /// This span's entry in the open-phase stack.
+    open: usize,
 }
 
 impl Span {
     /// Report this span's own time under another phase, decided after it
     /// opened.
     pub fn rename(&self, phase: Phase) {
+        let now = Instant::now();
+        OPEN.with(|stack| stack.borrow_mut().rename(self.open, phase, now));
         if let Some(depth) = self.depth {
             with(|recorder| {
                 if let Some(frame) = recorder.open.get_mut(depth) {
@@ -477,16 +518,125 @@ impl Span {
 
 impl Drop for Span {
     fn drop(&mut self) {
+        let now = Instant::now();
         if let Some(depth) = self.depth {
-            with(|recorder| recorder.close(depth, Instant::now()));
+            with(|recorder| recorder.close(depth, now));
         }
+        OPEN.with(|stack| stack.borrow_mut().close(self.open, now));
     }
 }
 
 /// Enter `phase` until the returned span is dropped.
 pub fn span(phase: Phase) -> Span {
+    let now = Instant::now();
+    let open = OPEN.with(|stack| stack.borrow_mut().push(phase, now));
     Span {
-        depth: with(|recorder| recorder.push(phase, Instant::now())),
+        depth: with(|recorder| recorder.push(phase, now)),
+        open,
+    }
+}
+
+/// Start a lock hold on this thread. [`end_hold`] names the phase that held
+/// most of it.
+pub(crate) fn begin_hold() -> u64 {
+    let now = Instant::now();
+    OPEN.with(|stack| stack.borrow_mut().begin_hold(now))
+}
+
+/// End a hold begun on this thread and return the phase that held most of it.
+/// Time counts for every phase that was innermost while the hold was open,
+/// including an enclosing phase that started before the hold, and for a phase
+/// that closed before the end. Lock waits never name a hold. `"none"` when no
+/// non-wait phase ran during the hold. A hold ended on another thread is not
+/// known here and reports `"none"`.
+pub(crate) fn end_hold(id: u64) -> &'static str {
+    let now = Instant::now();
+    OPEN.with(|stack| stack.borrow_mut().end_hold(id, now))
+}
+
+const NO_PHASE: &str = "none";
+
+/// The always-on phase stack. It attributes each slice of time to the innermost
+/// open phase, and to every open hold's totals for that phase. A hold is named
+/// by the non-wait phase with the largest total, so enclosing phases that run
+/// through the hold count as well as phases opened inside it.
+struct OpenStack {
+    frames: Vec<Phase>,
+    /// When the innermost phase last changed; `None` before the first phase.
+    changed: Option<Instant>,
+    holds: Vec<HoldTrace>,
+    next_hold: u64,
+}
+
+struct HoldTrace {
+    id: u64,
+    /// Innermost time per phase while this hold was open.
+    totals: [Duration; COUNT],
+}
+
+impl OpenStack {
+    const fn new() -> Self {
+        Self {
+            frames: Vec::new(),
+            changed: None,
+            holds: Vec::new(),
+            next_hold: 0,
+        }
+    }
+
+    /// Attribute the time since the last change to the innermost phase, in
+    /// the stack's own record and in each open hold.
+    fn settle(&mut self, now: Instant) {
+        if let (Some(&phase), Some(changed)) = (self.frames.last(), self.changed) {
+            let elapsed = now.saturating_duration_since(changed);
+            for hold in &mut self.holds {
+                hold.totals[phase as usize] += elapsed;
+            }
+        }
+        self.changed = Some(now);
+    }
+
+    fn push(&mut self, phase: Phase, now: Instant) -> usize {
+        self.settle(now);
+        self.frames.push(phase);
+        self.frames.len() - 1
+    }
+
+    /// Close the frame at `index` and any opened inside it.
+    fn close(&mut self, index: usize, now: Instant) {
+        self.settle(now);
+        self.frames.truncate(index);
+    }
+
+    fn rename(&mut self, index: usize, phase: Phase, now: Instant) {
+        self.settle(now);
+        if let Some(slot) = self.frames.get_mut(index) {
+            *slot = phase;
+        }
+    }
+
+    fn begin_hold(&mut self, now: Instant) -> u64 {
+        self.settle(now);
+        self.next_hold += 1;
+        self.holds.push(HoldTrace {
+            id: self.next_hold,
+            totals: [Duration::ZERO; COUNT],
+        });
+        self.next_hold
+    }
+
+    fn end_hold(&mut self, id: u64, now: Instant) -> &'static str {
+        self.settle(now);
+        let Some(position) = self.holds.iter().position(|hold| hold.id == id) else {
+            return NO_PHASE;
+        };
+        let hold = self.holds.remove(position);
+        let longest = PHASES
+            .iter()
+            .map(|(phase, _)| *phase)
+            .filter(|phase| !LOCKS.contains(phase) && hold.totals[*phase as usize] > Duration::ZERO)
+            .max_by_key(|phase| hold.totals[*phase as usize]);
+        longest.map_or(NO_PHASE, |phase| PHASES[phase as usize].1)
     }
 }
 
@@ -658,5 +808,151 @@ mod tests {
         assert_eq!(value["admission"]["lock_wait_ns"], 3_000_000);
         assert_eq!(value["admission"]["work_ns"], 4_000_000);
         assert_eq!(value["admission"]["lock_holds"]["longest_ms"], 1.0);
+    }
+
+    #[test]
+    fn a_hold_is_timed_from_acquisition_not_from_the_wait_for_it() {
+        // The wait began five seconds before the lock was taken; only the time
+        // it was held is hold time.
+        let waiting = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+        start();
+        let lock = AdmissionLock::acquired(File::open("/dev/null").unwrap(), waiting);
+        std::thread::sleep(Duration::from_millis(20));
+        drop(lock);
+        let value = report(&take_line().unwrap());
+        let holds = &value["admission_lock_holds"];
+        assert_eq!(holds["count"], 1);
+        let longest = holds["longest_ms"].as_f64().unwrap();
+        assert!((20.0..1_000.0).contains(&longest), "{longest}");
+    }
+
+    #[test]
+    fn a_hold_is_named_by_the_phase_that_held_most_of_it_after_that_phase_closed() {
+        let hold = begin_hold();
+        {
+            let outer = span(Phase::Lease);
+            {
+                let _open = span(Phase::PoolOpen);
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            {
+                // A lock wait inside the hold never names it.
+                let _wait = span(Phase::PoolLock);
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            drop(outer);
+        }
+        assert_eq!(end_hold(hold), "pool_open");
+    }
+
+    #[test]
+    fn an_enclosing_phase_that_runs_through_the_hold_names_it() {
+        // The shape of a production hold: the lease phase is open around the
+        // whole hold, and the slow part runs without any nested timing span.
+        let outer = span(Phase::Lease);
+        let hold = begin_hold();
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(end_hold(hold), "lease");
+        drop(outer);
+    }
+
+    #[test]
+    fn a_brief_nested_phase_does_not_name_a_hold_its_enclosing_phase_held() {
+        let outer = span(Phase::Lease);
+        let hold = begin_hold();
+        std::thread::sleep(Duration::from_millis(60));
+        {
+            let _brief = span(Phase::Flush);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(end_hold(hold), "lease");
+        drop(outer);
+    }
+
+    #[test]
+    fn time_before_the_hold_is_not_counted_for_it() {
+        let outer = span(Phase::Prune);
+        std::thread::sleep(Duration::from_millis(40));
+        let hold = begin_hold();
+        {
+            let _flush = span(Phase::Flush);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Prune held the 40 ms before the hold, which does not count.
+        assert_eq!(end_hold(hold), "flush");
+        drop(outer);
+    }
+
+    #[test]
+    fn a_hold_with_no_phase_during_it_is_named_none() {
+        let hold = begin_hold();
+        assert_eq!(end_hold(hold), "none");
+    }
+
+    #[test]
+    fn a_slow_history_write_does_not_lengthen_a_long_hold() {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let fixture = crate::test_fixture::TempDir::new("long-hold-contended").unwrap();
+        let pool = fixture.path().canonicalize().unwrap();
+        let control = pool.join(crate::lease::MANAGED_NAME);
+        std::fs::create_dir(&control).unwrap();
+        std::fs::set_permissions(&control, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Another holder of the history lock makes naming this hold wait out
+        // its bound before the record is refused.
+        let contender = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(control.join("admission-cost.lock"))
+            .unwrap();
+        assert!(crate::lock_retry::exclusive(&contender).unwrap());
+
+        start();
+        let lock =
+            AdmissionLock::acquired_for(File::open("/dev/null").unwrap(), Instant::now(), &control);
+        let slept = {
+            let begun = Instant::now();
+            std::thread::sleep(
+                crate::lease::admission_cost::holder::SLOW_HOLD + Duration::from_millis(50),
+            );
+            begun.elapsed()
+        };
+        drop(lock);
+        drop(contender);
+        let value = report(&take_line().unwrap());
+        let longest = value["admission_lock_holds"]["longest_ms"]
+            .as_f64()
+            .unwrap();
+        let slept_ms = slept.as_secs_f64() * 1000.0;
+        assert!(
+            longest < slept_ms + 25.0,
+            "held {longest} ms, slept {slept_ms} ms"
+        );
+    }
+
+    #[test]
+    fn a_hold_of_the_slow_threshold_names_the_slow_phase_when_it_is_released() {
+        use crate::lease::admission_cost::holder;
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = crate::test_fixture::TempDir::new("long-hold-released").unwrap();
+        let pool = fixture.path().canonicalize().unwrap();
+        let control = pool.join(crate::lease::MANAGED_NAME);
+        std::fs::create_dir(&control).unwrap();
+        std::fs::set_permissions(&control, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let lock =
+            AdmissionLock::acquired_for(File::open("/dev/null").unwrap(), Instant::now(), &control);
+        let _phase = span(Phase::Prune);
+        std::thread::sleep(holder::SLOW_HOLD + Duration::from_millis(50));
+        drop(lock);
+
+        let line = holder::recorded(&pool).unwrap().unwrap();
+        assert!(
+            line.contains(&format!("by pid {}", std::process::id())),
+            "{line}"
+        );
+        assert!(line.ends_with("at phase prune)"), "{line}");
     }
 }

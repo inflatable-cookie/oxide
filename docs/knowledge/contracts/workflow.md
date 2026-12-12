@@ -471,7 +471,9 @@ other threads counts only while the command waits for it.
 - `lock_waits` counts timed acquisition attempts and reports the longest
   wait for `admission_lock` and `pool_lock`.
   `admission_lock_holds` gives the front door's actual admission-lock
-  acquisitions, their total hold time and the longest hold.
+  acquisitions, their total hold time and the longest hold. A hold runs from
+  acquisition to release, never from the start of the wait for it; the wait is
+  reported only under `lock_waits` and the `admission` lock wait.
 - `OXIDE_TIMING=trace` adds `admission_lock_trace`. Each interval contains
   device and inode, then wait start, acquisition and release in host-monotonic
   nanoseconds. Match by device and inode to compare a wait with concurrent
@@ -1682,6 +1684,15 @@ itself.
   front-door admission lock from `admission-lock-cost.json`. Each line shows the
   slowest recent hold's breakdown and maximum operation counts. A crash can
   leave either history unreadable. The next sample starts it again.
+- Recent long holds name the holder of each admission-lock hold of two seconds
+  or more, from `admission-long-holds.json` (oxide#502). The process that held
+  the lock writes one bounded record on release: its pid, subcommand name, the
+  phase that held most of the hold (the non-wait phase with the most innermost
+  time while it was held, counting an enclosing phase that was already open when
+  the hold began and any nested phase that closed before the release), and the
+  hold's duration. Status
+  shows the longest. A holder still running when a waiter gives up is not yet
+  named, because it records only when it releases.
 - Status also reports the config file and its source, the effective host limit,
   Time Machine and Spotlight state, legacy and orphaned pools, the newest 16
   automatic recoveries, and the temporary-directory choice the next command would
@@ -1804,7 +1815,8 @@ Oxide's own repository is the only adopter that installs the binary.
   removed only after writer closure is confirmed.
 - **Canary figures:** wall time, queue wait, lock wait, other wait and
   "admission excluding queue wait" are observations. The two limits use the
-  pre-child [phase timing](#phase-timing) split. A pin that predates split
+  pre-child [phase timing](#phase-timing) split. The longest admission-lock hold
+  is the time the staged check itself held the lock, not the wait for it. A pin that predates split
   timing uses the earlier elapsed-minus-queue limit.
 - **Canary modes** (oxide#323). All modes share one receipt per pin:
   - *Live* (default): as above. It refuses when any staged capability differs

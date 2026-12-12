@@ -452,6 +452,11 @@ fn print_pool(
         Ok(None) => println!("  recent admission-lock costs: none recorded"),
         Err(error) => println!("  recent admission-lock costs: unavailable ({error})"),
     }
+    match oxide_storage::lease::admission_cost::holder::recorded(&store.pool) {
+        Ok(Some(line)) => println!("  {line}"),
+        Ok(None) => println!("  recent long admission-lock holds: none recorded"),
+        Err(error) => println!("  recent long admission-lock holds: unavailable ({error})"),
+    }
     match oxide_storage::lease::managed::pinned_roots(&store.pool) {
         Ok(line) => println!("  {line}"),
         Err(error) => println!("  pinned roots by reason: unavailable ({error})"),

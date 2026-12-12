@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub mod front;
+pub mod holder;
 
 const HISTORY: &str = "admission-cost.json";
 const HISTORY_LOCK: &str = "admission-cost.lock";
