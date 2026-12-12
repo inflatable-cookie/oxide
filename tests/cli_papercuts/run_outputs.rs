@@ -1,4 +1,5 @@
-use super::{fake_run_cargo, run_command, whole_target_fixture, Scratch};
+use super::{fake_run_cargo, private_env, run_command, whole_target_fixture, Scratch};
+use serde_json::Value;
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -38,11 +39,7 @@ exec "${0%/*}/recording-cargo" "$@"
             .env("RUN_READY", scratch.path().join("ready"));
         command
     };
-    // Use the current profile-member layout from the real conversion route.
-    for action in ["detach", "adopt"] {
-        assert_success(&command().args(["outputs", action]).output().unwrap());
-    }
-    assert!(checkout.join("target/debug").is_symlink());
+    adopt_profile_outputs(&scratch, &bin, &pool, &checkout);
     let source = scratch.path().join("program.rs");
     fs::write(
         &source,
@@ -129,6 +126,110 @@ fn main() {
         fs::read_to_string(stderr).unwrap()
     );
     assert!(!run_state.exists(), "completed run state still exists");
+}
+
+#[test]
+fn converted_run_keeps_its_lease_when_snapshot_preparation_fails() {
+    let scratch = Scratch::new("run-fallback");
+    let manifest = scratch.path().join("app/Cargo.toml");
+    let (bin, _) = fake_run_cargo(scratch.path(), &manifest);
+    let (checkout, pool, _) = whole_target_fixture(&scratch, &bin);
+    adopt_profile_outputs(&scratch, &bin, &pool, &checkout);
+    let state_home = if cfg!(target_os = "macos") {
+        "home/Library/Application Support/oxide/state"
+    } else {
+        "home/.local/state/oxide"
+    };
+    let runs = scratch.path().join(state_home).join("runs");
+    fs::create_dir_all(runs.parent().unwrap()).unwrap();
+    fs::write(&runs, b"existing file").unwrap();
+
+    let member = checkout.join("target/debug");
+    let original = fs::canonicalize(&member).unwrap().join("demo");
+    fs::write(
+        &original,
+        r#"#!/bin/sh
+printf '%s\n%s\n' "$0" "$$" > "$RUN_READY.pending" || exit 1
+mv "$RUN_READY.pending" "$RUN_READY" || exit 1
+IFS= read -r line || exit 2
+exit 23
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&original, fs::Permissions::from_mode(0o755)).unwrap();
+    let published = member.join("demo");
+    let ready = scratch.path().join("ready");
+    let stderr = scratch.path().join("fallback.stderr");
+    let mut run = Running(
+        run_command(&scratch, &bin, &pool, &manifest, &published)
+            .env("RUN_READY", &ready)
+            .env("OXIDE_COMPILER_CACHE", "off")
+            .args(["run", "--bin", "demo"])
+            .stdin(Stdio::piped())
+            .stderr(File::create(&stderr).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let ready = wait_for_ready(&mut run.0, &ready, &stderr);
+    let (program, pid) = ready.trim_end().split_once('\n').unwrap();
+    assert_eq!(Path::new(program), original);
+    let group: i32 = pid.parse().unwrap();
+    let state = || -> Value {
+        serde_json::from_slice(&fs::read(pool.join("oxide-managed/state.json")).unwrap()).unwrap()
+    };
+    // The child can reach its readiness marker before Oxide records the
+    // spawned group. Wait for that publication while the child is blocked.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let running = state();
+        if running["records"].as_array().unwrap().iter().any(|record| {
+            record["phase"] == "running"
+                && record["lease_id"].is_string()
+                && record["process_group"] == group
+        }) {
+            break;
+        }
+        assert!(
+            run.0.try_wait().unwrap().is_none() && Instant::now() < deadline,
+            "expected a held lease for program group {group}: {running}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let warning = fs::read_to_string(&stderr).unwrap();
+    assert!(
+        warning.contains("could not prepare the run snapshot"),
+        "{warning}"
+    );
+    assert!(
+        warning.contains("falling back to the original executable"),
+        "{warning}"
+    );
+
+    run.0.stdin.take().unwrap().write_all(b"x\n").unwrap();
+    assert_eq!(run.0.wait().unwrap().code(), Some(23));
+    let finished = state();
+    assert!(
+        finished["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|record| record["phase"] == "idle"),
+        "expected the fallback to return its lease: {finished}"
+    );
+    assert_eq!(fs::read(&runs).unwrap(), b"existing file");
+}
+
+fn adopt_profile_outputs(scratch: &Scratch, bin: &Path, pool: &Path, checkout: &Path) {
+    for action in ["detach", "adopt"] {
+        assert_success(
+            &private_env(scratch.path(), bin, pool)
+                .current_dir(checkout)
+                .args(["outputs", action])
+                .output()
+                .unwrap(),
+        );
+    }
+    assert!(checkout.join("target/debug").is_symlink());
 }
 
 fn assert_success(output: &Output) {

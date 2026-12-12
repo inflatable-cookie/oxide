@@ -32,7 +32,7 @@ into six classes; the exact lists are in [`cli.rs`](../../../src/bin/oxide/cli.r
 
 | Class | Commands | Behaviour |
 | --- | --- | --- |
-| Modelled | `check`, `test`, `clippy`, `build`, `run` | Profile-aware and leased. Slot chosen by identity and freshness. Unbudgeted, non-joined runs with converted outputs release after the build. |
+| Modelled | `check`, `test`, `clippy`, `build`, `run` | Profile-aware and leased. Slot chosen by identity and freshness. Unbudgeted, non-joined runs with converted outputs release after a successful snapshot. |
 | Building passthrough | `doc`, `bench`, `rustc`, `rustdoc`, `fix`, and every unknown or external subcommand (for example `nextest`, `llvm-cov`) | Cargo's command under a lease, with storage and profile definitions injected. Unknown commands are leased as building passthrough; in `OXIDE_VERBOSE=1` summary output, the strategy uses `tool` unless Oxide recognizes the invocation's execution or build behavior. |
 | Plain passthrough | Non-building built-ins such as `fmt`, `tree`, `metadata`, `add`, `update`, `fetch`, `locate-project`, `help`, `package`, `publish`, `install` | Plain Cargo, no lease. |
 | Exact passthrough | `deny`, `audit`, `outdated`, `machete` | Oxide replaces itself with the caller's Cargo: same arguments, directory, environment, streams and exit status. No slot, pool, adoption or recipe. |
@@ -507,6 +507,8 @@ other threads counts only while the command waits for it.
    directory under Oxide's state root. Oxide removes both when the program group exits.
    Each new snapshot sweeps leftovers whose program groups are gone.
    Nested commands started by the released program acquire their own permits.
+   If snapshot preparation fails, Oxide warns and runs the original executable
+   while keeping the lease through program execution.
    Runs with a budget or joined membership keep their existing custody.
    An unconverted run uses the checkout target directly and keeps the lease
    if it needs the slot's temporary directory. `test` holds the lease through

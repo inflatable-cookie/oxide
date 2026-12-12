@@ -771,9 +771,10 @@ fn run_invocation_inner(
     let mut snapshot = None;
     if let Some(target) = successful_run_target(&execution) {
         let joined = execution.budget_stop.is_joined();
+        let bounded = budget::has_execution();
         let converted = output_root.is_some();
         let owned_temp = matches!(&primary.chosen_temp, child_temp::Chosen::Oxide(_));
-        let keep_lease = converted || budget::has_execution() || joined;
+        let keep_lease = converted || bounded || joined;
         let program = output_root
             .as_deref()
             .and_then(|root| {
@@ -782,11 +783,20 @@ fn run_invocation_inner(
                 })
             })
             .unwrap_or_else(|| target.program.clone());
-        if converted && !invocation.budget.any() && !joined {
+        // Keep the existing custody for all budget options, including an
+        // admission-only budget or budget events.
+        if converted && !invocation.budget.any() && !bounded && !joined {
             // Capture the image while the checkout's lease still fences clean
             // and relink. The saved image and any run temp outlive slot reuse.
-            snapshot = Some(Snapshot::prepare(program, owned_temp));
-        } else if keep_lease || owned_temp {
+            match Snapshot::prepare(program.clone(), owned_temp) {
+                Ok(prepared) => snapshot = Some(prepared),
+                Err(error) => summary::eprint_warning(&format!(
+                    "warning: {error}; falling back to the original executable under the held slot lease"
+                )),
+            }
+        }
+        if snapshot.is_none() && (keep_lease || owned_temp) && process::received_signal().is_none()
+        {
             // Unconverted runs with slot-owned temp also keep their lease
             // until the last writer to that directory has exited.
             let manifest = target.manifest.clone();
@@ -1627,7 +1637,7 @@ fn finish_released_invocation(
     summary: &SummaryContext<'_>,
     execution: PrimaryExecution<'_>,
     record: Option<Box<platform::LocalRecord>>,
-    snapshot: Option<Result<Snapshot, String>>,
+    snapshot: Option<Snapshot>,
     trash: &mut TrashSettler<'_>,
 ) -> Result<u8, String> {
     let stopped = execution
@@ -1786,7 +1796,6 @@ fn finish_released_invocation(
                     "slot {slot} release was deferred; the program did not start"
                 ));
             }
-            let snapshot = snapshot.transpose()?;
             let original = snapshot
                 .as_ref()
                 .map_or(target.program.as_path(), Snapshot::original);
