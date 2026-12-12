@@ -40,6 +40,14 @@ exec "${0%/*}/recording-cargo" "$@"
         command
     };
     adopt_profile_outputs(&scratch, &bin, &pool, &checkout);
+    let sibling = checkout.join("target/debug/helper");
+    fs::write(&sibling, b"#!/bin/sh\nprintf 'sibling-first\\n'\n").unwrap();
+    fs::set_permissions(&sibling, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        checkout.join("target/debug/libexample.so"),
+        b"library-first",
+    )
+    .unwrap();
     let source = scratch.path().join("program.rs");
     fs::write(
         &source,
@@ -63,6 +71,11 @@ fn main() {
     if io::stdin().read_exact(&mut [0]).is_err() {
         process::exit(2);
     }
+    let sibling = exe.parent().unwrap().join("helper");
+    let output = Command::new(sibling).output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"sibling-first\n");
+    assert_eq!(fs::read(exe.parent().unwrap().join("libexample.so")).unwrap(), b"library-first");
     let output = Command::new(exe).arg("version").output().unwrap();
     assert!(output.status.success());
     assert_eq!(output.stdout, b"first\n");
@@ -101,6 +114,12 @@ fn main() {
     assert_eq!(lines[2], checkout);
     assert_eq!(lines[3], checkout);
 
+    fs::write(&sibling, b"#!/bin/sh\nprintf 'sibling-second\\n'\n").unwrap();
+    fs::write(
+        checkout.join("target/debug/libexample.so"),
+        b"library-second",
+    )
+    .unwrap();
     let replacement = scratch.path().join("replacement");
     fs::write(&replacement, b"#!/bin/sh\nprintf 'second\\n'\n").unwrap();
     let rebuilt = command()

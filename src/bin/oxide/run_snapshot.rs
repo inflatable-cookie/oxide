@@ -8,11 +8,17 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 const PREFIX: &str = "run-v1-";
 const NONCE_LEN: usize = 16;
 const GROUP_FILE: &str = "group";
+// Bound both enumeration and the logical size of a clone or fallback copy.
+const MAX_ENTRIES: usize = 4096;
+const MAX_FILES: usize = 256;
+const MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_PREPARATION: Duration = Duration::from_secs(10);
 
 pub(super) struct Snapshot {
     directory: TempDir,
@@ -64,7 +70,7 @@ impl Snapshot {
             executable,
         };
         fs::create_dir(&bin)?;
-        copy_executable(&snapshot.original, &snapshot.executable)?;
+        snapshot_files(&snapshot.original, &bin)?;
         if let Some(temp) = &snapshot.temp {
             DirBuilder::new().mode(0o700).create(temp)?;
         }
@@ -215,19 +221,81 @@ fn record_group(command: &mut Command, path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn copy_executable(original: &Path, destination: &Path) -> io::Result<()> {
+fn snapshot_files(original: &Path, destination: &Path) -> io::Result<()> {
+    let parent = original
+        .parent()
+        .ok_or_else(|| io::Error::other("run executable has no parent"))?;
+    let name = original
+        .file_name()
+        .ok_or_else(|| io::Error::other("run executable has no name"))?;
+    let deadline = Instant::now() + MAX_PREPARATION;
+    let mut files = 0;
+    let mut bytes = 0_u64;
+    let mut found = false;
+    for (index, entry) in fs::read_dir(parent)?.enumerate() {
+        if index >= MAX_ENTRIES || Instant::now() >= deadline {
+            return Err(io::Error::other("run snapshot enumeration limit exceeded"));
+        }
+        let entry = entry?;
+        let entry_name = entry.file_name();
+        let metadata = fs::metadata(entry.path())?;
+        let main = entry_name == name;
+        let library = entry_name.to_str().is_some_and(|name| {
+            name.ends_with(".dylib")
+                || name.ends_with(".dll")
+                || name.ends_with(".so")
+                || name.contains(".so.")
+        });
+        if !main && !(metadata.is_file() && (metadata.mode() & 0o111 != 0 || library)) {
+            continue;
+        }
+        if !metadata.is_file() || (main && metadata.mode() & 0o111 == 0) {
+            return Err(io::Error::other("Cargo target is not an executable file"));
+        }
+        files += 1;
+        bytes = bytes
+            .checked_add(metadata.len())
+            .ok_or_else(|| io::Error::other("run snapshot size overflow"))?;
+        if files > MAX_FILES || bytes > MAX_BYTES {
+            return Err(io::Error::other("run snapshot file or size limit exceeded"));
+        }
+        copy_file(
+            &entry.path(),
+            &destination.join(&entry_name),
+            &metadata,
+            deadline,
+        )?;
+        found |= main;
+    }
+    if !found {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "run executable disappeared",
+        ));
+    }
+    Ok(())
+}
+
+fn copy_file(
+    original: &Path,
+    destination: &Path,
+    expected: &fs::Metadata,
+    deadline: Instant,
+) -> io::Result<()> {
     let mut source = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(original)?;
     let before = source.metadata()?;
-    let mode = before.mode() & 0o555;
-    if !before.is_file() || mode & 0o111 == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Cargo target is not an executable file",
-        ));
+    if !before.is_file()
+        || before.dev() != expected.dev()
+        || before.ino() != expected.ino()
+        || before.len() != expected.len()
+        || before.modified()? != expected.modified()?
+    {
+        return Err(io::Error::other("run snapshot source changed"));
     }
+    let mode = before.mode() & 0o555;
     #[cfg(target_os = "macos")]
     let cloned = clone_file(&source, destination)?;
     #[cfg(not(target_os = "macos"))]
@@ -239,18 +307,35 @@ fn copy_executable(original: &Path, destination: &Path) -> io::Result<()> {
             .mode(0o600)
             .open(destination)?;
         #[cfg(target_os = "linux")]
-        if !reflink(&source, &output) {
-            output.set_len(0)?;
-            io::copy(&mut source, &mut output)?;
-        }
+        let cloned = reflink(&source, &output);
         #[cfg(not(target_os = "linux"))]
-        io::copy(&mut source, &mut output)?;
+        let cloned = false;
+        if !cloned {
+            output.set_len(0)?;
+            use std::io::Write;
+            let mut remaining = before.len();
+            let mut buffer = [0; 64 * 1024];
+            while remaining > 0 {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::other("run snapshot time limit exceeded"));
+                }
+                let amount = usize::try_from(remaining.min(buffer.len() as u64)).unwrap();
+                let read = source.read(&mut buffer[..amount])?;
+                if read == 0 {
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                }
+                output.write_all(&buffer[..read])?;
+                remaining -= read as u64;
+            }
+        }
     }
     let after = source.metadata()?;
-    if before.len() != after.len() || before.modified()? != after.modified()? {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Cargo target changed during snapshot",
+    if before.len() != after.len()
+        || before.modified()? != after.modified()?
+        || Instant::now() >= deadline
+    {
+        return Err(io::Error::other(
+            "run snapshot source changed or time limit exceeded",
         ));
     }
     fs::set_permissions(destination, Permissions::from_mode(mode))?;
@@ -285,6 +370,57 @@ fn reflink(source: &File, destination: &File) -> bool {
 mod tests {
     use super::*;
     use std::process::Stdio;
+
+    #[test]
+    fn snapshot_many_executable_siblings() {
+        let fixture = crate::test_fixture::TempDir::new("run-snapshot-many").unwrap();
+        let source = fixture.path().join("target/debug");
+        fs::create_dir_all(&source).unwrap();
+        let program = source.join("bin-000");
+        // A small compiled program makes the fixture representative of a
+        // workspace with many top-level binaries without copying test harnesses.
+        let code = fixture.path().join("main.rs");
+        fs::write(&code, "fn main() {}\n").unwrap();
+        assert!(Command::new("rustc")
+            .arg(&code)
+            .arg("-o")
+            .arg(&program)
+            .status()
+            .unwrap()
+            .success());
+        for number in 1..100 {
+            fs::hard_link(&program, source.join(format!("bin-{number:03}"))).unwrap();
+        }
+        let bytes = fs::metadata(&program).unwrap().len() * 100;
+        let start = Instant::now();
+        let snapshot = Snapshot::create(&fixture.path().join("runs"), program, false).unwrap();
+        eprintln!("100 binaries, {bytes} logical bytes: {:?}", start.elapsed());
+        assert_eq!(
+            fs::read_dir(snapshot.executable.parent().unwrap())
+                .unwrap()
+                .count(),
+            100
+        );
+    }
+
+    #[test]
+    fn snapshot_rejects_oversized_sibling_without_leaving_run_state() {
+        let fixture = crate::test_fixture::TempDir::new("run-snapshot-limit").unwrap();
+        let source = fixture.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let program = source.join("program");
+        fs::write(&program, b"program").unwrap();
+        fs::set_permissions(&program, Permissions::from_mode(0o700)).unwrap();
+        let sibling = source.join("large");
+        File::create(&sibling)
+            .unwrap()
+            .set_len(MAX_BYTES + 1)
+            .unwrap();
+        fs::set_permissions(&sibling, Permissions::from_mode(0o700)).unwrap();
+        let root = fixture.path().join("runs");
+        assert!(Snapshot::create(&root, program, false).is_err());
+        assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+    }
 
     #[test]
     fn sweep_keeps_an_orphaned_live_group_then_removes_its_image_and_temp() {
