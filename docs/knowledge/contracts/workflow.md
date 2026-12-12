@@ -1673,8 +1673,9 @@ itself.
   or more, from `admission-long-holds.json` (oxide#502). The process that held
   the lock writes one bounded record on release: its pid, subcommand name, the
   phase that held most of the hold (the non-wait phase with the most innermost
-  time while it was held, including phases that closed before the release), and
-  the hold's duration. Status
+  time while it was held, counting an enclosing phase that was already open when
+  the hold began and any nested phase that closed before the release), and the
+  hold's duration. Status
   shows the longest. A holder still running when a waiter gives up is not yet
   named, because it records only when it releases.
 - Status also reports the config file and its source, the effective host limit,

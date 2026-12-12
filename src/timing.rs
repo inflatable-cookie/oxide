@@ -504,7 +504,8 @@ impl Span {
     /// Report this span's own time under another phase, decided after it
     /// opened.
     pub fn rename(&self, phase: Phase) {
-        OPEN.with(|stack| stack.borrow_mut().rename(self.open, phase));
+        let now = Instant::now();
+        OPEN.with(|stack| stack.borrow_mut().rename(self.open, phase, now));
         if let Some(depth) = self.depth {
             with(|recorder| {
                 if let Some(frame) = recorder.open.get_mut(depth) {
@@ -542,11 +543,12 @@ pub(crate) fn begin_hold() -> u64 {
     OPEN.with(|stack| stack.borrow_mut().begin_hold(now))
 }
 
-/// End a hold begun on this thread and return the phase that held most of it:
-/// the non-wait phase with the most innermost time while the hold was open,
-/// including phases that have already closed. `"none"` when no phase ran during
-/// the hold. A hold ended on another thread is not known here and reports
-/// `"none"`.
+/// End a hold begun on this thread and return the phase that held most of it.
+/// Time counts for every phase that was innermost while the hold was open,
+/// including an enclosing phase that started before the hold, and for a phase
+/// that closed before the end. Lock waits never name a hold. `"none"` when no
+/// non-wait phase ran during the hold. A hold ended on another thread is not
+/// known here and reports `"none"`.
 pub(crate) fn end_hold(id: u64) -> &'static str {
     let now = Instant::now();
     OPEN.with(|stack| stack.borrow_mut().end_hold(id, now))
@@ -554,29 +556,22 @@ pub(crate) fn end_hold(id: u64) -> &'static str {
 
 const NO_PHASE: &str = "none";
 
-/// The always-on phase stack. Each open phase keeps the time it has been the
-/// innermost one. Each hold keeps the best non-wait phase among the phases
-/// opened during it, so a phase that closed before the guard was dropped still
-/// names the hold.
+/// The always-on phase stack. It attributes each slice of time to the innermost
+/// open phase, and to every open hold's totals for that phase. A hold is named
+/// by the non-wait phase with the largest total, so enclosing phases that run
+/// through the hold count as well as phases opened inside it.
 struct OpenStack {
-    frames: Vec<OpenFrame>,
+    frames: Vec<Phase>,
     /// When the innermost phase last changed; `None` before the first phase.
     changed: Option<Instant>,
     holds: Vec<HoldTrace>,
     next_hold: u64,
 }
 
-struct OpenFrame {
-    phase: Phase,
-    own: Duration,
-}
-
 struct HoldTrace {
     id: u64,
-    /// Frames at this index or above were opened during the hold.
-    depth: usize,
-    /// The non-wait phase with the most innermost time, and that time.
-    best: Option<(Phase, Duration)>,
+    /// Innermost time per phase while this hold was open.
+    totals: [Duration; COUNT],
 }
 
 impl OpenStack {
@@ -589,39 +584,34 @@ impl OpenStack {
         }
     }
 
+    /// Attribute the time since the last change to the innermost phase, in
+    /// the stack's own record and in each open hold.
     fn settle(&mut self, now: Instant) {
-        if let (Some(top), Some(changed)) = (self.frames.last_mut(), self.changed) {
-            top.own += now.saturating_duration_since(changed);
+        if let (Some(&phase), Some(changed)) = (self.frames.last(), self.changed) {
+            let elapsed = now.saturating_duration_since(changed);
+            for hold in &mut self.holds {
+                hold.totals[phase as usize] += elapsed;
+            }
         }
         self.changed = Some(now);
     }
 
     fn push(&mut self, phase: Phase, now: Instant) -> usize {
         self.settle(now);
-        self.frames.push(OpenFrame {
-            phase,
-            own: Duration::ZERO,
-        });
+        self.frames.push(phase);
         self.frames.len() - 1
     }
 
     /// Close the frame at `index` and any opened inside it.
     fn close(&mut self, index: usize, now: Instant) {
         self.settle(now);
-        while self.frames.len() > index {
-            let position = self.frames.len() - 1;
-            let Some(frame) = self.frames.pop() else {
-                break;
-            };
-            for hold in self.holds.iter_mut().filter(|hold| position >= hold.depth) {
-                hold.best = better(hold.best, frame.phase, frame.own);
-            }
-        }
+        self.frames.truncate(index);
     }
 
-    fn rename(&mut self, index: usize, phase: Phase) {
-        if let Some(frame) = self.frames.get_mut(index) {
-            frame.phase = phase;
+    fn rename(&mut self, index: usize, phase: Phase, now: Instant) {
+        self.settle(now);
+        if let Some(slot) = self.frames.get_mut(index) {
+            *slot = phase;
         }
     }
 
@@ -630,8 +620,7 @@ impl OpenStack {
         self.next_hold += 1;
         self.holds.push(HoldTrace {
             id: self.next_hold,
-            depth: self.frames.len(),
-            best: None,
+            totals: [Duration::ZERO; COUNT],
         });
         self.next_hold
     }
@@ -642,30 +631,12 @@ impl OpenStack {
             return NO_PHASE;
         };
         let hold = self.holds.remove(position);
-        let best = self
-            .frames
+        let longest = PHASES
             .iter()
-            .skip(hold.depth)
-            .fold(hold.best, |best, frame| {
-                better(best, frame.phase, frame.own)
-            });
-        best.map_or(NO_PHASE, |(phase, _)| PHASES[phase as usize].1)
-    }
-}
-
-/// `best`, or `phase` when it held more of the hold than `best` did. Lock
-/// waits never name a hold.
-fn better(
-    best: Option<(Phase, Duration)>,
-    phase: Phase,
-    own: Duration,
-) -> Option<(Phase, Duration)> {
-    if LOCKS.contains(&phase) {
-        return best;
-    }
-    match best {
-        Some((_, longest)) if longest >= own => best,
-        _ => Some((phase, own)),
+            .map(|(phase, _)| *phase)
+            .filter(|phase| !LOCKS.contains(phase) && hold.totals[*phase as usize] > Duration::ZERO)
+            .max_by_key(|phase| hold.totals[*phase as usize]);
+        longest.map_or(NO_PHASE, |phase| PHASES[phase as usize].1)
     }
 }
 
@@ -875,11 +846,46 @@ mod tests {
     }
 
     #[test]
-    fn a_phase_that_was_open_before_the_hold_does_not_name_it() {
-        let outer = span(Phase::Prune);
-        std::thread::sleep(Duration::from_millis(20));
+    fn an_enclosing_phase_that_runs_through_the_hold_names_it() {
+        // The shape of a production hold: the lease phase is open around the
+        // whole hold, and the slow part runs without any nested timing span.
+        let outer = span(Phase::Lease);
         let hold = begin_hold();
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(end_hold(hold), "lease");
         drop(outer);
+    }
+
+    #[test]
+    fn a_brief_nested_phase_does_not_name_a_hold_its_enclosing_phase_held() {
+        let outer = span(Phase::Lease);
+        let hold = begin_hold();
+        std::thread::sleep(Duration::from_millis(60));
+        {
+            let _brief = span(Phase::Flush);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(end_hold(hold), "lease");
+        drop(outer);
+    }
+
+    #[test]
+    fn time_before_the_hold_is_not_counted_for_it() {
+        let outer = span(Phase::Prune);
+        std::thread::sleep(Duration::from_millis(40));
+        let hold = begin_hold();
+        {
+            let _flush = span(Phase::Flush);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Prune held the 40 ms before the hold, which does not count.
+        assert_eq!(end_hold(hold), "flush");
+        drop(outer);
+    }
+
+    #[test]
+    fn a_hold_with_no_phase_during_it_is_named_none() {
+        let hold = begin_hold();
         assert_eq!(end_hold(hold), "none");
     }
 
