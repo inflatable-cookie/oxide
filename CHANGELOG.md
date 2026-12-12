@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.9.5] - 2026-12-12
+
+### Changed
+- Bump the Barge pin to `09c12abd` so a remote run requires a paired daemon that MAC-signs `/v1/state` and its replies, reporting an unsigned or badly signed daemon by machine and reason.
+- Bump the exact serde pin to 1.0.230 to avoid yanked serde_derive 1.0.229.
+- `oxide test` and `nextest run` now reuse the warm slot of a preceding plain `build`, `check` or `clippy` instead of recompiling dependencies in a cold slot; commands that compile test units against the checkout keep separate slots.
+
+### Fixed
+- Fix the session broker fallback tests at deep task scratch roots by placing the trusted fallback base outside the socket fixture.
+- Standalone, unbudgeted `oxide run` commands with converted outputs release their build slot before starting the program from a private executable snapshot. If snapshot preparation fails, Oxide warns and runs the original executable under the held lease.
+
 ## [0.9.4] - 2026-12-11
 
 ### Added
