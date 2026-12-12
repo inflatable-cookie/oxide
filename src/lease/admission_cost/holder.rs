@@ -21,14 +21,15 @@ pub struct LongHold {
     /// The subcommand name only: lowercase letters and hyphens, never a path
     /// or a value.
     pub command: String,
-    /// The innermost phase that was not a lock wait when the lock was released.
+    /// The phase that held most of the hold: the non-wait phase with the most
+    /// innermost time while the lock was held.
     pub phase: String,
     pub micros: u64,
     pub ended_unix_ms: u64,
 }
 
-/// Record that this process held the admission lock for `held`, last in
-/// `phase`. The caller has already released the lock.
+/// Record that this process held the admission lock for `held`, and that
+/// `phase` held most of it. The caller has already released the lock.
 pub(crate) fn record(control: &Path, held: Duration, phase: &str) -> Result<(), String> {
     let entry = LongHold {
         pid: std::process::id(),

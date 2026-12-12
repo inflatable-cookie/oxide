@@ -341,9 +341,9 @@ impl Holds {
 
 thread_local! {
     static RECORDER: RefCell<Option<Recorder>> = const { RefCell::new(None) };
-    /// The open phases, kept whether or not timing records, so a lock holder
-    /// can be named by what it was doing (oxide#502).
-    static OPEN: RefCell<Vec<Phase>> = const { RefCell::new(Vec::new()) };
+    /// The open phases and lock holds on this thread, kept whether or not
+    /// timing records, so a lock holder can be named (oxide#502).
+    static OPEN: RefCell<OpenStack> = const { RefCell::new(OpenStack::new()) };
 }
 
 fn with<R>(action: impl FnOnce(&mut Recorder) -> R) -> Option<R> {
@@ -386,7 +386,9 @@ pub struct AdmissionLock {
     /// Where a long hold is named. Absent for a lock taken without a control
     /// directory.
     control: Option<std::path::PathBuf>,
-    _sample: Option<LockSample>,
+    /// Names the phase that held most of this hold; see [`begin_hold`].
+    hold: u64,
+    sample: Option<LockSample>,
     cost: Option<crate::lease::admission_cost::front::Hold>,
 }
 
@@ -425,7 +427,8 @@ impl AdmissionLock {
             file: Some(file),
             acquired,
             control: None,
-            _sample: sample,
+            hold: begin_hold(),
+            sample,
             cost: None,
         }
     }
@@ -433,15 +436,18 @@ impl AdmissionLock {
 
 impl Drop for AdmissionLock {
     fn drop(&mut self) {
-        let held = self.acquired.elapsed();
-        // Release the lock first: naming a long hold writes history under its
-        // own lock and must not extend this one.
+        // Every timer stops at the unlock instant. Naming a long hold writes
+        // history under its own lock, which must not lengthen this hold.
         self.file.take();
+        let released = Instant::now();
+        let held = released.saturating_duration_since(self.acquired);
+        let phase = end_hold(self.hold);
+        self.sample.take();
+        self.cost.take();
         if held < crate::lease::admission_cost::holder::SLOW_HOLD {
             return;
         }
         if let Some(control) = self.control.take() {
-            let phase = current_phase();
             if let Err(error) = crate::lease::admission_cost::holder::record(&control, held, phase)
             {
                 eprintln!("oxide: admission lock holder could not be recorded ({error})");
@@ -490,7 +496,7 @@ pub fn take_line() -> Option<String> {
 #[must_use = "a phase ends when its span is dropped"]
 pub struct Span {
     depth: Option<usize>,
-    /// This span's entry in the phase stack.
+    /// This span's entry in the open-phase stack.
     open: usize,
 }
 
@@ -498,11 +504,7 @@ impl Span {
     /// Report this span's own time under another phase, decided after it
     /// opened.
     pub fn rename(&self, phase: Phase) {
-        OPEN.with(|open| {
-            if let Some(entry) = open.borrow_mut().get_mut(self.open) {
-                *entry = phase;
-            }
-        });
+        OPEN.with(|stack| stack.borrow_mut().rename(self.open, phase));
         if let Some(depth) = self.depth {
             with(|recorder| {
                 if let Some(frame) = recorder.open.get_mut(depth) {
@@ -515,36 +517,156 @@ impl Span {
 
 impl Drop for Span {
     fn drop(&mut self) {
+        let now = Instant::now();
         if let Some(depth) = self.depth {
-            with(|recorder| recorder.close(depth, Instant::now()));
+            with(|recorder| recorder.close(depth, now));
         }
-        OPEN.with(|open| open.borrow_mut().truncate(self.open));
+        OPEN.with(|stack| stack.borrow_mut().close(self.open, now));
     }
 }
 
 /// Enter `phase` until the returned span is dropped.
 pub fn span(phase: Phase) -> Span {
-    let open = OPEN.with(|open| {
-        let mut open = open.borrow_mut();
-        open.push(phase);
-        open.len() - 1
-    });
+    let now = Instant::now();
+    let open = OPEN.with(|stack| stack.borrow_mut().push(phase, now));
     Span {
-        depth: with(|recorder| recorder.push(phase, Instant::now())),
+        depth: with(|recorder| recorder.push(phase, now)),
         open,
     }
 }
 
-/// The innermost open phase that is not a lock wait: what a lock holder was
-/// doing. `"none"` when no phase is open.
-pub(crate) fn current_phase() -> &'static str {
-    OPEN.with(|open| {
-        open.borrow()
+/// Start a lock hold on this thread. [`end_hold`] names the phase that held
+/// most of it.
+pub(crate) fn begin_hold() -> u64 {
+    let now = Instant::now();
+    OPEN.with(|stack| stack.borrow_mut().begin_hold(now))
+}
+
+/// End a hold begun on this thread and return the phase that held most of it:
+/// the non-wait phase with the most innermost time while the hold was open,
+/// including phases that have already closed. `"none"` when no phase ran during
+/// the hold. A hold ended on another thread is not known here and reports
+/// `"none"`.
+pub(crate) fn end_hold(id: u64) -> &'static str {
+    let now = Instant::now();
+    OPEN.with(|stack| stack.borrow_mut().end_hold(id, now))
+}
+
+const NO_PHASE: &str = "none";
+
+/// The always-on phase stack. Each open phase keeps the time it has been the
+/// innermost one. Each hold keeps the best non-wait phase among the phases
+/// opened during it, so a phase that closed before the guard was dropped still
+/// names the hold.
+struct OpenStack {
+    frames: Vec<OpenFrame>,
+    /// When the innermost phase last changed; `None` before the first phase.
+    changed: Option<Instant>,
+    holds: Vec<HoldTrace>,
+    next_hold: u64,
+}
+
+struct OpenFrame {
+    phase: Phase,
+    own: Duration,
+}
+
+struct HoldTrace {
+    id: u64,
+    /// Frames at this index or above were opened during the hold.
+    depth: usize,
+    /// The non-wait phase with the most innermost time, and that time.
+    best: Option<(Phase, Duration)>,
+}
+
+impl OpenStack {
+    const fn new() -> Self {
+        Self {
+            frames: Vec::new(),
+            changed: None,
+            holds: Vec::new(),
+            next_hold: 0,
+        }
+    }
+
+    fn settle(&mut self, now: Instant) {
+        if let (Some(top), Some(changed)) = (self.frames.last_mut(), self.changed) {
+            top.own += now.saturating_duration_since(changed);
+        }
+        self.changed = Some(now);
+    }
+
+    fn push(&mut self, phase: Phase, now: Instant) -> usize {
+        self.settle(now);
+        self.frames.push(OpenFrame {
+            phase,
+            own: Duration::ZERO,
+        });
+        self.frames.len() - 1
+    }
+
+    /// Close the frame at `index` and any opened inside it.
+    fn close(&mut self, index: usize, now: Instant) {
+        self.settle(now);
+        while self.frames.len() > index {
+            let position = self.frames.len() - 1;
+            let Some(frame) = self.frames.pop() else {
+                break;
+            };
+            for hold in self.holds.iter_mut().filter(|hold| position >= hold.depth) {
+                hold.best = better(hold.best, frame.phase, frame.own);
+            }
+        }
+    }
+
+    fn rename(&mut self, index: usize, phase: Phase) {
+        if let Some(frame) = self.frames.get_mut(index) {
+            frame.phase = phase;
+        }
+    }
+
+    fn begin_hold(&mut self, now: Instant) -> u64 {
+        self.settle(now);
+        self.next_hold += 1;
+        self.holds.push(HoldTrace {
+            id: self.next_hold,
+            depth: self.frames.len(),
+            best: None,
+        });
+        self.next_hold
+    }
+
+    fn end_hold(&mut self, id: u64, now: Instant) -> &'static str {
+        self.settle(now);
+        let Some(position) = self.holds.iter().position(|hold| hold.id == id) else {
+            return NO_PHASE;
+        };
+        let hold = self.holds.remove(position);
+        let best = self
+            .frames
             .iter()
-            .rev()
-            .find(|phase| !LOCKS.contains(phase))
-            .map_or("none", |phase| PHASES[*phase as usize].1)
-    })
+            .skip(hold.depth)
+            .fold(hold.best, |best, frame| {
+                better(best, frame.phase, frame.own)
+            });
+        best.map_or(NO_PHASE, |(phase, _)| PHASES[phase as usize].1)
+    }
+}
+
+/// `best`, or `phase` when it held more of the hold than `best` did. Lock
+/// waits never name a hold.
+fn better(
+    best: Option<(Phase, Duration)>,
+    phase: Phase,
+    own: Duration,
+) -> Option<(Phase, Duration)> {
+    if LOCKS.contains(&phase) {
+        return best;
+    }
+    match best {
+        Some((_, longest)) if longest >= own => best,
+        _ => Some((phase, own)),
+    }
 }
 
 /// Run `action` as `phase`.
@@ -734,7 +856,78 @@ mod tests {
     }
 
     #[test]
-    fn a_hold_of_the_slow_threshold_is_named_when_it_is_released() {
+    fn a_hold_is_named_by_the_phase_that_held_most_of_it_after_that_phase_closed() {
+        let hold = begin_hold();
+        {
+            let outer = span(Phase::Lease);
+            {
+                let _open = span(Phase::PoolOpen);
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            {
+                // A lock wait inside the hold never names it.
+                let _wait = span(Phase::PoolLock);
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            drop(outer);
+        }
+        assert_eq!(end_hold(hold), "pool_open");
+    }
+
+    #[test]
+    fn a_phase_that_was_open_before_the_hold_does_not_name_it() {
+        let outer = span(Phase::Prune);
+        std::thread::sleep(Duration::from_millis(20));
+        let hold = begin_hold();
+        drop(outer);
+        assert_eq!(end_hold(hold), "none");
+    }
+
+    #[test]
+    fn a_slow_history_write_does_not_lengthen_a_long_hold() {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let fixture = crate::test_fixture::TempDir::new("long-hold-contended").unwrap();
+        let pool = fixture.path().canonicalize().unwrap();
+        let control = pool.join(crate::lease::MANAGED_NAME);
+        std::fs::create_dir(&control).unwrap();
+        std::fs::set_permissions(&control, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Another holder of the history lock makes naming this hold wait out
+        // its bound before the record is refused.
+        let contender = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(control.join("admission-cost.lock"))
+            .unwrap();
+        assert!(crate::lock_retry::exclusive(&contender).unwrap());
+
+        start();
+        let lock =
+            AdmissionLock::acquired_for(File::open("/dev/null").unwrap(), Instant::now(), &control);
+        let slept = {
+            let begun = Instant::now();
+            std::thread::sleep(
+                crate::lease::admission_cost::holder::SLOW_HOLD + Duration::from_millis(50),
+            );
+            begun.elapsed()
+        };
+        drop(lock);
+        drop(contender);
+        let value = report(&take_line().unwrap());
+        let longest = value["admission_lock_holds"]["longest_ms"]
+            .as_f64()
+            .unwrap();
+        let slept_ms = slept.as_secs_f64() * 1000.0;
+        assert!(
+            longest < slept_ms + 25.0,
+            "held {longest} ms, slept {slept_ms} ms"
+        );
+    }
+
+    #[test]
+    fn a_hold_of_the_slow_threshold_names_the_slow_phase_when_it_is_released() {
         use crate::lease::admission_cost::holder;
         use std::os::unix::fs::PermissionsExt;
         let fixture = crate::test_fixture::TempDir::new("long-hold-released").unwrap();
@@ -755,20 +948,5 @@ mod tests {
             "{line}"
         );
         assert!(line.ends_with("at phase prune)"), "{line}");
-    }
-
-    #[test]
-    fn a_holder_is_named_by_its_innermost_phase_that_is_not_a_lock_wait() {
-        assert_eq!(current_phase(), "none");
-        let release = span(Phase::Release);
-        {
-            let _wait = span(Phase::PoolLock);
-            assert_eq!(current_phase(), "release");
-        }
-        let flush = span(Phase::Flush);
-        assert_eq!(current_phase(), "flush");
-        drop(flush);
-        drop(release);
-        assert_eq!(current_phase(), "none");
     }
 }

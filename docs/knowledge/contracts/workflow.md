@@ -1672,7 +1672,9 @@ itself.
 - Recent long holds name the holder of each admission-lock hold of two seconds
   or more, from `admission-long-holds.json` (oxide#502). The process that held
   the lock writes one bounded record on release: its pid, subcommand name, the
-  innermost phase that was not a lock wait, and the hold's duration. Status
+  phase that held most of the hold (the non-wait phase with the most innermost
+  time while it was held, including phases that closed before the release), and
+  the hold's duration. Status
   shows the longest. A holder still running when a waiter gives up is not yet
   named, because it records only when it releases.
 - Status also reports the config file and its source, the effective host limit,
