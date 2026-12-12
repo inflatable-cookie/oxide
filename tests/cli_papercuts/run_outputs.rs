@@ -1,0 +1,168 @@
+use super::{fake_run_cargo, run_command, whole_target_fixture, Scratch};
+use std::fs::{self, File};
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+#[test]
+fn converted_run_releases_the_same_slot_and_survives_a_rebuild() {
+    let scratch = Scratch::new("run-outputs");
+    let manifest = scratch.path().join("app/Cargo.toml");
+    let (bin, _) = fake_run_cargo(scratch.path(), &manifest);
+    let (checkout, pool, _) = whole_target_fixture(&scratch, &bin);
+    let cargo = bin.join("cargo");
+    fs::rename(&cargo, bin.join("recording-cargo")).unwrap();
+    fs::write(
+        &cargo,
+        r#"#!/bin/sh
+if [ "$1" = build ] && [ -n "$BUILD_DIR_LOG" ]; then
+    printf '%s\n' "$CARGO_BUILD_BUILD_DIR" >> "$BUILD_DIR_LOG" || exit 1
+fi
+if [ "$1" = build ] && [ -n "$REBUILD_WITH" ]; then
+    cat "$REBUILD_WITH" > "$FAKE_CARGO_PROGRAM" || exit 1
+fi
+exec "${0%/*}/recording-cargo" "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    let published = checkout.join("target/debug/demo");
+    let command = || {
+        let mut command = run_command(&scratch, &bin, &pool, &manifest, &published);
+        command
+            .env("OXIDE_MAX_ACTIVE", "1")
+            .env("OXIDE_COMPILER_CACHE", "off")
+            .env("BUILD_DIR_LOG", scratch.path().join("build-dirs"))
+            .env("RUN_READY", scratch.path().join("ready"));
+        command
+    };
+    // Use the current profile-member layout from the real conversion route.
+    for action in ["detach", "adopt"] {
+        assert_success(&command().args(["outputs", action]).output().unwrap());
+    }
+    assert!(checkout.join("target/debug").is_symlink());
+    let source = scratch.path().join("program.rs");
+    fs::write(
+        &source,
+        r#"
+use std::{env, fs, io::{self, Read}, path::PathBuf, process::{self, Command}};
+
+fn main() {
+    let mut args = env::args_os();
+    let argv0 = args.next().unwrap();
+    if args.next().unwrap() == "version" {
+        println!("first");
+        return;
+    }
+    let exe = env::current_exe().unwrap();
+    let ready = PathBuf::from(env::var_os("RUN_READY").unwrap());
+    let pending = ready.with_extension("pending");
+    fs::write(&pending, format!("{}\n{}\n{}\n{}\n", exe.display(),
+        PathBuf::from(argv0).display(), env::current_dir().unwrap().display(),
+        env::var("CARGO_MANIFEST_DIR").unwrap())).unwrap();
+    fs::rename(pending, ready).unwrap();
+    if io::stdin().read_exact(&mut [0]).is_err() {
+        process::exit(2);
+    }
+    let output = Command::new(exe).arg("version").output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"first\n");
+    process::exit(23);
+}
+"#,
+    )
+    .unwrap();
+    assert_success(
+        &Command::new("rustc")
+            .args(["--crate-name", "demo"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&published)
+            .output()
+            .unwrap(),
+    );
+    let stderr = scratch.path().join("first-run.stderr");
+    let mut first = Running(
+        command()
+            .args(["run", "--bin", "demo", "--", "wait"])
+            .stdin(Stdio::piped())
+            .stderr(File::create(&stderr).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let ready = wait_for_ready(&mut first.0, &scratch.path().join("ready"), &stderr);
+    let lines: Vec<_> = ready.lines().map(Path::new).collect();
+    let snapshot = lines[0];
+    let run_state = snapshot.parent().unwrap().parent().unwrap();
+    assert!(snapshot.starts_with(scratch.path().join("home")));
+    assert_eq!(run_state.parent().unwrap().file_name().unwrap(), "runs");
+    let original = fs::canonicalize(&published).unwrap();
+    assert_ne!(snapshot, original);
+    assert_eq!(lines[1], original);
+    assert_eq!(lines[2], checkout);
+    assert_eq!(lines[3], checkout);
+
+    let replacement = scratch.path().join("replacement");
+    fs::write(&replacement, b"#!/bin/sh\nprintf 'second\\n'\n").unwrap();
+    let rebuilt = command()
+        .env("REBUILD_WITH", &replacement)
+        .args(["build", "--admission-budget", "5s", "--bin", "demo"])
+        .output()
+        .unwrap();
+    assert_success(&rebuilt);
+    let build_dirs = fs::read_to_string(scratch.path().join("build-dirs")).unwrap();
+    let dirs: Vec<_> = build_dirs.lines().collect();
+    assert_eq!(dirs.len(), 2, "{build_dirs}");
+    assert_eq!(dirs[0], dirs[1], "{build_dirs}");
+    let new_binary = Command::new(&published).output().unwrap();
+    assert_success(&new_binary);
+    assert_eq!(new_binary.stdout, b"second\n");
+    assert!(first.0.try_wait().unwrap().is_none());
+
+    first.0.stdin.take().unwrap().write_all(b"x").unwrap();
+    assert_eq!(
+        first.0.wait().unwrap().code(),
+        Some(23),
+        "{}",
+        fs::read_to_string(stderr).unwrap()
+    );
+    assert!(!run_state.exists(), "completed run state still exists");
+}
+
+fn assert_success(output: &Output) {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn wait_for_ready(child: &mut Child, path: &Path, stderr: &Path) -> String {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        match fs::read_to_string(path) {
+            Ok(ready) => return ready,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => panic!("{error}"),
+        }
+        assert!(
+            child.try_wait().unwrap().is_none() && Instant::now() < deadline,
+            "program never started: {}",
+            fs::read_to_string(stderr).unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        // EOF lets the fixture program exit even if an assertion failed before
+        // releasing it. Oxide then reaps the program and closes its run state.
+        self.0.stdin.take();
+        let _ = self.0.wait();
+    }
+}

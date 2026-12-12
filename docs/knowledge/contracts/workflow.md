@@ -32,7 +32,7 @@ into six classes; the exact lists are in [`cli.rs`](../../../src/bin/oxide/cli.r
 
 | Class | Commands | Behaviour |
 | --- | --- | --- |
-| Modelled | `check`, `test`, `clippy`, `build`, `run` | Profile-aware and leased. Slot chosen by identity and freshness. |
+| Modelled | `check`, `test`, `clippy`, `build`, `run` | Profile-aware and leased. Slot chosen by identity and freshness. Unbudgeted, non-joined runs with converted outputs release after the build. |
 | Building passthrough | `doc`, `bench`, `rustc`, `rustdoc`, `fix`, and every unknown or external subcommand (for example `nextest`, `llvm-cov`) | Cargo's command under a lease, with storage and profile definitions injected. Unknown commands are leased as building passthrough; in `OXIDE_VERBOSE=1` summary output, the strategy uses `tool` unless Oxide recognizes the invocation's execution or build behavior. |
 | Plain passthrough | Non-building built-ins such as `fmt`, `tree`, `metadata`, `add`, `update`, `fetch`, `locate-project`, `help`, `package`, `publish`, `install` | Plain Cargo, no lease. |
 | Exact passthrough | `deny`, `audit`, `outdated`, `machete` | Oxide replaces itself with the caller's Cargo: same arguments, directory, environment, streams and exit status. No slot, pool, adoption or recipe. |
@@ -454,7 +454,7 @@ other threads counts only while the command waits for it.
 | `freshness` | The [freshness gate](#cross-checkout-freshness), before and after Cargo. |
 | `child_setup` | Child environment, temporary directory and the records written around the start. |
 | `spawn`, `child`, `group_closure` | Starting the child, until its leader exits, and until its group is empty. |
-| `program` | A `run` program that keeps the lease. |
+| `program` | A `run` program that keeps the lease. A released run reports timing before it launches the program. |
 | `prune` | [Stale-unit pruning](#stale-unit-pruning-layout-v2). |
 | `trash` | Barge reserve pruning and non-blocking hand-off of evicted-slot trash to the detached settle worker. |
 | `flush` | The removable volume flush. |
@@ -496,11 +496,21 @@ other threads counts only while the command waits for it.
    a managed Kache wrapper or `RUSTC_WRAPPER=""` (see [inherited wrapper](#inherited-rustc-wrapper)),
    and the temporary-directory choice. On macOS and Linux the child also
    receives the session broker endpoint and token.
-5. `run` releases the lease after the build and executes the binary from the
-   checkout's target directory, unless a budget or converted output custody keeps
-   the lease through the program. A joined `run` also keeps its membership
-   and lease through the program. `test` holds the lease through execution.
-   Reuse never skips tests.
+5. After the Cargo group closes, an unbudgeted, non-joined `run` with converted
+   outputs snapshots the executable, releases the lease, then starts the
+   program. Other commands can reuse the slot while it runs. `argv[0]` stays
+   at the original executable path. `current_exe()` names the private
+   snapshot instead of `target/<profile>/<bin>`. If the program finds sibling
+   binaries or assets beside its executable, use `--execution-budget <duration>`
+   to keep the lease and launch from the original path, with the stated
+   deadline. The snapshot and any run-owned temp live in the private `runs`
+   directory under Oxide's state root. Oxide removes both when the program group exits.
+   Each new snapshot sweeps leftovers whose program groups are gone.
+   Nested commands started by the released program acquire their own permits.
+   Runs with a budget or joined membership keep their existing custody.
+   An unconverted run uses the checkout target directly and keeps the lease
+   if it needs the slot's temporary directory. `test` holds the lease through
+   execution. Reuse never skips tests.
 6. When the group is empty, record the compile origin, run bounded stale-unit
    pruning on warm layout-v2 slots after a clean build while still holding the
    slot's exclusive Barge hold and release the lease. Any [evicted slot's
@@ -1222,7 +1232,9 @@ keep slot temp and Oxide emits a default warning explaining why (while routine
 `temp:` paths appear with `OXIDE_VERBOSE=1`);
 Oxide does not replace or chain that runner. Doc-test execution also uses the
 caller temp when the runner is injected. Doc-test compilation, build scripts,
-proc macros and `oxide run` programs keep the selected build temp.
+proc macros and `oxide run` programs keep the selected build temp, except
+that a released converted run substitutes a private run directory for owned
+slot scratch. An inherited temp directory continues to be used as-is.
 
 ## Storage and space management
 
@@ -1438,9 +1450,10 @@ publishing to the checkout.
   member converts only under an explicit `adopt`.
 - **Custody.** Create, relink, detach and clean each wait for all
   checkout writers, with positive closure across pools. Unknown writer custody
-  refuses, and nothing is downgraded to "clear". A converted checkout's `run` keeps
-  its lease while the program runs from its path in the real root. The removal
-  watchdog covers that phase too.
+  refuses, and nothing is downgraded to "clear". A released converted run
+  executes its private snapshot after giving up output custody. When a
+  converted run keeps its lease, it runs from the real root under the removal
+  watchdog.
 - **Removal.** If the volume vanishes during a build, the build fails through the
   removal path. Links are never swapped mid-command, and neither root is copied or
   deleted. The next command transitions once the checkout is quiet. An unknown or
