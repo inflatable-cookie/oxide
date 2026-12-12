@@ -1,0 +1,1 @@
+Wait for Cargo's package-cache lock under the command's admission budget in the freshness check instead of spending the 60 s probe allowance on the wait; the probe clock starts once Cargo holds the lock, and a wait that still ends names the lock and its holder.

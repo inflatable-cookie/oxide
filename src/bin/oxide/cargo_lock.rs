@@ -160,19 +160,33 @@ fn secs(duration: Duration) -> String {
     }
 }
 
-/// The message for a freshness check that timed out while the lock is held
-/// exclusively by another process. `None` when the lock is not held, so the
-/// timeout keeps its ordinary meaning.
+/// The message for a freshness check that gave up waiting while the lock is
+/// held exclusively by another process. `None` when the lock is not held, so
+/// the timeout keeps its ordinary meaning.
 pub(crate) fn blocked_report(lock: &Path, waited: Duration) -> Option<String> {
     if !exclusively_held(lock) {
         return None;
     }
     let holders = describe_holders(&openers(lock).unwrap_or_default());
     Some(format!(
-        "oxide: Cargo's package cache lock at {} is held exclusively, open by {holders}; the freshness check timed out after {} waiting on it, so no other slot was tried; retry when the lock is released",
+        "oxide: Cargo's package-cache lock blocked the freshness check: the lock at {} is held exclusively, open by {holders}; waited {} for it, so no other slot was tried; retry when the lock is released",
         lock.display(),
         secs(waited)
     ))
+}
+
+/// Whether the process group `group` is waiting on this lock: it has the
+/// lock file open, the lock is held exclusively, and another process has
+/// the file open too. Without `lsof` there is no way to tell, so this
+/// reports false and the caller keeps its ordinary clock.
+pub(crate) fn waiting_on_lock(group: i32, lock: &Path) -> bool {
+    if !exclusively_held(lock) {
+        return false;
+    }
+    let Some(openers) = openers(lock) else {
+        return false;
+    };
+    matches!(classify(&openers, group), Verdict::Waiting(_))
 }
 
 /// The `oxide status` line for a Cargo home's package-cache lock.
