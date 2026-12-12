@@ -432,6 +432,43 @@ impl Invocation {
                 && refuse_storage_overrides(args).is_ok()
         })
     }
+
+    /// Whether this command's slot may be shared between local leased tests
+    /// and the checkout-target commands that never compile a test unit.
+    ///
+    /// A test unit compiled against the checkout target has that path baked
+    /// into `CARGO_BIN_EXE_<name>`, and Cargo calls the unit fresh when only
+    /// the target directory changes. Such a slot must never serve a leased
+    /// test, which keeps its binaries in `<slot>/test-target`. Plain
+    /// `build` and `run` compile no test unit; `check` and `clippy` write
+    /// placeholders instead of the path and are never reused by a test.
+    /// Anything else (`test --no-run`, `bench`, an `--all-targets` or
+    /// `--tests` build, `exec`, an unknown tool) keeps its own slots.
+    pub(crate) fn shares_test_slot(&self) -> bool {
+        self.uses_slot_test_target()
+            || match self.command.as_str() {
+                "check" | "clippy" => true,
+                "build" | "run" => !selects_test_units(&self.cargo_args),
+                _ => false,
+            }
+    }
+}
+
+/// Slot-key facts for a command that [`Invocation::shares_test_slot`].
+pub(crate) const SHARED_TEST_SLOT_FACTS: &str = "no-checkout-test-units-v1\n";
+
+/// Whether Cargo arguments before `--` select test or benchmark targets.
+fn selects_test_units(args: &[OsString]) -> bool {
+    args.iter().take_while(|arg| *arg != "--").any(|arg| {
+        let Some(arg) = arg.to_str() else {
+            return true;
+        };
+        matches!(
+            arg,
+            "--tests" | "--test" | "--benches" | "--bench" | "--all-targets"
+        ) || arg.starts_with("--test=")
+            || arg.starts_with("--bench=")
+    })
 }
 
 /// Remove the Oxide flag from Cargo options while preserving all trailing args.

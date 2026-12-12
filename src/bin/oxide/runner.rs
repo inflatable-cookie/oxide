@@ -954,10 +954,12 @@ fn prepare_invocation(
         pool_fallback.as_deref(),
     ));
     let mut destination = outputs::destination_facts(planned.as_ref());
-    if invocation.uses_slot_test_target() {
-        // Test executables in older slots can have the shared checkout
-        // CARGO_BIN_EXE paths compiled into them.
-        destination.insert_str(0, "slot-test-target-v1\n");
+    if invocation.shares_test_slot() {
+        // Leased tests share a slot with the commands that never compile a
+        // checkout-target test unit, so the warm dependency units carry over.
+        // Slots keyed before this fact may hold test units with the shared
+        // checkout CARGO_BIN_EXE paths compiled into them and never match.
+        destination.insert_str(0, cli::SHARED_TEST_SLOT_FACTS);
     }
     drop(outputs_span);
     let _timing = timing::span(Phase::Workspace);
