@@ -96,10 +96,10 @@ pub enum Refusal {
     /// Plain Cargo fails the same way, so the command ends with Cargo's
     /// message and exit code instead of building cold.
     Lock { code: u8, message: String },
-    /// The gate's metadata call timed out while another process held Cargo's
-    /// package-cache lock exclusively. The slot is not vouched for, and no
-    /// other slot that shares this Cargo home is tried: they wait on the same
-    /// lock. The command ends with this report.
+    /// The gate's metadata call gave up waiting while another process held
+    /// Cargo's package-cache lock exclusively. The slot is not vouched for,
+    /// and no other slot that shares this Cargo home is tried: they wait on
+    /// the same lock. The command ends with this report.
     CacheLock(String),
 }
 
@@ -1624,6 +1624,13 @@ struct LockRefused {
 }
 
 /// One effect-free metadata call. `Ok(Err(_))` is Cargo's lock refusal.
+///
+/// Time spent waiting for Cargo's package-cache lock does not count against
+/// `METADATA_TIME`: the wait runs under `lock_wait_deadline` (the command's
+/// admission deadline, inherited outer deadline included, or the 120 s
+/// unbudgeted lock bound), with a signal still interrupting it. The work
+/// allowance starts at the first look that finds Cargo clear of the lock;
+/// each observed wait pauses it.
 fn probe(
     checkout: &Path,
     request: &Resolution,
@@ -1635,8 +1642,15 @@ fn probe(
     );
     let lock = cargo_lock::home_of(&command).map(|home| cargo_lock::package_cache(&home));
     let timeout = crate::budget::clamp(METADATA_TIME);
-    let output = run_cargo_bounded(command, MAX_METADATA_BYTES, timeout, lock.as_deref())
-        .map_err(|error| timed_out_refusal(error, lock.as_deref(), timeout))?;
+    let started = Instant::now();
+    let output = run_cargo_bounded_inner(
+        command,
+        MAX_METADATA_BYTES,
+        timeout,
+        lock.as_deref(),
+        Some(lock_wait_deadline(started)),
+    )
+    .map_err(|(error, waited)| timed_out_refusal(error, lock.as_deref(), waited))?;
     if !output.status.success() {
         if output.status.code().is_some() && output.stderr.contains(LOCK_REFUSAL) {
             return Ok(Err(LockRefused {
@@ -1654,8 +1668,9 @@ fn probe(
         .map_err(|error| format!("Cargo metadata is not JSON: {error}").into())
 }
 
-/// A timed-out probe while another process holds the package-cache lock is
-/// that lock's refusal. Any other failure keeps its ordinary reason.
+/// A probe that timed out or gave up waiting while another process holds
+/// the package-cache lock is that lock's refusal. Any other failure keeps
+/// its ordinary reason.
 fn timed_out_refusal(error: String, lock: Option<&Path>, waited: Duration) -> Refusal {
     if error == TIMED_OUT {
         if let Some(report) = lock.and_then(|lock| cargo_lock::blocked_report(lock, waited)) {
@@ -1685,15 +1700,153 @@ pub(crate) fn run_cargo(command: Command, stdout_cap: u64) -> Result<CargoOutput
 /// The message when a Cargo call outlives its clock.
 const TIMED_OUT: &str = "Cargo did not finish in time";
 
+/// How often a lock-aware call asks whether its child waits on the lock.
+/// The classification runs `lsof`, so it stays well clear of the exit poll.
+const LOCK_POLL: Duration = Duration::from_millis(200);
+/// After the child exits, how long its pipes may still take to settle when
+/// no work deadline is left to draw on.
+const DRAIN_SETTLE: Duration = Duration::from_secs(2);
+
+/// What one look at the child's lock state means for its clock.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProbeStep {
+    /// Blocked on the package-cache lock; the work clock is paused.
+    Waiting,
+    /// Holding the lock or clear of it; the work clock is running.
+    Working,
+    /// The lock wait outlasted its deadline, or the work outlasted its own.
+    Expired,
+}
+
+/// The freshness probe's two clocks. Waiting on Cargo's package-cache lock
+/// runs under `lock_deadline` and never counts against `work_timeout`.
+/// Production always sets that deadline (see `lock_wait_deadline`); `None`
+/// is for direct tests of the clock itself. The work clock starts at the
+/// first look that finds the child clear of the lock (startup before that
+/// look is charged to it), paused while a later wait lasts, and never runs
+/// past `lock_deadline` when one is set. Observed waiting is totalled so a
+/// refusal can report the wait itself, not the whole probe.
+struct ProbeClock {
+    work_timeout: Duration,
+    lock_deadline: Option<Instant>,
+    work_deadline: Option<Instant>,
+    waiting_since: Option<Instant>,
+    waited: Duration,
+}
+
+impl ProbeClock {
+    fn new(work_timeout: Duration, lock_deadline: Option<Instant>) -> Self {
+        Self {
+            work_timeout,
+            lock_deadline,
+            work_deadline: None,
+            waiting_since: None,
+            waited: Duration::ZERO,
+        }
+    }
+
+    /// Total time observed waiting on the lock up to `now`.
+    fn lock_waited(&self, now: Instant) -> Duration {
+        let current = self
+            .waiting_since
+            .and_then(|since| now.checked_duration_since(since))
+            .unwrap_or_default();
+        self.waited + current
+    }
+
+    fn step(&mut self, waiting: bool, now: Instant) -> ProbeStep {
+        if waiting {
+            self.waiting_since.get_or_insert(now);
+            if self.lock_deadline.is_some_and(|deadline| now >= deadline) {
+                return ProbeStep::Expired;
+            }
+            return ProbeStep::Waiting;
+        }
+        if let Some(since) = self.waiting_since.take() {
+            self.waited += now.duration_since(since);
+            if let Some(deadline) = self.work_deadline {
+                self.work_deadline = Some(deadline + now.duration_since(since));
+            }
+        }
+        if self.work_deadline.is_none() {
+            let mut deadline = now + self.work_timeout;
+            if let Some(lock_deadline) = self.lock_deadline {
+                deadline = deadline.min(lock_deadline);
+            }
+            self.work_deadline = Some(deadline);
+        }
+        if now >= self.work_deadline.expect("work deadline just set") {
+            ProbeStep::Expired
+        } else {
+            ProbeStep::Working
+        }
+    }
+
+    /// The instant the exit wait may run to: the lock deadline while
+    /// waiting (none only in direct clock tests), the work deadline while
+    /// working.
+    fn deadline(&self) -> Option<Instant> {
+        if self.waiting_since.is_some() {
+            self.lock_deadline
+        } else {
+            self.work_deadline
+        }
+    }
+}
+
+/// The instant a package-cache lock wait may run to: the command's
+/// admission deadline (an inherited outer deadline included) when one was
+/// given, else the repository bound for unbudgeted lock waits,
+/// `UNBUDGETED_LOCK_BOUND` (120 s, oxide#325). An unbudgeted probe
+/// therefore refuses a stuck holder instead of hanging on it.
+fn lock_wait_deadline(started: Instant) -> Instant {
+    crate::budget::admission_deadline()
+        .unwrap_or_else(|| started + crate::budget::UNBUDGETED_LOCK_BOUND)
+}
+
 /// `run_cargo` with an explicit lifetime bound, so the deadline and the group
 /// stop can be exercised directly. With `lock`, the call's process group is
-/// watched while it runs: a wait on that lock is named as it happens.
+/// watched while it runs: a wait on that lock is named as it happens, and
+/// the wait runs under `lock_wait_deadline` instead of `timeout`; see
+/// [`ProbeClock`].
 fn run_cargo_bounded(
-    mut command: Command,
+    command: Command,
     stdout_cap: u64,
     timeout: Duration,
     lock: Option<&Path>,
 ) -> Result<CargoOutput, String> {
+    run_cargo_bounded_within(
+        command,
+        stdout_cap,
+        timeout,
+        lock,
+        Some(lock_wait_deadline(Instant::now())),
+    )
+}
+
+/// `run_cargo_bounded` with the lock-wait deadline given, so tests can
+/// bound the wait without installing a command budget.
+fn run_cargo_bounded_within(
+    command: Command,
+    stdout_cap: u64,
+    timeout: Duration,
+    lock: Option<&Path>,
+    lock_deadline: Option<Instant>,
+) -> Result<CargoOutput, String> {
+    run_cargo_bounded_inner(command, stdout_cap, timeout, lock, lock_deadline)
+        .map_err(|(message, _)| message)
+}
+
+/// The bounded call itself. On failure the second element is the time the
+/// child was observed waiting on the package-cache lock (zero without a
+/// lock), so a refusal can report the wait it actually spent.
+fn run_cargo_bounded_inner(
+    mut command: Command,
+    stdout_cap: u64,
+    timeout: Duration,
+    lock: Option<&Path>,
+    lock_deadline: Option<Instant>,
+) -> Result<CargoOutput, (String, Duration)> {
     use std::os::unix::process::CommandExt;
     let mut child = command
         .stdin(Stdio::null())
@@ -1703,7 +1856,7 @@ fn run_cargo_bounded(
         // not only the leader that inherited the pipes.
         .process_group(0)
         .spawn()
-        .map_err(|error| format!("could not start Cargo: {error}"))?;
+        .map_err(|error| (format!("could not start Cargo: {error}"), Duration::ZERO))?;
     let _watch = lock.and_then(|lock| {
         let group = i32::try_from(child.id()).ok()?;
         Some(cargo_lock::Watch::start(
@@ -1712,8 +1865,14 @@ fn run_cargo_bounded(
             "the freshness check",
         ))
     });
-    let stdout = child.stdout.take().ok_or("Cargo stdout was not captured")?;
-    let stderr = child.stderr.take().ok_or("Cargo stderr was not captured")?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or(("Cargo stdout was not captured".to_owned(), Duration::ZERO))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or(("Cargo stderr was not captured".to_owned(), Duration::ZERO))?;
     // Readers settle through a channel so a descendant that keeps a pipe open
     // cannot make this function join forever after a timed kill.
     let (out_sender, out_receiver) = mpsc::channel();
@@ -1724,27 +1883,64 @@ fn run_cargo_bounded(
     std::thread::spawn(move || {
         let _ = err_sender.send(read_capped(stderr, MAX_METADATA_ERROR_BYTES));
     });
-    // One absolute deadline covers the exit wait and both pipe drains. The
-    // pipe drains are not given a second full bound after the child exits.
-    let deadline = Instant::now() + timeout;
+    // Without a lock, one absolute deadline covers the exit wait and both
+    // pipe drains, and the drains get no second full bound after the child
+    // exits. With a lock, a [ProbeClock] governs instead: the deadline is
+    // the lock deadline while the child waits on the lock and the work
+    // deadline once it holds the lock, so a long wait for other Cargo work
+    // never spends the probe's own time.
+    let group = i32::try_from(child.id()).ok();
+    let mut clock = lock.map(|_| ProbeClock::new(timeout, lock_deadline));
+    let mut deadline: Option<Instant> = Some(Instant::now() + timeout);
+    let mut next_lock_poll = Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
-            Ok(None) if Instant::now() >= deadline => {
-                // Our own child and the group it led: a bounded KILL and reap
-                // closes its pipes unless something it started still holds
-                // them. Those readers are detached.
-                crate::describe::stop_group_and_reap(&mut child);
-                break Err(TIMED_OUT.to_owned());
+            Ok(None) => {
+                let now = Instant::now();
+                if let (Some(clock), Some(lock), Some(group)) = (clock.as_mut(), lock, group) {
+                    if now >= next_lock_poll {
+                        next_lock_poll = now + LOCK_POLL;
+                        let waiting = cargo_lock::waiting_on_lock(group, lock);
+                        if clock.step(waiting, now) == ProbeStep::Expired {
+                            let waited = clock.lock_waited(now);
+                            crate::describe::stop_group_and_reap(&mut child);
+                            break Err((TIMED_OUT.to_owned(), waited));
+                        }
+                        deadline = clock.deadline();
+                    }
+                    if crate::process::received_signal().is_some() {
+                        let waited = clock.lock_waited(now);
+                        crate::describe::stop_group_and_reap(&mut child);
+                        break Err(("Cargo was stopped by a signal".to_owned(), waited));
+                    }
+                }
+                if deadline.is_some_and(|limit| now >= limit) {
+                    // Our own child and the group it led: a bounded KILL and
+                    // reap closes its pipes unless something it started still
+                    // holds them. Those readers are detached.
+                    let waited = clock
+                        .as_ref()
+                        .map_or(Duration::ZERO, |clock| clock.lock_waited(now));
+                    crate::describe::stop_group_and_reap(&mut child);
+                    break Err((TIMED_OUT.to_owned(), waited));
+                }
+                std::thread::sleep(Duration::from_millis(10));
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
             Err(error) => {
+                let waited = clock
+                    .as_ref()
+                    .map_or(Duration::ZERO, |clock| clock.lock_waited(Instant::now()));
                 crate::describe::stop_group_and_reap(&mut child);
-                break Err(format!("could not wait for Cargo: {error}"));
+                break Err((format!("could not wait for Cargo: {error}"), waited));
             }
         }
     };
-    let left = || deadline.saturating_duration_since(Instant::now());
+    // A child that exits while the last look still found it waiting leaves
+    // no deadline to draw the drains from; give them one short settle bound
+    // instead of a fresh full allowance.
+    let drain_deadline = deadline.unwrap_or_else(|| Instant::now() + DRAIN_SETTLE);
+    let left = || drain_deadline.saturating_duration_since(Instant::now());
     let read_bounded = |receiver: &mpsc::Receiver<_>, what: &str| -> Result<_, String> {
         receiver
             .recv_timeout(left())
@@ -1753,21 +1949,26 @@ fn run_cargo_bounded(
     // A timed-out or failed child is its own answer: it is never masked by a
     // later drain failure, and the group it led was already stopped above.
     let status = status?;
+    let waited_total = clock
+        .as_ref()
+        .map_or(Duration::ZERO, |clock| clock.lock_waited(Instant::now()));
     let out = read_bounded(&out_receiver, "Cargo output");
     let err = read_bounded(&err_receiver, "Cargo error output");
     let stop = |child: &mut std::process::Child| crate::describe::stop_group_and_reap(child);
     let (stdout, overflow) = match out {
-        Ok(read) => read.map_err(|error| format!("cannot read Cargo output: {error}"))?,
+        Ok(read) => {
+            read.map_err(|error| (format!("cannot read Cargo output: {error}"), waited_total))?
+        }
         Err(error) => {
             stop(&mut child);
-            return Err(error);
+            return Err((error, waited_total));
         }
     };
     let stderr = match err {
         Ok(read) => read.map_or_default(|(bytes, _)| bytes),
         Err(error) => {
             stop(&mut child);
-            return Err(error);
+            return Err((error, waited_total));
         }
     };
     Ok(CargoOutput {
@@ -2949,16 +3150,83 @@ mod tests {
         fs::remove_dir_all(&dir).expect("remove own fixture");
     }
 
-    /// A metadata call blocked on another process's exclusive package-cache
-    /// lock ends as the lock's refusal. An ordinary timeout would send the
-    /// command to a slot that waits on the same lock.
+    /// The probe clock pauses its work allowance while the child waits on
+    /// the lock, bounds that wait by the lock deadline, and starts the work
+    /// allowance only once the child is clear of the lock. Driven with
+    /// synthetic instants, so it cannot flake.
     #[test]
-    fn a_metadata_call_blocked_on_the_package_cache_lock_is_a_lock_refusal() {
+    fn the_probe_clock_separates_the_lock_wait_from_probe_work() {
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        // Sixty seconds of work, thirty seconds to get the lock.
+        let mut clock = ProbeClock::new(Duration::from_secs(60), Some(at(30)));
+        // Waiting before the deadline: no work clock yet, however long.
+        assert_eq!(clock.step(true, at(10)), ProbeStep::Waiting);
+        assert_eq!(clock.deadline(), Some(at(30)));
+        assert_eq!(clock.step(true, at(29)), ProbeStep::Waiting);
+        // The wait itself expires at its own deadline.
+        assert_eq!(clock.step(true, at(30)), ProbeStep::Expired);
+
+        let mut clock = ProbeClock::new(Duration::from_secs(60), Some(at(120)));
+        assert_eq!(clock.step(true, start), ProbeStep::Waiting);
+        // The lock frees after 50 s: the full 60 s of work runs from there,
+        // capped by the lock deadline only where it comes first.
+        assert_eq!(clock.step(false, at(50)), ProbeStep::Working);
+        assert_eq!(clock.deadline(), Some(at(110)));
+        assert_eq!(clock.step(false, at(109)), ProbeStep::Working);
+        assert_eq!(clock.step(false, at(110)), ProbeStep::Expired);
+
+        // A second wait pauses the running work clock rather than spending it.
+        let mut clock = ProbeClock::new(Duration::from_secs(60), None);
+        assert_eq!(clock.step(false, start), ProbeStep::Working);
+        assert_eq!(clock.step(true, at(10)), ProbeStep::Waiting);
+        assert_eq!(clock.deadline(), None);
+        assert_eq!(clock.step(false, at(70)), ProbeStep::Working);
+        assert_eq!(clock.deadline(), Some(at(120)));
+        assert_eq!(clock.step(false, at(119)), ProbeStep::Working);
+        assert_eq!(clock.step(false, at(120)), ProbeStep::Expired);
+    }
+
+    /// An unbudgeted command's lock wait still ends: at the repository
+    /// bound for unbudgeted lock waits, not never. Driven with synthetic
+    /// instants against the production deadline derivation.
+    #[test]
+    fn an_unbudgeted_lock_wait_ends_at_the_unbudgeted_lock_bound() {
+        crate::budget::clear();
+        let start = Instant::now();
+        let deadline = lock_wait_deadline(start);
+        assert_eq!(
+            deadline,
+            start + crate::budget::UNBUDGETED_LOCK_BOUND,
+            "with no admission deadline the wait takes the 120 s bound"
+        );
+        let mut clock = ProbeClock::new(Duration::from_secs(60), Some(deadline));
+        assert_eq!(clock.step(true, start), ProbeStep::Waiting);
+        let before = deadline
+            .checked_sub(Duration::from_secs(1))
+            .expect("a 120 s deadline has a second before it");
+        assert_eq!(clock.step(true, before), ProbeStep::Waiting);
+        assert_eq!(
+            clock.lock_waited(before),
+            crate::budget::UNBUDGETED_LOCK_BOUND
+                .checked_sub(Duration::from_secs(1))
+                .expect("120 s minus one second")
+        );
+        assert_eq!(clock.step(true, deadline), ProbeStep::Expired);
+        assert_eq!(
+            clock.lock_waited(deadline),
+            crate::budget::UNBUDGETED_LOCK_BOUND
+        );
+    }
+
+    /// One tiny offline project and its fixture Cargo home, for the
+    /// package-cache lock tests. The caller holds the lock file itself.
+    fn lock_fixture(label: &str) -> (PathBuf, PathBuf, PathBuf) {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_nanos());
         let dir = crate::test_fixture::temp_dir().join(format!(
-            "oxide-freshness-cache-lock-{}-{nonce}",
+            "oxide-freshness-{label}-{}-{nonce}",
             std::process::id()
         ));
         let home = dir.join("home");
@@ -2976,15 +3244,10 @@ mod tests {
         .expect("lock file");
         fs::write(dir.join("src/lib.rs"), "").expect("target");
         let lock = home.join(".package-cache");
-        let held = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock)
-            .expect("fixture package-cache lock");
-        assert!(crate::store::flock_nonblocking(&held).expect("exclusive lock"));
+        (dir, home, lock)
+    }
 
+    fn lock_metadata_command(dir: &Path, home: &Path) -> Command {
         let mut command = Command::new(crate::CARGO);
         command
             .args([
@@ -2996,20 +3259,176 @@ mod tests {
                 "--manifest-path",
             ])
             .arg(dir.join("Cargo.toml"))
-            .env("CARGO_HOME", &home);
+            .env("CARGO_HOME", home);
+        command
+    }
+
+    /// A fixture holder process keeping the lock exclusively for `hold`.
+    /// It is its own process, as a real holder is: the wait classification
+    /// names holders by process, so a lock held by this test process would
+    /// be invisible to it. Dropping the holder kills it and frees the lock.
+    struct LockHolder(std::process::Child);
+
+    impl Drop for LockHolder {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn hold_exclusively(lock: &Path, hold: Duration) -> LockHolder {
+        hold_lock(lock, hold, false)
+    }
+
+    fn hold_lock(lock: &Path, hold: Duration, shared: bool) -> LockHolder {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock)
+            .expect("fixture package-cache lock");
+        let ready = lock.with_file_name("holder-ready");
+        let _ = fs::remove_file(&ready);
+        let holder = Command::new("python3")
+            .args([
+                "-c",
+                "import fcntl,sys,time; f=open(sys.argv[1],'r+'); \
+                 fcntl.flock(f, fcntl.LOCK_SH if sys.argv[3]=='sh' else fcntl.LOCK_EX); \
+                 open(sys.argv[4],'w').write('x'); time.sleep(float(sys.argv[2]))",
+            ])
+            .arg(lock)
+            .arg(hold.as_secs_f64().to_string())
+            .arg(if shared { "sh" } else { "ex" })
+            .arg(&ready)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("fixture lock holder");
+        // Wait until the holder signals it really holds the lock, rather
+        // than assuming a startup delay: the probe below must meet a held
+        // lock. Works for a shared hold, which no exclusive probe can see.
+        let limit = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() {
+            assert!(Instant::now() < limit, "fixture holder never took the lock");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        LockHolder(holder)
+    }
+
+    /// A metadata call blocked on another process's exclusive package-cache
+    /// lock ends as the lock's refusal once the lock-wait deadline passes.
+    /// An ordinary timeout would send the command to a slot that waits on
+    /// the same lock.
+    #[test]
+    fn a_metadata_call_blocked_on_the_package_cache_lock_is_a_lock_refusal() {
+        let (dir, home, lock) = lock_fixture("cache-lock");
+        let held = hold_exclusively(&lock, Duration::from_secs(3600));
+
+        let command = lock_metadata_command(&dir, &home);
         let waited = Duration::from_secs(3);
-        let error = run_cargo_bounded(command, MAX_METADATA_BYTES, waited, Some(&lock))
-            .err()
-            .expect("the held lock stalls the call");
+        let started = Instant::now();
+        let error = run_cargo_bounded_within(
+            command,
+            MAX_METADATA_BYTES,
+            Duration::from_secs(60),
+            Some(&lock),
+            Some(started + waited),
+        )
+        .err()
+        .expect("the held lock stalls the call");
         assert_eq!(error, TIMED_OUT, "{error}");
-        match timed_out_refusal(error, Some(&lock), waited) {
+        match timed_out_refusal(error, Some(&lock), started.elapsed()) {
             Refusal::CacheLock(message) => {
+                assert!(
+                    message.contains("package-cache lock blocked the freshness check"),
+                    "{message}"
+                );
                 assert!(message.contains("held exclusively"), "{message}");
                 assert!(message.contains("no other slot was tried"), "{message}");
             }
             other => panic!("expected the lock refusal, got {other:?}"),
         }
         drop(held);
+        fs::remove_dir_all(&dir).expect("remove own fixture");
+    }
+
+    /// The failure path for a shared holder: Cargo acquires the cache
+    /// exclusively, so a shared hold blocks it past the lock deadline and
+    /// ends as the lock's refusal, naming the shared mode and the holder.
+    #[test]
+    fn a_metadata_call_blocked_on_a_shared_lock_is_a_lock_refusal() {
+        let (dir, home, lock) = lock_fixture("cache-lock-shared");
+        let held = hold_lock(&lock, Duration::from_secs(3600), true);
+
+        let command = lock_metadata_command(&dir, &home);
+        let started = Instant::now();
+        let (error, waited) = run_cargo_bounded_inner(
+            command,
+            MAX_METADATA_BYTES,
+            Duration::from_secs(60),
+            Some(&lock),
+            Some(started + Duration::from_secs(3)),
+        )
+        .err()
+        .expect("the held lock stalls the call");
+        assert_eq!(error, TIMED_OUT, "{error}");
+        assert!(
+            waited > Duration::from_secs(1),
+            "the refusal must report a measured wait, got {waited:?}"
+        );
+        match timed_out_refusal(error, Some(&lock), waited) {
+            Refusal::CacheLock(message) => {
+                assert!(
+                    message.contains("package-cache lock blocked the freshness check"),
+                    "{message}"
+                );
+                assert!(message.contains("held under a shared lock"), "{message}");
+                assert!(message.contains("open by pid "), "{message}");
+                assert!(message.contains("no other slot was tried"), "{message}");
+            }
+            other => panic!("expected the lock refusal, got {other:?}"),
+        }
+        drop(held);
+        fs::remove_dir_all(&dir).expect("remove own fixture");
+    }
+
+    /// Regression (oxide#505): a lock hold longer than the probe's work
+    /// allowance no longer spends that allowance. The fixture holder keeps
+    /// the lock past the allowance and then frees it; the call waits it out
+    /// under its lock deadline and answers once Cargo holds the lock. The
+    /// holder is a real flock, so the wait is observed, not assumed. It
+    /// holds the lock shared: Cargo's acquisition is exclusive, so a shared
+    /// holder blocks it too and must be waited out the same way.
+    #[test]
+    fn a_metadata_call_waits_out_a_lock_hold_longer_than_its_work_allowance() {
+        let (dir, home, lock) = lock_fixture("cache-lock-wait");
+        let hold = Duration::from_secs(5);
+        let holder = hold_lock(&lock, hold, true);
+
+        let command = lock_metadata_command(&dir, &home);
+        let work = Duration::from_secs(4);
+        let started = Instant::now();
+        let output = run_cargo_bounded_within(
+            command,
+            MAX_METADATA_BYTES,
+            work,
+            Some(&lock),
+            Some(started + Duration::from_secs(60)),
+        )
+        .expect("the call waits out the hold and then answers");
+        let elapsed = started.elapsed();
+        drop(holder);
+        assert!(
+            output.status.success(),
+            "metadata failed: {}",
+            output.stderr
+        );
+        assert!(
+            elapsed > work,
+            "the call returned in {elapsed:?} without waiting out the {hold:?} hold"
+        );
         fs::remove_dir_all(&dir).expect("remove own fixture");
     }
 

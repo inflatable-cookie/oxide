@@ -11,7 +11,7 @@
 //! Owning contract: `docs/knowledge/contracts/workflow.md` (Cargo home).
 
 use crate::cargo_home;
-use crate::store::flock_shared_nonblocking;
+use crate::store::{flock_nonblocking, flock_shared_nonblocking};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,13 +45,29 @@ pub(crate) fn home_of(command: &Command) -> Option<PathBuf> {
 
 /// Whether another open file holds the lock exclusively. The probe takes a
 /// shared lock for an instant: that conflicts only with an exclusive holder,
-/// so Cargo's shared readers never look like a stall. It never creates the
-/// file, and it drops its descriptor before returning.
+/// so a shared holder does not count here. Waiter detection does not use
+/// this: Cargo acquires exclusively, so a shared holder stalls it too (see
+/// `waiting_on_lock`). It never creates the file, and it drops its
+/// descriptor before returning.
 pub(crate) fn exclusively_held(lock: &Path) -> bool {
     let Ok(file) = std::fs::File::open(lock) else {
         return false;
     };
     matches!(flock_shared_nonblocking(&file), Ok(false))
+}
+
+/// Whether any holder, shared or exclusive, currently contends the lock.
+/// The gate takes an exclusive lock without blocking on a separate
+/// descriptor: that attempt fails for either holding mode, so it covers
+/// the shared case too, and it succeeds (briefly holding the lock, for
+/// one descriptor's lifetime) only when the lock is free. Waiter
+/// detection calls `lsof` only past this gate, so a free lock costs no
+/// process spawn. It never creates the file.
+pub(crate) fn lock_contended(lock: &Path) -> bool {
+    let Ok(file) = std::fs::File::open(lock) else {
+        return false;
+    };
+    matches!(flock_nonblocking(&file), Ok(false))
 }
 
 /// A process with the lock file open.
@@ -160,19 +176,45 @@ fn secs(duration: Duration) -> String {
     }
 }
 
-/// The message for a freshness check that timed out while the lock is held
-/// exclusively by another process. `None` when the lock is not held, so the
+/// The message for a freshness check that gave up waiting while another
+/// process holds the lock. Cargo acquires the package cache exclusively,
+/// so a shared holder blocks it just as an exclusive one does; either mode
+/// is named. `None` when no other process has the lock held, so the
 /// timeout keeps its ordinary meaning.
 pub(crate) fn blocked_report(lock: &Path, waited: Duration) -> Option<String> {
-    if !exclusively_held(lock) {
+    let listed = openers(lock);
+    let held = if exclusively_held(lock) {
+        "held exclusively"
+    } else if lock_contended(lock) && listed.as_ref().is_some_and(|holders| !holders.is_empty()) {
+        // Gated on a real flock conflict, so a process that merely has
+        // the file open does not read as a shared holder.
+        "held under a shared lock"
+    } else {
         return None;
-    }
-    let holders = describe_holders(&openers(lock).unwrap_or_default());
+    };
+    let holders = describe_holders(&listed.unwrap_or_default());
     Some(format!(
-        "oxide: Cargo's package cache lock at {} is held exclusively, open by {holders}; the freshness check timed out after {} waiting on it, so no other slot was tried; retry when the lock is released",
+        "oxide: Cargo's package-cache lock blocked the freshness check: the lock at {} is {held}, open by {holders}; waited {} for it, so no other slot was tried; retry when the lock is released",
         lock.display(),
         secs(waited)
     ))
+}
+
+/// Whether the process group `group` is waiting on this lock: it has the
+/// lock file open and another process has it open too, so the group is
+/// queued behind that holder. No exclusive-holding precondition: Cargo
+/// acquires the cache exclusively, so even a shared holder blocks it. A
+/// cheap flock gate (`lock_contended`) runs first, so a free lock never
+/// reaches `lsof`. Without `lsof` there is no way to tell, so this reports
+/// false and the caller keeps its ordinary clock.
+pub(crate) fn waiting_on_lock(group: i32, lock: &Path) -> bool {
+    if !lock_contended(lock) {
+        return false;
+    }
+    let Some(openers) = openers(lock) else {
+        return false;
+    };
+    matches!(classify(&openers, group), Verdict::Waiting(_))
 }
 
 /// The `oxide status` line for a Cargo home's package-cache lock.
@@ -266,7 +308,10 @@ struct Wait {
 
 impl Wait {
     fn step(&mut self, group: i32, lock: &Path, who: &str, now: Instant) -> Option<String> {
-        if !exclusively_held(lock) {
+        // Cheap gate first: `lsof` runs only while some holder contends
+        // the lock, so a free lock costs no process spawn per tick. The
+        // gate covers shared holders too (see `lock_contended`).
+        if !lock_contended(lock) {
             self.shown = None;
             let since = self.since.take()?;
             return Some(format!(
@@ -279,9 +324,13 @@ impl Wait {
         let openers = openers(lock)?;
         let others = match classify(&openers, group) {
             Verdict::Idle => {
-                self.since = None;
                 self.shown = None;
-                return None;
+                let since = self.since.take()?;
+                return Some(format!(
+                    "oxide: {who} is no longer waiting on Cargo's package cache lock at {} (waited {})",
+                    lock.display(),
+                    secs(now.duration_since(since))
+                ));
             }
             Verdict::Waiting(others) => others,
         };
@@ -295,8 +344,13 @@ impl Wait {
             return None;
         }
         self.shown = Some((pids, now));
+        let held = if exclusively_held(lock) {
+            "held exclusively"
+        } else {
+            "held under a shared lock"
+        };
         Some(format!(
-            "oxide: {who} is waiting on Cargo's package cache lock at {}: held exclusively, open by {}; waited {}",
+            "oxide: {who} is waiting on Cargo's package cache lock at {}: {held}, open by {}; waited {}",
             lock.display(),
             describe_holders(&others),
             secs(now.duration_since(since))
@@ -357,6 +411,41 @@ mod tests {
         assert!(exclusively_held(&path));
         drop(exclusive);
         assert!(!exclusively_held(&path));
+    }
+
+    /// The gate before `lsof`: free is uncontended, and either holding
+    /// mode contends it, so waiter detection spawns nothing while free.
+    #[test]
+    fn either_holding_mode_contends_the_gate_but_a_free_lock_does_not() {
+        let (_fixture, path) = lock_file("gate");
+        assert!(!lock_contended(&path));
+
+        // Kernel lock release after a close is not always instant under
+        // load, so wait for the condition instead of asserting past it.
+        let assert_free = |path: &Path| {
+            let limit = Instant::now() + Duration::from_secs(5);
+            while lock_contended(path) {
+                assert!(Instant::now() < limit, "lock still contended after release");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        let shared = OpenOptions::new().read(true).open(&path).expect("open");
+        assert!(flock_shared_nonblocking(&shared).expect("shared"));
+        assert!(lock_contended(&path));
+        drop(shared);
+        assert_free(&path);
+
+        let exclusive = OpenOptions::new().read(true).open(&path).expect("open");
+        assert!(flock_nonblocking(&exclusive).expect("exclusive"));
+        assert!(lock_contended(&path));
+        drop(exclusive);
+        assert_free(&path);
+
+        // An open but unlocked descriptor does not contend it.
+        let merely_open = OpenOptions::new().read(true).open(&path).expect("open");
+        assert!(!lock_contended(&path));
+        drop(merely_open);
     }
 
     #[test]
