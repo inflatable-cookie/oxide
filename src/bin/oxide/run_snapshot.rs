@@ -2,7 +2,7 @@
 
 use crate::{child_temp, config, process, store, summary};
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
@@ -240,12 +240,12 @@ fn snapshot_files(original: &Path, destination: &Path) -> io::Result<()> {
         let entry_name = entry.file_name();
         let metadata = fs::metadata(entry.path())?;
         let main = entry_name == name;
-        let library = entry_name.to_str().is_some_and(|name| {
-            name.ends_with(".dylib")
-                || name.ends_with(".dll")
-                || name.ends_with(".so")
-                || name.contains(".so.")
-        });
+        let library = Path::new(&entry_name)
+            .extension()
+            .is_some_and(|ext| matches!(ext.to_str(), Some("dylib" | "dll" | "so")))
+            || entry_name
+                .to_str()
+                .is_some_and(|name| name.contains(".so."));
         if !main && !(metadata.is_file() && (metadata.mode() & 0o111 != 0 || library)) {
             continue;
         }
@@ -312,15 +312,17 @@ fn copy_file(
         let cloned = false;
         if !cloned {
             output.set_len(0)?;
-            use std::io::Write;
             let mut remaining = before.len();
-            let mut buffer = [0; 64 * 1024];
+            let mut buffer = vec![0; 64 * 1024];
             while remaining > 0 {
                 if Instant::now() >= deadline {
                     return Err(io::Error::other("run snapshot time limit exceeded"));
                 }
                 let amount = usize::try_from(remaining.min(buffer.len() as u64)).unwrap();
-                let read = source.read(&mut buffer[..amount])?;
+                let read = match source.read(&mut buffer[..amount]) {
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    result => result?,
+                };
                 if read == 0 {
                     return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
                 }
