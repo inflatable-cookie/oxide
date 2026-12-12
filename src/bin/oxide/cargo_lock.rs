@@ -45,8 +45,10 @@ pub(crate) fn home_of(command: &Command) -> Option<PathBuf> {
 
 /// Whether another open file holds the lock exclusively. The probe takes a
 /// shared lock for an instant: that conflicts only with an exclusive holder,
-/// so Cargo's shared readers never look like a stall. It never creates the
-/// file, and it drops its descriptor before returning.
+/// so a shared holder does not count here. Waiter detection does not use
+/// this: Cargo acquires exclusively, so a shared holder stalls it too (see
+/// `waiting_on_lock`). It never creates the file, and it drops its
+/// descriptor before returning.
 pub(crate) fn exclusively_held(lock: &Path) -> bool {
     let Ok(file) = std::fs::File::open(lock) else {
         return false;
@@ -160,29 +162,35 @@ fn secs(duration: Duration) -> String {
     }
 }
 
-/// The message for a freshness check that gave up waiting while the lock is
-/// held exclusively by another process. `None` when the lock is not held, so
-/// the timeout keeps its ordinary meaning.
+/// The message for a freshness check that gave up waiting while another
+/// process holds the lock. Cargo acquires the package cache exclusively,
+/// so a shared holder blocks it just as an exclusive one does; either mode
+/// is named. `None` when no other process has the lock held, so the
+/// timeout keeps its ordinary meaning.
 pub(crate) fn blocked_report(lock: &Path, waited: Duration) -> Option<String> {
-    if !exclusively_held(lock) {
+    let listed = openers(lock);
+    let held = if exclusively_held(lock) {
+        "held exclusively"
+    } else if listed.as_ref().is_some_and(|holders| !holders.is_empty()) {
+        "held under a shared lock"
+    } else {
         return None;
-    }
-    let holders = describe_holders(&openers(lock).unwrap_or_default());
+    };
+    let holders = describe_holders(&listed.unwrap_or_default());
     Some(format!(
-        "oxide: Cargo's package-cache lock blocked the freshness check: the lock at {} is held exclusively, open by {holders}; waited {} for it, so no other slot was tried; retry when the lock is released",
+        "oxide: Cargo's package-cache lock blocked the freshness check: the lock at {} is {held}, open by {holders}; waited {} for it, so no other slot was tried; retry when the lock is released",
         lock.display(),
         secs(waited)
     ))
 }
 
 /// Whether the process group `group` is waiting on this lock: it has the
-/// lock file open, the lock is held exclusively, and another process has
-/// the file open too. Without `lsof` there is no way to tell, so this
-/// reports false and the caller keeps its ordinary clock.
+/// lock file open and another process has it open too, so the group is
+/// queued behind that holder. No exclusive-holding precondition: Cargo
+/// acquires the cache exclusively, so even a shared holder blocks it.
+/// Without `lsof` there is no way to tell, so this reports false and the
+/// caller keeps its ordinary clock.
 pub(crate) fn waiting_on_lock(group: i32, lock: &Path) -> bool {
-    if !exclusively_held(lock) {
-        return false;
-    }
     let Some(openers) = openers(lock) else {
         return false;
     };
@@ -280,22 +288,19 @@ struct Wait {
 
 impl Wait {
     fn step(&mut self, group: i32, lock: &Path, who: &str, now: Instant) -> Option<String> {
-        if !exclusively_held(lock) {
-            self.shown = None;
-            let since = self.since.take()?;
-            return Some(format!(
-                "oxide: {who} is no longer waiting on Cargo's package cache lock at {} (waited {})",
-                lock.display(),
-                secs(now.duration_since(since))
-            ));
-        }
         // Without `lsof` there is no way to tell who is waiting, so say nothing.
+        // No exclusive-holding precondition: Cargo acquires the cache
+        // exclusively, so a shared holder stalls it too (see `waiting_on_lock`).
         let openers = openers(lock)?;
         let others = match classify(&openers, group) {
             Verdict::Idle => {
-                self.since = None;
                 self.shown = None;
-                return None;
+                let since = self.since.take()?;
+                return Some(format!(
+                    "oxide: {who} is no longer waiting on Cargo's package cache lock at {} (waited {})",
+                    lock.display(),
+                    secs(now.duration_since(since))
+                ));
             }
             Verdict::Waiting(others) => others,
         };
@@ -309,8 +314,13 @@ impl Wait {
             return None;
         }
         self.shown = Some((pids, now));
+        let held = if exclusively_held(lock) {
+            "held exclusively"
+        } else {
+            "held under a shared lock"
+        };
         Some(format!(
-            "oxide: {who} is waiting on Cargo's package cache lock at {}: held exclusively, open by {}; waited {}",
+            "oxide: {who} is waiting on Cargo's package cache lock at {}: {held}, open by {}; waited {}",
             lock.display(),
             describe_holders(&others),
             secs(now.duration_since(since))

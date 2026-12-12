@@ -318,7 +318,7 @@ both paths.
    affinity), and below the cap prefers the most-recently-used slot. A per-slot
    freshness refusal unshares that slot and tries remaining compatible idle
    slots before falling back to a new slot or cap replacement. A freshness
-   probe whose package-cache lock wait ends at the admission deadline is the
+   probe whose package-cache lock wait ends at its lock deadline is the
    exception: it ends the command with the lock report (see [Cargo's package-cache lock](#cargos-package-cache-lock)).
 3. A new slot, within the caps and the soft budget.
 4. Otherwise wait in FIFO order among unblocked commands (commands blocked on a
@@ -1056,11 +1056,12 @@ recorded origin differs from the current checkout:
    on to the next slot. The probe separates the lock wait from its own work: while
    `cargo metadata` waits on the lock, the wait runs under the command's admission
    deadline (an inherited outer deadline included), with the wait line naming the
-   holders; without a budget it runs until the lock frees or a signal arrives, as
-   Cargo itself would wait. The 60 s probe allowance starts once Cargo holds the
-   lock, capped by any admission deadline left. If the admission deadline ends the
-   wait while the lock is still held exclusively, the command ends with the lock
-   report naming the holder, as in [Cargo's package-cache lock](#cargos-package-cache-lock).
+   holders; without a budget it runs under the 120 s bound for unbudgeted lock
+   waits. A signal still interrupts it. The 60 s probe allowance starts at the
+   first look that finds Cargo clear of the lock, each observed wait pauses it,
+   and it never runs past that deadline. If the deadline ends the wait while
+   another process still holds the lock, the command ends with the lock report
+   naming the holder and the measured wait, as in [Cargo's package-cache lock](#cargos-package-cache-lock).
 
 Symlinks are covered as follows. A link to a file is digested by its target's
 content, and a refresh reaches the target, as Cargo does. A link to a directory
@@ -1628,18 +1629,20 @@ the lock for the two commands that can wait on it, the freshness probe
 (`cargo metadata`) and a leased command's Cargo, and does three things:
 
 - While the command's process group has the lock file open and another process
-  holds the lock exclusively, Oxide prints one wait line naming the holders: each
-  process's pid, its command (cut to 100 characters) and how long it has run, plus
-  how long the waiter has waited. The line repeats when the holders change and
-  every 30 s after that. When the lock is released, a line says so.
+  has it open too, Oxide prints one wait line naming the holders (and the mode
+  they hold it in): each process's pid, its command (cut to 100 characters) and
+  how long it has run, plus how long the waiter has waited. The line repeats when
+  the holders change and every 30 s after that. When the wait ends, a line says so.
 - A freshness probe separates lock waiting from probe work. While its
   `cargo metadata` waits on the lock, the wait runs under the command's admission
   deadline (an inherited outer deadline included), not the probe's 60 s allowance;
-  without a budget it waits until the lock frees or a signal arrives, as Cargo
-  itself would. The 60 s allowance starts once Cargo holds the lock. If the wait
-  still ends at the admission deadline while the lock is held exclusively, the
-  probe ends the command: the message says plainly that Cargo's package-cache lock
-  blocked the freshness check, names the lock and its holders, and says no other
+  without a budget it runs under the 120 s bound for unbudgeted lock waits. A
+  signal still interrupts it. The 60 s allowance starts at the first look that
+  finds Cargo clear of the lock, each observed wait pauses it, and it never runs
+  past that deadline. If the wait still ends at that deadline while another
+  process holds the lock, the probe ends the command: the message says plainly
+  that Cargo's package-cache lock blocked the freshness check, names the lock,
+  the holding mode and its holders, reports the measured wait, and says no other
   slot was tried, because every slot sharing the Cargo home waits on the same lock.
   Other timeouts keep the ordinary refusal and try the next slot.
 - Lock modes, checked on Cargo 1.100.0 (`3acc79c0c`) with fixture holders:
@@ -1659,8 +1662,10 @@ the lock for the two commands that can wait on it, the freshness probe
   run time.
 
 Holders come from `lsof` and `ps`. A process neither can name is reported as an
-unknown holder, never guessed. Shared readers do not count as a stall, and Oxide
-never creates the lock file. A holder's run time is the process's age, not the
+unknown holder, never guessed. Cargo acquires the cache exclusively, so a shared
+holder stalls a waiter just as an exclusive one does, and the freshness probe
+counts either mode as blocking; `oxide status` still reports only exclusive
+holding. Oxide never creates the lock file. A holder's run time is the process's age, not the
 time the lock was taken. When the command itself holds the lock exclusively while
 another Cargo waits on it, the line can name that waiter, since `lsof` cannot tell
 an owner from a waiter.
