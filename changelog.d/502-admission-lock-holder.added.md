@@ -1,0 +1,1 @@
+Name the holder of an admission-lock hold of two seconds or more: the process that held it records its pid, command, phase and duration on release, and `oxide status` shows the longest. The canary's hold figure already excludes the wait for the lock; the wait is reported separately.
