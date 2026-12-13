@@ -75,7 +75,7 @@ oxide clean --dry-run   # list every path that would be removed, changing nothin
 oxide clean --cargo-cache
 ```
 
-Use `oxide clean` rather than `cargo clean` inside an adopted project. Under Oxide's environment, `cargo clean` would delete the shared build directory. `oxide clean` removes only this checkout's private output. Shared slots stay until the pool evicts them.
+Use `oxide clean` rather than `cargo clean` inside an adopted project. Under Oxide's environment, `cargo clean` would delete the shared build directory. `oxide clean` removes only this checkout's private output. Shared slots stay until the pool evicts them. To also retire the idle slots that only this checkout has used, run `oxide clean --slots` (add `--dry-run` to preview it).
 
 ## Opting out
 

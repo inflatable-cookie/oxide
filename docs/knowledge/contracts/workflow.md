@@ -1615,8 +1615,9 @@ land in `<slot>/test-target`. Every other command (`test --no-run`, `bench`,
 ## Clean
 
 `oxide clean` removes the checkout's private outputs and slot affinity. It never
-deletes a shared slot. Plain `cargo clean` must not be used: with Oxide's storage
-environment it would delete the shared build directory.
+deletes a shared slot; `--slots` retires only slots used solely by this checkout.
+Plain `cargo clean` must not be used: with Oxide's storage environment it would
+delete the shared build directory.
 
 - **Whole-target clean** (no `-p`, `--workspace`, `--doc`, `--profile` or
   `--release`) is planned and performed by Oxide, not by Cargo. It waits for active
@@ -1649,6 +1650,31 @@ environment it would delete the shared build directory.
   foreign name is reported relative to `target`.
 - A clean refuses while a relink is pending or writer custody is unknown.
   `--include-foreign` cannot override that.
+- **Slot retirement** (`oxide clean --slots`) retires idle slots whose recorded
+  users are only this checkout. It takes `--dry-run`, `--manifest-path` and the
+  quiet, verbose, colour and offline flags. It refuses any target or selection
+  flag, and it leaves the target and the checkout's affinity alone.
+  - **Recorded users** come from the ledger alone: the slot's affinity checkout
+    (cleared by a whole-target clean) and the checkout its last trusted compile
+    origin names. A slot retires only when every recorded user is this checkout.
+    A missing, untrusted or foreign origin, or a checkout that is not this one,
+    keeps the slot and says why.
+  - **Kept, with the reason:** a slot held by a command, abandoned, retired after
+    a lost or failed removable flush, or with a pending recovery; a slot whose
+    record lock is held; and a slot with no Oxide record. Barge refuses a held or
+    pinned root, so that slot is kept too.
+  - **Retirement** is the library's idle eviction: the ledger row is dropped under
+    the pool lock, Barge checks its hold and pin, and trash settles afterwards.
+    Oxide then forgets the retired slot's control record. It adds no deletion of
+    its own.
+  - **Refusal:** a clean running for this checkout refuses before any change.
+  - **Report:** each slot is listed as retired or kept. The summary gives the
+    recorded bytes freed, and it names trash the settle pass could not delete. A
+    dry run prints the same plan and changes nothing; Barge holds and pins are
+    checked only by the real eviction.
+  - **Limit:** a slot records one affinity and one origin. A checkout that borrowed
+    the slot and was then superseded by a later compile leaves no trace, so this
+    rule cannot see that earlier use.
 
 ## Cargo's artifact-directory lock
 

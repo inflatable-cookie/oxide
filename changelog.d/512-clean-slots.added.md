@@ -1,0 +1,1 @@
+Add `oxide clean --slots` (`--dry-run` to preview), which retires this checkout's idle slots that no other checkout has used, through the existing idle eviction; shared slots, held slots and Barge-held slots are kept with the reason.

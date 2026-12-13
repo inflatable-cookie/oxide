@@ -4509,7 +4509,7 @@ fn crash_recovery_keeps_record_probes_outside_admission_at_both_inventory_sizes(
     assert_eq!(probe_counts[0], probe_counts[1]);
 }
 
-fn lease_as(store: &Store, key: &SlotKey, share: bool) -> Result<Lease, Wait> {
+pub(super) fn lease_as(store: &Store, key: &SlotKey, share: bool) -> Result<Lease, Wait> {
     let _cost = oxide_storage::lease::admission_cost::front::track();
     let (ticket, _file) = store.register_ticket().unwrap();
     let outcome = store
@@ -5019,7 +5019,7 @@ fn a_refused_count_replacement_never_adds_a_thirteenth_project_slot() {
 /// Hold a ledger slot's Barge root externally while keeping the control record
 /// and ledger idle (simulating an orphaned child that kept the inherited Barge
 /// hold descriptor after its parent `oxide` process released/exited).
-fn hold_slot_barge_externally(store: &Store, slot_id: &str) -> barge::Hold {
+pub(super) fn hold_slot_barge_externally(store: &Store, slot_id: &str) -> barge::Hold {
     use oxide_storage::storage::{PoolBacking, PoolStorage};
     let slot_id = slot_id.parse::<u64>().expect("numeric slot ID");
     let ledger: serde_json::Value =
@@ -5451,7 +5451,7 @@ fn orphan_checkout_observation_is_conservative() {
     fs::remove_dir_all(root).unwrap();
 }
 
-fn trusted_content_origin(checkout: &Path) -> Built {
+pub(super) fn trusted_content_origin(checkout: &Path) -> Built {
     let mut content = crate::freshness::Content::default();
     content.tree = "deadbeef".to_owned();
     Built::Content(crate::freshness::Origin {
