@@ -1104,18 +1104,29 @@ pub(crate) fn judge_pool_path(path: &Path) -> Result<(), PathRefusal> {
             path.display()
         ))
     })?;
+    let resolved_pool = canonical.join(
+        path.strip_prefix(existing)
+            .unwrap_or_else(|_| Path::new("")),
+    );
     #[cfg(test)]
     if internal_fixture() {
         return judge_git_work_tree(path, &canonical);
     }
-    refuse_external_prefix(path, &canonical)?;
+    refuse_external_prefix(path, &canonical, &resolved_pool)?;
     if let Some(mount) = mount_point(&canonical).map_err(PathRefusal::Ancestor)? {
         if mount.starts_with("/Volumes") {
             return Err(PathRefusal::ExternalVolume {
-                message: format!(
-                    "the pool path {} is on the external volume mounted at {}",
-                    path.display(),
-                    mount.display()
+                message: external_volume_message(
+                    format!(
+                        "the pool path {} is on the external volume mounted at {}",
+                        path.display(),
+                        mount.display()
+                    ),
+                    &resolved_pool,
+                    std::env::var_os("OXIDE_SCRATCH_ROOT").is_some(),
+                    std::env::var_os("OXIDE_TASK_SCRATCH_ROOT")
+                        .map(PathBuf::from)
+                        .as_deref(),
                 ),
                 canonical,
             });
@@ -1124,14 +1135,53 @@ pub(crate) fn judge_pool_path(path: &Path) -> Result<(), PathRefusal> {
     judge_git_work_tree(path, &canonical)
 }
 
-fn refuse_external_prefix(path: &Path, canonical: &Path) -> Result<(), PathRefusal> {
+fn refuse_external_prefix(
+    path: &Path,
+    canonical: &Path,
+    resolved_pool: &Path,
+) -> Result<(), PathRefusal> {
     if canonical.starts_with("/Volumes") {
-        return Err(PathRefusal::ExternalVolume { message: format!(
-            "the pool path {} is on an external volume ({}); a removable volume is registered with `oxide pool register-removable`, not used as the internal pool",
-            path.display(), canonical.display()
-        ), canonical: canonical.to_path_buf() });
+        return Err(PathRefusal::ExternalVolume {
+            message: external_volume_message(
+                format!(
+                    "the pool path {} is on an external volume ({}); a removable volume is registered with `oxide pool register-removable`, not used as the internal pool",
+                    path.display(), canonical.display()
+                ),
+                resolved_pool,
+                std::env::var_os("OXIDE_SCRATCH_ROOT").is_some(),
+                std::env::var_os("OXIDE_TASK_SCRATCH_ROOT").map(PathBuf::from).as_deref(),
+            ),
+            canonical: canonical.to_path_buf(),
+        });
     }
     Ok(())
+}
+
+fn external_volume_message(
+    message: String,
+    pool: &Path,
+    scratch_root_is_set: bool,
+    task_scratch_root: Option<&Path>,
+) -> String {
+    if scratch_root_is_set {
+        return message;
+    }
+    let task_root_note = scratch_root_route_task_root_note(pool, task_scratch_root)
+        .map(|note| format!("{note} "))
+        .unwrap_or_default();
+    format!(
+        "{message}\nScratch-pool route: {task_root_note}set `OXIDE_SCRATCH_ROOT` to the owning run scratch directory, set `OXIDE_POOL` to a path strictly inside it, and set `OXIDE_POOL_CAP` plus `OXIDE_POOL_CREATE=1`; see `docs/knowledge/contracts/scratch-pools.md`."
+    )
+}
+
+fn scratch_root_route_task_root_note(
+    pool: &Path,
+    task_scratch_root: Option<&Path>,
+) -> Option<&'static str> {
+    let task_root = task_scratch_root.and_then(|root| fs::canonicalize(root).ok())?;
+    (pool != task_root && pool.starts_with(&task_root)).then_some(
+        "this pool is inside `OXIDE_TASK_SCRATCH_ROOT`, which does not opt in; `OXIDE_SCRATCH_ROOT` does."
+    )
 }
 
 pub(crate) fn judge_git_work_tree(path: &Path, canonical: &Path) -> Result<(), PathRefusal> {
@@ -2350,7 +2400,8 @@ mod tests {
         // touching a live mount or requiring an internal-volume fixture.
         assert!(refuse_external_prefix(
             Path::new("/Volumes/unit/pool"),
-            Path::new("/Volumes/unit")
+            Path::new("/Volumes/unit"),
+            Path::new("/Volumes/unit/pool")
         )
         .is_err());
         // A missing component followed by .. would only resolve into the
@@ -2360,6 +2411,44 @@ mod tests {
         assert!(refused.contains(".."), "{refused}");
         assert!(refuse_unsafe_pool_path(&plain.join("missing/../pool")).is_err());
         assert!(!plain.join("missing").exists());
+    }
+
+    #[test]
+    fn external_volume_refusal_explains_the_scratch_pool_route() {
+        let scratch = Scratch::new("external-volume-hint");
+        let task_root = scratch.0.join("task");
+        let pool = task_root.join("cold/pool");
+        fs::create_dir_all(pool.parent().expect("pool parent")).expect("pool parent");
+
+        let message = external_volume_message(
+            "the pool path is on an external volume".to_owned(),
+            &pool,
+            false,
+            Some(&task_root),
+        );
+        assert_eq!(message.lines().count(), 2, "{message}");
+        for wording in [
+            "this pool is inside `OXIDE_TASK_SCRATCH_ROOT`, which does not opt in; `OXIDE_SCRATCH_ROOT` does",
+            "set `OXIDE_SCRATCH_ROOT` to the owning run scratch directory",
+            "set `OXIDE_POOL` to a path strictly inside it",
+            "set `OXIDE_POOL_CAP` plus `OXIDE_POOL_CREATE=1`",
+            "docs/knowledge/contracts/scratch-pools.md",
+        ] {
+            assert!(message.contains(wording), "missing {wording:?}: {message}");
+        }
+
+        let outside = scratch.0.join("outside/pool");
+        let message = external_volume_message(
+            "external refusal".to_owned(),
+            &outside,
+            false,
+            Some(&task_root),
+        );
+        assert!(!message.contains("OXIDE_TASK_SCRATCH_ROOT"), "{message}");
+
+        let already_opted_in =
+            external_volume_message("external refusal".to_owned(), &pool, true, Some(&task_root));
+        assert_eq!(already_opted_in, "external refusal");
     }
 
     #[test]
