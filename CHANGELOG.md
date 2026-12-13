@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.9.7] - 2026-12-13
+
+### Added
+- Leased commands run from the Git root now use the single Cargo workspace listed in the root `AGENTS.md` block when no `Cargo.toml` is found from there (several listed workspaces refuse with the `--manifest-path` to pass).
+
+### Changed
+- External-volume pool refusals now explain the explicit scratch-pool opt-in route.
+
+### Fixed
+- Prefer the slot that last built the same Cargo graph, report recent graphs in `oxide status` and `oxide status --json`, and name the observed holder of a shared Cargo artifact-directory lock.
+
 ## [0.9.6] - 2026-12-12
 
 ### Added
