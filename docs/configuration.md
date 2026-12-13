@@ -118,7 +118,7 @@ oxide pool describe --json
 - **Selection.** A build uses the drive only when it is mounted, its UUID matches and it is writable. When the drive is absent, Oxide falls back to the internal pool and prints a warning. A different drive under the same mount point is refused.
 - **Free space.** Space below the reserve starts pruning. It does not block a build unless pruning cannot recover enough.
 - **Removal.** Unplugging the drive during a build stops that build and reports the lost volume. A slot whose writers cannot be confirmed as stopped stays held. `oxide pool recover-interrupted <slot>` releases it once you are sure nothing is writing to it.
-- `oxide pool describe --json` reports the registration without changing anything. Tools that need the drive should read it rather than guess at mount points.
+- `oxide pool describe --json` reports the registration without changing anything. Tools that need the drive should read it rather than guess at mount points. Its checks are the same kernel ones a build makes, so it is a few milliseconds; `--verify-container` adds the `diskutil` APFS container and role recheck at registration's cost.
 
 ## Owned outputs
 

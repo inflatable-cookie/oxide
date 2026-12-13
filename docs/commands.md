@@ -138,11 +138,11 @@ oxide exec --manifest-path crates/app/Cargo.toml -- ./scripts/package.sh
 ```sh
 oxide pool register-removable <mount-point> --reserve <size> --cap <size> [--mode ephemeral|permanent] [--payload-dir <rel>] [--outputs-dir <rel>]
 oxide pool set-mode <ephemeral|permanent>
-oxide pool describe --json
+oxide pool describe --json [--verify-container]
 oxide pool recover-interrupted <slot>
 ```
 
-`describe --json` prints a stable, read-only description of the registered drive (schema `oxide.pool.describe/1`). It changes nothing.
+`describe --json` prints a stable, read-only description of the registered drive (schema `oxide.pool.describe/1`). It changes nothing, and its eligibility probe is the kernel binding a build's selection makes, so it runs no `diskutil`. `--verify-container` adds the `diskutil` APFS container and role recheck that registration makes.
 
 ## `oxide outputs`
 

@@ -4,9 +4,13 @@
 //! Owning contract: `docs/knowledge/contracts/workflow.md` (`oxide pool
 //! describe --json`). It never uses the build path's pool openers: no
 //! control directory is created, no recorded deletion is reconciled, no
-//! ledger is written and no accounting is walked. Every `diskutil` and
-//! `plutil` read is bounded by a timeout and an output cap, and a refusal of
-//! any of them is unknown, never available.
+//! ledger is written and no accounting is walked. Eligibility is the kernel
+//! binding a build's selection makes — the mount root, the volume UUID,
+//! `Binding::open` and writability — so a default probe runs no `diskutil`.
+//! The APFS container and role recheck that registration pays for is opt-in
+//! as `--verify-container`; every `diskutil` and `plutil` read made then is
+//! bounded by a timeout and an output cap, and a refusal of any of them is
+//! unknown, never available.
 
 use crate::process;
 use crate::removable::{self, DriveMode, Registration, MAX_PLIST_BYTES, POOL_DIR};
@@ -124,16 +128,24 @@ enum Registered {
 
 /// `oxide pool describe --json`: print the description on stdout. Returns
 /// an error, and so exit non-zero, only when Oxide itself fails.
-pub fn print_json() -> Result<u8, String> {
+///
+/// `verify_container` adds the `diskutil` container and role recheck that
+/// registration makes. It is off by default because the kernel binding
+/// already pins the registered volume and the drive was checked when it was
+/// registered.
+pub fn print_json(verify_container: bool) -> Result<u8, String> {
     let configured = store::settings()?.pool;
-    let description = describe(&configured)?;
+    let check = VolumeCheck::new(verify_container);
+    let description = describe(&configured, &check)?;
     let text = serde_json::to_string_pretty(&description).map_err(|error| error.to_string())?;
     println!("{text}");
     Ok(0)
 }
 
-fn describe(configured: &Path) -> Result<Description, String> {
-    describe_with(configured, availability)
+fn describe(configured: &Path, check: &VolumeCheck<'_>) -> Result<Description, String> {
+    describe_with(configured, |registration, control| {
+        availability(registration, control, check)
+    })
 }
 
 fn describe_with(
@@ -221,7 +233,7 @@ fn describe_with(
     })
 }
 
-/// Passive eligibility: every check a build's selection makes, probed
+/// Passive eligibility: every kernel check a build's selection makes, probed
 /// read-only, plus the pool's config and ledger. Opening for a build can
 /// still differ, so this is a snapshot, not a promise. On success it returns
 /// the pending reconciliation count: a build's open reconciles those records
@@ -229,16 +241,74 @@ fn describe_with(
 fn availability(
     registration: &Registration,
     control: &Path,
+    check: &VolumeCheck<'_>,
 ) -> Result<(usize, Vec<String>), Unavailable> {
-    let binding = probe_volume(registration)?;
+    let binding = probe_volume(registration, check)?;
     let description = probe_control(control, registration)?;
     probe_payload(&binding, registration.payload_dir())?;
     Ok(pending(&description))
 }
 
-/// The mount rules, read-only: the registered volume is mounted at its
-/// mount point, and nothing else at that path is accepted.
-fn probe_volume(registration: &Registration) -> Result<Binding, Unavailable> {
+/// What a probe may consult beyond the kernel binding, and how.
+struct VolumeCheck<'a> {
+    /// Recheck the APFS container and roles with `diskutil`, as registration
+    /// does. Off by default: the registered volume UUID pins the volume, and
+    /// the drive passed this check when it was registered. The
+    /// `--verify-container` flag turns it on, and it costs roughly a quarter
+    /// of a second for `diskutil info -plist` alone.
+    verify_container: bool,
+    /// One `diskutil` query as JSON, used only by the container recheck.
+    read: &'a dyn Fn(&[&str]) -> Result<serde_json::Value, String>,
+}
+
+impl VolumeCheck<'static> {
+    /// `verify_container` is the flag `describe --json` was given. Without it
+    /// the probe is the kernel binding's own checks, which is what a build's
+    /// selection makes.
+    fn new(verify_container: bool) -> Self {
+        Self {
+            verify_container,
+            read: &bounded_plist,
+        }
+    }
+}
+
+/// A drive mount opened for probing, as describe inspects it. The real
+/// implementation is [`Binding`]; tests supply a stand-in so the eligibility
+/// rules run without a mounted APFS volume.
+trait Opened {
+    fn root(&self) -> &Path;
+    fn identity(&self) -> &str;
+    fn is_writable(&self) -> Result<bool, String>;
+    /// Open the directory `rel` on the volume, read-only.
+    fn holds_dir(&self, rel: &str) -> Result<(), String>;
+}
+
+impl Opened for Binding {
+    fn root(&self) -> &Path {
+        self.mount_point()
+    }
+
+    fn identity(&self) -> &str {
+        self.uuid()
+    }
+
+    fn is_writable(&self) -> Result<bool, String> {
+        volume::writable(self.mount_point())
+    }
+
+    fn holds_dir(&self, rel: &str) -> Result<(), String> {
+        self.dir_path_at(rel, false).map(|_| ())
+    }
+}
+
+/// The mount rules, read-only: the registered volume is mounted at its mount
+/// point, and nothing else at that path is accepted. These are the checks a
+/// build's selection makes; none of them consults `diskutil`.
+fn probe_volume(
+    registration: &Registration,
+    check: &VolumeCheck<'_>,
+) -> Result<Binding, Unavailable> {
     let mount = &registration.mount_point;
     let uuid = registration.volume_uuid.as_str();
     match fs::symlink_metadata(mount) {
@@ -251,14 +321,22 @@ fn probe_volume(registration: &Registration) -> Result<Binding, Unavailable> {
         Err(error) => return Err(unavailable(Reason::MetadataUnknown, error.to_string())),
         Ok(_) => {}
     }
-    // A directory at the path that is not this volume's root, such as a
-    // stale mount point on the internal disk, is never the drive.
     let facts =
         volume::observe_path(mount).map_err(|error| unavailable(Reason::MetadataUnknown, error))?;
-    // A positively stale directory (the path is not its own mount root) is the
-    // absent volume, matching `crate::storage::judge_mount_identity`: a mount
-    // point left behind by an unclean detach is not a different volume. Only a
-    // mounted root carrying another identity is a mismatch.
+    judge_mounted(mount, &facts, uuid)?;
+    let binding = Binding::open(mount, Some(uuid))
+        .map_err(|error| unavailable(Reason::VolumeUnusable, error))?;
+    judge_volume(registration, &binding, check)?;
+    Ok(binding)
+}
+
+/// The kernel's facts about a mount point, judged against the registration.
+///
+/// A positively stale directory (the path is not its own mount root) is the
+/// absent volume, matching `crate::storage::judge_mount_identity`: a mount
+/// point left behind by an unclean detach is not a different volume. Only a
+/// mounted root carrying another identity is a mismatch.
+fn judge_mounted(mount: &Path, facts: &volume::Facts, uuid: &str) -> Result<(), Unavailable> {
     if facts.mounted_on != *mount {
         return Err(unavailable(
             Reason::Absent,
@@ -275,17 +353,40 @@ fn probe_volume(registration: &Registration) -> Result<Binding, Unavailable> {
             format!("{} is not volume {uuid}", mount.display()),
         ));
     }
-    let binding = Binding::open(mount, Some(uuid))
-        .map_err(|error| unavailable(Reason::VolumeUnusable, error))?;
-    let writable = volume::writable(binding.mount_point())
-        .map_err(|error| unavailable(Reason::MetadataUnknown, error))?;
-    if !writable {
+    Ok(())
+}
+
+/// The opened volume's own rules: the caller may write it and, only when the
+/// probe asked, its container and roles are the registered ones.
+fn judge_volume(
+    registration: &Registration,
+    volume: &dyn Opened,
+    check: &VolumeCheck<'_>,
+) -> Result<(), Unavailable> {
+    if !volume
+        .is_writable()
+        .map_err(|error| unavailable(Reason::MetadataUnknown, error))?
+    {
         return Err(unavailable(
             Reason::VolumeUnusable,
             "the volume is not writable",
         ));
     }
-    let identity = removable::disk_identity(binding.mount_point(), binding.uuid(), &bounded_plist)
+    if check.verify_container {
+        return verify_container(registration, volume, check.read);
+    }
+    Ok(())
+}
+
+/// The `diskutil` recheck registration makes: the volume is in the registered
+/// APFS container, outside the boot/data container, and carries no refused
+/// APFS role.
+fn verify_container(
+    registration: &Registration,
+    volume: &dyn Opened,
+    read: &dyn Fn(&[&str]) -> Result<serde_json::Value, String>,
+) -> Result<(), Unavailable> {
+    let identity = removable::disk_identity(volume.root(), volume.identity(), read)
         .map_err(|error| unavailable(Reason::MetadataUnknown, error))?;
     if identity.container_uuid != registration.container_uuid {
         return Err(unavailable(
@@ -296,9 +397,7 @@ fn probe_volume(registration: &Registration) -> Result<Binding, Unavailable> {
             ),
         ));
     }
-    removable::check_identity(&identity)
-        .map_err(|error| unavailable(Reason::VolumeUnusable, error))?;
-    Ok(binding)
+    removable::check_identity(&identity).map_err(|error| unavailable(Reason::VolumeUnusable, error))
 }
 
 /// The config and ledger, read-only, against the registration.
@@ -331,11 +430,11 @@ fn probe_control(
 }
 
 /// The payload directory on the volume, opened read-only.
-fn probe_payload(binding: &Binding, payload_dir: &str) -> Result<(), Unavailable> {
-    match binding.dir_path_at(payload_dir, false) {
-        Ok(_) => Ok(()),
+fn probe_payload(volume: &dyn Opened, payload_dir: &str) -> Result<(), Unavailable> {
+    match volume.holds_dir(payload_dir) {
+        Ok(()) => Ok(()),
         Err(error) => {
-            let path = binding.mount_point().join(payload_dir);
+            let path = volume.root().join(payload_dir);
             match fs::symlink_metadata(path) {
                 Err(missing) if missing.kind() == ErrorKind::NotFound => {
                     Err(unavailable(Reason::PayloadMissing, error))
@@ -356,7 +455,8 @@ fn pending(description: &VolumeDescription) -> (usize, Vec<String>) {
 }
 
 /// `diskutil <args>` as JSON through `plutil`, each process bounded by
-/// [`READ_TIMEOUT`] and [`MAX_PLIST_BYTES`].
+/// [`READ_TIMEOUT`] and [`MAX_PLIST_BYTES`]. Only the opt-in container
+/// recheck reads this way.
 fn bounded_plist(args: &[&str]) -> Result<serde_json::Value, String> {
     let plist = bounded("/usr/sbin/diskutil", args, None)?;
     let json = bounded(
@@ -506,6 +606,7 @@ fn rfc3339(unix_seconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     /// Regression: a timed-out command's grandchild, which inherited the pipes,
     /// outlived the KILL of its direct child. The whole group is stopped now.
@@ -758,7 +859,8 @@ mod tests {
             fs::write(&registration_path, &bytes).unwrap();
             fs::set_permissions(&registration_path, fs::Permissions::from_mode(0o600)).unwrap();
             let before = snapshot();
-            let json = serde_json::to_value(describe(&pool).unwrap()).unwrap();
+            let json =
+                serde_json::to_value(describe(&pool, &VolumeCheck::new(false)).unwrap()).unwrap();
             assert_eq!(snapshot(), before, "describe changed {bytes:?}");
             assert_eq!(json["selected"], "internal");
             let removable = &json["removable"];
@@ -939,10 +1041,10 @@ mod tests {
             std::process::id()
         ));
         fs::create_dir_all(&stale).unwrap();
-        let refusal = probe_volume(&registration(
-            &stale,
-            "A6AC3ED7-33EA-46B4-8082-7254CF291ED2",
-        ))
+        let refusal = probe_volume(
+            &registration(&stale, "A6AC3ED7-33EA-46B4-8082-7254CF291ED2"),
+            &VolumeCheck::new(false),
+        )
         .expect_err("a plain directory is not the drive");
         assert_eq!(refusal.reason, Reason::Absent, "{refusal:?}");
         fs::remove_dir_all(&stale).expect("remove own fixture");
@@ -952,11 +1054,187 @@ mod tests {
     /// mismatch: absent is reserved for a positively stale directory.
     #[test]
     fn a_mounted_root_with_another_identity_is_a_mismatch() {
-        let refusal = probe_volume(&registration(
-            Path::new("/"),
-            "00000000-0000-0000-0000-000000000000",
-        ))
+        let refusal = probe_volume(
+            &registration(Path::new("/"), "00000000-0000-0000-0000-000000000000"),
+            &VolumeCheck::new(false),
+        )
         .expect_err("a root with another identity is refused");
         assert_eq!(refusal.reason, Reason::IdentityMismatch, "{refusal:?}");
+    }
+
+    /// A stand-in for the opened drive: mounted, writable and holding the
+    /// payload, with no `diskutil` behind it.
+    struct StandIn {
+        root: PathBuf,
+        uuid: String,
+        writable: bool,
+    }
+
+    impl StandIn {
+        fn new(writable: bool) -> Self {
+            Self {
+                root: PathBuf::from("/Volumes/oxide-describe-stand-in"),
+                uuid: "A6AC3ED7-33EA-46B4-8082-7254CF291ED2".to_owned(),
+                writable,
+            }
+        }
+    }
+
+    impl Opened for StandIn {
+        fn root(&self) -> &Path {
+            &self.root
+        }
+
+        fn identity(&self) -> &str {
+            &self.uuid
+        }
+
+        fn is_writable(&self) -> Result<bool, String> {
+            Ok(self.writable)
+        }
+
+        fn holds_dir(&self, _rel: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// One `diskutil` transcript, counting the reads it serves: the volume
+    /// info, the boot/data container's info and the container's APFS list.
+    struct Transcript {
+        volume: String,
+        container_uuid: String,
+        roles: Vec<String>,
+        reads: std::cell::Cell<usize>,
+    }
+
+    impl Transcript {
+        fn new(volume: &str, container_uuid: &str, roles: &[&str]) -> Self {
+            Self {
+                volume: volume.to_owned(),
+                container_uuid: container_uuid.to_owned(),
+                roles: roles.iter().map(|role| (*role).to_owned()).collect(),
+                reads: std::cell::Cell::new(0),
+            }
+        }
+
+        fn read(&self, args: &[&str]) -> Result<serde_json::Value, String> {
+            self.reads.set(self.reads.get() + 1);
+            let volume = &self.volume;
+            Ok(match args {
+                ["info", "-plist", "/System/Volumes/Data"] => {
+                    serde_json::json!({"APFSContainerReference": "disk3"})
+                }
+                ["info", "-plist", _mount] => serde_json::json!({
+                    "VolumeUUID": volume,
+                    "MountPoint": "/Volumes/oxide-describe-stand-in",
+                    "FilesystemType": "apfs",
+                    "APFSContainerReference": "disk4",
+                }),
+                ["apfs", "list", "-plist", "disk4"] => serde_json::json!({
+                    "Containers": [{
+                        "APFSContainerUUID": self.container_uuid,
+                        "Volumes": [{"APFSVolumeUUID": volume, "Roles": self.roles}],
+                    }],
+                }),
+                other => return Err(format!("unexpected diskutil query {other:?}")),
+            })
+        }
+    }
+
+    /// The default eligibility rules are the kernel binding's: a mounted,
+    /// writable, registered volume is available without a single `diskutil`
+    /// read, which is the ~450 ms the default probe used to spend here.
+    #[test]
+    fn the_default_eligibility_rules_run_no_diskutil() {
+        let transcript = Transcript::new(
+            "A6AC3ED7-33EA-46B4-8082-7254CF291ED2",
+            "B7BD4FE8-44FB-47C5-9193-8365DF302FE3",
+            &[],
+        );
+        let read = |args: &[&str]| transcript.read(args);
+        let volume = StandIn::new(true);
+        let check = VolumeCheck {
+            verify_container: false,
+            read: &read,
+        };
+        judge_volume(&registration(&volume.root, &volume.uuid), &volume, &check)
+            .expect("the kernel checks accept the drive");
+        assert_eq!(transcript.reads.get(), 0, "the default probe ran diskutil");
+    }
+
+    /// `--verify-container` still makes registration's container and role
+    /// check, and its refusals keep their reasons.
+    #[test]
+    fn the_opted_in_container_check_still_judges_the_drive() {
+        let volume = StandIn::new(true);
+        let registered = registration(&volume.root, &volume.uuid);
+        let accepted = Transcript::new(
+            "A6AC3ED7-33EA-46B4-8082-7254CF291ED2",
+            "B7BD4FE8-44FB-47C5-9193-8365DF302FE3",
+            &[],
+        );
+        let read = |args: &[&str]| accepted.read(args);
+        let check = VolumeCheck {
+            verify_container: true,
+            read: &read,
+        };
+        judge_volume(&registered, &volume, &check).expect("the registered container passes");
+        assert_eq!(accepted.reads.get(), 3, "the recheck reads diskutil");
+
+        let elsewhere = Transcript::new(
+            "A6AC3ED7-33EA-46B4-8082-7254CF291ED2",
+            "66666666-7777-8888-9999-000000000000",
+            &[],
+        );
+        let read = |args: &[&str]| elsewhere.read(args);
+        let refusal = judge_volume(
+            &registered,
+            &volume,
+            &VolumeCheck {
+                verify_container: true,
+                read: &read,
+            },
+        )
+        .expect_err("another container is refused");
+        assert_eq!(refusal.reason, Reason::IdentityMismatch, "{refusal:?}");
+
+        let backup = Transcript::new(
+            "A6AC3ED7-33EA-46B4-8082-7254CF291ED2",
+            "B7BD4FE8-44FB-47C5-9193-8365DF302FE3",
+            &["Backup"],
+        );
+        let read = |args: &[&str]| backup.read(args);
+        let refusal = judge_volume(
+            &registered,
+            &volume,
+            &VolumeCheck {
+                verify_container: true,
+                read: &read,
+            },
+        )
+        .expect_err("a Time Machine volume is refused");
+        assert_eq!(refusal.reason, Reason::VolumeUnusable, "{refusal:?}");
+    }
+
+    #[test]
+    fn a_read_only_volume_is_unusable_before_any_container_check() {
+        let transcript = Transcript::new(
+            "A6AC3ED7-33EA-46B4-8082-7254CF291ED2",
+            "B7BD4FE8-44FB-47C5-9193-8365DF302FE3",
+            &[],
+        );
+        let read = |args: &[&str]| transcript.read(args);
+        let volume = StandIn::new(false);
+        let refusal = judge_volume(
+            &registration(&volume.root, &volume.uuid),
+            &volume,
+            &VolumeCheck {
+                verify_container: true,
+                read: &read,
+            },
+        )
+        .expect_err("a read-only volume is refused");
+        assert_eq!(refusal.reason, Reason::VolumeUnusable, "{refusal:?}");
+        assert_eq!(transcript.reads.get(), 0);
     }
 }
