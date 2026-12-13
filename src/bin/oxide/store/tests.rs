@@ -5309,11 +5309,11 @@ fn a_held_graph_preference_falls_back_to_checkout_recency() {
 }
 
 #[test]
-fn artifact_wait_prefers_a_busy_slot_with_matching_manifest_and_features() {
+fn artifact_wait_requires_the_current_writer_to_match_the_exact_graph() {
     let (root, store, mut key) = lease_fixture("busy-artifact-graph");
     let mut api = lease_as(&store, &key, false).unwrap();
-    let jobs = lease_as(&store, &key, false).unwrap();
-    let mut graph = crate::graph::Graph {
+    let mut jobs = lease_as(&store, &key, false).unwrap();
+    let graph = crate::graph::Graph {
         class: crate::graph::Class::BuildRun,
         packages: vec!["app".to_owned()],
         manifest: "Cargo.toml".to_owned(),
@@ -5326,7 +5326,10 @@ fn artifact_wait_prefers_a_busy_slot_with_matching_manifest_and_features() {
         units: vec!["--bin=api".to_owned()],
         recipe: "quick".to_owned(),
     };
+    let mut both_graph = graph.clone();
+    both_graph.units.push("--bin=state".to_owned());
     api.completed_graph = Some(graph.clone());
+    jobs.completed_graph = Some(both_graph.clone());
     let api_slot = api.slot_id.clone();
     store.release(api, None).unwrap();
     store.release(jobs, None).unwrap();
@@ -5338,21 +5341,31 @@ fn artifact_wait_prefers_a_busy_slot_with_matching_manifest_and_features() {
     let invocation = crate::cli::parse_leased("build", &[]).unwrap();
     let artifacts =
         crate::cargo_lock::CheckoutArtifacts::resolve(&invocation, Some(&graph)).unwrap();
-    let api_writer = store.note_artifact_writer(&api, &artifacts).unwrap();
-    let jobs_writer = store.note_artifact_writer(&jobs, &artifacts).unwrap();
-
-    graph.units = vec!["--bin=state".to_owned()];
-    key.graph = Some(graph);
+    let api_writer = store
+        .note_artifact_writer(&api, &artifacts, &graph)
+        .unwrap();
+    let mut jobs_graph = graph.clone();
+    jobs_graph.units = vec!["--bin=state".to_owned()];
+    let jobs_writer = store
+        .note_artifact_writer(&jobs, &artifacts, &jobs_graph)
+        .unwrap();
     key.checkout_artifacts = Some(artifacts);
     let wait = lease_as(&store, &key, false)
         .err()
-        .expect("both slots are busy publishing checkout artifacts");
+        .expect("the API slot is busy publishing the requested graph");
     assert!(matches!(
         wait,
         Wait::ArtifactWriter { slot, .. } if slot == api_slot
     ));
     assert_eq!(store.ledger().unwrap().slots.len(), 2);
 
+    // A former match in the jobs slot does not make its current writer a
+    // match, even though the profile, manifest and features still agree.
+    key.graph = Some(both_graph);
+    let both = lease_as(&store, &key, false).unwrap();
+    assert_ne!(both.slot_id, api.slot_id);
+    assert_ne!(both.slot_id, jobs.slot_id);
+    store.release(both, None).unwrap();
     drop((api_writer, jobs_writer));
     store.release(api, None).unwrap();
     store.release(jobs, None).unwrap();

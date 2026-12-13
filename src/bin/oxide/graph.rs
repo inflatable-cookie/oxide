@@ -146,7 +146,7 @@ impl Graph {
             && self.recipe == built.recipe
     }
 
-    pub(crate) fn same_manifest_and_features(&self, other: &Self) -> bool {
+    fn same_manifest_and_features(&self, other: &Self) -> bool {
         self.manifest == other.manifest
             && self.features == other.features
             && self.all_features == other.all_features

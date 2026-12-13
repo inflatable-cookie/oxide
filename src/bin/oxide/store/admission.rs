@@ -1488,8 +1488,8 @@ impl Store {
                     return Err(error);
                 }
                 Ok(Ok(mut lease)) => {
-                    if let Some(artifacts) = &key.checkout_artifacts {
-                        lease.artifact_writer = self.note_artifact_writer(&lease, artifacts);
+                    if let (Some(artifacts), Some(graph)) = (&key.checkout_artifacts, &key.graph) {
+                        lease.artifact_writer = self.note_artifact_writer(&lease, artifacts, graph);
                     }
                     self.remove_ticket(ticket)?;
                     if crate::budget::admission_expired() {
@@ -2330,9 +2330,10 @@ impl Store {
         view: &LedgerView,
         awaiting: Option<u64>,
     ) -> Result<Option<Wait>, String> {
-        let Some(artifacts) = &key.checkout_artifacts else {
+        let (Some(artifacts), Some(graph)) = (&key.checkout_artifacts, &key.graph) else {
             return Ok(None);
         };
+        let fingerprint = graph.fingerprint();
         let mut best = None;
         for record in &state.records {
             if record.checkout.as_ref() != Some(&key.checkout)
@@ -2356,18 +2357,19 @@ impl Store {
                     slot: slot.slot_id.clone(),
                 }));
             }
-            if !self.writes_same_artifacts(record, slot, artifacts)
+            // The current lease must match, even when a previous build in
+            // this slot used the requested graph. Cargo can invalidate shared
+            // units across graphs even when their metadata hashes agree.
+            if !self.writes_same_graph(record, slot, artifacts, &fingerprint)
                 || !matches!(locked()?, Probe::Held)
             {
                 continue;
             }
-            let matching_use = key.graph.as_ref().and_then(|graph| {
-                self.slot_graphs(record, &view.store_id, slot)
-                    .into_iter()
-                    .filter(|entry| graph.same_manifest_and_features(&entry.graph))
-                    .map(|entry| entry.use_sequence)
-                    .max()
-            });
+            let matching_use = self
+                .slot_graphs(record, &view.store_id, slot)
+                .into_iter()
+                .find(|entry| entry.fingerprint == fingerprint)
+                .map(|entry| entry.use_sequence);
             best = best.max(Some((
                 matching_use,
                 record.last_used,

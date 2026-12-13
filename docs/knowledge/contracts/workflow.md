@@ -344,12 +344,18 @@ both paths.
    exception: it ends the command with the lock report (see [Cargo's package-cache lock](#cargos-package-cache-lock)).
 3. For a local `build` or the build phase of `run` publishing the same
    checkout artifact directories (profile and target), wait for a compatible
-   slot in this checkout whose current lease also publishes there. Prefer a
-   slot with a recent graph matching the manifest and features, then use
-   recency. The wait names the slot. At expiry, resume ordinary slot
-   selection. A budgeted command spends at most half its remaining admission
-   window on this preference, leaving the rest for fallback. An unbudgeted
-   command waits up to 120 seconds.
+   slot in this checkout whose current writer publishes there with the same
+   graph fingerprint. This includes a matching first build before the slot
+   has graph history. If several writers qualify, prefer the most recently
+   completed matching graph, then slot recency. Other graphs follow ordinary
+   slot selection and can still queue at Cargo's artifact lock. This avoids
+   merging their intermediate directories just because they publish to the
+   same checkout. For example, Cargo reruns a shared native build script
+   when `CFLAGS` changes while keeping that script's unit directory.
+   The wait names the slot. At expiry, resume ordinary slot selection. A
+   budgeted command spends at most half its remaining admission window on
+   this preference, leaving the rest for fallback. An unbudgeted command
+   waits up to 120 seconds.
 4. A new slot, within the caps and the soft budget.
 5. Otherwise wait in FIFO order among unblocked commands (commands blocked on a
    per-checkout or per-slot wait step aside so unrelated checkouts do not
@@ -366,9 +372,10 @@ hold, and freshness gate still decide whether Oxide can use one.
   example, a lingering child that kept the inherited descriptor) — is never
   reused, released, evicted or relabelled while held. The artifact-writer wait
   uses the ordinary idle grant once the slot is free. A lease-bound advisory
-  marker identifies the active writer. Commands without that marker follow
-  ordinary admission. This includes remote runs, explicit output declarations,
-  cross builds through zigbuild, and tests.
+  marker identifies the active writer's output directories and graph.
+  Commands without a matching marker follow ordinary admission. This includes
+  remote runs, explicit output declarations, cross builds through zigbuild, and
+  tests.
   Leased tests can compile and run in parallel with checkout builds because
   they publish their binaries into their own slot.
 - **Caps:** a project holds at most 12 slots (`PROJECT_SLOT_CAP`). At the cap,

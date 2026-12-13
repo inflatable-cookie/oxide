@@ -223,8 +223,6 @@ fn checkout_build_waits_for_the_busy_slot_while_a_test_runs_in_its_own_slot() {
     let scratch = Scratch::new("busy-checkout-slot");
     let root = scratch.path();
     let app = warm_reuse_app(root);
-    fs::create_dir(app.join("src/bin")).unwrap();
-    fs::write(app.join("src/bin/peer.rs"), "fn main() {}").unwrap();
     let gate = r#"
 fn hold(name: &str) {
     let root = std::path::PathBuf::from(std::env::var_os("FIXTURE_GATE").unwrap());
@@ -284,7 +282,7 @@ fn owns_test_binary() {{
     let mut build = start(&["build", "--bin", "fixture"], &build_log, true);
     let build_ready =
         wait_for_fixture(&mut build, &build_log, || root.join("build.ready").exists());
-    let mut peer = build_ready.then(|| start(&["build", "--bin", "peer"], &peer_log, false));
+    let mut peer = build_ready.then(|| start(&["build", "--bin", "fixture"], &peer_log, true));
     let peer_waiting = peer.as_mut().is_some_and(|peer| {
         wait_for_fixture(peer, &peer_log, || {
             fs::read_to_string(&peer_log)
@@ -312,6 +310,7 @@ fn owns_test_binary() {{
     assert!(peer_waiting && peer_status.unwrap().success(), "{peer}");
     assert!(test_ready && test_status.unwrap().success(), "{test}");
     assert_eq!(summary_slot(&peer), summary_slot(&build), "{peer}");
+    assert!(!peer.contains("Compiling "), "{peer}");
     assert!(
         peer.contains(&format!("waiting for slot {} ", summary_slot(&build))),
         "{peer}"
@@ -332,14 +331,50 @@ fn concurrent_graphs_keep_their_slots_on_alternating_builds() {
         fs::create_dir_all(member.join("src")).unwrap();
         fs::write(
             member.join("Cargo.toml"),
-            format!("[package]\nname = '{package}'\nversion = '0.1.0'\nedition = '2021'\n[features]\nfast = []\n"),
+            format!("[package]\nname = '{package}'\nversion = '0.1.0'\nedition = '2021'\n[features]\nfast = []\n[dependencies]\nnative = {{ path = '../native' }}\n"),
         )
         .unwrap();
-        fs::write(member.join("src/main.rs"), "fn main() {}").unwrap();
+        fs::write(
+            member.join("src/main.rs"),
+            "fn main() { native::present(); }",
+        )
+        .unwrap();
     }
     fs::write(
         app.join("Cargo.toml"),
-        "[workspace]\nmembers = ['api', 'jobs']\nresolver = '2'\n",
+        "[workspace]\nmembers = ['api', 'jobs', 'native']\nresolver = '2'\n",
+    )
+    .unwrap();
+    // Both graphs use the same Cargo unit for this dependency. Changing the C
+    // flags dirties its build-script fingerprint without changing its unit hash.
+    fs::create_dir_all(app.join("native/src")).unwrap();
+    fs::write(
+        app.join("native/Cargo.toml"),
+        "[package]\nname = 'native'\nversion = '0.1.0'\nedition = '2021'\n",
+    )
+    .unwrap();
+    fs::write(app.join("native/src/lib.rs"), "pub fn present() {}").unwrap();
+    fs::write(
+        app.join("native/fixture.c"),
+        "int fixture(void) { return VALUE; }",
+    )
+    .unwrap();
+    fs::write(
+        app.join("native/build.rs"),
+        r#"
+fn main() {
+    println!("cargo:rerun-if-changed=fixture.c");
+    println!("cargo:rerun-if-env-changed=CFLAGS");
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let status = std::process::Command::new("cc")
+        .arg(std::env::var_os("CFLAGS").unwrap())
+        .args(["-c", "fixture.c", "-o"])
+        .arg(out.join("fixture.o"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+"#,
     )
     .unwrap();
     // The first Cargo is already compiling when the second leases its slot.
@@ -362,15 +397,19 @@ fn main() {
 
     let api_args = ["build", "-p", "api", "-vFfast"];
     let jobs_args = ["build", "--package=jobs"];
-    let start = |args: &[&str], log: &Path| {
-        // Jobs must fall back while the first build still holds Cargo's
-        // artifact lock, leaving two slots to exercise graph affinity below.
-        let budget = if args == jobs_args { "8s" } else { "40s" };
-        oxide_command(root, &app)
+    let command = |cflags: &str| {
+        let mut command = oxide_command(root, &app);
+        command
             .env("OXIDE_MAX_ACTIVE", "2")
             .env("GRAPH_GATE", root)
+            .env("CFLAGS", cflags)
+            .env("CARGO_LOG", "cargo::core::compiler::fingerprint=info");
+        command
+    };
+    let start = |args: &[&str], log: &Path, cflags: &str| {
+        command(cflags)
             .arg(args[0])
-            .args(["--admission-budget", budget, "--execution-budget", "55s"])
+            .args(["--admission-budget", "60s", "--execution-budget", "70s"])
             .args(&args[1..])
             .arg("--offline")
             .stderr(Stdio::from(fs::File::create(log).unwrap()))
@@ -379,16 +418,20 @@ fn main() {
     };
     let api_log = root.join("api.stderr");
     let jobs_log = root.join("jobs.stderr");
-    let mut api = start(&api_args, &api_log);
+    let mut api = start(&api_args, &api_log, "-DVALUE=1");
     let ready = wait_for_fixture(&mut api, &api_log, || root.join("ready").exists());
-    let mut jobs = ready.then(|| start(&jobs_args, &jobs_log));
+    let mut jobs = ready.then(|| start(&jobs_args, &jobs_log, "-DVALUE=2"));
     let diagnosed = jobs.as_mut().is_some_and(|jobs| {
         wait_for_fixture(jobs, &jobs_log, || {
             let log = fs::read_to_string(&jobs_log).unwrap_or_default();
+            // On the old policy jobs waits for this slot and reuses it as
+            // soon as the gate opens. The fixed policy reaches Cargo's lock
+            // with a second slot instead.
             log.lines().any(|line| {
-                line.contains("waiting on Cargo's artifact-directory lock in ")
-                    && line.contains("held by pid ")
-                    && line.contains("build -p api")
+                line.contains("to finish publishing this checkout's artifacts")
+                    || (line.contains("waiting on Cargo's artifact-directory lock in ")
+                        && line.contains("held by pid ")
+                        && line.contains("build -p api"))
             })
         })
     });
@@ -403,33 +446,44 @@ fn main() {
     );
     let cold_jobs = fs::read_to_string(&jobs_log).unwrap_or_default();
     assert!(diagnosed, "{cold_api}\n{cold_jobs}");
-    assert!(
-        cold_jobs.contains("to finish publishing this checkout's artifacts"),
-        "{cold_jobs}"
-    );
     assert!(jobs_status.unwrap().success(), "{cold_jobs}");
     let api_slot = summary_slot(&cold_api);
     let jobs_slot = summary_slot(&cold_jobs);
-    assert_ne!(api_slot, jobs_slot);
-
-    let rerun = |args: &[&str], slot: &str| {
-        let output = oxide_command(root, &app)
-            .env("GRAPH_GATE", root)
+    let rerun = |args: &[&str], cflags: &str, slot: &str| {
+        let output = command(cflags)
             .args(args)
-            .arg("--offline")
+            .args(["--offline", "-v"])
             .output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{stderr}");
         assert_eq!(summary_slot(&stderr), slot, "{stderr}");
+        stderr.into_owned()
     };
     for _ in 0..2 {
-        rerun(&["build", "--package", "api", "--features=fast"], api_slot);
-        rerun(&jobs_args, jobs_slot);
+        let api = rerun(
+            &["build", "--package", "api", "--features=fast"],
+            "-DVALUE=1",
+            api_slot,
+        );
+        let jobs = rerun(&jobs_args, "-DVALUE=2", jobs_slot);
+        for stderr in [api, jobs] {
+            assert!(stderr.contains("Fresh native "), "{stderr}");
+            assert!(!stderr.contains("Compiling "), "{stderr}");
+        }
     }
+    assert_ne!(api_slot, jobs_slot);
+    assert!(
+        !cold_jobs.contains("to finish publishing this checkout's artifacts"),
+        "{cold_jobs}"
+    );
     // With jobs used more recently, a first test still borrows the matching
     // plain build slot for api as permitted by the existing test-sharing key.
-    rerun(&["test", "-papi", "--features", "fast"], api_slot);
+    rerun(
+        &["test", "-papi", "--features", "fast"],
+        "-DVALUE=1",
+        api_slot,
+    );
 
     let status = oxide_command(root, &app)
         .args(["status", "--json"])
