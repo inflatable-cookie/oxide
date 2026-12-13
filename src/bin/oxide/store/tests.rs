@@ -5308,6 +5308,44 @@ fn a_held_graph_preference_falls_back_to_checkout_recency() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn a_busy_borrowable_graph_cannot_displace_an_idle_exact_graph() {
+    let (root, store, mut key) = lease_fixture_with_budget("busy-borrowable-graph", 128 << 20);
+    let mut exact = lease_as(&store, &key, false).unwrap();
+    let mut unrelated = lease_as(&store, &key, false).unwrap();
+    let mut borrowed = lease_as(&store, &key, false).unwrap();
+    let exact_slot = exact.slot_id.clone();
+    let borrowed_slot = borrowed.slot_id.clone();
+
+    let build = artifact_graph();
+    let test = crate::graph::Graph {
+        class: crate::graph::Class::Test,
+        ..build.clone()
+    };
+    exact.completed_graph = Some(test.clone());
+    unrelated.completed_graph = Some(crate::graph::Graph {
+        packages: vec!["jobs".to_owned()],
+        ..build.clone()
+    });
+    borrowed.completed_graph = Some(build.clone());
+    // The unrelated slot is more recent than the exact match. The newer
+    // matching build has a lease in progress when the test asks for a slot.
+    store.release(exact, None).unwrap();
+    store.release(unrelated, None).unwrap();
+    store.release(borrowed, None).unwrap();
+    key.graph = Some(build);
+    let busy = lease_as(&store, &key, false).unwrap();
+    assert_eq!(busy.slot_id, borrowed_slot);
+
+    key.graph = Some(test);
+    let selected = lease_as(&store, &key, false).unwrap();
+    let selected_slot = selected.slot_id.clone();
+    store.release(selected, None).unwrap();
+    store.release(busy, None).unwrap();
+    fs::remove_dir_all(root).unwrap();
+    assert_eq!(selected_slot, exact_slot);
+}
+
 fn artifact_graph() -> crate::graph::Graph {
     crate::graph::Graph {
         class: crate::graph::Class::BuildRun,

@@ -324,15 +324,17 @@ preparation at the host permit limit. A budgeted command retains the 120-second
 backstop and fails sooner if its admission budget expires. Signals interrupt
 both paths.
 
-1. This checkout's slot with the most recent successful run of this graph or
-   a plain build whose dependency units the test can reuse, if idle and compatible.
+1. Among this checkout's idle compatible slots, prefer the one with the most
+   recent successful run of this graph or a plain build whose dependency units
+   the test can reuse.
    The graph fingerprint covers the manifest and package selection, features,
    requested targets, selected Cargo units, command class (build/run, test,
    check/clippy) and recipe. A test can borrow a newer build's slot when
    the package selection, features, targets and recipe match and the slot
    key allows sharing. This keeps a test using the recently built dependencies
-   even when an older slot ran the exact test graph. If the preferred slot is
-   unavailable, Oxide tries this checkout's most recently used idle compatible slot.
+   even when an older slot ran the exact test graph. If no graph matches or the
+   preferred slot's record lock or Barge hold is unavailable, Oxide tries this
+   checkout's most recently used idle compatible slot.
    For a checkout-publishing build or run, an idle slot with build/run history
    accepts the package selection of its latest successful build/run. Other
    publishing selections can claim another slot, even when an older build in
@@ -1829,6 +1831,10 @@ entry. The same slot and graph with no Cargo `Compiling` lines on the second
 run shows Cargo reused its artifacts. `warm` means the slot already existed,
 and `cache: kache` means the compiler wrapper was active. Those labels alone
 are insufficient to establish an artifact hit.
+
+Kache 2.5.0 keys integration tests that embed `CARGO_BIN_EXE_<name>` on that
+environment value. Changing the final test target directory can therefore
+cause a compiler-cache miss even when Kache can reuse other units across slots.
 
 ## Status and inspection
 
