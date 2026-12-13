@@ -1686,7 +1686,9 @@ delete the shared build directory.
     the pool lock, Barge checks its hold and pin, and trash settles afterwards.
     Oxide then forgets the retired slot's control record. It adds no deletion of
     its own.
-  - **Refusal:** a clean running for this checkout refuses before any change.
+  - **Refusal:** a clean running for this checkout refuses before any change. The
+    run holds the internal pool's admission lock from the refusal check to the
+    last eviction in either pool, so no clean can begin between the two passes.
   - **Report:** each slot is listed as retired or kept. The summary gives the
     recorded bytes freed, and it names trash the settle pass could not delete. A
     dry run prints the same plan and changes nothing; Barge holds and pins are

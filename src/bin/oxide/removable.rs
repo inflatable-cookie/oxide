@@ -1162,6 +1162,30 @@ pub fn slot_pools(internal: &Store) -> Result<Vec<SlotPool>, String> {
     ])
 }
 
+/// Retire `checkout`'s sole-use idle slots across the internal pool and the
+/// registered removable pool, as `oxide clean --slots` does. The seam the
+/// command and its regression tests both run.
+pub fn retire_sole_use_slots(
+    internal: &Store,
+    checkout: &Path,
+    dry_run: bool,
+) -> Result<crate::store::SlotClean, String> {
+    let pools = slot_pools(internal)?;
+    let reaches: Vec<crate::store::Reach<'_>> = pools
+        .iter()
+        .map(|pool| crate::store::Reach {
+            removable: pool.removable,
+            away: pool.away.as_deref(),
+        })
+        .collect();
+    let scoped: Vec<(&Store, crate::store::Reach<'_>)> = pools
+        .iter()
+        .zip(reaches)
+        .map(|(pool, reach)| (&pool.store, reach))
+        .collect();
+    crate::store::retire_across(&scoped, checkout, dry_run)
+}
+
 /// The removable pool's control directory, kept in the internal pool's
 /// control directory so it stays readable while the volume is away.
 pub fn removable_control(internal_control: &Path) -> PathBuf {

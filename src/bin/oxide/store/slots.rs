@@ -115,24 +115,39 @@ impl Store {
     /// Retire every idle slot of this pool whose recorded users are only
     /// `checkout`, as `reach` says this pool is reached. `dry_run` decides and
     /// reports, and changes nothing. Barge holds and pins are checked by the
-    /// eviction itself, so a dry run cannot see them.
+    /// eviction itself, so a dry run cannot see them. The command reaches its
+    /// pools through `retire_across`; this single-pool form is the tests' seam.
+    #[cfg(test)]
     pub fn retire_in(
         &self,
         checkout: &Path,
         dry_run: bool,
         reach: Reach<'_>,
     ) -> Result<SlotClean, String> {
-        let mut clean = self.decide_and_evict(checkout, dry_run, reach)?;
-        if !dry_run && !clean.retired.is_empty() {
-            // Trash is deleted with no admission lock held, so a large tree
-            // never blocks another command.
-            clean.trash_kept.extend(
-                settle_pending_evictions(&self.pool).map_err(|error| {
-                    lease_error("cannot settle the retired slots' trash", &error)
-                })?,
+        retire_across(&[(self, reach)], checkout, dry_run)
+    }
+
+    /// The admission lock this pool takes for a decision, unless `held`: the
+    /// caller already holds the internal pool's lock, which covers every pool.
+    fn admit(&self, held: bool) -> Result<Option<oxide_storage::timing::AdmissionLock>, String> {
+        if held {
+            Ok(None)
+        } else {
+            self.admission().map(Some)
+        }
+    }
+
+    /// Refuse when a clean is running for `checkout` in this pool.
+    fn refuse_while_cleaning(&self, checkout: &Path, held: bool) -> Result<(), String> {
+        let _admission = self.admit(held)?;
+        let state = self.load()?;
+        if state.cleans.iter().any(|clean| clean.checkout == checkout) {
+            return Err(
+                "a clean is running for this checkout; run `oxide clean --slots` again when it finishes"
+                    .to_owned(),
             );
         }
-        Ok(clean)
+        Ok(())
     }
 
     fn decide_and_evict(
@@ -140,16 +155,21 @@ impl Store {
         checkout: &Path,
         dry_run: bool,
         reach: Reach<'_>,
+        held: bool,
     ) -> Result<SlotClean, String> {
-        let _admission = self.admission()?;
+        let _admission = self.admit(held)?;
         let mut state = self.load()?;
-        if state.cleans.iter().any(|clean| clean.checkout == checkout) {
-            return Err(
-                "a clean is running for this checkout; run `oxide clean --slots` again when it finishes"
-                    .to_owned(),
-            );
-        }
-        let mut slots = self.ledger()?.slots;
+        // An away pool cannot be opened in full: its volume is not there to
+        // verify. Nothing in it is evicted, so its membership comes from the
+        // passive snapshot, which reads the recorded ledger without a volume.
+        let mut slots = match reach.away {
+            Some(_) => {
+                oxide_storage::lease::managed::snapshot(&self.pool)
+                    .map_err(|error| lease_error("cannot read the pool", &error))?
+                    .slots
+            }
+            None => self.ledger()?.slots,
+        };
         slots.sort_by(|a, b| by_slot_id(&a.slot_id, &b.slot_id));
         let mut clean = SlotClean::default();
         let mut retiring = Vec::new();
@@ -298,5 +318,73 @@ impl Store {
             .records
             .iter()
             .find(|record| self.affinity_dir(record.id) == slot.project)
+    }
+}
+
+/// Retire one checkout's sole-use idle slots across `pools`, in order. The
+/// first pool is the internal pool. Every clean and slot attempt takes the
+/// internal pool's admission lock first, so the whole run holds it: no clean
+/// can begin in either pool between the refusal check and the last eviction.
+/// Each other pool's own lock is taken inside, after the internal one.
+pub fn retire_across(
+    pools: &[(&Store, Reach<'_>)],
+    checkout: &Path,
+    dry_run: bool,
+) -> Result<SlotClean, String> {
+    let Some(&(internal, _)) = pools.first() else {
+        return Ok(SlotClean::default());
+    };
+    let internal_lock = internal.admission()?;
+    let held = |store: &Store| store.pool == internal.pool;
+    for &(store, _) in pools {
+        store.refuse_while_cleaning(checkout, held(store))?;
+    }
+    let mut clean = SlotClean::default();
+    let mut settle = Vec::new();
+    for &(store, reach) in pools {
+        let part = store.decide_and_evict(checkout, dry_run, reach, held(store))?;
+        if !dry_run && !part.retired.is_empty() {
+            settle.push(store);
+        }
+        clean.merge(part);
+        #[cfg(test)]
+        pause_between_passes(checkout);
+    }
+    drop(internal_lock);
+    // Trash is deleted with no admission lock held, so a large tree never
+    // blocks another command.
+    for store in settle {
+        clean.trash_kept.extend(
+            settle_pending_evictions(&store.pool)
+                .map_err(|error| lease_error("cannot settle the retired slots' trash", &error))?,
+        );
+    }
+    Ok(clean)
+}
+
+/// A test-only pause between one pool's pass and the next, for one checkout.
+#[cfg(test)]
+type PassPause = (std::path::PathBuf, Box<dyn FnOnce() + Send>);
+
+#[cfg(test)]
+static PASS_PAUSE: std::sync::Mutex<Option<PassPause>> = std::sync::Mutex::new(None);
+
+/// Arrange for the next pass of `checkout`'s run to pause, running `pause` first.
+#[cfg(test)]
+pub(super) fn set_pass_pause(checkout: &Path, pause: Box<dyn FnOnce() + Send>) {
+    *PASS_PAUSE.lock().unwrap() = Some((checkout.to_path_buf(), pause));
+}
+
+#[cfg(test)]
+fn pause_between_passes(checkout: &Path) {
+    let pending = {
+        let mut slot = PASS_PAUSE.lock().unwrap();
+        match slot.as_ref() {
+            Some((for_checkout, _)) if for_checkout == checkout => slot.take(),
+            _ => None,
+        }
+    };
+    if let Some((_, pause)) = pending {
+        pause();
     }
 }

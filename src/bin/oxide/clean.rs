@@ -21,7 +21,7 @@ use std::fs::Metadata;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use store::{CheckoutCustody, Cleaning, Reach, SlotClean, Store, WaitAccounting};
+use store::{CheckoutCustody, Cleaning, Store, WaitAccounting};
 
 /// Enumeration bounds: past either, the plan refuses instead of truncating.
 const MAX_ENTRIES: usize = 1_000_000;
@@ -207,14 +207,7 @@ fn run_slots(args: &[OsString]) -> Result<u8, String> {
         eprintln!("oxide: no slot pool exists; nothing to retire");
         return Ok(0);
     };
-    let mut clean = SlotClean::default();
-    for pool in crate::removable::slot_pools(&internal)? {
-        let reach = Reach {
-            removable: pool.removable,
-            away: pool.away.as_deref(),
-        };
-        clean.merge(pool.store.retire_in(&workspace, dry_run, reach)?);
-    }
+    let clean = crate::removable::retire_sole_use_slots(&internal, &workspace, dry_run)?;
     let verb = if dry_run { "would retire" } else { "retired" };
     for slot in &clean.retired {
         let size = slot_size(slot.bytes);

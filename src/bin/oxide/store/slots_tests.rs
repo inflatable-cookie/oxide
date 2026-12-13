@@ -1,13 +1,20 @@
 //! `oxide clean --slots` against real ledger slots in a fixture pool. Every
 //! fixture lives under the task's test scratch, never the live pool.
 
-use super::slots::{Reach, SlotClean};
+use super::slots::{set_pass_pause, Reach, SlotClean};
 use super::tests::{hold_slot_barge_externally, lease_as, lease_fixture, trusted_content_origin};
 use super::*;
 use crate::freshness::Built;
 use crate::identity::{self, SlotKey};
+use crate::removable::{DriveMode, Registration, REGISTRATION_VERSION};
+use oxide_storage::lease::managed::init_budget_pool;
+use oxide_storage::lease::MANAGED_NAME;
+use serde_json::json;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 /// The internal pool, which every fixture pool is reached as in these tests.
 const INTERNAL: Reach<'static> = Reach {
@@ -263,6 +270,315 @@ fn a_running_clean_for_the_checkout_refuses_before_any_change() {
     let error = store.retire_in(&a, false, INTERNAL).unwrap_err();
     assert!(error.contains("a clean is running"), "{error}");
     assert_eq!(ledger_ids(&store), [slot_a]);
+}
+
+const VOLUME_UUID: &str = "A6AC3ED7-33EA-46B4-8082-7254CF291ED2";
+
+/// A Cargo workspace at `root/repo` whose member `apps/app` is named by a
+/// nested manifest. Returns the workspace root.
+fn nested_repo(root: &Path) -> PathBuf {
+    let repo = checkout_dir(root, "repo");
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"apps/app\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    let app = repo.join("apps/app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(app.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    repo
+}
+
+/// A removable pool under `internal`, created as a directory pool so slots
+/// can be leased in it. Returns its root and a store over it.
+fn removable_pool_under(internal: &Store, budget: u64) -> (PathBuf, Store) {
+    let root = crate::removable::removable_control(internal.control())
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    init_budget_pool(&root, budget).unwrap();
+    let store = Store {
+        control: root.join(MANAGED_NAME),
+        payload: root.join("payload"),
+        pool: root.clone(),
+        backend: Backend::DirectoryBudget,
+        budget: Some(budget),
+        recorded_budget: budget,
+        max_active: 16,
+        sibling: None,
+    };
+    store.ensure_control().unwrap();
+    (root, store)
+}
+
+/// Record the removable pool at `root` as an APFS volume mounted at `mount`,
+/// the backend and Barge volume a registered removable pool keeps. The mount
+/// never exists in these tests, so the volume is away.
+fn record_as_volume(root: &Path, mount: &Path) {
+    let path = root.join("config.json");
+    let mut config: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    config["backend"] = "apfs-volume-v1".into();
+    config["volume"] = json!({
+        "mount_point": mount,
+        "volume_uuid": VOLUME_UUID,
+        "payload_dir": "builds/oxide/pool",
+    });
+    fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+
+    // The directory pool named its Barge volume after its own root; the
+    // registered volume is the one at `mount`.
+    let volumes = root.join(MANAGED_NAME).join("barge").join("volumes.json");
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&fs::read(&volumes).unwrap()).unwrap();
+    state["volumes"] = json!([{
+        "name": "pool",
+        "uuid": VOLUME_UUID,
+        "mount": mount,
+        "root_dir": "",
+        "availability": "permanent",
+        "durability": "expendable",
+        "reserve_bytes": 0,
+        "floor_bytes": 0,
+    }]);
+    fs::write(&volumes, serde_json::to_vec(&state).unwrap()).unwrap();
+
+    // Its slots folder is the registered one, as a registration declares it.
+    let area = root
+        .join(MANAGED_NAME)
+        .join("barge")
+        .join("areas")
+        .join("oxide.pool.json");
+    let mut declared: serde_json::Value =
+        serde_json::from_slice(&fs::read(&area).unwrap()).unwrap();
+    declared["folder"] = "builds/oxide/pool/slots".into();
+    fs::write(&area, serde_json::to_vec(&declared).unwrap()).unwrap();
+
+    // A registered pool keeps its payload on the volume, never at its control
+    // root, and the recorded open refuses a payload entry there. Move the
+    // directory pool's payload onto the away volume's stand-in: its contents
+    // stay on disk, but the mount they are recorded under never exists.
+    let stored = mount
+        .parent()
+        .unwrap()
+        .join("away-volume-contents")
+        .join("builds")
+        .join("oxide")
+        .join("pool");
+    fs::create_dir_all(stored.parent().unwrap()).unwrap();
+    fs::rename(root.join("payload"), &stored).unwrap();
+}
+
+/// Write the registration `register-removable` keeps in the internal control
+/// directory, for a volume mounted at `mount`.
+fn register_volume(internal: &Store, mount: &Path) {
+    let registration = Registration {
+        version: REGISTRATION_VERSION,
+        mount_point: mount.to_path_buf(),
+        volume_uuid: VOLUME_UUID.to_owned(),
+        container_uuid: VOLUME_UUID.to_owned(),
+        reserve_bytes: 1 << 20,
+        cap_bytes: 1 << 30,
+        quota_bytes: None,
+        capacity_bytes: None,
+        registered_ms: 1,
+        mode: DriveMode::Permanent,
+        payload_dir: "builds/oxide/pool".to_owned(),
+        outputs_dir: "builds/oxide/outputs".to_owned(),
+    };
+    crate::removable::write_registration(internal.control(), &registration).unwrap();
+}
+
+/// The production seam, as `clean --slots` runs it: a registered removable pool
+/// whose volume is away, a nested manifest naming the checkout, and an
+/// unrelated slot in the internal pool.
+#[test]
+fn a_registered_removable_pool_that_is_away_is_reported_through_the_clean_path() {
+    let (root, internal, key) = lease_fixture("slots-seam-away");
+    let (removable_root, removable) = removable_pool_under(&internal, 1 << 30);
+    let mount = root.join("missing-volume");
+
+    let repo = nested_repo(&root);
+    let a =
+        identity::locate_workspace(crate::CARGO, Some(&repo.join("apps/app/Cargo.toml"))).unwrap();
+    assert_eq!(a, repo, "a nested manifest must name the workspace root");
+    let b = checkout_dir(&root, "b");
+
+    let removable_slot = build_in(
+        &removable,
+        &key,
+        &a,
+        false,
+        Some(trusted_content_origin(&a)),
+    );
+    let internal_slot_a = build_in(&internal, &key, &a, false, Some(trusted_content_origin(&a)));
+    let slot_b = build_in(&internal, &key, &b, false, Some(trusted_content_origin(&b)));
+    record_as_volume(&removable_root, &mount);
+    register_volume(&internal, &mount);
+
+    let plan = crate::removable::retire_sole_use_slots(&internal, &a, true).unwrap();
+    assert_eq!(retired_ids(&plan), [internal_slot_a.as_str()], "{plan:?}");
+    assert_eq!(plan.kept.len(), 1, "only the away slot is kept: {plan:?}");
+    assert!(plan.kept[0].removable && plan.kept[0].slot_id == removable_slot);
+    assert_eq!(ledger_ids(&internal).len(), 2, "a dry run removed a slot");
+
+    let clean = crate::removable::retire_sole_use_slots(&internal, &a, false).unwrap();
+    assert_eq!(retired_ids(&clean), [internal_slot_a.as_str()], "{clean:?}");
+    assert!(clean.retired.iter().all(|slot| !slot.removable));
+    assert_eq!(clean.kept.len(), 1, "{clean:?}");
+    let kept = &clean.kept[0];
+    assert!(
+        kept.removable && kept.slot_id == removable_slot,
+        "{clean:?}"
+    );
+    assert!(kept.reason.contains("away"), "{}", kept.reason);
+    assert_eq!(
+        ledger_ids(&internal),
+        [slot_b],
+        "B's slot was touched or reported"
+    );
+    // The away pool cannot be opened in full, so its membership is read from
+    // the recorded snapshot, as the clean path itself reads it.
+    assert_eq!(recorded_ids(&removable_root), [removable_slot]);
+}
+
+/// The slot ids a removable pool's recorded snapshot holds. An away pool
+/// cannot be opened in full, so its ledger is read the way the clean path
+/// reads it.
+fn recorded_ids(pool: &Path) -> Vec<String> {
+    let mut ids: Vec<String> = snapshot(pool)
+        .unwrap()
+        .slots
+        .into_iter()
+        .map(|slot| slot.slot_id)
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// A clean running in the removable pool refuses the run before any slot in
+/// either pool is retired.
+#[test]
+fn a_clean_running_in_the_removable_pool_refuses_before_any_eviction() {
+    let (root, internal, key) = lease_fixture("slots-cross-refuse");
+    let (_other_root, removable, _) = lease_fixture("slots-cross-refuse-removable");
+    let a = checkout_dir(&root, "a");
+    let slot_internal = build_in(&internal, &key, &a, false, Some(trusted_content_origin(&a)));
+    let slot_removable = build_in(
+        &removable,
+        &key,
+        &a,
+        false,
+        Some(trusted_content_origin(&a)),
+    );
+
+    let mut state = removable.load().unwrap();
+    state.cleans.push(Clean {
+        id: 9,
+        checkout: a.clone(),
+        process_group: None,
+    });
+    removable.save(&state).unwrap();
+
+    let pools = [
+        (&internal, INTERNAL),
+        (
+            &removable,
+            Reach {
+                removable: true,
+                away: None,
+            },
+        ),
+    ];
+    let error = retire_across(&pools, &a, false).unwrap_err();
+    assert!(error.contains("a clean is running"), "{error}");
+    assert_eq!(ledger_ids(&internal), [slot_internal]);
+    assert_eq!(ledger_ids(&removable), [slot_removable]);
+}
+
+/// A clean that asks for the barrier between the internal pass and the
+/// removable pass must wait for the whole run. Pausing after the internal pass
+/// and attempting a clean from another thread shows the clean blocked until
+/// the removable pass has finished.
+#[test]
+fn a_clean_that_asks_between_the_passes_waits_for_the_whole_run() {
+    let (root, internal, key) = lease_fixture("slots-interleave");
+    let (_other_root, removable, _) = lease_fixture("slots-interleave-removable");
+    let a = checkout_dir(&root, "a");
+    let slot_internal = build_in(&internal, &key, &a, false, Some(trusted_content_origin(&a)));
+    let slot_removable = build_in(
+        &removable,
+        &key,
+        &a,
+        false,
+        Some(trusted_content_origin(&a)),
+    );
+
+    let (paused_tx, paused_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel::<()>();
+    set_pass_pause(
+        &a,
+        Box::new(move || {
+            paused_tx.send(()).unwrap();
+            resume_rx.recv().unwrap();
+        }),
+    );
+    let run = {
+        let (internal, removable, a) = (internal.clone(), removable.clone(), a.clone());
+        thread::spawn(move || {
+            retire_across(
+                &[
+                    (&internal, INTERNAL),
+                    (
+                        &removable,
+                        Reach {
+                            removable: true,
+                            away: None,
+                        },
+                    ),
+                ],
+                &a,
+                false,
+            )
+        })
+    };
+    paused_rx.recv().unwrap();
+
+    let (asked_tx, asked_rx) = mpsc::channel();
+    let asker = {
+        let (internal, a) = (internal.clone(), a.clone());
+        thread::spawn(move || {
+            let outcome = internal.begin_clean(&a, &mut WaitAccounting::default());
+            asked_tx.send(outcome).unwrap();
+        })
+    };
+    assert!(
+        asked_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "a clean began while the run held both pools"
+    );
+
+    resume_tx.send(()).unwrap();
+    let clean = run.join().unwrap().unwrap();
+    assert_eq!(retired_ids(&clean).len(), 2, "{clean:?}");
+    asker.join().unwrap();
+    match asked_rx.recv().unwrap().unwrap() {
+        Cleaning::Guard(guard) => internal.abandon_clean(guard).unwrap(),
+        Cleaning::Interrupted(_) => panic!("the clean was interrupted"),
+    }
+    assert_eq!(
+        ledger_ids(&internal),
+        Vec::<String>::new(),
+        "{slot_internal}"
+    );
+    assert_eq!(
+        ledger_ids(&removable),
+        Vec::<String>::new(),
+        "{slot_removable}"
+    );
 }
 
 #[test]
