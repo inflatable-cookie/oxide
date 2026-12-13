@@ -29,6 +29,7 @@
 //! files, pool creation and admission lock.
 
 mod admission;
+mod artifact_writer;
 mod barrier;
 mod control_io;
 mod graphs;
@@ -700,6 +701,7 @@ impl Store {
     fn remove_record_files(&self, id: u64) {
         let affinity = self.affinity_dir(id);
         let _ = fs::remove_file(affinity.join(graphs::FILE_NAME));
+        let _ = fs::remove_file(affinity.join(artifact_writer::FILE_NAME));
         let _ = fs::remove_dir(affinity);
         let _ = fs::remove_file(self.lock_path(id));
         let _ = fs::remove_file(admission::permit_path(&self.control, id));

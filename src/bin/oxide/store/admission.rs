@@ -78,6 +78,10 @@ pub(super) enum Wait {
     Churn,
     HostLimit(usize),
     Checkout,
+    ArtifactWriter {
+        record: u64,
+        slot: String,
+    },
     Clean,
     /// Test-only: a project cap is a replacement or a refusal, never a wait
     /// that production admission reports (see [`ProjectCap`]).
@@ -108,7 +112,7 @@ impl Wait {
         match self {
             Self::Queue(_) | Self::Churn => WaitCategory::Queue,
             Self::HostLimit(_) => WaitCategory::HostLimit,
-            Self::Checkout => WaitCategory::Checkout,
+            Self::Checkout | Self::ArtifactWriter { .. } => WaitCategory::Checkout,
             Self::Clean => WaitCategory::Clean,
             #[cfg(test)]
             Self::ProjectCap => WaitCategory::ProjectCap,
@@ -128,6 +132,9 @@ impl Wait {
                 format!("a build slot ({active} of {max_active} host-wide in use)")
             }
             Self::Checkout => "another oxide command in this checkout".to_owned(),
+            Self::ArtifactWriter { slot, .. } => {
+                format!("slot {slot} to finish publishing this checkout's artifacts")
+            }
             Self::Clean => "oxide clean in this checkout".to_owned(),
             #[cfg(test)]
             Self::ProjectCap => {
@@ -385,6 +392,8 @@ pub struct Lease {
     pub measured: Option<ReuseMeasurement>,
     pub(super) lease_id: String,
     pub(super) record: u64,
+    // Remove the marker before giving up the record lock.
+    artifact_writer: Option<super::artifact_writer::Marker>,
     _lock: File,
     // Keep the inherited permit marker locked while this process owns the
     // slot. A crash closes it, making any unsettled record count again.
@@ -406,6 +415,10 @@ impl Lease {
     /// The library's lease identity, recorded in its ledger for this grant.
     pub fn lease_id(&self) -> &str {
         &self.lease_id
+    }
+
+    pub(crate) fn finish_artifact_publication(&mut self) {
+        self.artifact_writer = None;
     }
 
     /// Whether this lease currently carries its exclusive Barge root hold.
@@ -516,7 +529,27 @@ struct SlotAttempt<'a> {
     profile: Profile,
     permit: Permit,
     label: Option<&'a str>,
+    share: bool,
+    excluded_shared: &'a BTreeSet<u64>,
+    artifact_wait: Option<ArtifactWait>,
     lease_retries: usize,
+}
+
+#[derive(Clone, Copy)]
+struct ArtifactWait {
+    deadline: Instant,
+    record: u64,
+}
+
+impl ArtifactWait {
+    fn deadline(now: Instant) -> Instant {
+        // Keep half of the remaining admission window for normal fallback.
+        // The optional preference must not consume the hard child-start budget.
+        now + crate::budget::admission_deadline()
+            .map_or(crate::budget::UNBUDGETED_LOCK_BOUND, |deadline| {
+                deadline.saturating_duration_since(now) / 2
+            })
+    }
 }
 
 impl SlotAttempt<'_> {
@@ -525,6 +558,11 @@ impl SlotAttempt<'_> {
             Permit::Independent(limit) => Some(limit),
             Permit::Inherited | Permit::Reserved => None,
         }
+    }
+
+    fn artifact_wait_expired(&self) -> bool {
+        self.artifact_wait
+            .is_some_and(|wait| Instant::now() >= wait.deadline)
     }
 }
 
@@ -1397,6 +1435,7 @@ impl Store {
         // The sleep behind the last blocked attempt. It ends when the next
         // attempt starts, exactly where the `waited` accounting ends it.
         let mut sleeping = None;
+        let mut artifact_wait: Option<ArtifactWait> = None;
         loop {
             // End the polling interval before doing any admission work. A
             // slow attempt that finally grants must count as work, even
@@ -1416,7 +1455,17 @@ impl Store {
             let attempt = joined
                 .map_or(Ok(()), JoinedSession::check_live)
                 .and_then(|()| {
-                    self.poll_slot(ticket, key, profile, permit, share, excluded_shared, label)
+                    self.poll_slot(SlotAttempt {
+                        ticket,
+                        key,
+                        profile,
+                        permit,
+                        label,
+                        share,
+                        excluded_shared,
+                        artifact_wait,
+                        lease_retries: 0,
+                    })
                 });
             let blocked = matches!(attempt, Ok(Err(_)));
             if blocked {
@@ -1438,7 +1487,10 @@ impl Store {
                     }
                     return Err(error);
                 }
-                Ok(Ok(lease)) => {
+                Ok(Ok(mut lease)) => {
+                    if let Some(artifacts) = &key.checkout_artifacts {
+                        lease.artifact_writer = self.note_artifact_writer(&lease, artifacts);
+                    }
                     self.remove_ticket(ticket)?;
                     if crate::budget::admission_expired() {
                         // The window closed while this attempt ran: the lease
@@ -1464,9 +1516,19 @@ impl Store {
                         // have the permit while retaining this wait ticket.
                         permit = Permit::Independent(max_active);
                     }
+                    let now = Instant::now();
+                    let mut poll = WAIT_POLL;
+                    if let Wait::ArtifactWriter { record, .. } = &wait {
+                        let preference = artifact_wait.get_or_insert_with(|| ArtifactWait {
+                            deadline: ArtifactWait::deadline(now),
+                            record: *record,
+                        });
+                        preference.record = *record;
+                        poll = poll.min(preference.deadline.saturating_duration_since(now));
+                    }
                     sleeping = Some(timing::span(wait.timing_phase()));
-                    waits.observe(&wait, max_active, Instant::now());
-                    std::thread::sleep(crate::budget::clamp(WAIT_POLL));
+                    waits.observe(&wait, max_active, now);
+                    std::thread::sleep(crate::budget::clamp(poll));
                 }
             }
         }
@@ -1540,7 +1602,17 @@ impl Store {
     ) -> Result<Result<Lease, Wait>, String> {
         let _cost = front::track();
         let permit = independent_limit.map_or(Permit::Inherited, Permit::Independent);
-        self.attempt_with_permit(ticket, key, profile, permit, share, excluded_shared, label)
+        self.attempt_with_permit(SlotAttempt {
+            ticket,
+            key,
+            profile,
+            permit,
+            label,
+            share,
+            excluded_shared,
+            artifact_wait: None,
+            lease_retries: 0,
+        })
     }
 
     #[cfg(test)]
@@ -1550,61 +1622,38 @@ impl Store {
         key: &SlotKey,
     ) -> Result<Result<Lease, Wait>, String> {
         let excluded = BTreeSet::new();
-        self.poll_slot(
+        self.poll_slot(SlotAttempt {
             ticket,
             key,
-            Profile::Quick,
-            Permit::Independent(self.max_active),
-            false,
-            &excluded,
-            None,
-        )
+            profile: Profile::Quick,
+            permit: Permit::Independent(self.max_active),
+            label: None,
+            share: false,
+            excluded_shared: &excluded,
+            artifact_wait: None,
+            lease_retries: 0,
+        })
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Internal poll helper threading excluded shared records"
-    )]
-    fn poll_slot(
-        &self,
-        ticket: u64,
-        key: &SlotKey,
-        profile: Profile,
-        permit: Permit,
-        share: bool,
-        excluded_shared: &BTreeSet<u64>,
-        label: Option<&str>,
-    ) -> Result<Result<Lease, Wait>, String> {
-        if matches!(permit, Permit::Independent(_)) {
-            if let Some(wait) = self.queued_behind_live_ticket(ticket)? {
+    fn poll_slot(&self, attempt: SlotAttempt<'_>) -> Result<Result<Lease, Wait>, String> {
+        if attempt.independent_limit().is_some() {
+            if let Some(wait) = self.queued_behind_live_ticket(attempt.ticket)? {
                 return Ok(Err(wait));
             }
         }
-        self.attempt_with_permit(ticket, key, profile, permit, share, excluded_shared, label)
+        self.attempt_with_permit(attempt)
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Internal admission helper threading excluded shared records"
-    )]
     fn attempt_with_permit(
         &self,
-        ticket: u64,
-        key: &SlotKey,
-        profile: Profile,
-        permit: Permit,
-        share: bool,
-        excluded_shared: &BTreeSet<u64>,
-        label: Option<&str>,
+        mut attempt: SlotAttempt<'_>,
     ) -> Result<Result<Lease, Wait>, String> {
-        let mut attempt = SlotAttempt {
+        let SlotAttempt {
             ticket,
             key,
             profile,
-            permit,
-            label,
-            lease_retries: 0,
-        };
+            ..
+        } = attempt;
         // Preparation may race a return, another permit, or a ledger update.
         // Every retry starts from fresh control and pool state.
         let started = Instant::now();
@@ -1637,7 +1686,7 @@ impl Store {
             };
             let (selection, request, claim) = {
                 let _selection = front::span(front::Phase::Selection);
-                let selection = self.choose_slot(&mut state, key, share, excluded_shared, &view);
+                let selection = self.choose_slot(&mut state, &attempt, &view);
                 let prepared = selection
                     .as_ref()
                     .ok()
@@ -1811,6 +1860,7 @@ impl Store {
         };
         let capacity = readiness.capacity_wait(attempt.independent_limit());
         let unblocking = attempt.independent_limit().is_some()
+            && (attempt.artifact_wait.is_none() || attempt.artifact_wait_expired())
             && queue.is_none()
             && !cleaning
             && capacity.is_none()
@@ -1905,6 +1955,9 @@ impl Store {
         }
         let mut choice = selection?;
         if let Some(wait) = choice.wait.take() {
+            if matches!(wait, Wait::ArtifactWriter { .. }) && attempt.artifact_wait_expired() {
+                return Ok(None);
+            }
             self.set_ticket_blocked(attempt.ticket, true)?;
             if let Some(staged) = released_placement {
                 Self::publish_staged_state(staged)?;
@@ -1953,6 +2006,9 @@ impl Store {
         };
         if attempt.independent_limit().is_some() && !permit_snapshot_still_current(&permit_watch)? {
             return Ok(None);
+        }
+        if attempt.artifact_wait.is_some() {
+            self.set_ticket_blocked(attempt.ticket, false)?;
         }
         // Restamp the origin before publishing the mark that trusts it.
         let recorded = if let Some(origin) = origin {
@@ -2141,6 +2197,7 @@ impl Store {
             measured,
             lease_id: grant.lease_id,
             record: claimed.record,
+            artifact_writer: None,
             _lock: claimed.lock,
             _inherited_permit: inherited_permit,
             yielded_permit: None,
@@ -2196,32 +2253,37 @@ impl Store {
         Ok(None)
     }
 
-    /// Choose the record and slot this attempt uses: this checkout's own idle
-    /// record, another checkout's shareable idle slot, or a new record. A
-    /// project at its slot cap prefers taking over an idle compatible slot from
-    /// another checkout before falling back to evicting an idle whole slot.
-    pub(super) fn choose_slot(
+    /// Choose an idle slot, wait for a known checkout artifact writer, or
+    /// prepare a new slot (with an idle victim when the project is at its cap).
+    fn choose_slot(
         &self,
         state: &mut State,
-        key: &SlotKey,
-        share: bool,
-        excluded_shared: &BTreeSet<u64>,
+        attempt: &SlotAttempt<'_>,
         view: &LedgerView,
     ) -> Result<SlotChoice, String> {
+        let key = attempt.key;
+        let awaiting = attempt.artifact_wait.map(|wait| wait.record);
         let mut forgotten = self.forget_stale_records(state, key, view);
         let mut barge_holds = BargeHolds::new(&self.pool);
-        let own = self.find_own_slot(state, key, view, &mut barge_holds)?;
+        let own = self.find_own_slot(state, key, view, &mut barge_holds, awaiting)?;
         let mut existing = own.existing;
-        let busy = own.busy;
         let mut shared_from = None;
         // A project-cap replacement the library performs as part of the
         // admission below; choosing it never deletes anything itself.
         let mut replace: Option<(u64, String)> = None;
+        let mut wait = None;
         let at_cap = self.project_slot_count(state, &key.identity, view) >= PROJECT_SLOT_CAP;
-        let shared = if share
+        let shared = if attempt.share
             && !existing.is_some_and(|index| self.record_has_slot(&state.records[index], view))
         {
-            self.shared_candidate(state, key, view, at_cap, excluded_shared, &mut barge_holds)?
+            self.shared_candidate(
+                state,
+                key,
+                view,
+                at_cap,
+                attempt.excluded_shared,
+                &mut barge_holds,
+            )?
         } else {
             None
         };
@@ -2239,32 +2301,84 @@ impl Store {
             shared_from = state.records[index].checkout.replace(key.checkout.clone());
             existing = Some(index);
         } else if !existing.is_some_and(|index| self.record_has_slot(&state.records[index], view)) {
-            match self.project_cap_replacement(state, key, view, &own, &mut barge_holds) {
-                Ok(ProjectCap::Room) => {}
-                Ok(ProjectCap::Replace(id, slot_id)) => replace = Some((id, slot_id)),
-                Ok(ProjectCap::Wait(wait)) => {
-                    return Ok(SlotChoice {
-                        existing,
-                        busy,
-                        barge_held: own.barge_held_slot,
-                        shared_from,
-                        forgotten,
-                        replace,
-                        wait: Some(wait),
-                    });
+            if !attempt.artifact_wait_expired() {
+                wait = self.checkout_artifact_wait(state, key, view, awaiting)?;
+            }
+            if wait.is_none() {
+                match self.project_cap_replacement(state, key, view, &own, &mut barge_holds)? {
+                    ProjectCap::Room => {}
+                    ProjectCap::Replace(id, slot_id) => replace = Some((id, slot_id)),
+                    ProjectCap::Wait(reason) => wait = Some(reason),
                 }
-                Err(error) => return Err(error),
             }
         }
         Ok(SlotChoice {
             existing,
-            busy,
+            busy: own.busy,
             barge_held: own.barge_held_slot,
             shared_from,
             forgotten,
             replace,
-            wait: None,
+            wait,
         })
+    }
+
+    fn checkout_artifact_wait(
+        &self,
+        state: &State,
+        key: &SlotKey,
+        view: &LedgerView,
+        awaiting: Option<u64>,
+    ) -> Result<Option<Wait>, String> {
+        let Some(artifacts) = &key.checkout_artifacts else {
+            return Ok(None);
+        };
+        let mut best = None;
+        for record in &state.records {
+            if record.checkout.as_ref() != Some(&key.checkout)
+                || record.identity != key.identity
+                || record.compatibility != key.compatibility
+            {
+                continue;
+            }
+            let Some(slot) = self.record_slot(record, view) else {
+                continue;
+            };
+            let locked = || observe_lock(&self.lock_path(record.id));
+            if awaiting == Some(record.id)
+                && record.phase == Phase::Idle
+                && slot.state == SlotOccupancy::Idle
+            {
+                // This scan already skipped that idle slot because custody
+                // was still held. Poll again even if it has just been freed.
+                return Ok(Some(Wait::ArtifactWriter {
+                    record: record.id,
+                    slot: slot.slot_id.clone(),
+                }));
+            }
+            if !self.writes_same_artifacts(record, slot, artifacts)
+                || !matches!(locked()?, Probe::Held)
+            {
+                continue;
+            }
+            let matching_use = key.graph.as_ref().and_then(|graph| {
+                self.slot_graphs(record, &view.store_id, slot)
+                    .into_iter()
+                    .filter(|entry| graph.same_manifest_and_features(&entry.graph))
+                    .map(|entry| entry.use_sequence)
+                    .max()
+            });
+            best = best.max(Some((
+                matching_use,
+                record.last_used,
+                record.id,
+                &slot.slot_id,
+            )));
+        }
+        Ok(best.map(|(_, _, record, slot)| Wait::ArtifactWriter {
+            record,
+            slot: slot.clone(),
+        }))
     }
 
     /// The ledger slot owned by this record's private project, if any.
@@ -2506,12 +2620,13 @@ impl Store {
         }
     }
 
-    pub(super) fn find_own_slot(
+    fn find_own_slot(
         &self,
         state: &State,
         key: &SlotKey,
         view: &LedgerView,
         barge_holds: &mut BargeHolds<'_>,
+        awaiting: Option<u64>,
     ) -> Result<OwnSlotProbe, String> {
         let matches = |record: &Record| {
             record.phase != Phase::Retired
@@ -2524,9 +2639,8 @@ impl Store {
         // command, an interrupted one whose group may still run, a lock still
         // held, or an idle-in-ledger slot whose Barge hold is still held by
         // another process) is never reused, released, evicted or relabelled
-        // here; the command takes another idle compatible slot or a new one
-        // through the normal admission below, and waits only when neither
-        // exists.
+        // here. A waiter can prefer the record it was waiting for once that
+        // record is idle and both locks are free.
         let mut own: Vec<_> = state
             .records
             .iter()
@@ -2551,6 +2665,7 @@ impl Store {
         own.sort_by_key(|&(index, slot)| {
             std::cmp::Reverse((
                 slot.is_some(),
+                awaiting == Some(state.records[index].id),
                 preferred == Some(index),
                 state.records[index].last_used,
             ))
