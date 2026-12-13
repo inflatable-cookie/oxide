@@ -308,8 +308,9 @@ pub enum ImplicitWorkspace {
     None,
     /// Exactly one covered workspace; use its manifest implicitly.
     One { cover: String, manifest: PathBuf },
-    /// Several covered workspaces; the caller must name one.
-    Many(Vec<String>),
+    /// Several covered workspaces; the caller must name one. `root` is the
+    /// Git worktree root the covers are relative to.
+    Many { covers: Vec<String>, root: PathBuf },
 }
 
 /// The manifest `cover` names under `root`: `Cargo.toml` for `.`, else
@@ -372,7 +373,7 @@ pub fn implicit_workspace(cwd: &Path) -> ImplicitWorkspace {
             }
         }
         [] => ImplicitWorkspace::None,
-        _ => ImplicitWorkspace::Many(covers),
+        _ => ImplicitWorkspace::Many { covers, root },
     }
 }
 
@@ -698,7 +699,10 @@ mod tests {
         .expect("guidance");
         assert_eq!(
             implicit_workspace(&root),
-            ImplicitWorkspace::Many(vec!["crates/app".to_owned(), "rust".to_owned()])
+            ImplicitWorkspace::Many {
+                covers: vec!["crates/app".to_owned(), "rust".to_owned()],
+                root: root.clone(),
+            }
         );
         fs::remove_dir_all(&dir).expect("cleanup");
     }

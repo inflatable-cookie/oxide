@@ -172,14 +172,14 @@ pub(crate) fn takes_platform(command: &str, cargo_args: &[OsString]) -> bool {
 
 /// Whether a leased command only verifies, so it may run on another platform
 /// and record a run result. Everything else produces artifacts needed here.
-/// `cargo_args` start with the Cargo subcommand.
+/// `cargo_args` start with the Cargo subcommand. A `nextest` invocation
+/// verifies only for its `run` subcommand, wherever global options place it
+/// (`cargo nextest --manifest-path <path> run …` included: Oxide itself
+/// injects that flag for an implicit workspace).
 pub(crate) fn verifies(command: &str, cargo_args: &[OsString]) -> bool {
     match command {
         "check" | "clippy" | "test" => true,
-        "nextest" => matches!(
-            cargo_args.get(1).and_then(|argument| argument.to_str()),
-            Some("run" | "r")
-        ),
+        "nextest" => nextest_build_subcommand(cargo_args) == Some("run"),
         _ => false,
     }
 }
@@ -677,7 +677,7 @@ pub fn parse_leased(command: &str, args: &[OsString]) -> Result<Invocation, Stri
     let args = &args[..];
     refuse_storage_overrides(args)?;
     let package = package_selection(args);
-    let manifest_path = flag_value_os(args, "--manifest-path").map(PathBuf::from);
+    let manifest_path = manifest_value_os(args).map(PathBuf::from);
     let targets = flag_values(args, "--target");
     let target = targets.first().cloned();
     if let Some(glibc) = &glibc {
@@ -957,6 +957,35 @@ pub(crate) fn flag_value_os(args: &[OsString], flag: &str) -> Option<OsString> {
     None
 }
 
+/// The `--manifest-path` value before any `--`, long or Cargo's short `-m`
+/// form (`-m <path>`, `-m<path>`, `-m=<path>`, and `-m` after the quiet and
+/// verbose switches in one cluster, as `platform::paths` recognizes).
+pub(crate) fn manifest_value_os(args: &[OsString]) -> Option<OsString> {
+    if let Some(value) = flag_value_os(args, "--manifest-path") {
+        return Some(value);
+    }
+    let mut iter = args.iter();
+    while let Some(argument) = iter.next() {
+        let Some(text) = argument.to_str() else {
+            continue;
+        };
+        if text == "--" {
+            return None;
+        }
+        let Some(cluster) = text.strip_prefix('-').filter(|rest| !rest.starts_with('-')) else {
+            continue;
+        };
+        let Some(rest) = cluster.trim_start_matches(['q', 'v']).strip_prefix('m') else {
+            continue;
+        };
+        if rest.is_empty() {
+            return iter.next().cloned();
+        }
+        return Some(OsString::from(rest.strip_prefix('=').unwrap_or(rest)));
+    }
+    None
+}
+
 /// [`flag_value_os`] for a flag whose value must be UTF-8.
 fn flag_value(args: &[OsString], flag: &str) -> Option<String> {
     flag_value_os(args, flag).and_then(|value| value.into_string().ok())
@@ -999,10 +1028,10 @@ pub fn cargo_help(args: &[OsString]) -> bool {
         .any(|argument| matches!(argument.to_str(), Some("-h" | "--help")))
 }
 
-/// `--manifest-path`, for commands Oxide does not otherwise parse. The path is
-/// kept exactly as given, including when it is not UTF-8.
+/// `--manifest-path` (or `-m`), for commands Oxide does not otherwise parse.
+/// The path is kept exactly as given, including when it is not UTF-8.
 pub fn manifest_path(args: &[OsString]) -> Option<PathBuf> {
-    flag_value_os(args, "--manifest-path").map(PathBuf::from)
+    manifest_value_os(args).map(PathBuf::from)
 }
 
 /// `-p`/`--package` without any `@version` suffix, before any `--`.
@@ -1421,6 +1450,57 @@ mod tests {
         let mut joined = OsString::from("--manifest-path=");
         joined.push(&odd_path);
         assert_eq!(manifest_path(&[odd, joined]), Some(PathBuf::from(odd_path)));
+    }
+
+    #[test]
+    fn nextest_run_verifies_behind_global_options() {
+        let injected = args(&["nextest", "--manifest-path", "/repo/rust/Cargo.toml", "run"]);
+        assert!(verifies("nextest", &injected));
+        assert!(takes_platform("nextest", &injected));
+        assert!(verifies(
+            "nextest",
+            &args(&["nextest", "--profile", "ci", "r"])
+        ));
+        assert!(!verifies("nextest", &args(&["nextest", "list"])));
+        assert!(!verifies(
+            "nextest",
+            &args(&["nextest", "--manifest-path", "/w/Cargo.toml", "archive"])
+        ));
+        // The leased-invocation consequences the reviewer named: slot test
+        // target sharing and the test-temp runner follow `test_args`.
+        let parsed = parse_leased(
+            "nextest",
+            &args(&["--manifest-path", "/repo/rust/Cargo.toml", "run"]),
+        )
+        .unwrap();
+        assert!(parsed.uses_slot_test_target());
+        assert!(parsed.shares_test_slot());
+    }
+
+    #[test]
+    fn the_short_manifest_flag_is_an_explicit_manifest() {
+        for given in [
+            args(&["-m", "other/Cargo.toml"]),
+            args(&["-m=other/Cargo.toml"]),
+            args(&["-mother/Cargo.toml"]),
+            args(&["-qvmother/Cargo.toml"]),
+            args(&["-v", "-m", "other/Cargo.toml"]),
+        ] {
+            let parsed = parse_leased("check", &given).unwrap();
+            assert_eq!(
+                parsed.manifest_path,
+                Some(PathBuf::from("other/Cargo.toml")),
+                "{given:?}"
+            );
+            assert_eq!(
+                manifest_path(&given),
+                Some(PathBuf::from("other/Cargo.toml")),
+                "{given:?}"
+            );
+        }
+        // After `--` the flag belongs to the program, not to Cargo.
+        let parsed = parse_leased("check", &args(&["--", "-m", "other/Cargo.toml"])).unwrap();
+        assert_eq!(parsed.manifest_path, None);
     }
 
     #[test]

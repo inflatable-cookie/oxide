@@ -101,35 +101,30 @@ fn resolve_implicit_workspace(invocation: &mut Invocation) -> Result<(), String>
             }
             Ok(())
         }
-        guidance::ImplicitWorkspace::Many(covers) => Err(format!(
+        guidance::ImplicitWorkspace::Many { covers, root } => Err(format!(
             "the Git root's AGENTS.md lists several Cargo workspaces ({}), and no Cargo.toml was found from here; specify one with --manifest-path, for example --manifest-path {}",
             covers.join(", "),
-            manifest_example(&cwd, &covers)
+            manifest_example(&cwd, &root, &covers)
         )),
     }
 }
 
 /// One `--manifest-path` example for the refusal: root-relative at the Git
-/// root, absolute below it.
-fn manifest_example(cwd: &Path, covers: &[String]) -> String {
+/// root, absolute below it. `root` is the canonical worktree root resolution
+/// already found, and `cwd` is canonicalized only for the comparison.
+fn manifest_example(cwd: &Path, root: &Path, covers: &[String]) -> String {
     let Some(cover) = covers.first() else {
         return "Cargo.toml".to_owned();
     };
-    let relative = if cover == "." {
-        "Cargo.toml".to_owned()
+    let at_root = std::fs::canonicalize(cwd).is_ok_and(|cwd| cwd == root);
+    if at_root {
+        if cover == "." {
+            "Cargo.toml".to_owned()
+        } else {
+            format!("{cover}/Cargo.toml")
+        }
     } else {
-        format!("{cover}/Cargo.toml")
-    };
-    let root = std::fs::canonicalize(cwd)
-        .ok()
-        .and_then(|cwd| match guidance::placement(&cwd) {
-            Ok(guidance::Placement::Worktree(root)) => Some((cwd, root)),
-            _ => None,
-        });
-    match root {
-        Some((cwd, root)) if cwd == root => relative,
-        Some((_, root)) => guidance::cover_manifest(&root, cover).display().to_string(),
-        None => relative,
+        guidance::cover_manifest(root, cover).display().to_string()
     }
 }
 
