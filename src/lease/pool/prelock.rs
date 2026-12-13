@@ -17,21 +17,21 @@ use super::{
     PoolConfig, Profile, SlotPersistState, SlotRecord, ACCOUNTING_MAX_ELAPSED_MS,
     BUDGET_BACKEND_DIRECTORY_V1, MANAGED_NAME, MAX_SLOTS, SLOTS_NAME, VOLUME_BACKEND_APFS_V1,
 };
+use crate::storage::SlotFence;
 use std::collections::BTreeSet;
 
 /// Maximum retries when a concurrent ledger or protection change invalidates
 /// an out-of-lock preparation before the under-lock commit.
 pub(super) const MAX_CONCURRENT_RETRIES: usize = 4;
 
-/// A previously held slot whose Barge hold was acquired out-of-lock because
-/// its owner died. The hold stays alive until after the pool lock drops so
-/// `barge::Hold::drop`'s sizing walk never runs under the pool lock.
+/// A previously held slot fenced out of lock after its owner died.
 pub(super) struct RecoveredHold {
     pub(super) slot_id: u64,
     pub(super) incarnation: u64,
     pub(super) lease_id: Option<String>,
     pub(super) root_id: String,
-    pub(super) hold: barge::Hold,
+    pub(super) dir: Option<String>,
+    pub(super) hold: SlotFence,
 }
 
 /// An idle owned slot observed positively absent before taking the pool lock.
@@ -72,16 +72,17 @@ pub(super) struct VictimCandidate {
 /// A complete size observation whose ledger row and root identity must still
 /// match when it is recorded.
 pub(super) struct PreparedSize {
-    slot: SlotRecord,
-    root_identity: (u64, u64),
+    pub(super) slot: SlotRecord,
+    pub(super) root_identity: (u64, u64),
     /// A recovered root's hold is already carried by `PreOpen`.
-    pub(super) hold: Option<barge::Hold>,
+    pub(super) hold: Option<SlotFence>,
     pub(super) record: serde_json::Value,
 }
 
 impl PreparedSize {
     pub(super) fn still_current(&self, slot: &SlotRecord, payload: &Path) -> bool {
-        if slot.incarnation != self.slot.incarnation
+        if slot.id != self.slot.id
+            || slot.incarnation != self.slot.incarnation
             || slot.last_lease_id != self.slot.last_lease_id
             || slot.dir != self.slot.dir
             || slot.root != self.slot.root
@@ -108,7 +109,7 @@ pub(super) struct PreparedPartial {
     owned: bool,
     root_identity: (u64, u64),
     /// A recovered root's hold is already carried by `PreOpen`.
-    pub(super) hold: Option<barge::Hold>,
+    pub(super) hold: Option<SlotFence>,
     pub(super) observed_bytes: u64,
 }
 
@@ -258,24 +259,15 @@ pub(super) fn prepare_open(root: &Path, releasing: Option<&str>) -> Option<PreOp
             continue;
         };
         admission_cost::front::count(|sample| sample.entry_probes += 1);
-        // O(1) flock probe on this held slot's lock file: a live holder skips
-        // any Barge listing or retried hold. Unknown (`Err`) stays conservative.
-        if !matches!(
-            crate::storage::slot_hold_is_locked(&path, root_id),
-            Ok(false)
-        ) {
-            continue;
-        }
-        if let Some(storage) = storage.as_ref() {
-            if let Ok(Some(hold)) = storage.try_hold_in(slot.area_folder(), root_id) {
-                recovered.push(RecoveredHold {
-                    slot_id: slot.id,
-                    incarnation: slot.incarnation,
-                    lease_id: slot.lease_id.clone(),
-                    root_id: root_id.to_owned(),
-                    hold,
-                });
-            }
+        if let Some(hold) = crate::storage::try_slot_fence(&path, slot.area_folder(), root_id) {
+            recovered.push(RecoveredHold {
+                slot_id: slot.id,
+                incarnation: slot.incarnation,
+                lease_id: slot.lease_id.clone(),
+                root_id: root_id.to_owned(),
+                dir: slot.dir.clone(),
+                hold,
+            });
         }
     }
 
@@ -518,7 +510,7 @@ pub(super) fn prepare_lease(
     if !slots_dir.is_dir() {
         return Ok(PreLease::None);
     }
-    let (sizes, partial_bytes) = prepare_sizes(request, pre_open, storage);
+    let (sizes, partial_bytes) = prepare_sizes(request, pre_open);
     if !sizes.is_empty() {
         return Ok(PreLease::RecordSizes(sizes));
     }
@@ -547,7 +539,7 @@ pub(super) fn prepare_lease(
 /// Identify a Barge-owned root, or a plain legacy directory whose Oxide
 /// holder is known absent. A foreign or unfinished Barge adoption supplies
 /// no authority to sample a legacy directory.
-fn size_root_identity(slot: &SlotRecord, path: &Path) -> Option<(u64, u64)> {
+pub(super) fn size_root_identity(slot: &SlotRecord, path: &Path) -> Option<(u64, u64)> {
     if slot.owned {
         return crate::storage::slot_root_identity(path, slot.area_folder(), slot.root.as_deref()?);
     }
@@ -573,7 +565,6 @@ fn size_root_identity(slot: &SlotRecord, path: &Path) -> Option<(u64, u64)> {
 fn prepare_sizes(
     request: &LeaseRequest,
     pre: &PreOpen,
-    storage: &crate::storage::PoolStorage,
 ) -> (BTreeMap<u64, PreparedSize>, BTreeMap<u64, PreparedPartial>) {
     admission_cost::front::count(|sample| sample.sizing_passes += 1);
     let _phase = admission_cost::front::span(admission_cost::front::Phase::Sizing);
@@ -612,28 +603,21 @@ fn prepare_sizes(
     // Barge-held or whose root identity changed, and select at most one
     // available escalated slot per admission under one aggregate deadline.
     escalated.sort_by_key(|(slot, _, _, _, seq)| (*seq, slot.id));
-    let acquire_hold = |slot: &SlotRecord| -> Option<Option<barge::Hold>> {
-        match slot.root.as_deref().filter(|_| slot.owned) {
-            Some(root)
-                if !pre.recovered.iter().any(|rec| {
-                    rec.slot_id == slot.id
-                        && rec.incarnation == slot.incarnation
-                        && rec.root_id == root
-                        && rec.lease_id.as_deref() == Some(slot.last_lease_id.as_str())
-                }) =>
-            {
-                let hold = storage.try_hold_once_in(slot.area_folder(), root).ok()??;
-                Some(Some(hold))
-            }
-            // Recovered roots already have a hold in `pre`.
-            _ => Some(None),
+    let acquire_hold = |slot: &SlotRecord, path: &Path, identity| -> Option<Option<SlotFence>> {
+        let Some(root) = slot.root.as_deref().filter(|_| slot.owned) else {
+            return Some(None);
+        };
+        if let Some(rec) = pre.recovered.iter().find(|rec| rec.slot_id == slot.id) {
+            return (rec.hold.identity == identity).then_some(None);
         }
+        let hold = crate::storage::try_slot_fence(path, slot.area_folder(), root)?;
+        (hold.identity == identity).then_some(Some(hold))
     };
 
     let mut selected = Vec::with_capacity(fresh_candidates.len() + 1);
     let mut aggregate_budget_ms = base_budget_ms;
     for (slot, path, root_identity, timeouts, seq) in escalated {
-        let Some(hold) = acquire_hold(slot) else {
+        let Some(hold) = acquire_hold(slot, &path, root_identity) else {
             continue;
         };
         if size_root_identity(slot, &path) != Some(root_identity) {
@@ -676,7 +660,7 @@ fn prepare_sizes(
         let hold = if let Some(hold) = pre_hold {
             hold
         } else {
-            let Some(hold) = acquire_hold(slot) else {
+            let Some(hold) = acquire_hold(slot, &path, root_identity) else {
                 continue;
             };
             if size_root_identity(slot, &path) != Some(root_identity) {

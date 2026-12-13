@@ -16,6 +16,8 @@ contract](contracts/barge-adoption.md)). Oxide retains Cargo, lease workflow
 state, compatibility, freshness, recipes/profiles, output member
 links and exec. There is one storage authority. Oxide judges checkout absence and output inactivity, records repair
 intent for expired selections, and asks Barge to evict their roots.
+Short slot accounting and recovery operations can fence a verified root's
+Barge lock inode. Writers take their owning holds through Barge.
 
 **Barge resolves and executes remote runs.** Oxide builds the request (source
 tree, command, allowlisted environment and budgets) and maps the result to its

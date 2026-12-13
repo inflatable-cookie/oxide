@@ -15,6 +15,7 @@ pub(super) fn observed_size(
     deadline: Instant,
 ) -> Option<serde_json::Value> {
     let _sizing = admission_cost::front::span(admission_cost::front::Phase::Sizing);
+    let _timing = crate::timing::span(crate::timing::Phase::SlotSizing);
     let (logical_bytes, entries) = slot_tree_bytes(path, deadline)?;
     let at_ms = std::time::UNIX_EPOCH.elapsed().ok()?.as_millis();
     Some(serde_json::json!({
@@ -525,7 +526,7 @@ impl Pool {
     ) -> Result<(), LeaseError> {
         // Keep exclusive custody until the ledger write. The next pass
         // starts after releasing these holds so they cannot mask a victim.
-        self.deferred_hold_drops
+        self.deferred_fences
             .extend(sizes.values_mut().filter_map(|size| size.hold.take()));
         self.commit_prepared_sizes(sizes)
     }
@@ -794,9 +795,8 @@ impl Pool {
                 return Err(LeaseError::InvalidInput("invalid slot profile name"));
             }
         }
-        // Defer dropping partial-observation Barge holds until after the pool
-        // lock drops so `barge::Hold::drop` never runs under the pool lock.
-        self.deferred_hold_drops
+        // Keep partial observations fenced through the ledger commit.
+        self.deferred_fences
             .extend(partial_bytes.values_mut().filter_map(|obs| obs.hold.take()));
         let (root, hold) = stash.take().expect("fresh root stashed before commit");
         let root_id = Some(root.id.clone());

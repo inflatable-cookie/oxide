@@ -519,6 +519,7 @@ pub(super) fn walk_slot_tree_fenced(
     }
 
     let _sizing = admission_cost::front::span(admission_cost::front::Phase::Sizing);
+    let _timing = crate::timing::span(crate::timing::Phase::SlotSizing);
     if Instant::now() >= deadline {
         return WalkOutcome::Partial { observed_bytes: 0 };
     }

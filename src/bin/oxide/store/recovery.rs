@@ -9,8 +9,8 @@ use super::control_io::{idle_slot_evicted_message, lease_error, probe_lock, Prob
 use super::{Backend, Flush, Lease, Lost, Phase, Record, Recovery, State, Store};
 use crate::process;
 use oxide_storage::lease::managed::{
-    describe_volume, evict_held_slot, evict_idle_slot, flush_volume, hold_for_recovery, recover,
-    snapshot,
+    describe_volume, evict_held_slot, evict_idle_slot, flush_volume, hold_for_recovery,
+    prepare_release, recover, release_prepared, snapshot,
 };
 use oxide_storage::lease::{LeaseError, LedgerSlot, SlotOccupancy};
 use oxide_storage::volume::Binding;
@@ -797,10 +797,15 @@ impl Store {
         } else {
             Ok(None)
         };
-        let (_root_hold, outcome) = match root_hold {
+        let (root_hold, outcome) = match root_hold {
             Ok(hold) => (hold, self.flush_outside_admission(flush)),
             Err(LeaseError::Busy) => return Err(format!("slot {slot_id}'s Barge root is busy")),
             Err(error) => (None, Some(Err(error))),
+        };
+        let size = if outcome.as_ref().is_none_or(Result::is_ok) {
+            prepare_release(&self.pool, &recovery.lease_id, root_hold.as_ref())
+        } else {
+            None
         };
         let _admission = self.admission()?;
         if !self.record_flush(&recovery.slot_id, record_id, outcome)? {
@@ -817,7 +822,7 @@ impl Store {
             .iter()
             .position(|record| record.id == record_id)
             .ok_or_else(|| format!("slot {slot_id}'s record vanished while it was recovered"))?;
-        recover(&self.pool, &recovery.lease_id)
+        release_prepared(&self.pool, &recovery.lease_id, size.as_ref())
             .map_err(|error| lease_error("cannot recover the slot", &error))?;
         state.records[index].pending_recovery = None;
         state.log_recovery(recovery);
