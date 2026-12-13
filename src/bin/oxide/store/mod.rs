@@ -67,6 +67,7 @@ pub(crate) use control_io::{
 };
 pub(crate) use recovery::Return;
 pub(crate) use release::ReleaseDisposition;
+pub(crate) use slots::{Reach, SlotClean};
 pub(crate) use status::{
     active_holders, recorded_last_use, recorded_lost, Accounting, LastUse, Report, SlotView,
 };

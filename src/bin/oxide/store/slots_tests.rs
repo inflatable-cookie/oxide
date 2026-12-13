@@ -1,17 +1,24 @@
 //! `oxide clean --slots` against real ledger slots in a fixture pool. Every
 //! fixture lives under the task's test scratch, never the live pool.
 
-use super::slots::SlotClean;
+use super::slots::{Reach, SlotClean};
 use super::tests::{hold_slot_barge_externally, lease_as, lease_fixture, trusted_content_origin};
 use super::*;
 use crate::freshness::Built;
-use crate::identity::SlotKey;
+use crate::identity::{self, SlotKey};
 use std::fs;
 use std::path::PathBuf;
+
+/// The internal pool, which every fixture pool is reached as in these tests.
+const INTERNAL: Reach<'static> = Reach {
+    removable: false,
+    away: None,
+};
 
 fn key_for(base: &SlotKey, dir: &Path) -> SlotKey {
     SlotKey {
         graph: None,
+        checkout_artifacts: None,
         checkout: dir.to_path_buf(),
         identity: base.identity.clone(),
         compatibility: base.compatibility.clone(),
@@ -76,7 +83,7 @@ fn a_checkouts_own_slot_retires_and_another_checkouts_slot_stays() {
     assert_ne!(slot_a, slot_b);
 
     // A dry run decides and reports, and changes nothing.
-    let plan = store.retire_sole_use_slots(&a, true).unwrap();
+    let plan = store.retire_in(&a, true, INTERNAL).unwrap();
     assert_eq!(
         plan.retired
             .iter()
@@ -84,10 +91,13 @@ fn a_checkouts_own_slot_retires_and_another_checkouts_slot_stays() {
             .collect::<Vec<_>>(),
         [slot_a.as_str()]
     );
-    assert!(kept_reason(&plan, &slot_b).contains("another checkout"));
+    assert!(
+        plan.kept.iter().all(|kept| kept.slot_id != slot_b),
+        "another checkout's slot was reported: {plan:?}"
+    );
     assert_eq!(ledger_ids(&store).len(), 2, "dry run removed a slot");
 
-    let clean = store.retire_sole_use_slots(&a, false).unwrap();
+    let clean = store.retire_in(&a, false, INTERNAL).unwrap();
     assert_eq!(
         clean
             .retired
@@ -126,13 +136,17 @@ fn a_slot_another_checkout_borrowed_stays_even_though_it_returned() {
         .release(lease, Some(trusted_content_origin(&b)))
         .unwrap();
 
-    let clean = store.retire_sole_use_slots(&a, false).unwrap();
+    let clean = store.retire_in(&a, false, INTERNAL).unwrap();
     assert_eq!(
         retired_ids(&clean),
         Vec::<&str>::new(),
         "retired a slot B used: {clean:?}"
     );
-    assert!(kept_reason(&clean, &slot_a).contains("another checkout"));
+    // The ledger now names only B, so A's clean neither reports nor retires it.
+    assert!(
+        clean.kept.iter().all(|kept| kept.slot_id != slot_a),
+        "reported a slot no record ties to A: {clean:?}"
+    );
     assert_eq!(ledger_ids(&store), [slot_a]);
 }
 
@@ -144,7 +158,7 @@ fn a_held_slot_is_kept_and_its_lease_survives() {
 
     let lease = lease_as(&store, &key_for(&key, &a), true).expect("hold A's slot");
     assert_eq!(lease.slot_id, slot_a);
-    let clean = store.retire_sole_use_slots(&a, false).unwrap();
+    let clean = store.retire_in(&a, false, INTERNAL).unwrap();
     assert_eq!(retired_ids(&clean), Vec::<&str>::new());
     assert_eq!(kept_reason(&clean, &slot_a), "held by a command");
     assert_eq!(ledger_ids(&store), [slot_a]);
@@ -160,7 +174,7 @@ fn a_barge_held_slot_is_refused_by_eviction_then_retires_once_free() {
     let slot_a = build_in(&store, &key, &a, false, Some(trusted_content_origin(&a)));
 
     let hold = hold_slot_barge_externally(&store, &slot_a);
-    let refused = store.retire_sole_use_slots(&a, false).unwrap();
+    let refused = store.retire_in(&a, false, INTERNAL).unwrap();
     assert_eq!(retired_ids(&refused), Vec::<&str>::new());
     assert!(
         kept_reason(&refused, &slot_a).contains("Barge hold"),
@@ -169,7 +183,7 @@ fn a_barge_held_slot_is_refused_by_eviction_then_retires_once_free() {
     assert_eq!(ledger_ids(&store), [slot_a]);
 
     drop(hold);
-    let retired = store.retire_sole_use_slots(&a, false).unwrap();
+    let retired = store.retire_in(&a, false, INTERNAL).unwrap();
     assert_eq!(retired.retired.len(), 1);
     assert_eq!(ledger_ids(&store), Vec::<String>::new());
 }
@@ -180,7 +194,7 @@ fn a_slot_without_a_trusted_origin_is_kept_not_guessed() {
     let a = checkout_dir(&root, "a");
     let slot_a = build_in(&store, &key, &a, false, None);
 
-    let clean = store.retire_sole_use_slots(&a, false).unwrap();
+    let clean = store.retire_in(&a, false, INTERNAL).unwrap();
     assert_eq!(retired_ids(&clean), Vec::<&str>::new());
     assert!(
         kept_reason(&clean, &slot_a).contains("no trusted compile origin"),
@@ -202,7 +216,7 @@ fn an_affinity_cleared_by_clean_still_retires_on_its_own_origin() {
     }
     store.save(&state).unwrap();
 
-    let clean = store.retire_sole_use_slots(&a, false).unwrap();
+    let clean = store.retire_in(&a, false, INTERNAL).unwrap();
     assert_eq!(
         clean
             .retired
@@ -227,7 +241,7 @@ fn a_slot_recorded_for_another_checkout_stays_even_with_our_origin() {
     }
     store.save(&state).unwrap();
 
-    let clean = store.retire_sole_use_slots(&a, false).unwrap();
+    let clean = store.retire_in(&a, false, INTERNAL).unwrap();
     assert_eq!(retired_ids(&clean), Vec::<&str>::new());
     assert!(kept_reason(&clean, &slot_a).contains("another checkout"));
 }
@@ -246,7 +260,149 @@ fn a_running_clean_for_the_checkout_refuses_before_any_change() {
     });
     store.save(&state).unwrap();
 
-    let error = store.retire_sole_use_slots(&a, false).unwrap_err();
+    let error = store.retire_in(&a, false, INTERNAL).unwrap_err();
     assert!(error.contains("a clean is running"), "{error}");
     assert_eq!(ledger_ids(&store), [slot_a]);
+}
+
+#[test]
+fn slots_no_record_ties_to_this_checkout_are_not_reported() {
+    let (root, store, key) = lease_fixture("slots-unrelated");
+    let a = checkout_dir(&root, "a");
+    let b = checkout_dir(&root, "b");
+    let slot_b = build_in(&store, &key, &b, false, Some(trusted_content_origin(&b)));
+
+    let plan = store.retire_in(&a, true, INTERNAL).unwrap();
+    assert!(plan.retired.is_empty() && plan.kept.is_empty(), "{plan:?}");
+
+    // An orphaned slot: no record names any checkout for it.
+    let mut state = store.load().unwrap();
+    state.records.clear();
+    store.save(&state).unwrap();
+    let plan = store.retire_in(&a, false, INTERNAL).unwrap();
+    assert!(plan.retired.is_empty() && plan.kept.is_empty(), "{plan:?}");
+    assert_eq!(ledger_ids(&store), [slot_b]);
+}
+
+#[test]
+fn a_nested_manifest_names_the_checkout_root_a_build_recorded() {
+    let (root, store, key) = lease_fixture("slots-nested");
+    let repo = checkout_dir(&root, "repo");
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"apps/app\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    let app = repo.join("apps/app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(app.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+    // A build from the root and a clean through the nested manifest must name
+    // one checkout: the Cargo workspace root, not the nested directory.
+    let built = identity::locate_workspace(crate::CARGO, Some(&repo.join("Cargo.toml"))).unwrap();
+    let cleaned = identity::locate_workspace(crate::CARGO, Some(&app.join("Cargo.toml"))).unwrap();
+    assert_eq!(cleaned, built);
+    assert_eq!(cleaned, repo);
+
+    let slot = build_in(
+        &store,
+        &key,
+        &built,
+        false,
+        Some(trusted_content_origin(&built)),
+    );
+    let clean = store.retire_in(&cleaned, false, INTERNAL).unwrap();
+    assert_eq!(retired_ids(&clean), [slot.as_str()], "{clean:?}");
+    assert_eq!(ledger_ids(&store), Vec::<String>::new());
+}
+
+#[test]
+fn a_removable_slot_is_retired_from_its_own_pool_and_named_as_removable() {
+    let (root, internal, key) = lease_fixture("slots-internal");
+    let (_removable_root, removable, _) = lease_fixture("slots-removable");
+    let a = checkout_dir(&root, "a");
+    let b = checkout_dir(&root, "b");
+    // A's slot on the removable pool, and A's and B's on the internal pool.
+    // Each pool numbers its own slots, so the removable one may share a number.
+    let removable_slot = build_in(
+        &removable,
+        &key,
+        &a,
+        false,
+        Some(trusted_content_origin(&a)),
+    );
+    let internal_slot_a = build_in(&internal, &key, &a, false, Some(trusted_content_origin(&a)));
+    let slot_b = build_in(&internal, &key, &b, false, Some(trusted_content_origin(&b)));
+
+    let mut clean = SlotClean::default();
+    for (pool, reach) in [
+        (&internal, INTERNAL),
+        (
+            &removable,
+            Reach {
+                removable: true,
+                away: None,
+            },
+        ),
+    ] {
+        clean.merge(pool.retire_in(&a, false, reach).unwrap());
+    }
+
+    assert!(
+        clean
+            .retired
+            .iter()
+            .any(|slot| slot.slot_id == removable_slot && slot.removable),
+        "{clean:?}"
+    );
+    assert!(
+        clean
+            .retired
+            .iter()
+            .any(|slot| slot.slot_id == internal_slot_a && !slot.removable),
+        "{clean:?}"
+    );
+    assert_eq!(clean.retired.len(), 2, "{clean:?}");
+    assert!(clean.kept.is_empty(), "B's slot was reported: {clean:?}");
+    assert_eq!(ledger_ids(&internal), [slot_b]);
+    assert_eq!(ledger_ids(&removable), Vec::<String>::new());
+}
+
+#[test]
+fn a_removable_pool_whose_volume_is_away_keeps_its_slots_with_the_reason() {
+    let (root, removable, key) = lease_fixture("slots-away");
+    let a = checkout_dir(&root, "a");
+    let slot_a = build_in(
+        &removable,
+        &key,
+        &a,
+        false,
+        Some(trusted_content_origin(&a)),
+    );
+    let away = "removable volume /Volumes/Example is away; its slots are kept until it returns";
+
+    let clean = removable
+        .retire_in(
+            &a,
+            false,
+            Reach {
+                removable: true,
+                away: Some(away),
+            },
+        )
+        .unwrap();
+    assert!(clean.retired.is_empty(), "{clean:?}");
+    let kept = clean
+        .kept
+        .iter()
+        .find(|kept| kept.slot_id == slot_a)
+        .unwrap_or_else(|| panic!("slot {slot_a} was not kept: {clean:?}"));
+    assert_eq!(kept.reason, away);
+    assert!(kept.removable);
+    assert_eq!(ledger_ids(&removable), [slot_a]);
 }

@@ -21,7 +21,7 @@ use std::fs::Metadata;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use store::{CheckoutCustody, Cleaning, Store, WaitAccounting};
+use store::{CheckoutCustody, Cleaning, Reach, SlotClean, Store, WaitAccounting};
 
 /// Enumeration bounds: past either, the plan refuses instead of truncating.
 const MAX_ENTRIES: usize = 1_000_000;
@@ -195,26 +195,40 @@ fn parse_slots(args: &[OsString]) -> Result<bool, String> {
     Ok(dry_run)
 }
 
-/// `oxide clean --slots`: retire the idle slots only this checkout has used.
+/// `oxide clean --slots`: retire the idle slots only this checkout has used,
+/// in the internal pool and in the registered removable pool.
 fn run_slots(args: &[OsString]) -> Result<u8, String> {
     let dry_run = parse_slots(args)?;
     cli::refuse_storage_overrides(args)?;
     let manifest = cli::manifest_path(args);
     let workspace = identity::locate_workspace(CARGO, manifest.as_deref())?;
     let settings = store::settings()?;
-    let Some(store) = crate::removable::coordinate(Store::open_existing_for_clean(&settings)?)?
-    else {
+    let Some(internal) = Store::open_existing_for_clean(&settings)? else {
         eprintln!("oxide: no slot pool exists; nothing to retire");
         return Ok(0);
     };
-    let clean = store.retire_sole_use_slots(&workspace, dry_run)?;
+    let mut clean = SlotClean::default();
+    for pool in crate::removable::slot_pools(&internal)? {
+        let reach = Reach {
+            removable: pool.removable,
+            away: pool.away.as_deref(),
+        };
+        clean.merge(pool.store.retire_in(&workspace, dry_run, reach)?);
+    }
     let verb = if dry_run { "would retire" } else { "retired" };
     for slot in &clean.retired {
         let size = slot_size(slot.bytes);
-        println!("{verb} slot {}{size}", slot.slot_id);
+        println!(
+            "{verb} slot {}{size}",
+            slot_label(&slot.slot_id, slot.removable)
+        );
     }
     for slot in &clean.kept {
-        println!("kept slot {}: {}", slot.slot_id, slot.reason);
+        println!(
+            "kept slot {}: {}",
+            slot_label(&slot.slot_id, slot.removable),
+            slot.reason
+        );
     }
     for kept in &clean.trash_kept {
         eprintln!("oxide: trash kept: {kept}");
@@ -245,6 +259,16 @@ fn run_slots(args: &[OsString]) -> Result<u8, String> {
 #[allow(clippy::cast_precision_loss, reason = "a size for display only")]
 fn gib(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+}
+
+/// A slot's ID as the report names it. Removable slot numbers are their own,
+/// so a removable slot says which pool it is in.
+fn slot_label(slot_id: &str, removable: bool) -> String {
+    if removable {
+        format!("{slot_id} (removable pool)")
+    } else {
+        slot_id.to_owned()
+    }
 }
 
 fn slot_size(bytes: Option<u64>) -> String {

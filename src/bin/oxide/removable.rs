@@ -1107,6 +1107,61 @@ pub fn coordinate(internal: Option<Store>) -> Result<Option<Store>, String> {
     Ok(Some(internal.with_sibling(&control, false)))
 }
 
+/// One pool that `oxide clean --slots` reads.
+pub struct SlotPool {
+    pub store: Store,
+    /// The removable pool, whose slot numbers are its own.
+    pub removable: bool,
+    /// Why its slots are kept: the registered volume is away, so none of them
+    /// can be evicted now.
+    pub away: Option<String>,
+}
+
+/// The pools `oxide clean --slots` reads: the internal pool and, when a
+/// removable pool is registered, that pool too. Its volume is validated as a
+/// build validates it. When the volume is away, its recorded state is read
+/// without the volume, so its slots are still reported, with that reason.
+pub fn slot_pools(internal: &Store) -> Result<Vec<SlotPool>, String> {
+    let Some(registration) = registration(internal)? else {
+        return Ok(vec![SlotPool {
+            store: internal.clone(),
+            removable: false,
+            away: None,
+        }]);
+    };
+    let removable = match select(internal.clone())? {
+        Selected {
+            removable: true,
+            store,
+            ..
+        } => SlotPool {
+            store,
+            removable: true,
+            away: None,
+        },
+        _ => SlotPool {
+            store: Store::open_recorded_removable(
+                &internal.control().join(POOL_DIR),
+                internal.max_active(),
+            )?,
+            removable: true,
+            away: Some(format!(
+                "removable volume {} is away; its slots are kept until it returns",
+                registration.mount_point.display()
+            )),
+        },
+    };
+    let control = removable_control(internal.control());
+    Ok(vec![
+        SlotPool {
+            store: internal.clone().with_sibling(&control, false),
+            removable: false,
+            away: None,
+        },
+        removable,
+    ])
+}
+
 /// The removable pool's control directory, kept in the internal pool's
 /// control directory so it stays readable while the volume is away.
 pub fn removable_control(internal_control: &Path) -> PathBuf {
