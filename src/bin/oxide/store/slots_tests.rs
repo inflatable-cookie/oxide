@@ -460,6 +460,130 @@ fn recorded_ids(pool: &Path) -> Vec<String> {
     ids
 }
 
+/// The mount root of the volume that holds `path`: its ancestor directly under
+/// `/Volumes`. The covering selector binds the task scratch to such a volume.
+#[cfg(target_os = "macos")]
+fn volume_mount_holding(path: &Path) -> PathBuf {
+    path.ancestors()
+        .find(|dir| dir.parent() == Some(Path::new("/Volumes")))
+        .unwrap_or_else(|| {
+            panic!(
+                "{} is not on a volume mounted under /Volumes",
+                path.display()
+            )
+        })
+        .to_path_buf()
+}
+
+/// Register the real volume mounted at `mount` as the removable pool, as
+/// `register-removable` does after its host identity checks: the volume's
+/// pool is created with its payload at `payload_dir` on that volume, then the
+/// registration is written. The `diskutil` identity gate is the one step not
+/// run here; `select` and the clean seam run unchanged.
+#[cfg(target_os = "macos")]
+fn register_present(internal: &Store, mount: &Path, payload_dir: &str) -> String {
+    let binding = oxide_storage::volume::Binding::open(mount, None).unwrap();
+    let uuid = binding.uuid().to_owned();
+    let pool = crate::removable::removable_control(internal.control())
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    oxide_storage::lease::managed::init_volume_pool(&pool, &binding, payload_dir, 1 << 30).unwrap();
+    let registration = Registration {
+        version: REGISTRATION_VERSION,
+        mount_point: mount.to_path_buf(),
+        volume_uuid: uuid.clone(),
+        container_uuid: uuid.clone(),
+        reserve_bytes: 1 << 20,
+        cap_bytes: 1 << 30,
+        quota_bytes: None,
+        capacity_bytes: None,
+        registered_ms: 1,
+        mode: DriveMode::Permanent,
+        payload_dir: payload_dir.to_owned(),
+        outputs_dir: "builds/oxide/outputs".to_owned(),
+    };
+    crate::removable::write_registration(internal.control(), &registration).unwrap();
+    uuid
+}
+
+/// `(slot id, removable)` for every retired slot, sorted, so a plan from two
+/// pools compares as one list.
+#[cfg(target_os = "macos")]
+fn retired_by_pool(clean: &SlotClean) -> Vec<(String, bool)> {
+    let mut retired: Vec<(String, bool)> = clean
+        .retired
+        .iter()
+        .map(|slot| (slot.slot_id.clone(), slot.removable))
+        .collect();
+    retired.sort();
+    retired
+}
+
+/// The production seam with a registered removable pool on a present volume:
+/// the same nested manifest, unrelated slot and dry-run-then-real run as the
+/// away case, but the removable slot is retired from its own pool.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_registered_removable_pool_on_a_present_volume_is_retired_through_the_clean_path() {
+    let (root, internal, key) = lease_fixture("slots-seam-present");
+    let mount = volume_mount_holding(&root);
+    let payload_dir = root.strip_prefix(&mount).unwrap().join("removable-payload");
+    register_present(&internal, &mount, payload_dir.to_str().unwrap());
+
+    let selected = crate::removable::select(internal.clone()).unwrap();
+    assert!(
+        selected.removable,
+        "the present volume was not selected: {:?}",
+        selected.note
+    );
+    let removable = selected.store;
+
+    let repo = nested_repo(&root);
+    let a =
+        identity::locate_workspace(crate::CARGO, Some(&repo.join("apps/app/Cargo.toml"))).unwrap();
+    assert_eq!(a, repo, "a nested manifest must name the workspace root");
+    let b = checkout_dir(&root, "b");
+
+    let removable_slot = build_in(
+        &removable,
+        &key,
+        &a,
+        false,
+        Some(trusted_content_origin(&a)),
+    );
+    let internal_slot_a = build_in(&internal, &key, &a, false, Some(trusted_content_origin(&a)));
+    let slot_b = build_in(&internal, &key, &b, false, Some(trusted_content_origin(&b)));
+
+    let mut expected = vec![
+        (internal_slot_a.clone(), false),
+        (removable_slot.clone(), true),
+    ];
+    expected.sort();
+
+    let plan = crate::removable::retire_sole_use_slots(&internal, &a, true).unwrap();
+    assert_eq!(retired_by_pool(&plan), expected, "{plan:?}");
+    assert!(
+        plan.kept.is_empty(),
+        "nothing is kept on a present volume: {plan:?}"
+    );
+    assert_eq!(ledger_ids(&internal).len(), 2, "a dry run removed a slot");
+    assert_eq!(ledger_ids(&removable), [removable_slot.as_str()]);
+
+    let clean = crate::removable::retire_sole_use_slots(&internal, &a, false).unwrap();
+    assert_eq!(retired_by_pool(&clean), expected, "{clean:?}");
+    assert!(clean.kept.is_empty(), "{clean:?}");
+    assert_eq!(
+        ledger_ids(&internal),
+        [slot_b],
+        "B's slot was touched or reported"
+    );
+    assert!(
+        ledger_ids(&removable).is_empty(),
+        "the removable slot survived"
+    );
+}
+
 /// A clean running in the removable pool refuses the run before any slot in
 /// either pool is retired.
 #[test]

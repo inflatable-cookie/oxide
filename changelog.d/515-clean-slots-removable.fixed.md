@@ -1,1 +1,1 @@
-Fix `oxide clean --slots` to read a registered removable pool as well as the internal one, so the checkout's own removable slots are retired or reported with a reason, and to stop listing slots no record ties to the checkout.
+Fix `oxide clean --slots` to read a registered removable pool as well as the internal one, so the checkout's own removable slots are retired or reported with a reason, and to stop listing slots no record ties to the checkout. A freshly registered removable pool's control directory is now created owner-only, so it opens on the first use.

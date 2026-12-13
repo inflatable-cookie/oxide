@@ -1015,6 +1015,10 @@ fn registered_area(
     control: &Path,
     registration: &Registration,
 ) -> Result<Option<barge::Area>, String> {
+    // Barge creates its state root with the umask, which leaves the removable
+    // control directory readable by others and refused by the next open. Create
+    // it owner-only first; an existing directory is still verified on open.
+    store::ensure_private_dir(control)?;
     let storage = Storage::open(control)?;
     declare_registered_area(&storage, registration)
 }
