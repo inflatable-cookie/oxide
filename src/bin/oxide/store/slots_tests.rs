@@ -12,6 +12,7 @@ use std::path::PathBuf;
 fn key_for(base: &SlotKey, dir: &Path) -> SlotKey {
     SlotKey {
         graph: None,
+        checkout_artifacts: None,
         checkout: dir.to_path_buf(),
         identity: base.identity.clone(),
         compatibility: base.compatibility.clone(),

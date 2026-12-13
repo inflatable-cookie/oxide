@@ -2,6 +2,7 @@
 
 use super::{control_io, Lease, Record, Store};
 use crate::cargo_lock::CheckoutArtifacts;
+use crate::graph::Graph;
 use oxide_storage::lease::{LedgerSlot, SlotOccupancy};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -13,6 +14,8 @@ pub(super) const FILE_NAME: &str = "artifact-writer-v1.json";
 struct Writer<T = CheckoutArtifacts> {
     lease_id: String,
     artifacts: T,
+    // Older markers lack a graph and cannot establish a match.
+    graph_fingerprint: String,
 }
 
 #[derive(Debug)]
@@ -29,11 +32,13 @@ impl Store {
         &self,
         held: &Lease,
         artifacts: &CheckoutArtifacts,
+        graph: &Graph,
     ) -> Option<Marker> {
         let dir = self.affinity_dir(held.record);
         let bytes = serde_json::to_vec(&Writer {
             lease_id: held.lease_id.clone(),
             artifacts,
+            graph_fingerprint: graph.fingerprint(),
         })
         .ok()?;
         if bytes.len() as u64 > MAX_BYTES {
@@ -43,11 +48,12 @@ impl Store {
         Some(Marker(dir.join(FILE_NAME)))
     }
 
-    pub(super) fn writes_same_artifacts(
+    pub(super) fn writes_same_graph(
         &self,
         record: &Record,
         slot: &LedgerSlot,
         artifacts: &CheckoutArtifacts,
+        graph_fingerprint: &str,
     ) -> bool {
         if !record.active() || slot.state != SlotOccupancy::Held {
             return false;
@@ -63,6 +69,10 @@ impl Store {
             .ok()
             .flatten()
             .and_then(|bytes| serde_json::from_slice::<Writer>(&bytes).ok())
-            .is_some_and(|writer| writer.lease_id == lease_id && writer.artifacts == *artifacts)
+            .is_some_and(|writer| {
+                writer.lease_id == lease_id
+                    && writer.artifacts == *artifacts
+                    && writer.graph_fingerprint == graph_fingerprint
+            })
     }
 }

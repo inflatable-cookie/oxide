@@ -1488,8 +1488,8 @@ impl Store {
                     return Err(error);
                 }
                 Ok(Ok(mut lease)) => {
-                    if let Some(artifacts) = &key.checkout_artifacts {
-                        lease.artifact_writer = self.note_artifact_writer(&lease, artifacts);
+                    if let (Some(artifacts), Some(graph)) = (&key.checkout_artifacts, &key.graph) {
+                        lease.artifact_writer = self.note_artifact_writer(&lease, artifacts, graph);
                     }
                     self.remove_ticket(ticket)?;
                     if crate::budget::admission_expired() {
@@ -2330,9 +2330,10 @@ impl Store {
         view: &LedgerView,
         awaiting: Option<u64>,
     ) -> Result<Option<Wait>, String> {
-        let Some(artifacts) = &key.checkout_artifacts else {
+        let (Some(artifacts), Some(graph)) = (&key.checkout_artifacts, &key.graph) else {
             return Ok(None);
         };
+        let fingerprint = graph.fingerprint();
         let mut best = None;
         for record in &state.records {
             if record.checkout.as_ref() != Some(&key.checkout)
@@ -2348,6 +2349,10 @@ impl Store {
             if awaiting == Some(record.id)
                 && record.phase == Phase::Idle
                 && slot.state == SlotOccupancy::Idle
+                && super::graphs::accepts_publishing_selection(
+                    &self.slot_graphs(record, &view.store_id, slot),
+                    graph,
+                )
             {
                 // This scan already skipped that idle slot because custody
                 // was still held. Poll again even if it has just been freed.
@@ -2356,18 +2361,19 @@ impl Store {
                     slot: slot.slot_id.clone(),
                 }));
             }
-            if !self.writes_same_artifacts(record, slot, artifacts)
+            // The current lease must match, even when a previous build in
+            // this slot used the requested graph. Cargo can invalidate shared
+            // units across graphs even when their metadata hashes agree.
+            if !self.writes_same_graph(record, slot, artifacts, &fingerprint)
                 || !matches!(locked()?, Probe::Held)
             {
                 continue;
             }
-            let matching_use = key.graph.as_ref().and_then(|graph| {
-                self.slot_graphs(record, &view.store_id, slot)
-                    .into_iter()
-                    .filter(|entry| graph.same_manifest_and_features(&entry.graph))
-                    .map(|entry| entry.use_sequence)
-                    .max()
-            });
+            let matching_use = self
+                .slot_graphs(record, &view.store_id, slot)
+                .into_iter()
+                .find(|entry| entry.fingerprint == fingerprint)
+                .map(|entry| entry.use_sequence);
             best = best.max(Some((
                 matching_use,
                 record.last_used,
@@ -2648,20 +2654,29 @@ impl Store {
             .filter(|(_, record)| matches(record))
             .map(|(index, record)| (index, self.record_slot(record, view)))
             .collect();
-        let preferred = key.graph.as_ref().and_then(|graph| {
+        let mut preferred = None;
+        if let Some(graph) = &key.graph {
             let fingerprint = graph.fingerprint();
-            let mut preferred = None;
-            for &(index, slot) in &own {
-                let Some(slot) = slot else { continue };
-                for entry in self.slot_graphs(&state.records[index], &view.store_id, slot) {
+            own.retain(|&(index, slot)| {
+                let Some(slot) = slot else { return true };
+                let record = &state.records[index];
+                let graphs = self.slot_graphs(record, &view.store_id, slot);
+                if key.checkout_artifacts.is_some()
+                    && record.phase == Phase::Idle
+                    && !super::graphs::accepts_publishing_selection(&graphs, graph)
+                {
+                    return false;
+                }
+                for entry in graphs {
                     let exact = entry.fingerprint == fingerprint;
                     if exact || graph.can_borrow_from(&entry.graph) {
                         preferred = preferred.max(Some((exact, entry.use_sequence, index)));
                     }
                 }
-            }
-            preferred.map(|(_, _, index)| index)
-        });
+                true
+            });
+        }
+        let preferred = preferred.map(|(_, _, index)| index);
         own.sort_by_key(|&(index, slot)| {
             std::cmp::Reverse((
                 slot.is_some(),

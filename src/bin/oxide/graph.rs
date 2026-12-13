@@ -138,19 +138,19 @@ impl Graph {
     pub(crate) fn can_borrow_from(&self, built: &Self) -> bool {
         self.class == Class::Test
             && built.class == Class::BuildRun
-            && self.packages == built.packages
-            && self.workspace == built.workspace
-            && self.exclude == built.exclude
-            && self.same_manifest_and_features(built)
+            && self.same_package_selection(built)
+            && self.features == built.features
+            && self.all_features == built.all_features
+            && self.no_default_features == built.no_default_features
             && self.targets == built.targets
             && self.recipe == built.recipe
     }
 
-    pub(crate) fn same_manifest_and_features(&self, other: &Self) -> bool {
+    pub(crate) fn same_package_selection(&self, other: &Self) -> bool {
         self.manifest == other.manifest
-            && self.features == other.features
-            && self.all_features == other.all_features
-            && self.no_default_features == other.no_default_features
+            && self.packages == other.packages
+            && self.workspace == other.workspace
+            && self.exclude == other.exclude
     }
 }
 
