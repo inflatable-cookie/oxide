@@ -203,6 +203,80 @@ fn test_after_build_reuses_the_warm_slot_and_its_dependency_units() {
 }
 
 #[test]
+fn workspace_test_prefers_a_newer_build_over_its_stale_exact_graph() {
+    let scratch = Scratch::new("workspace-graph-recency");
+    let root = scratch.path();
+    let app = warm_reuse_app(root);
+    let test_args = ["test", "--workspace", "--locked"];
+
+    let (_, old_build) = oxide_in(root, &app, &["build", "-p", "fixture"]);
+    let (_, old_test) = oxide_in(root, &app, &test_args);
+    assert_eq!(summary_slot(&old_test), summary_slot(&old_build));
+
+    fs::write(
+        app.join("dependency/src/lib.rs"),
+        "pub fn value() -> u8 { 1 } // updated dependency\n",
+    )
+    .unwrap();
+    let (_, current) = oxide_in(root, &app, &["build", "--workspace", "--locked"]);
+    // Distinct publishing selections have their own slots, even here where
+    // `-p fixture` and `--workspace` happen to build the same packages.
+    assert_ne!(summary_slot(&current), summary_slot(&old_test));
+    assert!(current.contains("Compiling warm-dep"), "{current}");
+
+    let (_, test) = oxide_in(root, &app, &test_args);
+    assert_eq!(summary_slot(&test), summary_slot(&current), "{test}");
+    assert!(!test.contains("Compiling warm-dep"), "{test}");
+    let (_, repeat) = oxide_in(root, &app, &test_args);
+    assert_eq!(summary_slot(&repeat), summary_slot(&current), "{repeat}");
+    assert!(!repeat.contains("Compiling "), "{repeat}");
+}
+
+#[test]
+fn checkout_publishing_test_cannot_take_the_leased_test_slot() {
+    let scratch = Scratch::new("compile-only-test-slot");
+    let root = scratch.path();
+    let app = warm_reuse_app(root);
+    let older = root.join("older");
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(&app)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args([
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    };
+    fs::write(app.join(".gitignore"), "/target\n").unwrap();
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-qm", "fixture"]);
+    git(&["worktree", "add", "--detach", older.to_str().unwrap()]);
+
+    let (_, old_compile) = oxide_in(root, &older, &["test", "--workspace", "--no-run"]);
+    let (_, run) = oxide_in(root, &app, &["test", "--workspace"]);
+    let (_, compile) = oxide_in(root, &app, &["test", "--workspace", "--locked", "--no-run"]);
+    assert_ne!(summary_slot(&compile), summary_slot(&run), "{compile}");
+    assert_eq!(
+        summary_slot(&compile),
+        summary_slot(&old_compile),
+        "{compile}"
+    );
+    assert!(
+        compile.contains("from another checkout's build"),
+        "{compile}"
+    );
+    assert!(compile.contains("Compiling warm-dep"), "{compile}");
+}
+
+#[test]
 fn test_after_a_build_of_test_units_keeps_its_own_slot() {
     let scratch = Scratch::new("test-warm-isolated");
     let root = scratch.path();

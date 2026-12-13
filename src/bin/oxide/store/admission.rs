@@ -2640,8 +2640,8 @@ impl Store {
                 && record.compatibility == key.compatibility
         };
         // Second-slot rule: this checkout may hold several records of one
-        // key. Prefer the last slot to build this graph, or a matching plain
-        // build's slot for a first test. A busy one (a live
+        // key. Prefer the newest success for this graph or a plain build
+        // whose dependency units the test can reuse. A busy slot (a live
         // command, an interrupted one whose group may still run, a lock still
         // held, or an idle-in-ledger slot whose Barge hold is still held by
         // another process) is never reused, released, evicted or relabelled
@@ -2670,7 +2670,7 @@ impl Store {
                 for entry in graphs {
                     let exact = entry.fingerprint == fingerprint;
                     if exact || graph.can_borrow_from(&entry.graph) {
-                        preferred = preferred.max(Some((exact, entry.use_sequence, index)));
+                        preferred = preferred.max(Some((entry.use_sequence, exact, index)));
                     }
                 }
                 true

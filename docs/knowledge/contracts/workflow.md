@@ -324,18 +324,20 @@ preparation at the host permit limit. A budgeted command retains the 120-second
 backstop and fails sooner if its admission budget expires. Signals interrupt
 both paths.
 
-1. This checkout's last slot for this graph, if idle and compatible.
+1. This checkout's slot with the most recent successful run of this graph or
+   a plain build whose dependency units the test can reuse, if idle and compatible.
    The graph fingerprint covers the manifest and package selection, features,
    requested targets, selected Cargo units, command class (build/run, test,
-   check/clippy) and recipe. A first test of a selection can borrow the
-   matching plain build's slot, subject to the existing test-sharing key.
-   If neither preference is available, Oxide tries this checkout's most
-   recently used idle compatible slot. For a checkout-publishing build or
-   run, an idle slot with build/run history accepts the package selection of
-   its latest successful build/run. Other publishing selections can claim
-   another slot, even when an older build in that slot used their graph.
-   Binary and feature variants of the same package selection can still share
-   an idle slot.
+   check/clippy) and recipe. A test can borrow a newer build's slot when
+   the package selection, features, targets and recipe match and the slot
+   key allows sharing. This keeps a test using the recently built dependencies
+   even when an older slot ran the exact test graph. If the preferred slot is
+   unavailable, Oxide tries this checkout's most recently used idle compatible slot.
+   For a checkout-publishing build or run, an idle slot with build/run history
+   accepts the package selection of its latest successful build/run. Other
+   publishing selections can claim another slot, even when an older build in
+   that slot used their graph. Binary and feature variants of the same package
+   selection can still share an idle slot.
 2. Another checkout's idle compatible slot with a trusted compile origin, free
    record lock and free Barge hold, after the [freshness gate](#cross-checkout-freshness)
    reconciles it. Positively orphaned checkouts are preferred first (most
@@ -1811,6 +1813,22 @@ itself.
     the Oxide guidance block.
 - Outcome: `ran`, `skipped` (Cargo's own reason, such as the frequency gate or a
   held cache lock) or `failed`. No freed-space claim is made.
+
+## Measuring a cache-hit build
+
+Run the same command twice from the same checkout without changing the source,
+toolchain or build settings. Keep Cargo's progress output visible. For example,
+run `oxide build --workspace --locked` twice. To measure an Effigy selector, run
+that selector twice. A running test and `test --no-run` use different output
+destinations and different slot keys.
+
+Compare `slot <id>` in the two closing `oxide:` summary lines. After each run,
+find that slot in `oxide status` and compare its most recent graph fingerprint.
+`oxide status --json` gives the full fingerprint in the slot's first `graphs`
+entry. The same slot and graph with no Cargo `Compiling` lines on the second
+run shows Cargo reused its artifacts. `warm` means the slot already existed,
+and `cache: kache` means the compiler wrapper was active. Those labels alone
+are insufficient to establish an artifact hit.
 
 ## Status and inspection
 
