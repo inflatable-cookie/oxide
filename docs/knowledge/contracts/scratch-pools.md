@@ -56,7 +56,10 @@ empty, relative or unreadable value refuses; it is never "off".
   only for a declared, verified path.
 - When it lifts, the Git work-tree check runs on the same canonical ancestor and
   must pass. A path inside a work tree refuses with the Git message.
-- With no declaration, the external-volume refusal stands unchanged.
+- With no declaration, the external-volume refusal keeps its original first
+  line and adds one scratch-pool route line when `OXIDE_SCRATCH_ROOT` is unset.
+  If the pool lies inside `OXIDE_TASK_SCRATCH_ROOT`, that line says this
+  variable does not opt in; `OXIDE_SCRATCH_ROOT` does.
 - Root, binding and host record are verified before the store opens or creates
   anything.
 
@@ -119,8 +122,9 @@ Refusals name a class, not a raw path dump. The main classes:
 | `scratch-record-unwritable` | Host record cannot be written at creation |
 | `scratch-incomplete` | Prepared pool without config on a later invocation |
 
-The traversal, ancestor, external-volume and Git messages keep their existing
-wording when no declaration is present.
+The traversal, ancestor and Git messages keep their existing wording. The
+external-volume refusal adds one scratch-pool route line when
+`OXIDE_SCRATCH_ROOT` is unset, as described under [Admission order](#admission-order).
 
 ## Read-only status
 
