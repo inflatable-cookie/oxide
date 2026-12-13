@@ -8,8 +8,9 @@ use crate::session_broker::{BorrowStop, JoinedSession, PermitMode, SessionBroker
 use crate::store::{Acquired, Admission, Backend, Store};
 use crate::watchdog::Watchdog;
 use crate::{
-    budget, capacity, cargo_lock, cargo_prune, child_temp, cli, cross, freshness, identity,
-    incremental, outputs, platform, process, removable, store, summary, wrapper, CARGO, MIB,
+    budget, capacity, cargo_lock, cargo_prune, child_temp, cli, cross, freshness, guidance,
+    identity, incremental, outputs, platform, process, removable, store, summary, wrapper, CARGO,
+    MIB,
 };
 use barge::run::{RunOutcome, RunStage};
 use oxide_storage::lease::ReuseMeasurement;
@@ -61,9 +62,81 @@ fn apply_exec_zigbuild_cache(invocation: &Invocation, command: &mut Command) -> 
     }
 }
 
-pub(crate) fn run_invocation(invocation: Invocation) -> Result<u8, String> {
+/// Resolve the AGENTS.md-declared workspace when Cargo finds no manifest
+/// from here (oxide#507). An explicit `--manifest-path` (already in
+/// `invocation.manifest_path`) and any `Cargo.toml` Cargo itself would find
+/// are never overridden. One covered workspace becomes the implicit
+/// manifest: the field selects the lease identity, and commands Oxide
+/// builds itself (modelled, building built-ins, `nextest`) also receive
+/// `--manifest-path` so the Cargo child finds it too. `exec` and unknown
+/// external tools keep their arguments exactly, as with an explicit exec
+/// `--manifest-path`; they receive only the lease identity. Several covered
+/// workspaces refuse, naming them and the flag to use.
+fn resolve_implicit_workspace(invocation: &mut Invocation) -> Result<(), String> {
+    if invocation.manifest_path.is_some() {
+        return Ok(());
+    }
+    let Ok(cwd) = std::env::current_dir() else {
+        return Ok(());
+    };
+    match guidance::implicit_workspace(&cwd) {
+        guidance::ImplicitWorkspace::None => Ok(()),
+        guidance::ImplicitWorkspace::One { cover, manifest } => {
+            summary::eprint_note(&format!(
+                "using workspace {} from AGENTS.md",
+                guidance::cover_display(&cover)
+            ));
+            invocation.manifest_path = Some(manifest.clone());
+            let injects = invocation.command != "exec"
+                && (cli::models_profile_outputs(&invocation.command)
+                    || invocation.command == "nextest");
+            if injects && !invocation.cargo_args.is_empty() {
+                invocation.cargo_args.splice(
+                    1..1,
+                    [
+                        OsString::from("--manifest-path"),
+                        manifest.into_os_string(),
+                    ],
+                );
+            }
+            Ok(())
+        }
+        guidance::ImplicitWorkspace::Many(covers) => Err(format!(
+            "the Git root's AGENTS.md lists several Cargo workspaces ({}), and no Cargo.toml was found from here; specify one with --manifest-path, for example --manifest-path {}",
+            covers.join(", "),
+            manifest_example(&cwd, &covers)
+        )),
+    }
+}
+
+/// One `--manifest-path` example for the refusal: root-relative at the Git
+/// root, absolute below it.
+fn manifest_example(cwd: &Path, covers: &[String]) -> String {
+    let Some(cover) = covers.first() else {
+        return "Cargo.toml".to_owned();
+    };
+    let relative = if cover == "." {
+        "Cargo.toml".to_owned()
+    } else {
+        format!("{cover}/Cargo.toml")
+    };
+    let root = std::fs::canonicalize(cwd)
+        .ok()
+        .and_then(|cwd| match guidance::placement(&cwd) {
+            Ok(guidance::Placement::Worktree(root)) => Some((cwd, root)),
+            _ => None,
+        });
+    match root {
+        Some((cwd, root)) if cwd == root => relative,
+        Some((_, root)) => guidance::cover_manifest(&root, cover).display().to_string(),
+        None => relative,
+    }
+}
+
+pub(crate) fn run_invocation(mut invocation: Invocation) -> Result<u8, String> {
     LEASED.set(true);
     let front_door = timing::span(Phase::FrontDoor);
+    resolve_implicit_workspace(&mut invocation)?;
     if let Some(cache) = barge_slot()? {
         drop(front_door);
         return run_barge_slot(invocation, &cache, None);
@@ -118,6 +191,9 @@ pub(crate) fn run_barge_slot(
     cache: &Path,
     final_target: Option<&Path>,
 ) -> Result<u8, String> {
+    // Direct in-slot entry (platform build execution) resolves here too;
+    // via `run_invocation` this is already done and is a no-op.
+    resolve_implicit_workspace(&mut invocation)?;
     if let Some(platform) = invocation
         .platform
         .as_deref()

@@ -298,6 +298,84 @@ pub fn parse_covers(block: &str) -> Result<Option<Vec<String>>, String> {
     Ok(Some(covers))
 }
 
+/// What a leased command resolves from the Git root's `AGENTS.md` when Cargo
+/// itself finds no manifest (oxide#507). `None` keeps today's error.
+#[derive(Debug, Eq, PartialEq)]
+pub enum ImplicitWorkspace {
+    /// No usable covered-workspace list: no Git work tree, a `Cargo.toml`
+    /// Cargo would find, no block or list, a damaged block, or the single
+    /// listed manifest does not exist.
+    None,
+    /// Exactly one covered workspace; use its manifest implicitly.
+    One { cover: String, manifest: PathBuf },
+    /// Several covered workspaces; the caller must name one.
+    Many(Vec<String>),
+}
+
+/// The manifest `cover` names under `root`: `Cargo.toml` for `.`, else
+/// `<cover>/Cargo.toml`.
+pub fn cover_manifest(root: &Path, cover: &str) -> PathBuf {
+    if cover == "." {
+        root.join("Cargo.toml")
+    } else {
+        root.join(cover).join("Cargo.toml")
+    }
+}
+
+/// How `cover` reads in the one-line notice: `rust/` for a subdirectory,
+/// `./` for the root itself.
+pub fn cover_display(cover: &str) -> String {
+    if cover == "." {
+        "./".to_owned()
+    } else {
+        format!("{cover}/")
+    }
+}
+
+/// Resolve the covered workspace a command run in `cwd` should use when no
+/// `Cargo.toml` is found from `cwd` up to the filesystem root (so anything
+/// Cargo itself would find wins) and no manifest was given. The list comes
+/// from the Git root's managed block, read bounded through the same parser
+/// adoption uses; any doubt is [`ImplicitWorkspace::None`], never a guess.
+pub fn implicit_workspace(cwd: &Path) -> ImplicitWorkspace {
+    let Ok(cwd) = fs::canonicalize(cwd) else {
+        return ImplicitWorkspace::None;
+    };
+    let cargo_found = cwd
+        .ancestors()
+        .any(|dir| fs::metadata(dir.join("Cargo.toml")).is_ok_and(|m| m.is_file()));
+    if cargo_found {
+        return ImplicitWorkspace::None;
+    }
+    let Ok(Placement::Worktree(root)) = placement(&cwd) else {
+        return ImplicitWorkspace::None;
+    };
+    let Ok(Some(bytes)) = adopt::read_bounded(&root.join(AGENTS)) else {
+        return ImplicitWorkspace::None;
+    };
+    let Ok(Some(block)) = adopt::block_text(&bytes) else {
+        return ImplicitWorkspace::None;
+    };
+    let Ok(Some(covers)) = parse_covers(block) else {
+        return ImplicitWorkspace::None;
+    };
+    match covers.as_slice() {
+        [cover] => {
+            let manifest = cover_manifest(&root, cover);
+            if fs::metadata(&manifest).is_ok_and(|m| m.is_file()) {
+                ImplicitWorkspace::One {
+                    cover: cover.clone(),
+                    manifest,
+                }
+            } else {
+                ImplicitWorkspace::None
+            }
+        }
+        [] => ImplicitWorkspace::None,
+        _ => ImplicitWorkspace::Many(covers),
+    }
+}
+
 /// Whether the block covers `cover`. A legacy block without a list covers
 /// `.` only when the root holds a regular Cargo manifest. Nothing else is
 /// inferred.
@@ -579,6 +657,96 @@ mod tests {
             Adoption::LegacyNested(member.join(AGENTS))
         );
         assert!(retained_report(&member, &root).is_some());
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn implicit_workspace_resolves_a_single_cover_from_the_root_and_below() {
+        let dir = scratch("implicit-one");
+        let repo = dir.join("repo");
+        let member = repo.join("rust");
+        let below = repo.join("docs");
+        fs::create_dir_all(&member).expect("member");
+        fs::create_dir_all(&below).expect("below");
+        git(&repo, &["init", "-q"]);
+        fs::write(member.join("Cargo.toml"), "[workspace]\n").expect("member manifest");
+        let root = fs::canonicalize(&repo).expect("root");
+        fs::write(root.join(AGENTS), adopt::block(Some(&["rust".to_owned()]))).expect("guidance");
+        let expected = ImplicitWorkspace::One {
+            cover: "rust".to_owned(),
+            manifest: root.join("rust/Cargo.toml"),
+        };
+        assert_eq!(implicit_workspace(&root), expected);
+        assert_eq!(implicit_workspace(&below), expected);
+        assert_eq!(cover_display("rust"), "rust/");
+        assert_eq!(cover_display("."), "./");
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn implicit_workspace_lists_every_cover_when_several_are_listed() {
+        let dir = scratch("implicit-many");
+        let repo = dir.join("repo");
+        fs::create_dir_all(repo.join("rust")).expect("rust");
+        fs::create_dir_all(repo.join("crates/app")).expect("app");
+        git(&repo, &["init", "-q"]);
+        let root = fs::canonicalize(&repo).expect("root");
+        fs::write(
+            root.join(AGENTS),
+            adopt::block(Some(&["crates/app".to_owned(), "rust".to_owned()])),
+        )
+        .expect("guidance");
+        assert_eq!(
+            implicit_workspace(&root),
+            ImplicitWorkspace::Many(vec!["crates/app".to_owned(), "rust".to_owned()])
+        );
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn implicit_workspace_keeps_todays_answer_without_a_usable_list() {
+        let dir = scratch("implicit-none");
+        let repo = dir.join("repo");
+        fs::create_dir_all(repo.join("rust")).expect("rust");
+        git(&repo, &["init", "-q"]);
+        let root = fs::canonicalize(&repo).expect("root");
+        // No AGENTS.md at all.
+        assert_eq!(implicit_workspace(&root), ImplicitWorkspace::None);
+        // A block with no covered-workspace list (legacy form).
+        fs::write(root.join(AGENTS), adopt::block(None)).expect("guidance");
+        assert_eq!(implicit_workspace(&root), ImplicitWorkspace::None);
+        // A single listed workspace whose manifest is missing.
+        fs::write(root.join(AGENTS), adopt::block(Some(&["rust".to_owned()]))).expect("guidance");
+        assert_eq!(implicit_workspace(&root), ImplicitWorkspace::None);
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn implicit_workspace_never_overrides_a_manifest_cargo_would_find() {
+        let dir = scratch("implicit-found");
+        let repo = dir.join("repo");
+        let member = repo.join("rust");
+        let mid = repo.join("mid/sub");
+        fs::create_dir_all(&member).expect("member");
+        fs::create_dir_all(&mid).expect("mid");
+        git(&repo, &["init", "-q"]);
+        fs::write(member.join("Cargo.toml"), "[workspace]\n").expect("member manifest");
+        let root = fs::canonicalize(&repo).expect("root");
+        fs::write(root.join(AGENTS), adopt::block(Some(&["rust".to_owned()]))).expect("guidance");
+        // A manifest between the caller and the root wins over the list.
+        fs::write(root.join("mid/Cargo.toml"), "[workspace]\n").expect("mid manifest");
+        assert_eq!(implicit_workspace(&mid), ImplicitWorkspace::None);
+        // And a root manifest wins from the root itself.
+        fs::write(root.join("Cargo.toml"), "[workspace]\n").expect("root manifest");
+        assert_eq!(implicit_workspace(&root), ImplicitWorkspace::None);
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn implicit_workspace_is_none_outside_git() {
+        let dir = scratch("implicit-outside");
+        fs::create_dir_all(dir.join("rust")).expect("rust");
+        assert_eq!(implicit_workspace(&dir), ImplicitWorkspace::None);
         fs::remove_dir_all(&dir).expect("cleanup");
     }
 
