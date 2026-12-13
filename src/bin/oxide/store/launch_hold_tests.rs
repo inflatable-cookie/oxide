@@ -51,6 +51,7 @@ fn the_real_launch_keeps_the_lease_hold_until_the_child_exits() {
     let checkout = root.join("checkout");
     fs::create_dir(&checkout).unwrap();
     let key = SlotKey {
+        graph: None,
         checkout,
         identity: "identity".to_owned(),
         compatibility: "quick-key".to_owned(),

@@ -1622,6 +1622,6 @@ fn retired_pool_commands_and_launch_check_refuse_passively() {
     }
     let output = run(&["status", "--launch-check"]);
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("except --measure"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("either --json or --measure"));
     assert!(!pool.exists());
 }

@@ -31,6 +31,7 @@
 mod admission;
 mod barrier;
 mod control_io;
+mod graphs;
 mod outputs;
 mod permit_watch;
 mod recovery;
@@ -697,7 +698,9 @@ impl Store {
     }
 
     fn remove_record_files(&self, id: u64) {
-        let _ = fs::remove_dir(self.affinity_dir(id));
+        let affinity = self.affinity_dir(id);
+        let _ = fs::remove_file(affinity.join(graphs::FILE_NAME));
+        let _ = fs::remove_dir(affinity);
         let _ = fs::remove_file(self.lock_path(id));
         let _ = fs::remove_file(admission::permit_path(&self.control, id));
         let _ = fs::remove_file(admission::exec_permit_path(&self.control, id, "yielded"));

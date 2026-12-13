@@ -184,7 +184,7 @@ const NEXTEST_VALUE_FLAGS: &[&str] = &[
 /// and test groups. The build is chosen by `--cargo-profile` and its
 /// `-r`/`--release` alias alone. Anything else the run selects that Oxide
 /// cannot model keeps the unknown-setting slot.
-fn nextest_cargo_profile(args: &[OsString]) -> Result<&'static str, String> {
+pub(crate) fn nextest_cargo_profile(args: &[OsString]) -> Result<&'static str, String> {
     let mut cargo_profile = None;
     let mut release = false;
     let mut rest = args.iter().skip(1);

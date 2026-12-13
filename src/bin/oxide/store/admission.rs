@@ -375,6 +375,8 @@ pub struct Lease {
     pub scratch: Option<crate::child_temp::Owned>,
     /// The slot's history for the freshness gate.
     pub prior: Prior,
+    /// A modelled graph whose Cargo group completed successfully.
+    pub completed_graph: Option<crate::graph::Graph>,
     /// Checkout whose idle slot this command took; restored if the gate
     /// refuses.
     pub shared_from: Option<PathBuf>,
@@ -2134,6 +2136,7 @@ impl Store {
             incarnation: grant.incarnation,
             scratch: None,
             prior,
+            completed_graph: None,
             shared_from: choice.shared_from.take(),
             measured,
             lease_id: grant.lease_id,
@@ -2516,32 +2519,53 @@ impl Store {
                 && record.compatibility == key.compatibility
         };
         // Second-slot rule: this checkout may hold several records of one
-        // key. Take an idle one whose lock and Barge hold are both free, one
-        // with a slot first, then the most recently used. A busy one (a live
+        // key. Prefer the last slot to build this graph, or a matching plain
+        // build's slot for a first test. A busy one (a live
         // command, an interrupted one whose group may still run, a lock still
         // held, or an idle-in-ledger slot whose Barge hold is still held by
         // another process) is never reused, released, evicted or relabelled
         // here; the command takes another idle compatible slot or a new one
         // through the normal admission below, and waits only when neither
         // exists.
-        let mut own: Vec<usize> = (0..state.records.len())
-            .filter(|&index| matches(&state.records[index]))
+        let mut own: Vec<_> = state
+            .records
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| matches(record))
+            .map(|(index, record)| (index, self.record_slot(record, view)))
             .collect();
-        own.sort_by_key(|&index| {
-            let record = &state.records[index];
-            std::cmp::Reverse((self.record_has_slot(record, view), record.last_used))
+        let preferred = key.graph.as_ref().and_then(|graph| {
+            let fingerprint = graph.fingerprint();
+            let mut preferred = None;
+            for &(index, slot) in &own {
+                let Some(slot) = slot else { continue };
+                for entry in self.slot_graphs(&state.records[index], &view.store_id, slot) {
+                    let exact = entry.fingerprint == fingerprint;
+                    if exact || graph.can_borrow_from(&entry.graph) {
+                        preferred = preferred.max(Some((exact, entry.use_sequence, index)));
+                    }
+                }
+            }
+            preferred.map(|(_, _, index)| index)
+        });
+        own.sort_by_key(|&(index, slot)| {
+            std::cmp::Reverse((
+                slot.is_some(),
+                preferred == Some(index),
+                state.records[index].last_used,
+            ))
         });
         let mut existing = None;
         let mut busy = false;
         let mut barge_held_slot: Option<String> = None;
-        for index in own {
+        for (index, slot) in own {
             if state.records[index].phase != Phase::Idle {
                 busy = true;
                 continue;
             }
             match probe_lock(&self.lock_path(state.records[index].id), false)? {
                 Probe::Free(_) | Probe::Missing => {
-                    if let Some(slot) = self.record_slot(&state.records[index], view) {
+                    if let Some(slot) = slot {
                         if barge_holds.is_held(&slot.slot_id)? {
                             barge_held_slot.get_or_insert_with(|| slot.slot_id.clone());
                             continue;

@@ -397,7 +397,7 @@ impl Invocation {
 
     /// The visible Cargo arguments: this command's own, or the `cargo`
     /// command `exec` was given (with its optional `+toolchain`).
-    fn visible_cargo_args(&self) -> Option<&[OsString]> {
+    pub(crate) fn visible_cargo_args(&self) -> Option<&[OsString]> {
         let args = if self.command == "exec" {
             let (program, args) = self.tool.split_first()?;
             if std::path::Path::new(program).file_name() != Some(OsStr::new("cargo")) {

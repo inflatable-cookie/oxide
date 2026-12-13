@@ -53,14 +53,15 @@ impl MeasureBudget {
 }
 
 pub(crate) fn run(args: &[OsString]) -> Result<u8, String> {
+    let json = matches!(args, [flag] if flag == "--json");
     let mode = match args {
         [] => StatusMode::Recorded,
+        [flag] if flag == "--json" => StatusMode::Recorded,
         [flag] if flag == "--measure" => StatusMode::Measure,
-        _ => return Err("status takes no arguments except --measure".to_owned()),
+        _ => return Err("status takes either --json or --measure".to_owned()),
     };
     let settings = store::settings()?;
     let scratch_status = scratch_io::evaluate(&settings, true);
-    print_settings(&settings, &scratch_status);
     let recorded = scratch_status
         .as_ref()
         .map_err(std::clone::Clone::clone)
@@ -70,6 +71,10 @@ pub(crate) fn run(args: &[OsString]) -> Result<u8, String> {
         .ok()
         .and_then(|store| store.as_ref())
         .map(|internal| removable::status(internal, mode == StatusMode::Measure));
+    if json {
+        return print_json(&settings.pool, recorded, removable);
+    }
+    print_settings(&settings, &scratch_status);
     let pool = removable
         .as_ref()
         .and_then(|result| result.as_ref().ok())
@@ -116,6 +121,66 @@ pub(crate) fn run(args: &[OsString]) -> Result<u8, String> {
     print_other_pools(&settings);
     print_checkout(control, mode, &mut budget);
     Ok(0)
+}
+
+fn print_json(
+    internal_path: &Path,
+    internal: Result<Option<Store>, String>,
+    removable: Option<Result<Option<removable::RemovableStatus>, String>>,
+) -> Result<u8, String> {
+    use serde_json::json;
+
+    let internal = match internal {
+        Ok(Some(store)) => pool_inventory(&store),
+        Ok(None) => json!({"path": internal_path.to_string_lossy(), "slots": []}),
+        Err(error) => json!({"path": internal_path.to_string_lossy(), "error": error}),
+    };
+    let removable = match removable.transpose() {
+        Ok(Some(Some(status))) => match status.recorded {
+            Ok(store) => pool_inventory(&store),
+            Err(error) => json!({"path": status.mount_point.to_string_lossy(), "error": error}),
+        },
+        Ok(_) => serde_json::Value::Null,
+        Err(error) => json!({"error": error}),
+    };
+    let document = json!({
+        "schema": "oxide.status/1",
+        "internal": internal,
+        "removable": removable,
+    });
+    let text = serde_json::to_string_pretty(&document).map_err(|error| error.to_string())?;
+    println!("{text}");
+    Ok(0)
+}
+
+fn pool_inventory(store: &Store) -> serde_json::Value {
+    use serde_json::json;
+
+    let path = store.pool.to_string_lossy();
+    let report = match store.report(store::Accounting::Recorded, 60_000) {
+        Ok(report) => report,
+        Err(error) => return json!({"path": path, "error": error}),
+    };
+    let slots: Vec<_> = report
+        .slots
+        .iter()
+        .map(|slot| {
+            json!({
+                "id": slot.slot_id,
+                "directory": slot.dir,
+                "project": slot.label,
+                "checkout": slot.checkout.as_ref().map(|path| path.to_string_lossy()),
+                "profile": slot.profile,
+                "state": slot.state,
+                "state_detail": slot_state_text(slot, &report.pending_reconciliation),
+                "holder": slot.holder,
+                "barge_held": slot.barge_held,
+                "size": slot.size.describe(),
+                "graphs": slot.graphs,
+            })
+        })
+        .collect();
+    json!({"path": path, "state_error": report.state_error, "slots": slots})
 }
 
 /// The checkout-local lines. Recorded status runs no Cargo, no inventory and
@@ -617,6 +682,36 @@ fn print_pool(
             (None, false) => "not managed by oxide".to_owned(),
         };
         println!("{}", slot_line(slot, &state, &owner));
+        for entry in &slot.graphs {
+            let graph = &entry.graph;
+            let class = match graph.class {
+                crate::graph::Class::BuildRun => "build/run",
+                crate::graph::Class::Test => "test",
+                crate::graph::Class::CheckClippy => "check/clippy",
+            };
+            let selection = if graph.workspace {
+                format!(
+                    "workspace {:?}, excluding {:?}",
+                    graph.manifest, graph.exclude
+                )
+            } else if graph.packages.is_empty() {
+                format!("manifest {:?}", graph.manifest)
+            } else {
+                format!("packages {:?}", graph.packages)
+            };
+            let mut features = format!("{:?}", graph.features);
+            if graph.all_features {
+                features.push_str(" + all features");
+            }
+            if graph.no_default_features {
+                features.push_str(" (without defaults)");
+            }
+            println!(
+                "    graph {} {class}, {selection}, features {features}, last used {}s ago",
+                &entry.fingerprint[..12],
+                process::now_ms().saturating_sub(entry.last_used_ms) / 1000
+            );
+        }
         let diagnostic_scan = report
             .measured
             .as_ref()
@@ -973,6 +1068,7 @@ mod tests {
             state: SlotOccupancy::Idle,
             profile: Some("quick".to_owned()),
             checkout: Some(PathBuf::from(checkout)),
+            graphs: Vec::new(),
             managed: true,
             interrupted: None,
             retired: None,

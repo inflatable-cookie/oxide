@@ -1,5 +1,4 @@
-//! Cargo's package-cache lock: whether another process holds it, who has it
-//! open, and what a waiting command says about that.
+//! Diagnostics for Cargo's package-cache and checkout artifact-directory locks.
 //!
 //! Cargo takes `<CARGO_HOME>/.package-cache` with `flock` for its registry
 //! work, so one long `cargo update` can stall every Cargo sharing the home.
@@ -10,8 +9,10 @@
 //!
 //! Owning contract: `docs/knowledge/contracts/workflow.md` (Cargo home).
 
-use crate::cargo_home;
 use crate::store::{flock_nonblocking, flock_shared_nonblocking};
+use crate::{cargo_home, cli, graph, layout};
+use std::collections::BTreeMap;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -77,13 +78,14 @@ pub(crate) struct Opener {
     group: i32,
     elapsed: String,
     command: String,
+    exclusive: bool,
 }
 
 /// The processes with the lock file open, excluding Oxide itself. `None`
 /// when `lsof` cannot be run.
 fn openers(lock: &Path) -> Option<Vec<Opener>> {
     let listed = Command::new("lsof")
-        .args(["-nP", "-w", "-Fp"])
+        .args(["-nP", "-w", "-Fpl"])
         .arg(lock)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -91,11 +93,11 @@ fn openers(lock: &Path) -> Option<Vec<Opener>> {
         .ok()?;
     // `lsof` exits 1 when nothing has the file open, which is an empty list.
     let own = i32::try_from(std::process::id()).ok();
-    let pids: Vec<String> = parse_lsof_pids(&String::from_utf8_lossy(&listed.stdout))
-        .into_iter()
-        .filter(|pid| Some(*pid) != own)
-        .map(|pid| pid.to_string())
-        .collect();
+    let mut locks = parse_lsof(&String::from_utf8_lossy(&listed.stdout));
+    if let Some(own) = own {
+        locks.remove(&own);
+    }
+    let pids: Vec<_> = locks.keys().map(ToString::to_string).collect();
     if pids.is_empty() {
         return Some(Vec::new());
     }
@@ -110,19 +112,32 @@ fn openers(lock: &Path) -> Option<Vec<Opener>> {
         String::from_utf8_lossy(&described.stdout)
             .lines()
             .filter_map(parse_ps_line)
+            .map(|mut opener| {
+                opener.exclusive = locks.get(&opener.pid).copied().unwrap_or(false);
+                opener
+            })
             .collect(),
     )
 }
 
-/// The pids in `lsof -Fp` output: one `p<pid>` line per process.
-fn parse_lsof_pids(text: &str) -> Vec<i32> {
-    let mut pids: Vec<i32> = text
-        .lines()
-        .filter_map(|line| line.strip_prefix('p')?.trim().parse().ok())
-        .collect();
-    pids.sort_unstable();
-    pids.dedup();
-    pids
+/// One entry per PID with an open descriptor, and whether lsof exposes a
+/// write lock. Darwin lsof leaves the flock lock field blank.
+fn parse_lsof(text: &str) -> BTreeMap<i32, bool> {
+    let mut locks = BTreeMap::new();
+    let mut pid = None;
+    for line in text.lines() {
+        if let Some(raw) = line.strip_prefix('p') {
+            pid = raw.trim().parse().ok();
+            if let Some(pid) = pid {
+                locks.entry(pid).or_insert(false);
+            }
+        } else if matches!(line, "lW" | "lw") {
+            if let Some(pid) = pid {
+                locks.insert(pid, true);
+            }
+        }
+    }
+    locks
 }
 
 /// One `ps -o pid=,pgid=,etime=,command=` row.
@@ -137,6 +152,7 @@ fn parse_ps_line(line: &str) -> Option<Opener> {
         group,
         elapsed,
         command,
+        exclusive: false,
     })
 }
 
@@ -243,11 +259,29 @@ impl Watch {
     /// `group` is the command's process group, `who` names the waiter in the
     /// line (for example "this command's Cargo").
     pub(crate) fn start(group: i32, lock: PathBuf, who: &'static str) -> Self {
+        let mut wait = Wait::default();
+        Self::poll(move |now| {
+            if let Some(line) = wait.step(group, &lock, who, now) {
+                eprintln!("{line}");
+            }
+        })
+    }
+
+    fn poll(mut sample: impl FnMut(Instant) + Send + 'static) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
         let thread = std::thread::Builder::new()
             .name("oxide-cargo-lock-watch".to_owned())
-            .spawn(move || run(group, &lock, who, &flag))
+            .spawn(move || {
+                while !flag.load(Ordering::Relaxed) {
+                    sample(Instant::now());
+                    // A dropped watch returns promptly.
+                    let until = Instant::now() + INTERVAL;
+                    while Instant::now() < until && !flag.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            })
             .ok();
         Self { stop, thread }
     }
@@ -262,17 +296,161 @@ impl Drop for Watch {
     }
 }
 
-fn run(group: i32, lock: &Path, who: &str, stop: &AtomicBool) {
-    let mut wait = Wait::default();
-    while !stop.load(Ordering::Relaxed) {
-        if let Some(line) = wait.step(group, lock, who, Instant::now()) {
-            eprintln!("{line}");
+/// The checkout locks a modelled command may open. Observe an existing
+/// holder before spawning Cargo, so the new process opening its descriptor
+/// cannot obscure which process owned the lock.
+pub(crate) struct Artifacts {
+    checkout: PathBuf,
+    locks: Vec<Artifact>,
+}
+
+impl Artifacts {
+    pub(crate) fn before_spawn(
+        checkout: &Path,
+        invocation: &cli::Invocation,
+        graph: Option<&graph::Graph>,
+    ) -> Option<Self> {
+        if invocation.uses_slot_test_target() || !cli::models_profile_outputs(&invocation.command) {
+            return None;
         }
-        // Sleep in short slices so a dropped watch returns promptly.
-        let until = Instant::now() + INTERVAL;
-        while Instant::now() < until && !stop.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(50));
+        let targets = if let Some(graph) = graph {
+            graph.targets.clone()
+        } else {
+            std::env::current_dir()
+                .ok()
+                .and_then(|cwd| graph::cargo_targets(&invocation.cargo_args, &cwd))
+                .unwrap_or_default()
+        };
+        let root = checkout.join("target");
+        let profile = layout::cargo_profile_directory(
+            &invocation.command,
+            invocation.profile,
+            invocation.explicit_profile,
+        );
+        let mut dirs: Vec<_> = targets
+            .iter()
+            .take(layout::MAX_MEMBERS)
+            .filter_map(|target| {
+                let path = Path::new(target);
+                let name = if path.extension().is_some_and(|ext| ext == "json") {
+                    path.file_stem()?.to_str()?
+                } else {
+                    target
+                };
+                (name != "host-tuple" && layout::plain_triple(name)).then(|| root.join(name))
+            })
+            .collect();
+        // Cargo creates the host layout before any explicit target layouts,
+        // even when the command requested only cross targets.
+        dirs.insert(0, root);
+        let locks: Vec<_> = dirs
+            .iter()
+            .flat_map(|dir| {
+                [".cargo-artifact-lock", ".cargo-lock"]
+                    .map(|file| Artifact::observe(dir.join(profile).join(file)))
+            })
+            .collect();
+        Some(Self {
+            checkout: checkout.to_path_buf(),
+            locks,
+        })
+    }
+
+    pub(crate) fn watch(mut self, group: i32) -> Watch {
+        Watch::poll(move |now| {
+            for lock in &mut self.locks {
+                if let Some(line) = lock.step(group, &self.checkout, now) {
+                    eprintln!("{line}");
+                }
+            }
+        })
+    }
+}
+
+struct Artifact {
+    path: PathBuf,
+    holder: Option<i32>,
+    acquired: bool,
+    wait: Wait,
+}
+
+impl Artifact {
+    fn observe(path: PathBuf) -> Self {
+        let mut artifact = Self {
+            path,
+            holder: None,
+            acquired: false,
+            wait: Wait::default(),
+        };
+        artifact.sample();
+        artifact
+    }
+
+    fn sample(&mut self) -> Vec<Opener> {
+        if !artifact_exclusively_held(&self.path) {
+            self.holder = None;
+            return Vec::new();
         }
+        let openers = openers(&self.path).unwrap_or_default();
+        self.holder = observed_holder(self.holder, &openers);
+        openers
+    }
+
+    fn step(&mut self, group: i32, checkout: &Path, now: Instant) -> Option<String> {
+        if self.acquired {
+            return None;
+        }
+        let openers = self.sample();
+        let holder = openers
+            .iter()
+            .find(|opener| Some(opener.pid) == self.holder);
+        // A modelled Cargo compile acquires this directory once. After it
+        // acquires the lock there is no further wait to poll on this path.
+        self.acquired = holder.is_some_and(|opener| opener.group == group);
+        if let Some(holder) =
+            holder.filter(|_| !self.acquired && openers.iter().any(|opener| opener.group == group))
+        {
+            let waited = self.wait.notice(vec![holder.pid], now)?;
+            return Some(format!(
+                "oxide: waiting on Cargo's artifact-directory lock in {}, held by {} (waited {})",
+                checkout.display(),
+                describe_holders(std::slice::from_ref(holder)),
+                secs(waited)
+            ));
+        }
+        self.wait.clear().map(|since| {
+            format!(
+                "oxide: no longer waiting on Cargo's artifact-directory lock in {} (waited {})",
+                checkout.display(),
+                secs(now.duration_since(since))
+            )
+        })
+    }
+}
+
+// Checkout files can be replaced by another tool. A foreign FIFO, symlink
+// or directory is no evidence of a Cargo lock and must not block observation.
+fn artifact_exclusively_held(lock: &Path) -> bool {
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(lock)
+    else {
+        return false;
+    };
+    file.metadata().is_ok_and(|metadata| metadata.is_file())
+        && matches!(flock_shared_nonblocking(&file), Ok(false))
+}
+
+// The caller observed an exclusive flock conflict. An explicit write lock,
+// or a sole opener, identifies its holder. Track that holder while its
+// descriptor is visible. Several new openers alone cannot tell us who holds it.
+fn observed_holder(previous: Option<i32>, openers: &[Opener]) -> Option<i32> {
+    let mut locked = openers.iter().filter(|opener| opener.exclusive);
+    match (locked.next(), locked.next(), openers) {
+        (Some(holder), None, _) | (None, None, [holder]) => Some(holder.pid),
+        (None, None, many) => previous.filter(|pid| many.iter().any(|opener| opener.pid == *pid)),
+        _ => None,
     }
 }
 
@@ -307,13 +485,30 @@ struct Wait {
 }
 
 impl Wait {
+    fn clear(&mut self) -> Option<Instant> {
+        self.shown = None;
+        self.since.take()
+    }
+
+    fn notice(&mut self, pids: Vec<i32>, now: Instant) -> Option<Duration> {
+        let since = *self.since.get_or_insert(now);
+        if self
+            .shown
+            .as_ref()
+            .is_some_and(|(shown, at)| *shown == pids && now.duration_since(*at) < HEARTBEAT)
+        {
+            return None;
+        }
+        self.shown = Some((pids, now));
+        Some(now.duration_since(since))
+    }
+
     fn step(&mut self, group: i32, lock: &Path, who: &str, now: Instant) -> Option<String> {
         // Cheap gate first: `lsof` runs only while some holder contends
         // the lock, so a free lock costs no process spawn per tick. The
         // gate covers shared holders too (see `lock_contended`).
         if !lock_contended(lock) {
-            self.shown = None;
-            let since = self.since.take()?;
+            let since = self.clear()?;
             return Some(format!(
                 "oxide: {who} is no longer waiting on Cargo's package cache lock at {} (waited {})",
                 lock.display(),
@@ -324,8 +519,7 @@ impl Wait {
         let openers = openers(lock)?;
         let others = match classify(&openers, group) {
             Verdict::Idle => {
-                self.shown = None;
-                let since = self.since.take()?;
+                let since = self.clear()?;
                 return Some(format!(
                     "oxide: {who} is no longer waiting on Cargo's package cache lock at {} (waited {})",
                     lock.display(),
@@ -334,16 +528,7 @@ impl Wait {
             }
             Verdict::Waiting(others) => others,
         };
-        let since = *self.since.get_or_insert(now);
-        let pids: Vec<i32> = others.iter().map(|opener| opener.pid).collect();
-        let due = match &self.shown {
-            Some((shown, at)) => *shown != pids || now.duration_since(*at) >= HEARTBEAT,
-            None => true,
-        };
-        if !due {
-            return None;
-        }
-        self.shown = Some((pids, now));
+        let waited = self.notice(others.iter().map(|opener| opener.pid).collect(), now)?;
         let held = if exclusively_held(lock) {
             "held exclusively"
         } else {
@@ -353,7 +538,7 @@ impl Wait {
             "oxide: {who} is waiting on Cargo's package cache lock at {}: {held}, open by {}; waited {}",
             lock.display(),
             describe_holders(&others),
-            secs(now.duration_since(since))
+            secs(waited)
         ))
     }
 }
@@ -388,6 +573,7 @@ mod tests {
             group,
             elapsed: "01:02".to_owned(),
             command: command.to_owned(),
+            exclusive: false,
         }
     }
 
@@ -450,8 +636,11 @@ mod tests {
 
     #[test]
     fn lsof_pids_are_read_once_each() {
-        assert_eq!(parse_lsof_pids("p123\np45\np123\nf4\n"), vec![45, 123]);
-        assert_eq!(parse_lsof_pids(""), Vec::<i32>::new());
+        assert_eq!(
+            parse_lsof("p123\nf4\nl \np45\nf8\nlW\np123\nf5\n"),
+            BTreeMap::from([(45, true), (123, false)])
+        );
+        assert!(parse_lsof("").is_empty());
     }
 
     #[test]
@@ -464,6 +653,7 @@ mod tests {
                 group: 4200,
                 elapsed: "01:02:03".to_owned(),
                 command: "cargo update --workspace".to_owned(),
+                exclusive: false,
             })
         );
         assert_eq!(parse_ps_line("not a row"), None);

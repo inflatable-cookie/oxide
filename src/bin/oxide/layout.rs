@@ -192,14 +192,7 @@ pub(crate) fn classify(
     explicit_profile: bool,
     targets: &[String],
 ) -> Layout {
-    let bench_dev = command == "bench" && explicit_profile;
-    let member = if bench_dev && profile != Profile::Release {
-        "debug"
-    } else if command == "bench" && !explicit_profile {
-        "release"
-    } else {
-        profile_member(profile)
-    };
+    let member = cargo_profile_directory(command, profile, explicit_profile);
     let mut members = Vec::new();
     let targets = effective_targets(targets, std::env::var("CARGO_BUILD_TARGET").ok());
     if targets.is_empty() {
@@ -221,6 +214,18 @@ pub(crate) fn classify(
     match Declaration::new(members) {
         Ok(declaration) => Layout::Declared(declaration),
         Err(reason) => Layout::Unknown(reason),
+    }
+}
+
+pub(crate) fn cargo_profile_directory(
+    command: &str,
+    profile: Profile,
+    explicit_profile: bool,
+) -> &'static str {
+    if command == "bench" && !explicit_profile {
+        "release"
+    } else {
+        profile_member(profile)
     }
 }
 
