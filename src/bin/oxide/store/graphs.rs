@@ -2,7 +2,7 @@
 //! independently versioned so older binaries can still use the control file.
 
 use super::{control_io, Lease, Record, Store};
-use crate::graph::Graph;
+use crate::graph::{Class, Graph};
 use oxide_storage::lease::LedgerSlot;
 use serde::{Deserialize, Serialize};
 
@@ -29,6 +29,16 @@ pub(crate) struct GraphUse {
     pub last_used_ms: u64,
     /// Pool-local release order, independent of wall-clock changes.
     pub use_sequence: u64,
+}
+
+/// Use the latest build/run's package selection as publishing affinity.
+/// Cargo can keep feature variants of that selection beside one another.
+pub(super) fn accepts_publishing_selection(graphs: &[GraphUse], requested: &Graph) -> bool {
+    graphs
+        .iter()
+        .filter(|entry| entry.graph.class == Class::BuildRun)
+        .max_by_key(|entry| entry.use_sequence)
+        .is_none_or(|entry| requested.same_package_selection(&entry.graph))
 }
 
 impl Store {

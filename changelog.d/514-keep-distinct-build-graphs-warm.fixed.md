@@ -1,1 +1,1 @@
-Wait for a busy checkout build's slot only when its active Cargo graph matches, so distinct concurrent builds can keep their own warm intermediates.
+Wait for a busy checkout build's slot only when its active Cargo graph matches, and give distinct package selections their own warm slots when they publish checkout outputs.

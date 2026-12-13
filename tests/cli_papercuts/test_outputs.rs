@@ -321,10 +321,7 @@ fn owns_test_binary() {{
     assert_eq!(slot_names(root), concurrent_slots);
 }
 
-#[test]
-fn concurrent_graphs_keep_their_slots_on_alternating_builds() {
-    let scratch = Scratch::new("graph-affinity");
-    let root = scratch.path();
+fn native_graph_workspace(root: &Path) -> PathBuf {
     let app = root.join("app");
     for package in ["api", "jobs"] {
         let member = app.join(package);
@@ -377,6 +374,85 @@ fn main() {
 "#,
     )
     .unwrap();
+    app
+}
+
+fn native_graph_command(root: &Path, app: &Path, cflags: &str) -> Command {
+    let mut command = oxide_command(root, app);
+    command
+        .env("CFLAGS", cflags)
+        .env("CARGO_LOG", "cargo::core::compiler::fingerprint=info");
+    command
+}
+
+#[test]
+fn sequential_graphs_recover_warm_reuse_from_one_shared_slot() {
+    let scratch = Scratch::new("shared-native-graphs");
+    let root = scratch.path();
+    let app = native_graph_workspace(root);
+    let api = ["build", "-p", "api", "--features", "fast"];
+    let jobs = ["build", "-p", "jobs"];
+    let run = |args: &[&str], cflags: &str| {
+        let output = native_graph_command(root, &app, cflags)
+            .args(args)
+            .args(["--offline", "-v"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        stderr.into_owned()
+    };
+    let first = run(&api, "-DVALUE=1");
+    let slots = slot_names(root);
+    assert_eq!(slots.len(), 1, "{slots:?}");
+
+    // Populate the other graph in that same private fixture slot as the old
+    // idle fallback would do. The released slot is local to this test.
+    let build_dir = root
+        .join("pool/payload/slots")
+        .join(&slots[0])
+        .join("build");
+    let env = native_graph_command(root, &app, "-DVALUE=2");
+    let seed = Command::new("cargo")
+        .env_clear()
+        .envs(
+            env.get_envs()
+                .filter_map(|(key, value)| Some((key, value?))),
+        )
+        .current_dir(&app)
+        .env("CARGO_BUILD_BUILD_DIR", build_dir)
+        .env("CARGO_TARGET_DIR", app.join("target"))
+        .env("CARGO_PROFILE_DEV_DEBUG", "line-tables-only")
+        .env("RUSTC_WRAPPER", "")
+        .args(jobs)
+        .args(["--offline", "-v"])
+        .output()
+        .unwrap();
+    let seeded = String::from_utf8_lossy(&seed.stderr);
+    assert!(seed.status.success(), "{seeded}");
+    assert!(
+        seeded.contains("the env variable CFLAGS changed"),
+        "{seeded}"
+    );
+
+    let recovered_api = run(&api, "-DVALUE=1");
+    let recovered_jobs = run(&jobs, "-DVALUE=2");
+    for _ in 0..2 {
+        for stderr in [run(&api, "-DVALUE=1"), run(&jobs, "-DVALUE=2")] {
+            assert!(stderr.contains("Fresh native "), "{stderr}");
+            assert!(!stderr.contains("Compiling "), "{stderr}");
+        }
+    }
+    assert_eq!(summary_slot(&recovered_api), summary_slot(&first));
+    assert_ne!(summary_slot(&recovered_jobs), summary_slot(&first));
+    assert_eq!(slot_names(root).len(), 2);
+}
+
+#[test]
+fn concurrent_graphs_keep_their_slots_on_alternating_builds() {
+    let scratch = Scratch::new("graph-affinity");
+    let root = scratch.path();
+    let app = native_graph_workspace(root);
     // The first Cargo is already compiling when the second leases its slot.
     // The build script holds it at a file handshake, with a finite fail-safe.
     fs::write(
@@ -398,12 +474,8 @@ fn main() {
     let api_args = ["build", "-p", "api", "-vFfast"];
     let jobs_args = ["build", "--package=jobs"];
     let command = |cflags: &str| {
-        let mut command = oxide_command(root, &app);
-        command
-            .env("OXIDE_MAX_ACTIVE", "2")
-            .env("GRAPH_GATE", root)
-            .env("CFLAGS", cflags)
-            .env("CARGO_LOG", "cargo::core::compiler::fingerprint=info");
+        let mut command = native_graph_command(root, &app, cflags);
+        command.env("OXIDE_MAX_ACTIVE", "2").env("GRAPH_GATE", root);
         command
     };
     let start = |args: &[&str], log: &Path, cflags: &str| {

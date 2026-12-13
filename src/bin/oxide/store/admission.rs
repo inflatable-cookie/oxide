@@ -2349,6 +2349,10 @@ impl Store {
             if awaiting == Some(record.id)
                 && record.phase == Phase::Idle
                 && slot.state == SlotOccupancy::Idle
+                && super::graphs::accepts_publishing_selection(
+                    &self.slot_graphs(record, &view.store_id, slot),
+                    graph,
+                )
             {
                 // This scan already skipped that idle slot because custody
                 // was still held. Poll again even if it has just been freed.
@@ -2650,20 +2654,29 @@ impl Store {
             .filter(|(_, record)| matches(record))
             .map(|(index, record)| (index, self.record_slot(record, view)))
             .collect();
-        let preferred = key.graph.as_ref().and_then(|graph| {
+        let mut preferred = None;
+        if let Some(graph) = &key.graph {
             let fingerprint = graph.fingerprint();
-            let mut preferred = None;
-            for &(index, slot) in &own {
-                let Some(slot) = slot else { continue };
-                for entry in self.slot_graphs(&state.records[index], &view.store_id, slot) {
+            own.retain(|&(index, slot)| {
+                let Some(slot) = slot else { return true };
+                let record = &state.records[index];
+                let graphs = self.slot_graphs(record, &view.store_id, slot);
+                if key.checkout_artifacts.is_some()
+                    && record.phase == Phase::Idle
+                    && !super::graphs::accepts_publishing_selection(&graphs, graph)
+                {
+                    return false;
+                }
+                for entry in graphs {
                     let exact = entry.fingerprint == fingerprint;
                     if exact || graph.can_borrow_from(&entry.graph) {
                         preferred = preferred.max(Some((exact, entry.use_sequence, index)));
                     }
                 }
-            }
-            preferred.map(|(_, _, index)| index)
-        });
+                true
+            });
+        }
+        let preferred = preferred.map(|(_, _, index)| index);
         own.sort_by_key(|&(index, slot)| {
             std::cmp::Reverse((
                 slot.is_some(),

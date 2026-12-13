@@ -330,7 +330,12 @@ both paths.
    check/clippy) and recipe. A first test of a selection can borrow the
    matching plain build's slot, subject to the existing test-sharing key.
    If neither preference is available, Oxide tries this checkout's most
-   recently used idle compatible slot.
+   recently used idle compatible slot. For a checkout-publishing build or
+   run, an idle slot with build/run history accepts the package selection of
+   its latest successful build/run. Other publishing selections can claim
+   another slot, even when an older build in that slot used their graph.
+   Binary and feature variants of the same package selection can still share
+   an idle slot.
 2. Another checkout's idle compatible slot with a trusted compile origin, free
    record lock and free Barge hold, after the [freshness gate](#cross-checkout-freshness)
    reconciles it. Positively orphaned checkouts are preferred first (most
@@ -364,8 +369,8 @@ both paths.
 Graph history is advisory. Each slot keeps up to eight successful selections
 for its recorded checkout in a bounded, independently versioned sidecar. A
 missing, unreadable or stale sidecar leaves the slot eligible under the
-ordinary order. History only ranks eligible slots. The record lock, Barge
-hold, and freshness gate still decide whether Oxide can use one.
+ordinary order. The record lock, Barge hold, and freshness gate still decide
+whether Oxide can use a slot that matches the selection.
 
 - **Second-slot rule:** a busy slot of the same key in the same checkout — or a
   ledger-idle slot whose Barge root hold is still held by another process (for
