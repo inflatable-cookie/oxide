@@ -46,6 +46,7 @@ phases! {
     PoolOpen => "pool_open",
     AdmissionPoll => "admission_poll",
     Lease => "lease",
+    SlotSizing => "slot_sizing",
     Freshness => "freshness",
     ChildSetup => "child_setup",
     Spawn => "spawn",

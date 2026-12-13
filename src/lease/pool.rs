@@ -431,9 +431,10 @@ pub(super) struct Pool {
     /// so Rust drops the pool lock first and runs `barge::Hold::drop` outside
     /// the lock.
     lock: Option<PoolLock>,
-    /// Reconciliation and measurement holds whose `Drop` walks the root
-    /// tree and must run after the pool lock is released.
+    /// Unused grant holds, whose `Drop` walks the root tree.
     deferred_hold_drops: Vec<barge::Hold>,
+    /// Accounting and recovery fences kept through the ledger commit.
+    deferred_fences: Vec<crate::storage::SlotFence>,
     root: PathBuf,
     config: PoolConfig,
     backing: Payload,
@@ -468,13 +469,16 @@ impl Drop for Pool {
         drop(self.lock.take());
         let _phase = admission_cost::front::span(admission_cost::front::Phase::HoldDrop);
         #[cfg(test)]
-        if !self.deferred_hold_drops.is_empty() {
+        if !self.deferred_hold_drops.is_empty() || !self.deferred_fences.is_empty() {
             assert!(
                 !lock::pool_lock_is_held(&self.root),
                 "deferred Barge holds must drop only after the pool lock is released"
             );
-            injected::record_deferred_hold_drop_unlocked(self.deferred_hold_drops.len());
+            injected::record_deferred_hold_drop_unlocked(
+                self.deferred_hold_drops.len() + self.deferred_fences.len(),
+            );
         }
+        self.deferred_fences.clear();
         self.deferred_hold_drops.clear();
         drop(self.pending_hold.take());
     }

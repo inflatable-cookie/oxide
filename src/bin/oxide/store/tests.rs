@@ -2535,6 +2535,21 @@ fn assert_recovery_locks(store: &Store, record_id: u64) {
     ));
 }
 
+#[test]
+fn slot_return_publishes_a_size_without_walking_under_admission() {
+    use oxide_storage::lease::admission_cost::front;
+
+    let (root, store, key) = lease_fixture("return-sizing-outside-admission");
+    let leased = lease(&store, &key, None).expect("a slot");
+    let before = front::samples(&store.pool).unwrap().len();
+    store.release(leased, None).unwrap();
+    let samples = front::samples(&store.pool).unwrap();
+    assert!(!samples[before..].is_empty());
+    assert!(samples[before..].iter().all(|sample| sample.walks == 0));
+    assert!(snapshot(&store.pool).unwrap().slots[0].recorded.is_some());
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// Regression (oxide#440): a removable return flushes the volume before it
 /// takes admission, so another command is admitted during a slow flush.
 #[test]

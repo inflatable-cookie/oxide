@@ -4,7 +4,7 @@
 //! Every path here runs after the caller saw its own writer group close, and
 //! every one keeps the slot held when a later step cannot confirm closure.
 //!
-//! The owned temporary directory's removal and the removable volume flush run
+//! Temporary directory removal, the removable volume flush and slot sizing run
 //! while the slot is still held and fenced by its record lock, but outside the
 //! admission lock. Admission is taken only for the control writes that hand the
 //! slot back, so a slow flush never blocks other commands' admission.
@@ -12,7 +12,7 @@
 use super::{Lease, Phase, Record, Store};
 use crate::freshness::Built;
 use oxide_storage::lease::admission_cost::front;
-use oxide_storage::lease::managed::{evict_idle_slot, release};
+use oxide_storage::lease::managed::{evict_idle_slot, prepare_release, release_prepared};
 use oxide_storage::lease::LeaseError;
 use oxide_storage::timing;
 
@@ -112,12 +112,17 @@ impl Store {
         let outcome = oxide_storage::release_trace::phase("removable flush", || {
             self.flush_outside_admission(flush)
         });
+        let size = if outcome.as_ref().is_none_or(Result::is_ok) {
+            prepare_release(&self.pool, &held.lease_id, held.root_hold.as_ref())
+        } else {
+            None
+        };
         let admission =
             oxide_storage::release_trace::phase("admission lock", || self.release_admission(None))?;
         if !self.record_flush(&held.slot_id, held.record, outcome)? {
             return Ok(ReleaseDisposition::Deferred);
         }
-        if let Err(error) = release(&self.pool, &held.lease_id) {
+        if let Err(error) = release_prepared(&self.pool, &held.lease_id, size.as_ref()) {
             if kind == ReleaseKind::FinishedChild
                 && can_defer_release(&held, &error, || {
                     self.load()
@@ -172,11 +177,16 @@ impl Store {
             return Ok(());
         }
         let outcome = self.flush_outside_admission(Self::sample_return_flush);
+        let size = if outcome.as_ref().is_none_or(Result::is_ok) {
+            prepare_release(&self.pool, &held.lease_id, held.root_hold.as_ref())
+        } else {
+            None
+        };
         let _admission = self.release_admission(Some(crate::budget::UNBUDGETED_LOCK_BOUND))?;
         if !self.record_flush(&held.slot_id, held.record, outcome)? {
             return Ok(());
         }
-        release(&self.pool, &held.lease_id)
+        release_prepared(&self.pool, &held.lease_id, size.as_ref())
             .map_err(|error| lease_error("could not release the slot", &error))?;
         let mut state = self.load()?;
         if let Some(index) = state
@@ -235,7 +245,7 @@ impl Store {
         if !self.record_flush(&held.slot_id, held.record, outcome)? {
             return Ok(());
         }
-        release(&self.pool, &held.lease_id)
+        release_prepared(&self.pool, &held.lease_id, None)
             .map_err(|error| lease_error("could not release the slot", &error))?;
         evict_idle_slot(&self.pool, &held.slot_id)
             .map_err(|error| lease_error("cannot evict an untrusted slot", &error))?;

@@ -426,6 +426,11 @@ whether Oxide can use a slot that matches the selection.
   protects the selection and ledger grant across the claim. If admission is
   busy or a return has announced priority, the claim drops the pool lock before
   retrying. See the [local lease contract](local-lease.md#admission-observations-oxide317).
+- **Returning a slot:** after writer closure, Oxide samples the slot under
+  its own hold before taking admission. The return records the size only if
+  the lease generation and root identity still match. An incomplete or stale
+  result leaves the size unknown. Automatic crash recovery returns the slot
+  with an unknown size for later fresh-slot accounting.
 - **Idle polls write nothing:** a blocked poll replaces the control document
   only when the poll changed it. Slot admission writes and syncs the replacement
   before taking the gate. The rename and directory sync commit it under the gate.
@@ -507,6 +512,7 @@ other threads counts only while the command waits for it.
 | `pool_open` | Opening the pool under its lock, with reconciliation. |
 | `admission_poll` | Work of blocked polls, without their lock waits and pool opens. |
 | `lease` | Taking the ticket, the granted poll, and slot lease and adoption. |
+| `slot_sizing` | Walking slot contents for release or fresh-slot accounting with admission and pool locks free. |
 | `freshness` | The [freshness gate](#cross-checkout-freshness), before and after Cargo. |
 | `child_setup` | Child environment, temporary directory and the records written around the start. |
 | `spawn`, `child`, `group_closure` | Starting the child, until its leader exits, and until its group is empty. |

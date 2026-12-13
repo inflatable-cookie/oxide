@@ -446,18 +446,108 @@ pub fn with_current_lease<P, T>(
     outcome
 }
 
-/// Return an exact lease after its writers have closed. The managed caller
-/// must have flushed a removable volume after closure and kept the record
-/// lock through the return.
-pub fn release(pool: &Path, lease_id: &str) -> Result<ReleaseReceipt, LeaseError> {
-    crate::release_trace::phase("pool open", || Pool::open_for_release(pool, Some(lease_id)))?
-        .release_or_recover(lease_id)
+/// A closing generation sampled while an exclusive root fence is kept alive.
+pub struct PreparedRelease<'a> {
+    config: PoolConfig,
+    size: super::prelock::PreparedSize,
+    _hold: Option<&'a barge::Hold>,
 }
 
-/// Recover an exact lease with the same closure, flush and fencing
-/// preconditions as [`release`].
+impl PreparedRelease<'_> {
+    pub(super) fn record_if_current(
+        &self,
+        config: &PoolConfig,
+        slot: &super::SlotRecord,
+        payload: &Path,
+    ) -> Option<serde_json::Value> {
+        (&self.config == config
+            && slot.state == SlotPersistState::Held
+            && slot.lease_id == self.size.slot.lease_id
+            && self.size.still_current(slot, payload))
+        .then(|| self.size.record.clone())
+    }
+}
+
+/// Sample an exact closing lease with both admission and pool locks free.
+/// The caller has confirmed writer closure and retains the command record lock
+/// through the return. A supplied hold is the exclusive hold for this lease.
+/// Without one, only an available, verified Barge fence or a verified legacy
+/// root can be measured. Any incomplete sample leaves the size unknown.
+#[must_use]
+pub fn prepare_release<'a>(
+    pool: &Path,
+    lease_id: &str,
+    hold: Option<&'a barge::Hold>,
+) -> Option<PreparedRelease<'a>> {
+    crate::release_trace::phase("release walk", || {
+        use super::prelock::{size_root_identity, slot_path_under, PreparedSize};
+
+        let deadline =
+            super::Instant::now() + Duration::from_millis(super::RELEASE_WALK_MAX_ELAPSED_MS);
+        let opened = Pool::open_passive(pool, deadline).ok()?;
+        super::check_control_writer(&opened.root.join(MANAGED_NAME)).ok()?;
+        let slot = opened.ledger.slots.iter().find(|slot| {
+            slot.state == SlotPersistState::Held
+                && slot.lease_id.as_deref() == Some(lease_id)
+                && slot.last_lease_id == lease_id
+        })?;
+        let path =
+            slot_path_under(opened.backing.payload_root(), slot.id, slot.dir.as_deref()).ok()?;
+        let root_identity = size_root_identity(slot, &path)?;
+        let fence = match (slot.root.as_deref(), hold) {
+            (Some(root), Some(hold))
+                if hold.root_id() == root && hold.mode() == barge::Mode::Exclusive =>
+            {
+                None
+            }
+            (Some(root), None) => {
+                let fence = crate::storage::try_slot_fence(&path, slot.area_folder(), root)?;
+                if fence.identity != root_identity {
+                    return None;
+                }
+                Some(fence)
+            }
+            (None, None) => None,
+            _ => return None,
+        };
+        let record = super::observed_size(slot, &path, deadline)?;
+        Some(PreparedRelease {
+            config: opened.config.clone(),
+            size: PreparedSize {
+                slot: slot.clone(),
+                root_identity,
+                hold: fence,
+                record,
+            },
+            _hold: hold,
+        })
+    })
+}
+
+/// Sample and return an exact lease after its writers have closed. The
+/// managed caller must have flushed a removable volume after closure and kept
+/// the record lock through the return.
+pub fn release(pool: &Path, lease_id: &str) -> Result<ReleaseReceipt, LeaseError> {
+    let prepared = prepare_release(pool, lease_id, None);
+    release_prepared(pool, lease_id, prepared.as_ref())
+}
+
+/// Publish an exact return or recovery with a previously fenced sample, using
+/// the same closure, flush and record-lock requirements as [`release`]. An
+/// absent or stale sample is published as unknown.
+pub fn release_prepared(
+    pool: &Path,
+    lease_id: &str,
+    prepared: Option<&PreparedRelease<'_>>,
+) -> Result<ReleaseReceipt, LeaseError> {
+    crate::release_trace::phase("pool open", || Pool::open_for_release(pool, Some(lease_id)))?
+        .release_or_recover(lease_id, prepared)
+}
+
+/// Recover an exact lease. Admission-path recovery leaves the size unknown
+/// so handing back a dead command's slot requires only metadata work.
 pub fn recover(pool: &Path, lease_id: &str) -> Result<ReleaseReceipt, LeaseError> {
-    Pool::open_for_release(pool, Some(lease_id))?.release_or_recover(lease_id)
+    release_prepared(pool, lease_id, None)
 }
 
 /// Fence a recovery candidate's Barge root before flushing. The caller keeps

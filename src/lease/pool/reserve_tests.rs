@@ -26,6 +26,18 @@ impl barge::Os for ScriptedSpace {
     }
 }
 
+fn return_fixture_slot(opened: Pool, leased: &Leased) -> Pool {
+    let path = opened.root.clone();
+    let storage = opened.storage.clone();
+    drop(opened);
+    let lease_id = &leased.grant.lease_id;
+    let size = managed::prepare_release(&path, lease_id, leased.hold.as_ref()).unwrap();
+    let mut opened = Pool::open_for_release(&path, Some(lease_id)).unwrap();
+    opened.storage = storage;
+    opened.release_or_recover(lease_id, Some(&size)).unwrap();
+    opened
+}
+
 #[test]
 fn removable_admission_reads_space_and_evicts_only_needed_ledger_roots() {
     const UUID: &str = "01234567-89ab-cdef-0123-456789abcdef";
@@ -70,7 +82,7 @@ fn removable_admission_reads_space_and_evicts_only_needed_ledger_roots() {
             .unwrap();
         let slot = opened.ledger.slots.last().unwrap();
         roots.push(slot.root.clone().unwrap());
-        opened.release_or_recover(&leased.grant.lease_id).unwrap();
+        opened = return_fixture_slot(opened, &leased);
         projects.push(project);
     }
 
@@ -83,7 +95,7 @@ fn removable_admission_reads_space_and_evicts_only_needed_ledger_roots() {
         assert_eq!(leased.grant.reused_slot, reused);
         assert_eq!(walks, [] as [PoolWalk; 0]);
         assert!(os.reads.lock().unwrap().is_empty());
-        opened.release_or_recover(&leased.grant.lease_id).unwrap();
+        opened = return_fixture_slot(opened, &leased);
     }
 
     storage.pin_in(None, &roots[1], "protected").unwrap();
@@ -103,7 +115,7 @@ fn removable_admission_reads_space_and_evicts_only_needed_ledger_roots() {
         ]
     );
     assert!(os.reads.lock().unwrap().is_empty());
-    opened.release_or_recover(&warm.grant.lease_id).unwrap();
+    opened = return_fixture_slot(opened, &warm);
     drop(warm);
 
     *os.reads.lock().unwrap() = [RESERVE - 1, RESERVE].into();
@@ -171,7 +183,9 @@ fn a_committed_rename_with_kept_trash_is_progress_for_the_reserve_loop() {
         deep = deep.join("d");
         fs::create_dir(&deep).unwrap();
     }
-    opened.release_or_recover(&victim.grant.lease_id).unwrap();
+    opened
+        .release_or_recover(&victim.grant.lease_id, None)
+        .unwrap();
     drop(victim);
 
     // Short until the rename moves the tree out of the way: the first read

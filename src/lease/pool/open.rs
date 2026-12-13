@@ -500,6 +500,7 @@ impl Pool {
         let mut pool = Self {
             lock: Some(lock),
             deferred_hold_drops: Vec::new(),
+            deferred_fences: Vec::new(),
             root,
             config,
             backing,
@@ -560,12 +561,9 @@ impl Pool {
                     })?;
                 }
                 other => {
-                    // Move any pre-acquired holds to `deferred_hold_drops`
-                    // before dropping `other`, so `barge::Hold::drop`'s sizing
-                    // walk never runs while `pool._lock` is held.
                     if let Some(pre) = other {
                         for rec in pre.recovered {
-                            pool.deferred_hold_drops.push(rec.hold);
+                            pool.deferred_fences.push(rec.hold);
                         }
                         if allow_retry {
                             return Ok(prelock::LockedOutcome::Retry);
@@ -615,6 +613,7 @@ impl Pool {
         Ok(Self {
             lock: None,
             deferred_hold_drops: Vec::new(),
+            deferred_fences: Vec::new(),
             deadline: Some(deadline),
             root,
             config,

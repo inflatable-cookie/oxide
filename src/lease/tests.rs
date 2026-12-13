@@ -297,6 +297,97 @@ fn fill(leased: &super::Leased, bytes: usize) {
     .unwrap();
 }
 
+fn release_lease(pool: &Path, leased: &super::Leased) -> Result<super::ReleaseReceipt, LeaseError> {
+    let id = &leased.grant.lease_id;
+    let size = managed::prepare_release(pool, id, leased.hold.as_ref());
+    managed::release_prepared(pool, id, size.as_ref())
+}
+
+#[test]
+fn slow_release_sizing_runs_before_the_admission_hold() {
+    use super::admission_cost::front;
+    use std::time::{Duration, Instant};
+
+    let fixture = Fixture::new("slow-release-sizing");
+    let pool = fixture.pool();
+    let project = fixture.dir("project");
+    let leased = managed::lease(request(&pool, &project, &project, "holder")).unwrap();
+    fill(&leased, 8192);
+    let id = &leased.grant.lease_id;
+    let control = pool.join(super::MANAGED_NAME);
+    drop(super::open_control_admission(&control, true).unwrap());
+    let probe = control.clone();
+    let pool_probe = pool.clone();
+    crate::storage::before_pool_measure(move || {
+        assert!(super::test_open_control_admission(&probe).is_ok());
+        assert!(fs::File::open(pool_probe.join("lock"))
+            .unwrap()
+            .try_lock()
+            .is_ok());
+        std::thread::sleep(Duration::from_millis(50));
+    });
+    let _tracking = front::track();
+    let size = managed::prepare_release(&pool, id, leased.hold.as_ref()).unwrap();
+    let started = Instant::now();
+    let file = super::test_open_control_admission(&control).unwrap();
+    let admission = crate::timing::AdmissionLock::acquired_for(file, started, &control);
+    managed::release_prepared(&pool, id, Some(&size)).unwrap();
+    drop(admission);
+
+    let samples = front::samples(&pool).unwrap();
+    assert_eq!(samples.len(), 1);
+    assert_eq!(samples[0].walks, 0);
+    assert!(
+        managed::snapshot(&pool).unwrap().slots[0]
+            .recorded
+            .unwrap()
+            .logical_bytes
+            >= 8192
+    );
+}
+
+#[test]
+fn release_discards_a_sample_when_the_slot_root_changes() {
+    let fixture = Fixture::new("stale-release-sizing");
+    let pool = fixture.pool();
+    let project = fixture.dir("project");
+    let leased = managed::lease(request(&pool, &project, &project, "holder")).unwrap();
+    let id = &leased.grant.lease_id;
+    let size = managed::prepare_release(&pool, id, leased.hold.as_ref()).unwrap();
+    let root = leased.grant.env.cargo_build_build_dir.parent().unwrap();
+    let marker = fs::read(root.join(".barge-root.json")).unwrap();
+    fs::rename(root, root.with_file_name("old-root")).unwrap();
+    fs::create_dir(root).unwrap();
+    fs::write(root.join(".barge-root.json"), marker).unwrap();
+
+    managed::release_prepared(&pool, id, Some(&size)).unwrap();
+    let snapshot = managed::snapshot(&pool).unwrap();
+    assert_eq!(snapshot.slots[0].state, SlotOccupancy::Idle);
+    assert_eq!(snapshot.slots[0].recorded, None);
+}
+
+#[test]
+fn opening_a_pool_reconciles_an_abandoned_hold_without_a_barge_activity_update() {
+    let fixture = Fixture::new("open-abandoned-without-sizing");
+    let pool = fixture.pool();
+    let project = fixture.dir("project");
+    let leased = managed::lease(request(&pool, &project, &project, "abandoned")).unwrap();
+    let root_id = leased.hold.as_ref().unwrap().root_id().to_owned();
+    drop(leased);
+    let activity = pool.join(format!("payload/slots/.barge/activity/{root_id}.json"));
+    let mut before: serde_json::Value =
+        serde_json::from_slice(&fs::read(&activity).unwrap()).unwrap();
+    before["last_used_unix_ms"] = serde_json::json!(1);
+    fs::write(&activity, serde_json::to_vec(&before).unwrap()).unwrap();
+
+    let (view, walks) = count_pool_walks(|| managed::prepare_pool(&pool).unwrap());
+    assert_eq!(view.slots[0].state, SlotOccupancy::Idle);
+    assert_eq!(view.slots[0].recorded, None);
+    assert_eq!(walks, [] as [PoolWalk; 0]);
+    let after: serde_json::Value = serde_json::from_slice(&fs::read(&activity).unwrap()).unwrap();
+    assert_eq!(after, before);
+}
+
 #[test]
 fn a_fresh_slot_is_a_barge_root_under_the_recorded_path() {
     let fixture = Fixture::new("fresh");
@@ -465,7 +556,7 @@ fn a_pinned_root_is_not_evicted_by_pressure() {
         managed::lease_measured(request(&pool, &other, &workspace, "idle-2")).expect("lease");
     fill(&idle, 5 << 20);
     let other_path = idle.grant.env.cargo_build_build_dir.clone();
-    managed::release(&pool, &idle.grant.lease_id).unwrap();
+    release_lease(&pool, &idle).unwrap();
     drop(idle);
     let admitted = managed::lease(request(&pool, &fixture.dir("next"), &workspace, "next"));
     assert!(admitted.is_ok(), "pressure can skip the oldest pinned root");
@@ -1044,7 +1135,7 @@ fn an_eviction_reports_a_trash_that_cannot_be_created_from_the_settle() {
     let project = fixture.dir("project");
     let leased = managed::lease(request(&pool, &project, &project, "first")).unwrap();
     let slot = leased.grant.slot_id.clone();
-    managed::release(&pool, &leased.grant.lease_id).unwrap();
+    release_lease(&pool, &leased).unwrap();
     let path = leased
         .grant
         .env
@@ -1237,7 +1328,7 @@ fn a_failed_trash_sweep_does_not_block_recorded_eviction() {
         .parent()
         .unwrap()
         .to_owned();
-    managed::release(&pool, &leased.grant.lease_id).unwrap();
+    release_lease(&pool, &leased).unwrap();
     drop(leased);
     managed::evict_idle_slot(&pool, &slot).unwrap();
     super::pool::fail_next_trash_sweep();
@@ -1258,7 +1349,7 @@ fn sweeping_owned_trash_does_not_resample_the_roots_bytes() {
     let project = fixture.dir("project");
     let leased = managed::lease(request(&pool, &project, &project, "first")).unwrap();
     fill(&leased, 8192);
-    managed::release(&pool, &leased.grant.lease_id).unwrap();
+    release_lease(&pool, &leased).unwrap();
     let path = leased
         .grant
         .env
@@ -1362,7 +1453,7 @@ fn admission_cost_and_protection_at_the_256_slot_ceiling() {
     if warm_us <= 2_000_000 {
         assert_eq!(warm_summary, None);
     }
-    managed::release(&pool, &warm.grant.lease_id).unwrap();
+    release_lease(&pool, &warm).unwrap();
     drop(warm);
 
     admission_cost::start_summary();
@@ -1501,7 +1592,7 @@ fn admission_release_and_status_only_walk_the_roots_they_need() {
             .unwrap()
             .to_path_buf();
         fs::write(path.join("artifact"), vec![0; 8192]).unwrap();
-        let (released, walks) = count_pool_walks(|| managed::release(&pool, &lease.grant.lease_id));
+        let (released, walks) = count_pool_walks(|| release_lease(&pool, &lease));
         assert!(!released.unwrap().replay);
         assert_eq!(walks, vec![PoolWalk::Measure(path.clone())]);
         roots.push(path);
@@ -1525,7 +1616,7 @@ fn admission_release_and_status_only_walk_the_roots_they_need() {
         count_pool_walks(|| managed::lease(request(&pool, &project, &workspace, "new")));
     let lease = lease.unwrap();
     assert_eq!(walks, vec![PoolWalk::Measure(roots[12].clone())]);
-    managed::release(&pool, &lease.grant.lease_id).unwrap();
+    release_lease(&pool, &lease).unwrap();
     drop(lease);
     assert_eq!(managed::snapshot(&pool).unwrap().recorded_slots, 33);
 
@@ -1553,7 +1644,7 @@ fn admission_release_and_status_only_walk_the_roots_they_need() {
     assert_eq!(settle_walks, vec![PoolWalk::Evict(victim.id)]);
     assert_eq!(settled.unwrap(), [] as [std::string::String; 0]);
     assert!(!roots[0].exists());
-    managed::release(&pool, &lease.grant.lease_id).unwrap();
+    release_lease(&pool, &lease).unwrap();
 
     let project = fixture.dir("project-12");
     let (warm, walks) =
@@ -2625,7 +2716,7 @@ fn a_failed_ledger_save_rolls_its_deferred_eviction_back() {
         .parent()
         .unwrap()
         .to_path_buf();
-    managed::release(&pool, &leased.grant.lease_id).unwrap();
+    release_lease(&pool, &leased).unwrap();
     drop(leased);
     let ledger = pool.join("ledger.json");
     let records = pool.join("oxide-managed/idle-evictions.json");
@@ -2673,7 +2764,7 @@ fn a_roll_forward_that_cannot_be_saved_removes_the_handoff_record() {
         .parent()
         .unwrap()
         .to_path_buf();
-    managed::release(&pool, &leased.grant.lease_id).unwrap();
+    release_lease(&pool, &leased).unwrap();
     drop(leased);
     // A crash between the decision and its ledger save, reproduced exactly:
     // the hand-off record is durable and the ledger still records the row.
@@ -2701,7 +2792,7 @@ fn a_slot_root_that_cannot_be_recorded_is_evicted_instead_of_orphaned() {
     let project = fixture.dir("project");
     let workspace = fixture.dir("workspace");
     let first = managed::lease(request(&pool, &project, &workspace, "first")).unwrap();
-    managed::release(&pool, &first.grant.lease_id).unwrap();
+    release_lease(&pool, &first).unwrap();
     drop(first);
     let roots = || fixture_storage(&pool).all_roots().unwrap().len();
     assert_eq!(roots(), 1);
@@ -2747,7 +2838,7 @@ fn a_corrupt_idle_eviction_list_is_quarantined_and_the_pool_keeps_working() {
         .parent()
         .unwrap()
         .to_path_buf();
-    managed::release(&pool, &leased.grant.lease_id).unwrap();
+    release_lease(&pool, &leased).unwrap();
     drop(leased);
     managed::evict_idle_slot(&pool, &slot).unwrap();
     let records = pool.join("oxide-managed/idle-evictions.json");
@@ -2767,7 +2858,7 @@ fn a_corrupt_idle_eviction_list_is_quarantined_and_the_pool_keeps_working() {
     assert!(root.is_dir(), "no deletion decision was read from it");
 
     let next = managed::lease(request(&pool, &project, &workspace, "second")).unwrap();
-    managed::release(&pool, &next.grant.lease_id).unwrap();
+    release_lease(&pool, &next).unwrap();
     assert_eq!(
         managed::settle_pending_evictions(&pool).unwrap(),
         [] as [std::string::String; 0]
@@ -2822,7 +2913,7 @@ fn a_settle_pass_checks_the_writer_generation_fence() {
         .parent()
         .unwrap()
         .to_path_buf();
-    managed::release(&pool, &leased.grant.lease_id).unwrap();
+    release_lease(&pool, &leased).unwrap();
     drop(leased);
     managed::evict_idle_slot(&pool, &slot).unwrap();
 
@@ -2870,7 +2961,7 @@ fn a_held_row_is_charged_without_a_walk_under_the_pool_lock() {
         vec![b'x'; 4096],
     )
     .unwrap();
-    managed::release(&pool, &idle.grant.lease_id).unwrap();
+    release_lease(&pool, &idle).unwrap();
     drop(idle);
     update_ledger(&pool, |ledger| {
         for slot in ledger["slots"].as_array_mut().unwrap() {
@@ -2926,12 +3017,12 @@ fn idle_reuse_skips_barge_held_slot_and_surfaces_barge_held_when_none_is_free() 
     // Create two idle slots and bind both to the same `(project, profile)`.
     let first = managed::lease(request(&pool, &project, &workspace, "first")).unwrap();
     let first_id = first.grant.slot_id.clone();
-    managed::release(&pool, &first.grant.lease_id).unwrap();
+    release_lease(&pool, &first).unwrap();
     drop(first);
 
     let second = managed::lease(request(&pool, &other_project, &workspace, "second")).unwrap();
     let second_id = second.grant.slot_id.clone();
-    managed::release(&pool, &second.grant.lease_id).unwrap();
+    release_lease(&pool, &second).unwrap();
     drop(second);
     assert_ne!(first_id, second_id);
 
@@ -2961,7 +3052,7 @@ fn idle_reuse_skips_barge_held_slot_and_surfaces_barge_held_when_none_is_free() 
 
     // Hold the second slot's Barge root too after releasing it: now all idle
     // compatible slots for this project are Barge-held, so lease returns BargeHeld.
-    managed::release(&pool, &reused.grant.lease_id).unwrap();
+    release_lease(&pool, &reused).unwrap();
     drop(reused);
     let external_hold_second = storage
         .try_hold(&second_root)
@@ -3088,7 +3179,7 @@ fn under_lock_accounting_does_not_scale_with_inventory_entries() {
         assert_eq!(warm_breakdown.inventory_listings, 0);
         assert_eq!(warm_breakdown.entry_stats, 0);
         assert_eq!(warm_breakdown.ledger_reads, 1);
-        managed::release(&pool, &warm.grant.lease_id).unwrap();
+        release_lease(&pool, &warm).unwrap();
         drop(warm);
 
         let new_started = std::time::Instant::now();
@@ -3116,9 +3207,9 @@ fn under_lock_accounting_does_not_scale_with_inventory_entries() {
             "{slot_count} slots: warm lock {warm_lock_us} µs (wall {warm_wall:?}, breakdown {warm_breakdown:?}), new lock {new_lock_us} µs (wall {new_wall:?}, breakdown {new_breakdown:?}), status: {status_line}"
         ));
 
-        managed::release(&pool, &fresh.grant.lease_id).unwrap();
+        release_lease(&pool, &fresh).unwrap();
         drop(fresh);
-        managed::release(&pool, &active.grant.lease_id).unwrap();
+        release_lease(&pool, &active).unwrap();
         drop(active);
         let _ = managed::settle_pending_evictions(&pool).unwrap();
     }
@@ -3143,7 +3234,7 @@ fn concurrent_inventory_change_between_prelock_and_lock_retries_without_stale_ad
         let project = fixture.dir("project");
         let workspace = fixture.dir("workspace");
         let first = managed::lease(request(&pool, &project, &workspace, "first")).unwrap();
-        managed::release(&pool, &first.grant.lease_id).unwrap();
+        release_lease(&pool, &first).unwrap();
         drop(first);
 
         let pool_for_hook = pool.clone();
@@ -3160,7 +3251,7 @@ fn concurrent_inventory_change_between_prelock_and_lock_retries_without_stale_ad
             leased.grant.incarnation, "2",
             "re-check must retry and grant the current incarnation, never the stale one"
         );
-        managed::release(&pool, &leased.grant.lease_id).unwrap();
+        release_lease(&pool, &leased).unwrap();
         drop(leased);
     }
 
@@ -3222,7 +3313,7 @@ fn concurrent_inventory_change_between_prelock_and_lock_retries_without_stale_ad
                 .any(|slot| slot.slot_id == second_oldest_slot.to_string()),
             "next eligible LRU slot {second_oldest_slot} should be retired instead"
         );
-        managed::release(&pool, &admitted.grant.lease_id).unwrap();
+        release_lease(&pool, &admitted).unwrap();
         drop(admitted);
         let _ = managed::settle_pending_evictions(&pool).unwrap();
     }
@@ -3307,7 +3398,7 @@ fn retry_exhaustion_falls_back_cleanly_without_self_contending_hold() {
     let project = fixture.dir("project");
     let workspace = fixture.dir("workspace");
     let first = managed::lease(request(&pool, &project, &workspace, "first")).unwrap();
-    managed::release(&pool, &first.grant.lease_id).unwrap();
+    release_lease(&pool, &first).unwrap();
     drop(first);
 
     // Bump incarnation on every pre-lock attempt so all bounded retries fail
@@ -3334,7 +3425,7 @@ fn retry_exhaustion_falls_back_cleanly_without_self_contending_hold() {
         breakdown.fallbacks, 1,
         "exhausted retries must record the explicit fallback: {breakdown:?}"
     );
-    managed::release(&pool, &leased.grant.lease_id).unwrap();
+    release_lease(&pool, &leased).unwrap();
     drop(leased);
 }
 
@@ -3408,9 +3499,9 @@ fn fresh_admission_at_ceiling_records_idle_and_recovered_sizes_without_locked_wa
     });
     assert!(walks.is_empty(), "{walks:?}");
 
-    managed::release(&pool, &second.grant.lease_id).unwrap();
+    release_lease(&pool, &second).unwrap();
     drop(second);
-    managed::release(&pool, &first.grant.lease_id).unwrap();
+    release_lease(&pool, &first).unwrap();
     drop(first);
     let _ = managed::settle_pending_evictions(&pool).unwrap();
 }
@@ -3421,7 +3512,7 @@ fn a_barge_writer_cannot_change_a_root_between_measurement_and_size_commit() {
     let pool = fixture.pool();
     let workspace = fixture.dir("workspace");
     let idle = managed::lease(request(&pool, &fixture.dir("old"), &workspace, "old")).unwrap();
-    managed::release(&pool, &idle.grant.lease_id).unwrap();
+    release_lease(&pool, &idle).unwrap();
     drop(idle);
 
     let expected_size = managed::snapshot(&pool).unwrap().recorded_total.unwrap();
@@ -3456,7 +3547,7 @@ fn a_barge_writer_cannot_change_a_root_between_measurement_and_size_commit() {
         managed::snapshot(&pool).unwrap().recorded_total,
         Some(expected_size)
     );
-    managed::release(&pool, &leased.grant.lease_id).unwrap();
+    release_lease(&pool, &leased).unwrap();
 }
 
 #[test]
@@ -3466,7 +3557,7 @@ fn fresh_admission_remeasures_after_the_slot_lease_changes() {
     let workspace = fixture.dir("workspace");
     let old_project = fixture.dir("old");
     let idle = managed::lease(request(&pool, &old_project, &workspace, "old")).unwrap();
-    managed::release(&pool, &idle.grant.lease_id).unwrap();
+    release_lease(&pool, &idle).unwrap();
     drop(idle);
     let storage = fixture_storage(&pool);
     let root = storage.area().list_without_bytes().unwrap().roots.remove(0);
@@ -3565,7 +3656,7 @@ fn a_warm_mismatch_after_retries_releases_its_hold_before_readmission() {
     let workspace = fixture.dir("workspace");
     let first = managed::lease(request(&pool, &project, &workspace, "first")).unwrap();
     let slot_id = first.grant.slot_id.clone();
-    managed::release(&pool, &first.grant.lease_id).unwrap();
+    release_lease(&pool, &first).unwrap();
     drop(first);
 
     let next = request(&pool, &project, &workspace, "second");
@@ -3576,5 +3667,5 @@ fn a_warm_mismatch_after_retries_releases_its_hold_before_readmission() {
     let leased = managed::lease(next).unwrap();
     assert!(leased.grant.reused_slot);
     assert_eq!(leased.grant.slot_id, slot_id);
-    managed::release(&pool, &leased.grant.lease_id).unwrap();
+    release_lease(&pool, &leased).unwrap();
 }

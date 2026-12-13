@@ -1,10 +1,9 @@
 //! Recovery and cleanup: abandoned holds, legacy adoption, idle eviction and the release path.
 
 use super::{
-    admission_cost, current_uid, fs, legacy_root_id, observed_size, pending, prelock,
-    validate_lease_id, BTreeMap, Duration, Evicted, Instant, LeaseError, MetadataExt, Path,
-    PathBuf, Phase, Pool, ReleaseReceipt, SlotOccupancy, SlotPersistState, SlotRecord,
-    LEASE_VERSION, LEGACY_ADOPTION_BATCH, RELEASE_WALK_MAX_ELAPSED_MS,
+    admission_cost, current_uid, fs, legacy_root_id, pending, prelock, validate_lease_id, BTreeMap,
+    Evicted, LeaseError, MetadataExt, Path, PathBuf, Phase, Pool, ReleaseReceipt, SlotOccupancy,
+    SlotPersistState, SlotRecord, LEASE_VERSION, LEGACY_ADOPTION_BATCH,
 };
 
 #[cfg(test)]
@@ -99,6 +98,7 @@ impl Pool {
             return Ok(prelock::LockedOutcome::Done(()));
         }
         let mut changed = false;
+        let payload = self.backing.payload_root();
         for rec in recovered {
             if let Some(slot) = self.ledger.slots.iter_mut().find(|slot| {
                 slot.id == rec.slot_id
@@ -107,7 +107,11 @@ impl Pool {
                     && slot.owned
                     && releasing != slot.lease_id.as_deref()
                     && slot.lease_id == rec.lease_id
+                    && slot.dir == rec.dir
                     && slot.root.as_deref() == Some(rec.root_id.as_str())
+                    && prelock::slot_path_under(payload, slot.id, slot.dir.as_deref()).is_ok_and(
+                        |path| prelock::size_root_identity(slot, &path) == Some(rec.hold.identity),
+                    )
             }) {
                 slot.state = SlotPersistState::Idle;
                 slot.lease_id = None;
@@ -116,9 +120,7 @@ impl Pool {
                 slot.owned = true;
                 changed = true;
             }
-            // Drop the Barge hold only after the pool lock releases so
-            // `barge::Hold::drop`'s sizing walk never runs under the pool lock.
-            self.deferred_hold_drops.push(rec.hold);
+            self.deferred_fences.push(rec.hold);
         }
 
         let mut newly_abandoned = Vec::new();
@@ -150,6 +152,7 @@ impl Pool {
             ) {
                 newly_abandoned.push((
                     slot.id,
+                    path,
                     slot.area_folder().map(str::to_owned),
                     root_id.to_owned(),
                 ));
@@ -163,18 +166,17 @@ impl Pool {
             if allow_retry {
                 return Ok(prelock::LockedOutcome::Retry);
             }
-            if let Some(storage) = self.storage.clone() {
-                for (slot_id, folder, root_id) in newly_abandoned {
-                    if let Ok(Some(hold)) = storage.try_hold_in(folder.as_deref(), &root_id) {
-                        self.deferred_hold_drops.push(hold);
-                        if let Some(slot) = self.slot_mut(slot_id) {
-                            slot.state = SlotPersistState::Idle;
-                            slot.lease_id = None;
-                            slot.recorded = None;
-                            slot.hold_intent = None;
-                            slot.owned = true;
-                            changed = true;
-                        }
+            for (slot_id, path, folder, root_id) in newly_abandoned {
+                if let Some(hold) =
+                    crate::storage::try_slot_fence(&path, folder.as_deref(), &root_id)
+                {
+                    self.deferred_fences.push(hold);
+                    if let Some(slot) = self.slot_mut(slot_id) {
+                        slot.state = SlotPersistState::Idle;
+                        slot.lease_id = None;
+                        slot.recorded = None;
+                        slot.hold_intent = None;
+                        changed = true;
                     }
                 }
             }
@@ -200,9 +202,6 @@ impl Pool {
         if !self.config.reconciles_abandoned_holds() {
             return Ok(());
         }
-        let Some(storage) = self.storage.clone() else {
-            return Ok(());
-        };
         let mut candidates = Vec::new();
         for slot in &self.ledger.slots {
             if slot.state != SlotPersistState::Held || releasing == slot.lease_id.as_deref() {
@@ -225,15 +224,16 @@ impl Pool {
             if matches!(crate::storage::slot_hold_is_locked(&path, root), Ok(false)) {
                 candidates.push((
                     slot.id,
+                    path,
                     slot.area_folder().map(str::to_owned),
                     root.to_owned(),
                 ));
             }
         }
         let mut changed = false;
-        for (slot_id, folder, root) in candidates {
-            if let Ok(Some(hold)) = storage.try_hold_in(folder.as_deref(), &root) {
-                self.deferred_hold_drops.push(hold);
+        for (slot_id, path, folder, root) in candidates {
+            if let Some(hold) = crate::storage::try_slot_fence(&path, folder.as_deref(), &root) {
+                self.deferred_fences.push(hold);
                 if let Some(slot) = self.slot_mut(slot_id) {
                     slot.state = SlotPersistState::Idle;
                     slot.lease_id = None;
@@ -515,6 +515,7 @@ impl Pool {
     pub(super) fn release_or_recover(
         &mut self,
         lease_id: &str,
+        prepared: Option<&super::managed::PreparedRelease<'_>>,
     ) -> Result<ReleaseReceipt, LeaseError> {
         validate_lease_id(lease_id)?;
         let Some(index) = self.ledger.slots.iter().position(|slot| {
@@ -542,15 +543,12 @@ impl Pool {
         // returns without writing, so read-only use never migrates.
         self.ensure_capacity_policy()?;
         self.next_rank()?;
-        let recorded = crate::release_trace::phase("release walk", || {
-            let slot = &self.ledger.slots[index];
-            self.slot_path(slot.id).ok().and_then(|path| {
-                observed_size(
-                    slot,
-                    &path,
-                    Instant::now() + Duration::from_millis(RELEASE_WALK_MAX_ELAPSED_MS),
-                )
-            })
+        let recorded = prepared.and_then(|prepared| {
+            prepared.record_if_current(
+                &self.config,
+                &self.ledger.slots[index],
+                self.backing.payload_root(),
+            )
         });
         self.ledger.slots[index].state = SlotPersistState::Idle;
         self.ledger.slots[index].lease_id = None;

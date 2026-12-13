@@ -209,9 +209,10 @@ refusal diagnosis are prepared before taking the pool lock. Under the pool lock,
 Oxide re-validates only the affected slot identities, ledger rows, and O(1)
 single-slot hold/pin/marker checks; any concurrent change (including a config
 change) drops the pool lock before releasing unused holds or discarding unused
-roots and retries up to a fixed bound before falling back. Barge holds dropped
-during recovery are also released after the pool lock drops so
-`barge::Hold::drop`'s sizing walk never holds the pool lock. Fresh-slot admission
+roots and retries up to a fixed bound before falling back. Abandoned-hold
+reconciliation and idle sizing fence the Barge lock inode for a
+verified root. Closing these temporary fences skips Barge's advisory activity
+update and its recursive walk. Slot writers still hold a Barge grant. Fresh-slot admission
 also measures idle roots without a recorded size outside the pool lock, under
 their Barge holds or after establishing that a plain legacy directory's
 Oxide holder is absent. This includes roots being recovered from a crash. Oxide
@@ -333,7 +334,11 @@ reports a capacity refusal.
 ### Recorded per-slot accounting
 
 A size belongs to the lease generation that observed it. A new grant clears the
-old observation. Release samples only the closing root, and new-slot admission
+old observation. Release samples only the closing root while the command still
+holds it, before taking the pool or admission lock. The locked return checks the
+store, lease generation and root identity before publishing the observation. A
+stale, incomplete or unfenced sample leaves the size unknown, as does automatic
+crash recovery. New-slot admission
 samples only idle rows without a current record (under one continuous exclusive
 Barge hold per walk, with timeout escalation in
 `oxide-managed/sizing/<slot_id>.json` and zero byte counts carried across

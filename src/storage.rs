@@ -643,15 +643,28 @@ thread_local! {
     static POOL_WALKS: std::cell::RefCell<Option<Vec<PoolWalk>>> = const {
         std::cell::RefCell::new(None)
     };
+    static BEFORE_MEASURE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const {
+        std::cell::RefCell::new(None)
+    };
 }
 
 #[cfg(test)]
 pub(crate) fn observe_pool_walk(walk: PoolWalk) {
+    if matches!(walk, PoolWalk::Measure(_)) {
+        if let Some(hook) = BEFORE_MEASURE.with_borrow_mut(Option::take) {
+            hook();
+        }
+    }
     POOL_WALKS.with_borrow_mut(|walks| {
         if let Some(walks) = walks {
             walks.push(walk);
         }
     });
+}
+
+#[cfg(test)]
+pub(crate) fn before_pool_measure(hook: impl FnOnce() + 'static) {
+    BEFORE_MEASURE.with_borrow_mut(|slot| assert!(slot.replace(Box::new(hook)).is_none()));
 }
 
 #[cfg(test)]
@@ -1418,8 +1431,9 @@ fn verify_slot_marker_in(
     if !valid_barge_root_id(id) {
         return Err(());
     }
-    let leaf = CString::new(path.file_name().and_then(OsStr::to_str).ok_or(())?).map_err(|_| ())?;
-    let root = open_directory_at(parent.as_fd(), &leaf)
+    let leaf = path.file_name().and_then(OsStr::to_str).ok_or(())?;
+    let name = CString::new(leaf).map_err(|_| ())?;
+    let root = open_directory_at(parent.as_fd(), &name)
         .map(File::from)
         .map_err(|_| ())?;
     let marker = read_barge_record_json(&root, c".barge-root.json").map_err(|_| ())?;
@@ -1427,7 +1441,20 @@ fn verify_slot_marker_in(
         || format!("{NAMESPACE}/{POOL_AREA}"),
         |folder| format!("{NAMESPACE}/{POOL_AREA}-{}", slug(folder)),
     );
-    if marker["id"].as_str() != Some(id) || marker["area"].as_str() != Some(area.as_str()) {
+    // Match the pinned Barge marker formats and folder binding when opening
+    // a known path without a Barge directory scan.
+    let label = marker["label"].as_str().ok_or(())?;
+    let names_folder = match marker["schema"].as_str() {
+        Some("barge.root/1") => marker["folder"].is_null() && leaf == format!("{label}-{id}"),
+        Some("barge.root/2") => marker["folder"].as_str() == Some(leaf),
+        _ => false,
+    };
+    if !names_folder
+        || marker["id"].as_str() != Some(id)
+        || marker["area"].as_str() != Some(area.as_str())
+        || marker["created_unix_ms"].as_u64().is_none()
+        || (!marker["expires_unix_ms"].is_null() && marker["expires_unix_ms"].as_u64().is_none())
+    {
         return Err(());
     }
     Ok(root)
@@ -1450,8 +1477,14 @@ pub(crate) fn slot_root_identity(
     })
 }
 
-#[allow(unsafe_code, reason = "Inspects or acquires a lock using libc")]
-fn slot_hold_is_locked_in(parent: &std::fs::File, id: &str) -> Result<bool, ()> {
+enum SlotLock {
+    Missing,
+    Busy,
+    Exclusive(std::fs::File),
+}
+
+#[allow(unsafe_code, reason = "Opens and locks the Barge lock inode")]
+fn try_slot_lock(parent: &std::fs::File, id: &str, create: bool) -> Result<SlotLock, ()> {
     use crate::fs_util::open_directory_at;
     use std::ffi::CString;
     use std::fs::File;
@@ -1465,28 +1498,36 @@ fn slot_hold_is_locked_in(parent: &std::fs::File, id: &str) -> Result<bool, ()> 
         .and_then(|barge| open_directory_at(barge.as_fd(), c"locks"))
     {
         Ok(dir) => File::from(dir),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(SlotLock::Missing),
         Err(_) => return Err(()),
     };
     let lock_name = CString::new(format!("{id}.lock")).map_err(|_| ())?;
-    // SAFETY: the held directory and C string are live for the call.
-    let fd = unsafe {
-        libc::openat(
-            locks_dir.as_raw_fd(),
-            lock_name.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
-        )
-    };
-    if fd < 0 {
-        let error = std::io::Error::last_os_error();
-        return if error.kind() == std::io::ErrorKind::NotFound {
-            Ok(false)
+    let open_lock = |create| {
+        let access = if create {
+            libc::O_RDWR | libc::O_CREAT
         } else {
-            Err(())
+            libc::O_RDONLY
         };
-    }
-    // SAFETY: openat returned a new descriptor, now owned by File.
-    let file = unsafe { File::from_raw_fd(fd) };
+        // SAFETY: the held directory and C string are live for the call.
+        let fd = unsafe {
+            libc::openat(
+                locks_dir.as_raw_fd(),
+                lock_name.as_ptr(),
+                access | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+                0o600_i32,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: openat returned a new descriptor, now owned by File.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    };
+    let file = match open_lock(create) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(SlotLock::Missing),
+        Err(_) => return Err(()),
+    };
     let metadata = file.metadata().map_err(|_| ())?;
     // SAFETY: geteuid is infallible and needs no arguments.
     if !metadata.is_file()
@@ -1495,14 +1536,69 @@ fn slot_hold_is_locked_in(parent: &std::fs::File, id: &str) -> Result<bool, ()> 
     {
         return Err(());
     }
-    // SAFETY: file stays open for the non-blocking flock probe and drops immediately.
+    // SAFETY: file stays open for the non-blocking flock.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        Ok(false)
+        // Eviction can unlink the lock between open and flock. Refuse a
+        // descriptor that no longer names the lock in the area.
+        let current = open_lock(false)
+            .and_then(|file| file.metadata())
+            .map_err(|_| ())?;
+        if (current.dev(), current.ino()) != (metadata.dev(), metadata.ino()) {
+            return Err(());
+        }
+        Ok(SlotLock::Exclusive(file))
     } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK) {
-        Ok(true)
+        Ok(SlotLock::Busy)
     } else {
         Err(())
     }
+}
+
+fn slot_hold_is_locked_in(parent: &std::fs::File, id: &str) -> Result<bool, ()> {
+    Ok(matches!(try_slot_lock(parent, id, false)?, SlotLock::Busy))
+}
+
+/// An exclusive fence on a known Barge root for read-only accounting or
+/// reconciling a dead writer. Closing it has no Barge activity or sizing work.
+/// Actual slot writers always take Barge's owning hold.
+pub(crate) struct SlotFence {
+    _lock: std::fs::File,
+    pub(crate) identity: (u64, u64),
+}
+
+pub(crate) fn try_slot_fence(path: &Path, folder: Option<&str>, id: &str) -> Option<SlotFence> {
+    use std::os::unix::fs::MetadataExt;
+
+    admission_cost::counted_entry_stat(1);
+    let parent = open_root_parent_dir(path).ok()?;
+    let identity = || {
+        let metadata = verify_slot_marker_in(&parent, path, folder, id)
+            .ok()?
+            .metadata()
+            .ok()?;
+        (metadata.dev() == parent.metadata().ok()?.dev())
+            .then_some((metadata.dev(), metadata.ino()))
+    };
+    let lock = match try_slot_lock(&parent, id, false).ok()? {
+        SlotLock::Exclusive(lock) => lock,
+        SlotLock::Busy => return None,
+        SlotLock::Missing => {
+            // Barge creates the lock lazily. Match its open for a positively
+            // identified root that has never had a lock, including adoptions.
+            let before = identity()?;
+            let SlotLock::Exclusive(lock) = try_slot_lock(&parent, id, true).ok()? else {
+                return None;
+            };
+            return (identity() == Some(before)).then_some(SlotFence {
+                _lock: lock,
+                identity: before,
+            });
+        }
+    };
+    Some(SlotFence {
+        _lock: lock,
+        identity: identity()?,
+    })
 }
 
 /// Probe one known slot's Barge hold lock without listing the area.
