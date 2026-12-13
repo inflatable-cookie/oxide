@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+## [0.9.8] - 2026-12-13
+
+### Added
+- Add `oxide clean --slots` (`--dry-run` to preview), which retires this checkout's idle slots that no other checkout has used, through the existing idle eviction; shared slots, held slots and Barge-held slots are kept with the reason.
+
+### Changed
+- Wait for a compatible busy slot before starting a cold local build that would block on the checkout's Cargo artifact lock. Leased tests can still run alongside the build.
+- `oxide pool describe --json` checks the drive the way a build's selection does: the mount root, the volume UUID, `Binding::open` and writability. It no longer runs `diskutil` on every call, which took about 450 ms of the command's time. The APFS container and role recheck registration makes is available as `oxide pool describe --json --verify-container`. The JSON schema `oxide.pool.describe/1` is unchanged.
+
+### Fixed
+- Wait for a busy checkout build's slot only when its active Cargo graph matches, and give distinct package selections their own warm slots when they publish checkout outputs.
+- Fix `oxide clean --slots` to read a registered removable pool as well as the internal one, so the checkout's own removable slots are retired or reported with a reason, and to stop listing slots no record ties to the checkout. A freshly registered removable pool's control directory is now created owner-only, so it opens on the first use.
+- Keep slot sizing outside the admission lock so slow disk walks no longer block other Oxide commands.
+- Tests now prefer a compatible slot with newer matching build dependencies over a stale slot that ran the exact test selection.
+
 ## [0.9.7] - 2026-12-13
 
 ### Added
