@@ -304,6 +304,60 @@ pub(crate) struct Artifacts {
     locks: Vec<Artifact>,
 }
 
+/// A modelled local build's final output members relative to checkout/target.
+/// Kept separately from compatibility: Cargo's implicit host target and an
+/// explicit host triple can have the same key and different output members.
+#[derive(Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+pub(crate) struct CheckoutArtifacts(Vec<String>);
+
+impl CheckoutArtifacts {
+    pub(crate) fn resolve(
+        invocation: &cli::Invocation,
+        graph: Option<&graph::Graph>,
+    ) -> Option<Self> {
+        if !matches!(invocation.command.as_str(), "build" | "run")
+            || !invocation.declared_outputs.is_empty()
+            || !invocation.artifacts.is_empty()
+            || invocation.glibc.is_some()
+            || ["--artifact-dir", "--out-dir"]
+                .iter()
+                .any(|flag| cli::flag_value_os(&invocation.cargo_args, flag).is_some())
+        {
+            return None;
+        }
+        let targets = match graph {
+            Some(graph) => graph.targets.clone(),
+            None => graph::cargo_targets(&invocation.cargo_args, &std::env::current_dir().ok()?)?,
+        };
+        let profile = layout::cargo_profile_directory(
+            &invocation.command,
+            invocation.profile,
+            invocation.explicit_profile,
+        );
+        if targets.is_empty() {
+            return Some(Self(vec![profile.to_owned()]));
+        }
+        let mut members = Vec::new();
+        for target in targets {
+            let name = artifact_target_member(&target)?;
+            members.push(format!("{name}/{profile}"));
+        }
+        members.sort_unstable();
+        members.dedup();
+        Some(Self(members))
+    }
+}
+
+fn artifact_target_member(target: &str) -> Option<&str> {
+    let path = Path::new(target);
+    let name = if path.extension().is_some_and(|ext| ext == "json") {
+        path.file_stem()?.to_str()?
+    } else {
+        target
+    };
+    (name != "host-tuple" && layout::plain_triple(name)).then_some(name)
+}
+
 impl Artifacts {
     pub(crate) fn before_spawn(
         checkout: &Path,
@@ -330,15 +384,7 @@ impl Artifacts {
         let mut dirs: Vec<_> = targets
             .iter()
             .take(layout::MAX_MEMBERS)
-            .filter_map(|target| {
-                let path = Path::new(target);
-                let name = if path.extension().is_some_and(|ext| ext == "json") {
-                    path.file_stem()?.to_str()?
-                } else {
-                    target
-                };
-                (name != "host-tuple" && layout::plain_triple(name)).then(|| root.join(name))
-            })
+            .filter_map(|target| artifact_target_member(target).map(|name| root.join(name)))
             .collect();
         // Cargo creates the host layout before any explicit target layouts,
         // even when the command requested only cross targets.

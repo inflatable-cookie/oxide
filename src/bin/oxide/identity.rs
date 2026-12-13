@@ -13,6 +13,8 @@ const BACKEND: &str = "default";
 /// Everything that selects a warm slot for one command.
 pub struct SlotKey {
     pub graph: Option<crate::graph::Graph>,
+    /// Advisory local artifact publication, independent of compatibility.
+    pub(crate) checkout_artifacts: Option<crate::cargo_lock::CheckoutArtifacts>,
     /// Canonical workspace root of this checkout.
     pub checkout: PathBuf,
     /// Digest of the inferred repository identity.
@@ -85,6 +87,7 @@ impl SlotKey {
         }
         Ok(Self {
             graph: None,
+            checkout_artifacts: None,
             checkout,
             identity,
             compatibility,

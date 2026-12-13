@@ -845,7 +845,7 @@ fn run_invocation_inner(
         temp_warning,
         permanent_fallback,
     };
-    let custody = ProgramCustody {
+    let mut custody = ProgramCustody {
         store: &prepared.store,
         held,
         origin,
@@ -884,6 +884,7 @@ fn run_invocation_inner(
         {
             // Unconverted runs with slot-owned temp also keep their lease
             // until the last writer to that directory has exited.
+            custody.held.finish_artifact_publication();
             let manifest = target.manifest.clone();
             print_summary(&summary, None);
             if keep_lease {
@@ -1091,6 +1092,7 @@ fn prepare_invocation(
         &incremental_key,
     ));
     key.graph = crate::graph::Graph::resolve(invocation, &checkout, &recipe);
+    key.checkout_artifacts = cargo_lock::CheckoutArtifacts::resolve(invocation, key.graph.as_ref());
     if budget::admission_expired() {
         return Ok(Step::Exit(stop_for_admission(budget::Lease::Released)));
     }

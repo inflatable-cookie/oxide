@@ -342,8 +342,16 @@ both paths.
    slots before falling back to a new slot or cap replacement. A freshness
    probe whose package-cache lock wait ends at its lock deadline is the
    exception: it ends the command with the lock report (see [Cargo's package-cache lock](#cargos-package-cache-lock)).
-3. A new slot, within the caps and the soft budget.
-4. Otherwise wait in FIFO order among unblocked commands (commands blocked on a
+3. For a local `build` or the build phase of `run` publishing the same
+   checkout artifact directories (profile and target), wait for a compatible
+   slot in this checkout whose current lease also publishes there. Prefer a
+   slot with a recent graph matching the manifest and features, then use
+   recency. The wait names the slot. At expiry, resume ordinary slot
+   selection. A budgeted command spends at most half its remaining admission
+   window on this preference, leaving the rest for fallback. An unbudgeted
+   command waits up to 120 seconds.
+4. A new slot, within the caps and the soft budget.
+5. Otherwise wait in FIFO order among unblocked commands (commands blocked on a
    per-checkout or per-slot wait step aside so unrelated checkouts do not
    head-of-line block), or evict an idle slot of the project.
 
@@ -356,11 +364,13 @@ hold, and freshness gate still decide whether Oxide can use one.
 - **Second-slot rule:** a busy slot of the same key in the same checkout — or a
   ledger-idle slot whose Barge root hold is still held by another process (for
   example, a lingering child that kept the inherited descriptor) — is never
-  reused, released, evicted or relabelled. The command takes another idle
-  compatible slot or a new one. Commands that publish checkout outputs share
-  `<workspace>/target`, and the latest final artifact wins. Cargo can serialize
-  compiles in different slots at its [artifact-directory lock](#cargos-artifact-directory-lock).
-  Each slot used to run tests has its own final binaries.
+  reused, released, evicted or relabelled while held. The artifact-writer wait
+  uses the ordinary idle grant once the slot is free. A lease-bound advisory
+  marker identifies the active writer. Commands without that marker follow
+  ordinary admission. This includes remote runs, explicit output declarations,
+  cross builds through zigbuild, and tests.
+  Leased tests can compile and run in parallel with checkout builds because
+  they publish their binaries into their own slot.
 - **Caps:** a project holds at most 12 slots (`PROJECT_SLOT_CAP`). At the cap,
   Oxide first reuses an eligible idle compatible slot from another checkout
   (preferring orphaned checkouts, then LRU live checkouts); only when no
@@ -379,10 +389,11 @@ hold, and freshness gate still decide whether Oxide can use one.
 - **Waiting:** unblocked waiters competing for the host-wide active-build limit
   wait in strict FIFO order. Waiters blocked only on a per-checkout or per-slot
   condition (a checkout clean barrier, project cap, uncertain interrupted slot,
-  Barge-held slot, or capacity with a busy checkout slot) keep their ticket
+  Barge-held slot, checkout artifact writer, or capacity with a busy checkout
+  slot) keep their ticket
   without head-of-line blocking unrelated checkouts behind them when active
   builds are below the host limit. A waiting command prints `oxide: waiting for …`
-  (naming the Barge-held slot when waiting on another process's Barge hold). A
+  (naming the artifact writer's or Barge-held slot when applicable). A
   changed reason is printed up to eight times, then one notice says later changes
   are omitted. Ctrl-C cancels with exit 130. Do not kill a waiting command or
   fall back to `cargo`. Wait totals use a monotonic clock and are attributed to

@@ -166,7 +166,7 @@ fn oxide_in(root: &Path, app: &Path, args: &[&str]) -> (String, String) {
 fn summary_slot(stderr: &str) -> &str {
     let line = stderr
         .lines()
-        .find(|line| line.starts_with("oxide: ") && line.contains(" slot "))
+        .find(|line| line.starts_with("oxide: ") && line.contains(" · slot "))
         .unwrap_or_else(|| panic!("no summary line in: {stderr}"));
     line.split(" slot ")
         .nth(1)
@@ -219,6 +219,110 @@ fn test_after_a_build_of_test_units_keeps_its_own_slot() {
 }
 
 #[test]
+fn checkout_build_waits_for_the_busy_slot_while_a_test_runs_in_its_own_slot() {
+    let scratch = Scratch::new("busy-checkout-slot");
+    let root = scratch.path();
+    let app = warm_reuse_app(root);
+    fs::create_dir(app.join("src/bin")).unwrap();
+    fs::write(app.join("src/bin/peer.rs"), "fn main() {}").unwrap();
+    let gate = r#"
+fn hold(name: &str) {
+    let root = std::path::PathBuf::from(std::env::var_os("FIXTURE_GATE").unwrap());
+    std::fs::write(root.join(format!("{name}.ready")), "").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(80);
+    while !root.join(format!("{name}.release")).exists() {
+        assert!(std::time::Instant::now() < deadline, "{name} was never released");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+"#;
+    fs::write(
+        app.join("build.rs"),
+        format!(
+            r#"{gate}
+fn main() {{
+    println!("cargo:rerun-if-env-changed=HOLD_FIXTURE_BUILD");
+    if std::env::var_os("HOLD_FIXTURE_BUILD").is_some() {{ hold("build"); }}
+}}"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        app.join("tests/own_binary.rs"),
+        format!(
+            r#"{gate}
+#[test]
+fn owns_test_binary() {{
+    let binary = env!("CARGO_BIN_EXE_fixture");
+    assert!(binary.contains("/test-target/"), "{{binary}}");
+    assert!(std::path::Path::new(binary).is_file());
+    hold("test");
+}}"#
+        ),
+    )
+    .unwrap();
+
+    let start = |args: &[&str], log: &Path, hold: bool| {
+        let mut command = oxide_command(root, &app);
+        if hold {
+            command.env("HOLD_FIXTURE_BUILD", "1");
+        }
+        command
+            .env("OXIDE_MAX_ACTIVE", "2")
+            .env("FIXTURE_GATE", root)
+            .arg(args[0])
+            .args(["--admission-budget", "80s", "--execution-budget", "90s"])
+            .args(&args[1..])
+            .arg("--offline")
+            .stderr(Stdio::from(fs::File::create(log).unwrap()))
+            .spawn()
+            .unwrap()
+    };
+    let build_log = root.join("build.stderr");
+    let peer_log = root.join("peer.stderr");
+    let test_log = root.join("test.stderr");
+    let mut build = start(&["build", "--bin", "fixture"], &build_log, true);
+    let build_ready =
+        wait_for_fixture(&mut build, &build_log, || root.join("build.ready").exists());
+    let mut peer = build_ready.then(|| start(&["build", "--bin", "peer"], &peer_log, false));
+    let peer_waiting = peer.as_mut().is_some_and(|peer| {
+        wait_for_fixture(peer, &peer_log, || {
+            fs::read_to_string(&peer_log)
+                .unwrap_or_default()
+                .contains("to finish publishing this checkout's artifacts")
+        })
+    });
+    let build_slots = slot_names(root);
+    let mut test = peer_waiting.then(|| start(&["test", "--test", "own_binary"], &test_log, false));
+    let test_ready = test
+        .as_mut()
+        .is_some_and(|test| wait_for_fixture(test, &test_log, || root.join("test.ready").exists()));
+    let concurrent_slots = slot_names(root);
+
+    fs::write(root.join("build.release"), "").unwrap();
+    let build_status = build.wait().unwrap();
+    let peer_status = peer.map(|mut peer| peer.wait().unwrap());
+    fs::write(root.join("test.release"), "").unwrap();
+    let test_status = test.map(|mut test| test.wait().unwrap());
+    let build = fs::read_to_string(build_log).unwrap();
+    let peer = fs::read_to_string(peer_log).unwrap_or_default();
+    let test = fs::read_to_string(test_log).unwrap_or_default();
+
+    assert!(build_ready && build_status.success(), "{build}");
+    assert!(peer_waiting && peer_status.unwrap().success(), "{peer}");
+    assert!(test_ready && test_status.unwrap().success(), "{test}");
+    assert_eq!(summary_slot(&peer), summary_slot(&build), "{peer}");
+    assert!(
+        peer.contains(&format!("waiting for slot {} ", summary_slot(&build))),
+        "{peer}"
+    );
+    assert_ne!(summary_slot(&test), summary_slot(&build), "{test}");
+    assert_eq!(build_slots.len(), 1, "{build_slots:?}");
+    assert_eq!(concurrent_slots.len(), 2, "{concurrent_slots:?}");
+    assert_eq!(slot_names(root), concurrent_slots);
+}
+
+#[test]
 fn concurrent_graphs_keep_their_slots_on_alternating_builds() {
     let scratch = Scratch::new("graph-affinity");
     let root = scratch.path();
@@ -259,11 +363,14 @@ fn main() {
     let api_args = ["build", "-p", "api", "-vFfast"];
     let jobs_args = ["build", "--package=jobs"];
     let start = |args: &[&str], log: &Path| {
+        // Jobs must fall back while the first build still holds Cargo's
+        // artifact lock, leaving two slots to exercise graph affinity below.
+        let budget = if args == jobs_args { "8s" } else { "40s" };
         oxide_command(root, &app)
             .env("OXIDE_MAX_ACTIVE", "2")
             .env("GRAPH_GATE", root)
             .arg(args[0])
-            .args(["--admission-budget", "40s", "--execution-budget", "55s"])
+            .args(["--admission-budget", budget, "--execution-budget", "55s"])
             .args(&args[1..])
             .arg("--offline")
             .stderr(Stdio::from(fs::File::create(log).unwrap()))
@@ -273,10 +380,10 @@ fn main() {
     let api_log = root.join("api.stderr");
     let jobs_log = root.join("jobs.stderr");
     let mut api = start(&api_args, &api_log);
-    let ready = wait_for_graph_build(&mut api, &api_log, || root.join("ready").exists());
+    let ready = wait_for_fixture(&mut api, &api_log, || root.join("ready").exists());
     let mut jobs = ready.then(|| start(&jobs_args, &jobs_log));
     let diagnosed = jobs.as_mut().is_some_and(|jobs| {
-        wait_for_graph_build(jobs, &jobs_log, || {
+        wait_for_fixture(jobs, &jobs_log, || {
             let log = fs::read_to_string(&jobs_log).unwrap_or_default();
             log.lines().any(|line| {
                 line.contains("waiting on Cargo's artifact-directory lock in ")
@@ -296,6 +403,10 @@ fn main() {
     );
     let cold_jobs = fs::read_to_string(&jobs_log).unwrap_or_default();
     assert!(diagnosed, "{cold_api}\n{cold_jobs}");
+    assert!(
+        cold_jobs.contains("to finish publishing this checkout's artifacts"),
+        "{cold_jobs}"
+    );
     assert!(jobs_status.unwrap().success(), "{cold_jobs}");
     let api_slot = summary_slot(&cold_api);
     let jobs_slot = summary_slot(&cold_jobs);
@@ -358,7 +469,7 @@ fn main() {
 
 /// Return to the handshake's caller on failure so it can open the gate and
 /// reap any Cargo and Oxide children before asserting.
-fn wait_for_graph_build(child: &mut Child, log: &Path, ready: impl Fn() -> bool) -> bool {
+fn wait_for_fixture(child: &mut Child, log: &Path, ready: impl Fn() -> bool) -> bool {
     let deadline = Instant::now() + Duration::from_secs(25);
     while !ready() {
         if child.try_wait().unwrap().is_some() || Instant::now() >= deadline {
