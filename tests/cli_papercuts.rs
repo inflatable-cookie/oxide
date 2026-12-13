@@ -29,6 +29,9 @@ mod platform_runs;
 #[path = "cli_papercuts/summary.rs"]
 mod summary;
 
+#[path = "cli_papercuts/clean_slots.rs"]
+mod clean_slots;
+
 #[path = "cli_papercuts/timing.rs"]
 mod timing;
 

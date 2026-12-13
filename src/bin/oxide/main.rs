@@ -94,6 +94,7 @@ USAGE:
                                          run a tool that calls Cargo itself, leased
     oxide clean [--dry-run] [--include-foreign]
                                          remove <workspace>/target and slot affinity; slots stay
+    oxide clean --slots [--dry-run]      retire idle slots only this checkout has used; target stays
     oxide clean <-p|--doc|--profile ...> Cargo's selected clean, same storage rules
     oxide clean --cargo-cache            one pass of Cargo's own home cleanup, no network
     oxide outputs plan|adopt|detach|cancel-reservation|status|prune

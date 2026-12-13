@@ -37,6 +37,7 @@ mod outputs;
 mod permit_watch;
 mod recovery;
 mod release;
+mod slots;
 mod status;
 
 #[cfg(test)]
@@ -45,6 +46,8 @@ mod launch_hold_tests;
 mod prune_layout_v2_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod scratch_internal_tests;
+#[cfg(test)]
+mod slots_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 

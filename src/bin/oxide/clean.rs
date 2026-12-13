@@ -131,6 +131,9 @@ pub fn run(args: &[OsString]) -> Result<u8, String> {
             "--cargo-cache must come first and alone: `oxide clean --cargo-cache`".to_owned(),
         );
     }
+    if args.iter().any(|argument| argument == "--slots") {
+        return run_slots(args);
+    }
     cli::refuse_storage_overrides(args)?;
     let request = parse(args);
     let manifest = cli::manifest_path(args);
@@ -162,6 +165,93 @@ pub fn run(args: &[OsString]) -> Result<u8, String> {
         request.include_foreign,
         &settings,
     )
+}
+
+/// Flags `clean --slots` accepts. It retires slots only and leaves the target
+/// alone, so a whole-target or selected clean flag is refused rather than run.
+/// Returns whether `--dry-run` was given.
+fn parse_slots(args: &[OsString]) -> Result<bool, String> {
+    let mut dry_run = false;
+    let mut iter = args.iter();
+    while let Some(argument) = iter.next() {
+        let text = argument.to_string_lossy();
+        match text.as_ref() {
+            "--slots" | "-q" | "--quiet" | "-v" | "-vv" | "--verbose" | "--locked" | "--frozen"
+            | "--offline" => {}
+            "--dry-run" => dry_run = true,
+            // The value is read by `cli::manifest_path` and `--color`'s is
+            // skipped here so it is not mistaken for an unknown argument.
+            "--manifest-path" | "--color" => {
+                iter.next();
+            }
+            _ if text.starts_with("--manifest-path=") || text.starts_with("--color=") => {}
+            _ => {
+                return Err(format!(
+                    "clean --slots: {text} is not supported; --slots retires idle slots and leaves the target alone (accepted: --dry-run, --manifest-path, -q, -v, --color, --locked, --frozen, --offline)"
+                ))
+            }
+        }
+    }
+    Ok(dry_run)
+}
+
+/// `oxide clean --slots`: retire the idle slots only this checkout has used.
+fn run_slots(args: &[OsString]) -> Result<u8, String> {
+    let dry_run = parse_slots(args)?;
+    cli::refuse_storage_overrides(args)?;
+    let manifest = cli::manifest_path(args);
+    let workspace = identity::locate_workspace(CARGO, manifest.as_deref())?;
+    let settings = store::settings()?;
+    let Some(store) = crate::removable::coordinate(Store::open_existing_for_clean(&settings)?)?
+    else {
+        eprintln!("oxide: no slot pool exists; nothing to retire");
+        return Ok(0);
+    };
+    let clean = store.retire_sole_use_slots(&workspace, dry_run)?;
+    let verb = if dry_run { "would retire" } else { "retired" };
+    for slot in &clean.retired {
+        let size = slot_size(slot.bytes);
+        println!("{verb} slot {}{size}", slot.slot_id);
+    }
+    for slot in &clean.kept {
+        println!("kept slot {}: {}", slot.slot_id, slot.reason);
+    }
+    for kept in &clean.trash_kept {
+        eprintln!("oxide: trash kept: {kept}");
+    }
+    let (bytes, unknown) = clean.recorded_bytes();
+    let unsized_note = if unknown == 0 {
+        String::new()
+    } else {
+        format!("; {unknown} with no recorded size")
+    };
+    if dry_run {
+        eprintln!(
+            "oxide: dry run: {} slot(s) would be retired ({:.2} GiB recorded){unsized_note}; nothing was removed",
+            clean.retired.len(),
+            gib(bytes)
+        );
+    } else {
+        eprintln!(
+            "oxide: retired {} slot(s), freeing {:.2} GiB recorded{unsized_note}; kept {}; this checkout's affinity is unchanged",
+            clean.retired.len(),
+            gib(bytes),
+            clean.kept.len()
+        );
+    }
+    Ok(0)
+}
+
+#[allow(clippy::cast_precision_loss, reason = "a size for display only")]
+fn gib(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+}
+
+fn slot_size(bytes: Option<u64>) -> String {
+    match bytes {
+        Some(bytes) => format!(" ({:.2} GiB recorded)", gib(bytes)),
+        None => String::new(),
+    }
 }
 
 /// One path the plan removes.
@@ -995,6 +1085,34 @@ mod tests {
 
     fn os(args: &[&str]) -> Vec<OsString> {
         args.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn slots_takes_only_its_own_flags_and_never_the_target_flags() {
+        assert_eq!(parse_slots(&os(&["--slots"])), Ok(false));
+        assert_eq!(
+            parse_slots(&os(&[
+                "--slots",
+                "--dry-run",
+                "--manifest-path",
+                "apps/x/Cargo.toml",
+            ])),
+            Ok(true)
+        );
+        assert_eq!(
+            parse_slots(&os(&["--slots", "--color", "never", "-q"])),
+            Ok(false)
+        );
+        for refused in [
+            "--include-foreign",
+            "-p",
+            "--workspace",
+            "--release",
+            "--doc",
+        ] {
+            let error = parse_slots(&os(&["--slots", refused])).unwrap_err();
+            assert!(error.contains(refused), "{error}");
+        }
     }
 
     /// Regression: the plan accepted `MAX_ENTRIES` + 1 entries before refusing,
