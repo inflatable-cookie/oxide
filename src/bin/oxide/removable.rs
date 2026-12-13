@@ -5,9 +5,10 @@
 //! volume). The registration, the removable pool's config, ledger, lock and
 //! Oxide state all stay in the internal pool's control directory; only slot
 //! payload lives on the volume, under [`PAYLOAD_DIR`]. Identity comes from
-//! the kernel ([`Binding`]) and, at registration only, from `diskutil`
-//! (`diskutil info -plist`, `diskutil apfs list -plist <container>`) for the
-//! container UUID, APFS roles and quota.
+//! the kernel ([`Binding`]) and, at registration (and `describe
+//! --verify-container`) only, from `diskutil` (`diskutil info -plist`,
+//! `diskutil apfs list -plist <container>`) for the container UUID, APFS
+//! roles and quota.
 
 use crate::config::{self, Facts};
 use crate::process;
@@ -201,7 +202,7 @@ const USAGE: &str = "\
 usage: oxide pool register-removable <mount-point> --reserve <size> --cap <size> [--mode ephemeral|permanent] [--payload-dir <rel>] [--outputs-dir <rel>]
        oxide pool set-mode <ephemeral|permanent>
        oxide pool recover-interrupted <slot>
-       oxide pool describe --json
+       oxide pool describe --json [--verify-container]
 
 register-removable registers a dedicated APFS volume mounted directly under
 /Volumes as the preferred build pool. The default mode is ephemeral. <size> is bytes or a whole number of
@@ -225,7 +226,10 @@ interrupted command whose Cargo group was not recorded or whose lease is not
 provably its own. Run it only when nothing still writes in that slot.
 
 describe --json prints the registered drive as stable, read-only JSON on
-stdout (schema oxide.pool.describe/1). It changes nothing.";
+stdout (schema oxide.pool.describe/1). It changes nothing. Its checks are the
+kernel binding a build's selection makes, so it does not run diskutil.
+--verify-container adds the diskutil APFS container and role recheck that
+registration makes, at roughly a quarter of a second per call.";
 
 /// `oxide pool ...`
 pub fn run(args: &[OsString]) -> Result<u8, String> {
@@ -234,7 +238,21 @@ pub fn run(args: &[OsString]) -> Result<u8, String> {
         .map(|arg| arg.to_str().ok_or("arguments must be valid UTF-8"))
         .collect::<Result<_, _>>()?;
     match args.as_slice() {
-        ["describe", "--json"] => crate::describe::print_json(),
+        ["describe", rest @ ..] => {
+            let mut verify_container = false;
+            let mut json = false;
+            for arg in rest {
+                match *arg {
+                    "--json" => json = true,
+                    "--verify-container" => verify_container = true,
+                    other => return Err(format!("unknown option {other}\n{USAGE}")),
+                }
+            }
+            if !json {
+                return Err(USAGE.to_owned());
+            }
+            crate::describe::print_json(verify_container)
+        }
         ["register-removable", rest @ ..] => {
             let mut mount = None;
             let mut reserve = None;
@@ -481,7 +499,7 @@ fn set_mode_in_control(control: &Path, mode: DriveMode) -> Result<(), String> {
 }
 
 /// What `diskutil` reports about a mounted volume, as checked at
-/// registration and again whenever selection considers it.
+/// registration and, when `describe --verify-container` asks, again there.
 pub struct DiskIdentity {
     pub container_uuid: String,
     container_ref: String,
@@ -556,9 +574,9 @@ pub fn disk_identity(
     })
 }
 
-/// Registration and `describe` check that the volume is outside the boot/data
-/// container and has no refused APFS role. Selection does not rerun this: the
-/// registered volume UUID pins the volume it selects.
+/// Registration, and `describe --verify-container`, check that the volume is
+/// outside the boot/data container and has no refused APFS role. Selection
+/// does not rerun this: the registered volume UUID pins the volume it selects.
 pub fn check_identity(identity: &DiskIdentity) -> Result<(), String> {
     if identity.container_ref == identity.data_container_ref {
         return Err("the volume is in the internal boot/data container".to_owned());

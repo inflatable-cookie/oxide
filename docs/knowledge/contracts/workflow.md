@@ -1403,12 +1403,12 @@ slot scratch. An inherited temp directory continues to be used as-is.
   from an older Oxide blocks registration reads.
 - **Selection:** when a build starts, the drive is selected only if it is mounted,
   its registered UUID matches and it is writable. Selection does not repeat the
-  boot-container or APFS-role checks; registration and `describe` run those, and
-  the registered UUID pins the volume. Positive absence falls back to the internal
-  pool with a warning. An unknown or different identity refuses. Free space below
-  the reserve starts Barge's reserve pruning and never refuses selection; the floor
-  refuses admission only when that space cannot be recovered. A running command
-  never switches volumes.
+  boot-container or APFS-role checks; registration runs those, and the registered
+  UUID pins the volume. Positive absence falls back to the internal pool with a
+  warning. An unknown or different identity refuses. Free space below the reserve
+  starts Barge's reserve pruning and never refuses selection; the floor refuses
+  admission only when that space cannot be recovered. A running command never
+  switches volumes.
 - **Registration failure:** paths whose creation by the failed attempt cannot be
   established are retained and reported for inspection before another attempt.
 - **Modes:** both modes use the same checks. `ephemeral` keeps final outputs local.
@@ -1427,7 +1427,10 @@ slot scratch. An inherited temp directory continues to be used as-is.
   or while the payload directory is not empty.
 - **Describe:** `oxide pool describe --json` (see [status](#status-and-inspection))
   reports the registration without writing anything, including the `payload` and
-  `outputs` paths on the volume.
+  `outputs` paths on the volume. Its eligibility probe is the kernel binding a
+  build's selection makes, so it runs no `diskutil` and costs a few milliseconds.
+  `--verify-container` adds the `diskutil` APFS container and role recheck that
+  registration makes.
 
 ## Final outputs
 
@@ -1861,11 +1864,13 @@ itself.
     `outputs` are the registration's payload and outputs directories under the
     mount point, `null` when no registration can be read.
   - `available` is passive eligibility. It needs the mount to hold the registered
-    volume's root, the UUID to match, the volume to be writable and outside the
-    boot container, the payload to exist, and the config and ledger to read
-    cleanly. Free space is not part of `available`; the reserve is a prune trigger. Each `diskutil` or `plutil` call is bounded
-    by one 5-second deadline for the child and its output. Host descheduling can
-    delay the actual return.
+    volume's root, the UUID to match, the volume to be writable, the payload to
+    exist, and the config and ledger to read cleanly: the kernel checks a build's
+    selection makes, with no `diskutil` call. Free space is not part of
+    `available`; the reserve is a prune trigger. `--verify-container` adds the
+    `diskutil` APFS container and role recheck that registration makes; every
+    `diskutil` or `plutil` call it makes is then bounded by one 5-second deadline
+    for the child and its output. Host descheduling can delay the actual return.
   - `unavailable_reason` is `absent`, `identity_mismatch`, `volume_unusable`,
     `metadata_unknown`, `control_missing` or `payload_missing`, or `null` when
     available.
