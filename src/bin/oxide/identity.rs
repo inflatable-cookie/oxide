@@ -12,6 +12,7 @@ const BACKEND: &str = "default";
 
 /// Everything that selects a warm slot for one command.
 pub struct SlotKey {
+    pub graph: Option<crate::graph::Graph>,
     /// Canonical workspace root of this checkout.
     pub checkout: PathBuf,
     /// Digest of the inferred repository identity.
@@ -83,6 +84,7 @@ impl SlotKey {
             );
         }
         Ok(Self {
+            graph: None,
             checkout,
             identity,
             compatibility,

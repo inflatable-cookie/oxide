@@ -552,6 +552,17 @@ struct PrimaryExecution<'session> {
     kache_hint_hit: bool,
 }
 
+impl PrimaryExecution<'_> {
+    fn cargo_succeeded(&self) -> bool {
+        self.outcome
+            .as_ref()
+            .is_ok_and(|(status, _, _)| status.is_some_and(|status| status.success()))
+            && !self.watchdog.as_ref().is_some_and(Watchdog::stopped)
+            && budget::origin().is_none()
+            && process::received_signal().is_none()
+    }
+}
+
 #[derive(Clone, Copy)]
 struct OwnedProgram<'a> {
     program: &'a Path,
@@ -756,7 +767,7 @@ fn run_invocation_inner(
             Step::Continue(ready) => ready,
             Step::Exit(code) => return Ok(code),
         };
-    let (held, mut execution) = match execute_primary_group(
+    let (mut held, mut execution) = match execute_primary_group(
         &prepared,
         &invocation,
         held,
@@ -768,6 +779,9 @@ fn run_invocation_inner(
         Step::Exit(code) => return Ok(code),
     };
     let _timing = timing::span(Phase::Closeout);
+    if execution.cargo_succeeded() {
+        held.completed_graph.clone_from(&prepared.key.graph);
+    }
     let slot = held.slot_id.clone();
     let warm = held.reused;
     let measured = held.measured.clone();
@@ -1069,13 +1083,14 @@ fn prepare_invocation(
         Some(zigbuild) => format!("{}:{}", invocation.recipe_key(), zigbuild.identity()),
         None => invocation.recipe_key().to_owned(),
     };
-    let key = prep!(SlotKey::resolve_in(
+    let mut key = prep!(SlotKey::resolve_in(
         &checkout,
         &recipe,
         invocation.target.as_deref(),
         &destination,
         &incremental_key,
     ));
+    key.graph = crate::graph::Graph::resolve(invocation, &checkout, &recipe);
     if budget::admission_expired() {
         return Ok(Step::Exit(stop_for_admission(budget::Lease::Released)));
     }
@@ -1393,6 +1408,11 @@ fn execute_primary_group<'session>(
         .map(Some)
     });
     drop(session_span);
+    let artifacts = cargo_lock::Artifacts::before_spawn(
+        &prepared.key.checkout,
+        invocation,
+        prepared.key.graph.as_ref(),
+    );
     if budget::admission_expired() {
         drop(broker);
         drop(binding);
@@ -1466,8 +1486,8 @@ fn execute_primary_group<'session>(
             };
         }
     };
-    // While this command's Cargo runs, name another process that holds the
-    // package-cache lock exclusively while this command waits behind it.
+    // Report Cargo-level waits after lease admission.
+    let _artifact_watch = artifacts.map(|locks| locks.watch(group.id));
     let _cache_watch = cargo_lock::home_of(&primary.cargo).map(|home| {
         cargo_lock::Watch::start(
             group.id,
@@ -1717,13 +1737,7 @@ fn finish_released_invocation(
         .watchdog
         .as_ref()
         .filter(|watchdog| watchdog.stopped());
-    let successful = execution
-        .outcome
-        .as_ref()
-        .is_ok_and(|(status, _, _)| status.is_some_and(|status| status.success()))
-        && stopped.is_none()
-        && budget::origin().is_none()
-        && process::received_signal().is_none();
+    let successful = execution.cargo_succeeded();
     let store = custody.store;
     let slot = custody.held.slot_id.clone();
     let execution_started = custody.execution_started;

@@ -97,7 +97,7 @@ impl Store {
     )]
     pub(super) fn release_with_flush(
         &self,
-        held: Lease,
+        mut held: Lease,
         origin: Option<Built>,
         kind: ReleaseKind,
         flush: impl FnOnce(&Self) -> Result<std::time::Duration, LeaseError>,
@@ -112,7 +112,7 @@ impl Store {
         let outcome = oxide_storage::release_trace::phase("removable flush", || {
             self.flush_outside_admission(flush)
         });
-        let _admission =
+        let admission =
             oxide_storage::release_trace::phase("admission lock", || self.release_admission(None))?;
         if !self.record_flush(&held.slot_id, held.record, outcome)? {
             return Ok(ReleaseDisposition::Deferred);
@@ -138,20 +138,25 @@ impl Store {
             }
             return Err(lease_error("could not release the slot", &error));
         }
-        oxide_storage::release_trace::phase("origin and control write", || {
+        let record = oxide_storage::release_trace::phase("origin and control write", || {
             let mut state = self.load()?;
-            if let Some(index) = state
+            let index = state
                 .records
                 .iter()
-                .position(|record| record.id == held.record)
-            {
+                .position(|record| record.id == held.record);
+            if let Some(index) = index {
                 state.settle_idle(index);
                 state.touch(index)?;
                 self.write_origin(held.record, state.records[index].last_used, origin.as_ref())?;
             }
-            self.save(&state)
-        })
-        .map(|()| ReleaseDisposition::Released)
+            self.save(&state)?;
+            Ok::<_, String>(index.map(|index| state.records.swap_remove(index)))
+        })?;
+        drop(admission);
+        if let (Some(record), Some(graph)) = (record, held.completed_graph.take()) {
+            self.record_graph(&held, &record, graph);
+        }
+        Ok(ReleaseDisposition::Released)
     }
 
     /// The gate refused a slot taken from another checkout before Cargo ran:

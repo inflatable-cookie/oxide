@@ -37,6 +37,7 @@ mod config;
 mod cross;
 mod describe;
 mod freshness;
+mod graph;
 mod guidance;
 mod handoff;
 mod identity;
@@ -100,6 +101,7 @@ USAGE:
                                          detach, cancel an unused reservation,
                                          inspect or prune owned outputs
     oxide status                         recorded pool, slots and waits; no walk or reconcile
+    oxide status --json                  recorded slot inventory and recent build graphs
     oxide status --measure               bounded payload, slot, checkout and Cargo-home walks
     oxide pool register-removable <mount-point> --reserve <size> --cap <size> [--mode ...] [--payload-dir <rel>] [--outputs-dir <rel>]
                                          macOS: register an APFS volume; mode defaults to ephemeral;

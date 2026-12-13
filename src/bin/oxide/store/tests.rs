@@ -1075,6 +1075,7 @@ fn a_lost_slot_from_an_earlier_boot_is_deleted_whole() {
     let checkout = root.join("checkout");
     fs::create_dir(&checkout).unwrap();
     let key = SlotKey {
+        graph: None,
         checkout,
         identity: "identity".to_owned(),
         compatibility: "quick-key".to_owned(),
@@ -1619,6 +1620,7 @@ fn clean_barrier_spans_both_pools() {
 fn host_limit_counts_internal_and_removable_activity_in_both_routes() {
     let (root, internal, removable) = paired_controls("host-limit");
     let key = SlotKey {
+        graph: None,
         checkout: PathBuf::from("/checkout"),
         identity: "identity".to_owned(),
         compatibility: "quick-key".to_owned(),
@@ -1664,6 +1666,7 @@ fn a_blocked_poll_takes_admission_once_and_writes_only_when_state_changes() {
     use std::os::unix::fs::MetadataExt;
     let (root, internal, removable) = paired_controls("blocked-poll");
     let key = SlotKey {
+        graph: None,
         checkout: PathBuf::from("/checkout"),
         identity: "identity".to_owned(),
         compatibility: "quick-key".to_owned(),
@@ -1996,6 +1999,7 @@ fn a_busy_slot_sends_a_further_command_elsewhere() {
     let checkout = fs::canonicalize(&root).unwrap().join("checkout");
     fs::create_dir(&checkout).unwrap();
     let key = SlotKey {
+        graph: None,
         checkout,
         identity: "identity".to_owned(),
         compatibility: "quick-key".to_owned(),
@@ -2086,6 +2090,7 @@ fn a_live_program_keeps_its_owned_temporary_directory_from_a_competing_lease() {
     let checkout = fs::canonicalize(&root).unwrap().join("checkout");
     fs::create_dir(&checkout).unwrap();
     let key = SlotKey {
+        graph: None,
         checkout,
         identity: "identity".to_owned(),
         compatibility: "quick-key".to_owned(),
@@ -3742,6 +3747,7 @@ pub(crate) fn init_lease_fixture(root: &Path, budget: u64, max_active: usize) ->
     let checkout = root.join("checkout");
     fs::create_dir(&checkout).unwrap();
     let key = SlotKey {
+        graph: None,
         checkout,
         identity: "identity".to_owned(),
         compatibility: "quick-key".to_owned(),
@@ -4410,6 +4416,7 @@ fn a_ceiling_wait_keeps_the_held_and_pinned_diagnosis() {
 
     storage.unpin_in(None, &victim_root.unwrap()).unwrap();
     let other = SlotKey {
+        graph: None,
         checkout: root.join("other-checkout"),
         identity: "other-identity".to_owned(),
         compatibility: key.compatibility.clone(),
@@ -4473,6 +4480,7 @@ fn crash_recovery_keeps_record_probes_outside_admission_at_both_inventory_sizes(
         let checkout = root.join("another-checkout");
         fs::create_dir(&checkout).unwrap();
         let key = SlotKey {
+            graph: None,
             checkout,
             identity: "another-project".to_owned(),
             compatibility: "another-key".to_owned(),
@@ -5051,11 +5059,13 @@ fn per_checkout_blocked_waiter_does_not_hol_block_unrelated_checkouts_while_fifo
     fs::create_dir_all(&checkout_b).unwrap();
     fs::create_dir_all(&checkout_c).unwrap();
     let key_b = SlotKey {
+        graph: None,
         checkout: checkout_b.clone(),
         identity: "identity-b".to_owned(),
         compatibility: "quick-key".to_owned(),
     };
     let key_c = SlotKey {
+        graph: None,
         checkout: checkout_c.clone(),
         identity: "identity-c".to_owned(),
         compatibility: "quick-key".to_owned(),
@@ -5179,6 +5189,7 @@ fn acquire_does_not_hol_block_unrelated_checkout_behind_barge_held_waiter() {
     let checkout_b = root.join("checkout-b");
     fs::create_dir_all(&checkout_b).unwrap();
     let key_b = SlotKey {
+        graph: None,
         checkout: checkout_b,
         identity: "identity-b".to_owned(),
         compatibility: "quick-key".to_owned(),
@@ -5246,6 +5257,46 @@ fn acquire_does_not_hol_block_unrelated_checkout_behind_barge_held_waiter() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn a_held_graph_preference_falls_back_to_checkout_recency() {
+    let (root, store, mut key) = lease_fixture_with_budget("held-graph-affinity", 128 << 20);
+    let mut older_graph = lease_as(&store, &key, false).unwrap();
+    let mut last_graph = lease_as(&store, &key, false).unwrap();
+    let recent = lease_as(&store, &key, false).unwrap();
+    let graph = crate::graph::Graph {
+        class: crate::graph::Class::BuildRun,
+        packages: vec!["api".to_owned()],
+        manifest: "Cargo.toml".to_owned(),
+        workspace: false,
+        exclude: Vec::new(),
+        features: Vec::new(),
+        all_features: false,
+        no_default_features: false,
+        targets: Vec::new(),
+        units: Vec::new(),
+        recipe: "quick".to_owned(),
+    };
+    older_graph.completed_graph = Some(graph.clone());
+    last_graph.completed_graph = Some(graph.clone());
+    let preferred_id = last_graph.slot_id.clone();
+    let recent_id = recent.slot_id.clone();
+    store.release(older_graph, None).unwrap();
+    store.release(last_graph, None).unwrap();
+    store.release(recent, None).unwrap();
+
+    key.graph = Some(graph);
+    let hold = hold_slot_barge_externally(&store, &preferred_id);
+    let fallback = lease_as(&store, &key, false).unwrap();
+    assert_eq!(fallback.slot_id, recent_id);
+    store.release(fallback, None).unwrap();
+    drop(hold);
+
+    let preferred = lease_as(&store, &key, false).unwrap();
+    assert_eq!(preferred.slot_id, preferred_id);
+    store.release(preferred, None).unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// Barge-held idle slot recovery under the second-slot rule:
 /// 1. When another idle compatible slot exists, admission skips the Barge-held
 ///    slot and reuses the unheld one.
@@ -5306,6 +5357,7 @@ fn barge_held_idle_slot_recovers_via_second_slot_and_surfaces_in_status() {
     let other_checkout = root.join("other-checkout");
     fs::create_dir(&other_checkout).unwrap();
     let other_key = SlotKey {
+        graph: None,
         checkout: other_checkout,
         identity: key.identity.clone(),
         compatibility: "release-key".to_owned(),
@@ -5352,6 +5404,7 @@ fn project_cap_prefers_newer_orphan_over_older_live_checkout() {
     let orphan_path = root.join("orphan");
     fs::create_dir(&orphan_path).unwrap();
     let orphan_key = SlotKey {
+        graph: None,
         checkout: orphan_path.clone(),
         identity: key.identity.clone(),
         compatibility: key.compatibility.clone(),
@@ -5370,6 +5423,7 @@ fn project_cap_prefers_newer_orphan_over_older_live_checkout() {
     let next_path = root.join("next");
     fs::create_dir(&next_path).unwrap();
     let next_key = SlotKey {
+        graph: None,
         checkout: next_path,
         ..key
     };
@@ -5424,6 +5478,7 @@ fn at_cap_reuses_compatible_idle_slot_preferring_orphan_then_lru_without_evictio
         let dir = root.join(format!("wt-{index}"));
         fs::create_dir(&dir).unwrap();
         let wt_key = SlotKey {
+            graph: None,
             checkout: dir.clone(),
             identity: key.identity.clone(),
             compatibility: key.compatibility.clone(),
@@ -5443,6 +5498,7 @@ fn at_cap_reuses_compatible_idle_slot_preferring_orphan_then_lru_without_evictio
 
     // 1. Per-checkout affinity: wt-5 keeps its own slot.
     let wt5_key = SlotKey {
+        graph: None,
         checkout: checkouts[5].clone(),
         identity: key.identity.clone(),
         compatibility: key.compatibility.clone(),
@@ -5460,6 +5516,7 @@ fn at_cap_reuses_compatible_idle_slot_preferring_orphan_then_lru_without_evictio
     let wt12 = root.join("wt-12");
     fs::create_dir(&wt12).unwrap();
     let wt12_key = SlotKey {
+        graph: None,
         checkout: wt12.clone(),
         identity: key.identity.clone(),
         compatibility: key.compatibility.clone(),
@@ -5483,6 +5540,7 @@ fn at_cap_reuses_compatible_idle_slot_preferring_orphan_then_lru_without_evictio
     let wt13 = root.join("wt-13");
     fs::create_dir(&wt13).unwrap();
     let wt13_key = SlotKey {
+        graph: None,
         checkout: wt13.clone(),
         identity: key.identity.clone(),
         compatibility: key.compatibility.clone(),
@@ -5513,6 +5571,7 @@ fn at_cap_reuses_compatible_idle_slot_preferring_orphan_then_lru_without_evictio
     let wt14 = root.join("wt-14");
     fs::create_dir(&wt14).unwrap();
     let wt14_key = SlotKey {
+        graph: None,
         checkout: wt14.clone(),
         identity: key.identity.clone(),
         compatibility: key.compatibility.clone(),
@@ -5558,6 +5617,7 @@ fn at_cap_never_takes_over_held_barge_held_untrusted_or_incompatible_slots() {
         let dir = root.join(name);
         fs::create_dir(&dir).unwrap();
         SlotKey {
+            graph: None,
             checkout: dir,
             identity: key.identity.clone(),
             compatibility: compat.to_owned(),

@@ -324,7 +324,13 @@ preparation at the host permit limit. A budgeted command retains the 120-second
 backstop and fails sooner if its admission budget expires. Signals interrupt
 both paths.
 
-1. This checkout's last slot, if idle and compatible (preserving per-checkout affinity).
+1. This checkout's last slot for this graph, if idle and compatible.
+   The graph fingerprint covers the manifest and package selection, features,
+   requested targets, selected Cargo units, command class (build/run, test,
+   check/clippy) and recipe. A first test of a selection can borrow the
+   matching plain build's slot, subject to the existing test-sharing key.
+   If neither preference is available, Oxide tries this checkout's most
+   recently used idle compatible slot.
 2. Another checkout's idle compatible slot with a trusted compile origin, free
    record lock and free Barge hold, after the [freshness gate](#cross-checkout-freshness)
    reconciles it. Positively orphaned checkouts are preferred first (most
@@ -341,13 +347,20 @@ both paths.
    per-checkout or per-slot wait step aside so unrelated checkouts do not
    head-of-line block), or evict an idle slot of the project.
 
+Graph history is advisory. Each slot keeps up to eight successful selections
+for its recorded checkout in a bounded, independently versioned sidecar. A
+missing, unreadable or stale sidecar leaves the slot eligible under the
+ordinary order. History only ranks eligible slots. The record lock, Barge
+hold, and freshness gate still decide whether Oxide can use one.
+
 - **Second-slot rule:** a busy slot of the same key in the same checkout — or a
   ledger-idle slot whose Barge root hold is still held by another process (for
   example, a lingering child that kept the inherited descriptor) — is never
   reused, released, evicted or relabelled. The command takes another idle
   compatible slot or a new one. Commands that publish checkout outputs share
-  `<workspace>/target`, and the latest final artifact wins. Each slot used to
-  run tests has its own final binaries.
+  `<workspace>/target`, and the latest final artifact wins. Cargo can serialize
+  compiles in different slots at its [artifact-directory lock](#cargos-artifact-directory-lock).
+  Each slot used to run tests has its own final binaries.
 - **Caps:** a project holds at most 12 slots (`PROJECT_SLOT_CAP`). At the cap,
   Oxide first reuses an eligible idle compatible slot from another checkout
   (preferring orphaned checkouts, then LRU live checkouts); only when no
@@ -1637,6 +1650,26 @@ environment it would delete the shared build directory.
 - A clean refuses while a relink is pending or writer custody is unknown.
   `--include-foreign` cannot override that.
 
+## Cargo's artifact-directory lock
+
+Cargo 1.100.0 holds `.cargo-artifact-lock` exclusively for the entire compile
+when it needs to publish final artifacts. Its path is normally
+`<checkout>/target/<profile>/.cargo-artifact-lock`. Explicit targets also
+have their own profile directories beneath `target/<triple>/`. Two builds
+sharing the checkout's artifact directory and profile serialize at this lock
+even when their Oxide slots and Cargo build directories differ. Ordinary
+`cargo check` skips the exclusive artifact lock unless it writes timings.
+Leased tests that run from a slot's private target use that target's own
+artifact directory. See Cargo's [lock implementation](https://github.com/rust-lang/cargo/blob/3acc79c0c841844675bc53a605922dbfc441e750/src/compiler/layout.rs#L285-L315)
+and [compile setup](https://github.com/rust-lang/cargo/blob/3acc79c0c841844675bc53a605922dbfc441e750/src/compiler/build_runner/mod.rs#L418-L448).
+
+For modelled checkout-output commands, Oxide reports
+`waiting on Cargo's artifact-directory lock in <checkout>, held by <pid/command>`
+when it observes a contending process group and can identify the holder with
+`lsof` and `ps`. The line repeats after 30 seconds while the wait continues.
+Cargo's own message covers waits whose holder Oxide cannot identify. The
+wait is part of Cargo execution and counts toward its usual execution budget.
+
 ## Cargo's package-cache lock
 
 Cargo holds `<CARGO_HOME>/.package-cache` while it works on the registry, and a
@@ -1730,6 +1763,15 @@ itself.
   age. A slot marked for deletion shows as pending reconciliation, not as idle,
   and a ledger-idle slot whose Barge hold is still held by another process is
   reported as Barge-held (not reusable or evictable) when observable.
+- Slots show their recent graph fingerprints, package or manifest selection,
+  features, command class and last use. `oxide status --json` provides the
+  recorded slot inventory as `oxide.status/1`, with `internal` and
+  `removable` pool objects (`removable` is null when no registration is
+  recorded). Each slot's `graphs` array is newest first. Entries include the
+  full `fingerprint`, `packages`, `manifest`, feature flags, `class`,
+  `targets`, `units`, `recipe`, `last_used_ms` (Unix milliseconds) and
+  the pool-local `use_sequence`. An empty `targets` list means Cargo's
+  implicit host target.
 - `oxide status --measure` runs the bounded walks (the whole payload, each slot,
   the checkout's stray-output scan and the Cargo home) under one 60-second budget.
   It still writes nothing. A pending deletion makes coverage unknown.

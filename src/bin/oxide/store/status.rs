@@ -441,6 +441,7 @@ pub struct SlotView {
     pub state: SlotOccupancy,
     pub profile: Option<String>,
     pub checkout: Option<PathBuf>,
+    pub graphs: Vec<super::graphs::GraphUse>,
     pub managed: bool,
     /// Held with no live Oxide owner. The next command recovers it once
     /// Cargo's group is empty; if the group was never recorded,
@@ -731,6 +732,9 @@ impl Store {
                     state: slot.state,
                     profile: record.map(|record| record.profile.clone()),
                     checkout: record.and_then(|record| record.checkout.clone()),
+                    graphs: record.map_or_else(Vec::new, |record| {
+                        self.slot_graphs(record, &snapshot.store_id, slot)
+                    }),
                     managed: record.is_some(),
                     interrupted: record
                         .filter(|record| {

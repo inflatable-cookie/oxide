@@ -321,6 +321,7 @@ fn real_cargo_1_100_v1_opt_out_slot_is_never_pruned() {
     let _seam = seam::scope();
     let (root, store, _) = private_lease_fixture();
     let v1_key = SlotKey {
+        graph: None,
         checkout: root.join("v1-checkout"),
         identity: "v1-identity".into(),
         compatibility: "v1-compat".into(),
