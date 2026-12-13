@@ -461,18 +461,14 @@ fn recorded_ids(pool: &Path) -> Vec<String> {
 }
 
 /// The mount root of the volume that holds `path`: its ancestor directly under
-/// `/Volumes`. The covering selector binds the task scratch to such a volume.
+/// `/Volumes`, or `None` when `path` sits on the system volume. A registered
+/// removable volume must be mounted under `/Volumes`, so only scratch there can
+/// host a present registered pool.
 #[cfg(target_os = "macos")]
-fn volume_mount_holding(path: &Path) -> PathBuf {
+fn volume_mount_holding(path: &Path) -> Option<PathBuf> {
     path.ancestors()
         .find(|dir| dir.parent() == Some(Path::new("/Volumes")))
-        .unwrap_or_else(|| {
-            panic!(
-                "{} is not on a volume mounted under /Volumes",
-                path.display()
-            )
-        })
-        .to_path_buf()
+        .map(Path::to_path_buf)
 }
 
 /// Register the real volume mounted at `mount` as the removable pool, as
@@ -520,14 +516,49 @@ fn retired_by_pool(clean: &SlotClean) -> Vec<(String, bool)> {
     retired
 }
 
+/// The present-volume test's skip decision, checked on paths alone: a path
+/// under a volume mounted under `/Volumes` finds that mount, and a path on the
+/// system volume finds none. Touches no filesystem.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_present_volume_mount_is_found_only_under_volumes() {
+    assert_eq!(
+        volume_mount_holding(Path::new("/Volumes/barge-ram/scratch/run/one")),
+        Some(PathBuf::from("/Volumes/barge-ram"))
+    );
+    assert_eq!(
+        volume_mount_holding(Path::new("/Volumes/barge-ram")),
+        Some(PathBuf::from("/Volumes/barge-ram"))
+    );
+    assert_eq!(
+        volume_mount_holding(Path::new("/private/var/folders/x/T/run")),
+        None
+    );
+    assert_eq!(
+        volume_mount_holding(Path::new("/Users/runner/work/oxide")),
+        None
+    );
+}
+
 /// The production seam with a registered removable pool on a present volume:
 /// the same nested manifest, unrelated slot and dry-run-then-real run as the
 /// away case, but the removable slot is retired from its own pool.
+///
+/// This needs the task scratch on a volume mounted under `/Volumes`, which the
+/// local covering selector provides. Where the scratch sits on the system
+/// volume (the hosted CI runner), no registered volume can exist there, so the
+/// test says so and passes; the away case still runs everywhere.
 #[cfg(target_os = "macos")]
 #[test]
 fn a_registered_removable_pool_on_a_present_volume_is_retired_through_the_clean_path() {
     let (root, internal, key) = lease_fixture("slots-seam-present");
-    let mount = volume_mount_holding(&root);
+    let Some(mount) = volume_mount_holding(&root) else {
+        eprintln!(
+            "skipped: {} is not on a volume mounted under /Volumes; the present-volume path runs where the task scratch is",
+            root.display()
+        );
+        return;
+    };
     let payload_dir = root.strip_prefix(&mount).unwrap().join("removable-payload");
     register_present(&internal, &mount, payload_dir.to_str().unwrap());
 
