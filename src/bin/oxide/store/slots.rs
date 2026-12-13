@@ -6,7 +6,12 @@
 //! last command left (`origins/<record>.json`, trusted only while no command
 //! ran since). A slot retires only when it has a trusted origin and every
 //! recorded user is this checkout. Anything the ledger cannot vouch for is
-//! kept, with its reason.
+//! kept, with its reason. A slot that no Oxide record ties to this checkout is
+//! another checkout's or no one's, so it is not reported at all.
+//!
+//! Each pool is decided on its own ledger and control state. The caller runs
+//! this over the internal pool and, when one is registered, the removable pool;
+//! removable slot numbers are the removable pool's own, so the report names them.
 //!
 //! Retirement is the library's idle eviction: the ledger row is dropped under
 //! the pool lock, Barge refuses a held or pinned root, and the trash settles
@@ -29,6 +34,8 @@ pub struct Retired {
     pub slot_id: String,
     /// The recorded logical bytes, when the slot has an observation.
     pub bytes: Option<u64>,
+    /// Numbered by the removable pool rather than the internal one.
+    pub removable: bool,
 }
 
 /// A slot the command kept, with the reason.
@@ -36,6 +43,18 @@ pub struct Retired {
 pub struct Kept {
     pub slot_id: String,
     pub reason: String,
+    /// Numbered by the removable pool rather than the internal one.
+    pub removable: bool,
+}
+
+/// How one pool takes part in a `--slots` run.
+#[derive(Clone, Copy, Debug)]
+pub struct Reach<'a> {
+    /// The removable pool, whose slot numbers are its own.
+    pub removable: bool,
+    /// Why this pool's slots are kept, when its volume is away: nothing in it
+    /// can be evicted now.
+    pub away: Option<&'a str>,
 }
 
 /// What one `--slots` run found and did.
@@ -58,6 +77,13 @@ impl SlotClean {
                 Some(size) => (bytes + size, unknown),
                 None => (bytes, unknown + 1),
             })
+    }
+
+    /// Add one pool's decisions to this run's.
+    pub fn merge(&mut self, other: SlotClean) {
+        self.retired.extend(other.retired);
+        self.kept.extend(other.kept);
+        self.trash_kept.extend(other.trash_kept);
     }
 }
 
@@ -86,55 +112,95 @@ fn by_slot_id(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 impl Store {
-    /// Retire every idle slot whose recorded users are only `checkout`.
-    /// `dry_run` decides and reports, and changes nothing. Barge holds and pins
-    /// are checked by the eviction itself, so a dry run cannot see them.
-    pub fn retire_sole_use_slots(
+    /// Retire every idle slot of this pool whose recorded users are only
+    /// `checkout`, as `reach` says this pool is reached. `dry_run` decides and
+    /// reports, and changes nothing. Barge holds and pins are checked by the
+    /// eviction itself, so a dry run cannot see them. The command reaches its
+    /// pools through `retire_across`; this single-pool form is the tests' seam.
+    #[cfg(test)]
+    pub fn retire_in(
         &self,
         checkout: &Path,
         dry_run: bool,
+        reach: Reach<'_>,
     ) -> Result<SlotClean, String> {
-        let mut clean = self.decide_and_evict(checkout, dry_run)?;
-        if !dry_run && !clean.retired.is_empty() {
-            // Trash is deleted with no admission lock held, so a large tree
-            // never blocks another command.
-            clean.trash_kept.extend(
-                settle_pending_evictions(&self.pool).map_err(|error| {
-                    lease_error("cannot settle the retired slots' trash", &error)
-                })?,
-            );
-        }
-        Ok(clean)
+        retire_across(&[(self, reach)], checkout, dry_run)
     }
 
-    fn decide_and_evict(&self, checkout: &Path, dry_run: bool) -> Result<SlotClean, String> {
-        let _admission = self.admission()?;
-        let mut state = self.load()?;
+    /// The admission lock this pool takes for a decision, unless `held`: the
+    /// caller already holds the internal pool's lock, which covers every pool.
+    fn admit(&self, held: bool) -> Result<Option<oxide_storage::timing::AdmissionLock>, String> {
+        if held {
+            Ok(None)
+        } else {
+            self.admission().map(Some)
+        }
+    }
+
+    /// Refuse when a clean is running for `checkout` in this pool.
+    fn refuse_while_cleaning(&self, checkout: &Path, held: bool) -> Result<(), String> {
+        let _admission = self.admit(held)?;
+        let state = self.load()?;
         if state.cleans.iter().any(|clean| clean.checkout == checkout) {
             return Err(
                 "a clean is running for this checkout; run `oxide clean --slots` again when it finishes"
                     .to_owned(),
             );
         }
-        let mut slots = self.ledger()?.slots;
+        Ok(())
+    }
+
+    fn decide_and_evict(
+        &self,
+        checkout: &Path,
+        dry_run: bool,
+        reach: Reach<'_>,
+        held: bool,
+    ) -> Result<SlotClean, String> {
+        let _admission = self.admit(held)?;
+        let mut state = self.load()?;
+        // An away pool cannot be opened in full: its volume is not there to
+        // verify. Nothing in it is evicted, so its membership comes from the
+        // passive snapshot, which reads the recorded ledger without a volume.
+        let mut slots = match reach.away {
+            Some(_) => {
+                oxide_storage::lease::managed::snapshot(&self.pool)
+                    .map_err(|error| lease_error("cannot read the pool", &error))?
+                    .slots
+            }
+            None => self.ledger()?.slots,
+        };
         slots.sort_by(|a, b| by_slot_id(&a.slot_id, &b.slot_id));
         let mut clean = SlotClean::default();
         let mut retiring = Vec::new();
         for slot in slots {
-            match self.verdict(&state, checkout, &slot)? {
+            let Some(verdict) = self.verdict(&state, checkout, &slot)? else {
+                continue;
+            };
+            match verdict {
                 Verdict::Keep(reason) => clean.kept.push(Kept {
                     slot_id: slot.slot_id,
                     reason,
+                    removable: reach.removable,
                 }),
                 Verdict::Retire(record) => {
-                    let bytes = slot.recorded.map(|fact| fact.logical_bytes);
-                    if dry_run {
-                        clean.retired.push(Retired {
+                    if let Some(reason) = reach.away {
+                        clean.kept.push(Kept {
                             slot_id: slot.slot_id,
-                            bytes,
+                            reason: reason.to_owned(),
+                            removable: reach.removable,
                         });
                     } else {
-                        retiring.push((slot.slot_id, bytes, record));
+                        let bytes = slot.recorded.map(|fact| fact.logical_bytes);
+                        if dry_run {
+                            clean.retired.push(Retired {
+                                slot_id: slot.slot_id,
+                                bytes,
+                                removable: reach.removable,
+                            });
+                        } else {
+                            retiring.push((slot.slot_id, bytes, record));
+                        }
                     }
                 }
             }
@@ -148,7 +214,11 @@ impl Store {
             match evict_idle_slot(&self.pool, &slot_id) {
                 Ok(trash_kept) => {
                     clean.trash_kept.extend(trash_kept);
-                    clean.retired.push(Retired { slot_id, bytes });
+                    clean.retired.push(Retired {
+                        slot_id,
+                        bytes,
+                        removable: reach.removable,
+                    });
                     forgotten.push(record);
                 }
                 // Barge refused the root or the slot changed since the check.
@@ -157,6 +227,7 @@ impl Store {
                     reason:
                         "a Barge hold or pin, or a lease taken since the check; eviction refused"
                             .to_owned(),
+                    removable: reach.removable,
                 }),
                 Err(error) => {
                     failure = Some(lease_error("cannot retire an idle slot", &error));
@@ -179,43 +250,53 @@ impl Store {
     }
 
     /// Whether this ledger slot retires for `checkout`, or why it is kept.
+    /// `None` when no Oxide record ties the slot to `checkout` (by affinity or
+    /// by its trusted origin): such a slot is not this checkout's to report.
     fn verdict(
         &self,
         state: &State,
         checkout: &Path,
         slot: &LedgerSlot,
-    ) -> Result<Verdict, String> {
+    ) -> Result<Option<Verdict>, String> {
         let Some(record) = self.record_for(state, slot) else {
-            return Ok(Verdict::Keep("no Oxide record names it".to_owned()));
+            return Ok(None);
         };
+        let built = self.trusted_origin(record);
+        let names_checkout = record.checkout.as_deref() == Some(checkout)
+            || built
+                .as_ref()
+                .is_some_and(|built| origin_owner(built) == checkout);
+        if !names_checkout {
+            return Ok(None);
+        }
         match slot.state {
             SlotOccupancy::Idle => {}
-            SlotOccupancy::Held => return Ok(Verdict::Keep("held by a command".to_owned())),
+            SlotOccupancy::Held => return Ok(Some(Verdict::Keep("held by a command".to_owned()))),
             SlotOccupancy::Abandoned => {
-                return Ok(Verdict::Keep(
+                return Ok(Some(Verdict::Keep(
                     "abandoned; recovery settles it before it can be retired".to_owned(),
-                ))
+                )))
             }
         }
         if record.phase == Phase::Retired {
-            return Ok(Verdict::Keep(
+            return Ok(Some(Verdict::Keep(
                 "retired after a lost or failed removable flush; recovery settles it".to_owned(),
-            ));
+            )));
         }
         if record.phase != Phase::Idle || record.pending_recovery.is_some() {
-            return Ok(Verdict::Keep(
+            return Ok(Some(Verdict::Keep(
                 "a command or recovery is still settling it".to_owned(),
-            ));
+            )));
         }
         if matches!(probe_lock(&self.lock_path(record.id), false)?, Probe::Held) {
-            return Ok(Verdict::Keep(
+            return Ok(Some(Verdict::Keep(
                 "its record lock is held by a command".to_owned(),
-            ));
+            )));
         }
-        let Some(built) = self.trusted_origin(record) else {
-            return Ok(Verdict::Keep(
+        let Some(built) = built else {
+            return Ok(Some(Verdict::Keep(
                 "no trusted compile origin, so other checkouts cannot be ruled out".to_owned(),
-            ));
+            )));
         };
         let owners = [record.checkout.as_deref(), Some(origin_owner(&built))];
         if let Some(other) = owners
@@ -223,12 +304,12 @@ impl Store {
             .flatten()
             .find(|owner| *owner != checkout)
         {
-            return Ok(Verdict::Keep(format!(
+            return Ok(Some(Verdict::Keep(format!(
                 "also recorded for another checkout: {}",
                 other.display()
-            )));
+            ))));
         }
-        Ok(Verdict::Retire(record.id))
+        Ok(Some(Verdict::Retire(record.id)))
     }
 
     /// The control record of a ledger slot, matched by its affinity directory.
@@ -237,5 +318,73 @@ impl Store {
             .records
             .iter()
             .find(|record| self.affinity_dir(record.id) == slot.project)
+    }
+}
+
+/// Retire one checkout's sole-use idle slots across `pools`, in order. The
+/// first pool is the internal pool. Every clean and slot attempt takes the
+/// internal pool's admission lock first, so the whole run holds it: no clean
+/// can begin in either pool between the refusal check and the last eviction.
+/// Each other pool's own lock is taken inside, after the internal one.
+pub fn retire_across(
+    pools: &[(&Store, Reach<'_>)],
+    checkout: &Path,
+    dry_run: bool,
+) -> Result<SlotClean, String> {
+    let Some(&(internal, _)) = pools.first() else {
+        return Ok(SlotClean::default());
+    };
+    let internal_lock = internal.admission()?;
+    let held = |store: &Store| store.pool == internal.pool;
+    for &(store, _) in pools {
+        store.refuse_while_cleaning(checkout, held(store))?;
+    }
+    let mut clean = SlotClean::default();
+    let mut settle = Vec::new();
+    for &(store, reach) in pools {
+        let part = store.decide_and_evict(checkout, dry_run, reach, held(store))?;
+        if !dry_run && !part.retired.is_empty() {
+            settle.push(store);
+        }
+        clean.merge(part);
+        #[cfg(test)]
+        pause_between_passes(checkout);
+    }
+    drop(internal_lock);
+    // Trash is deleted with no admission lock held, so a large tree never
+    // blocks another command.
+    for store in settle {
+        clean.trash_kept.extend(
+            settle_pending_evictions(&store.pool)
+                .map_err(|error| lease_error("cannot settle the retired slots' trash", &error))?,
+        );
+    }
+    Ok(clean)
+}
+
+/// A test-only pause between one pool's pass and the next, for one checkout.
+#[cfg(test)]
+type PassPause = (std::path::PathBuf, Box<dyn FnOnce() + Send>);
+
+#[cfg(test)]
+static PASS_PAUSE: std::sync::Mutex<Option<PassPause>> = std::sync::Mutex::new(None);
+
+/// Arrange for the next pass of `checkout`'s run to pause, running `pause` first.
+#[cfg(test)]
+pub(super) fn set_pass_pause(checkout: &Path, pause: Box<dyn FnOnce() + Send>) {
+    *PASS_PAUSE.lock().unwrap() = Some((checkout.to_path_buf(), pause));
+}
+
+#[cfg(test)]
+fn pause_between_passes(checkout: &Path) {
+    let pending = {
+        let mut slot = PASS_PAUSE.lock().unwrap();
+        match slot.as_ref() {
+            Some((for_checkout, _)) if for_checkout == checkout => slot.take(),
+            _ => None,
+        }
+    };
+    if let Some((_, pause)) = pending {
+        pause();
     }
 }

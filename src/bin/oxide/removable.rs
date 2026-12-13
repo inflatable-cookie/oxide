@@ -1015,6 +1015,10 @@ fn registered_area(
     control: &Path,
     registration: &Registration,
 ) -> Result<Option<barge::Area>, String> {
+    // Barge creates its state root with the umask, which leaves the removable
+    // control directory readable by others and refused by the next open. Create
+    // it owner-only first; an existing directory is still verified on open.
+    store::ensure_private_dir(control)?;
     let storage = Storage::open(control)?;
     declare_registered_area(&storage, registration)
 }
@@ -1105,6 +1109,85 @@ pub fn coordinate(internal: Option<Store>) -> Result<Option<Store>, String> {
     }
     let control = removable_control(internal.control());
     Ok(Some(internal.with_sibling(&control, false)))
+}
+
+/// One pool that `oxide clean --slots` reads.
+pub struct SlotPool {
+    pub store: Store,
+    /// The removable pool, whose slot numbers are its own.
+    pub removable: bool,
+    /// Why its slots are kept: the registered volume is away, so none of them
+    /// can be evicted now.
+    pub away: Option<String>,
+}
+
+/// The pools `oxide clean --slots` reads: the internal pool and, when a
+/// removable pool is registered, that pool too. Its volume is validated as a
+/// build validates it. When the volume is away, its recorded state is read
+/// without the volume, so its slots are still reported, with that reason.
+pub fn slot_pools(internal: &Store) -> Result<Vec<SlotPool>, String> {
+    let Some(registration) = registration(internal)? else {
+        return Ok(vec![SlotPool {
+            store: internal.clone(),
+            removable: false,
+            away: None,
+        }]);
+    };
+    let removable = match select(internal.clone())? {
+        Selected {
+            removable: true,
+            store,
+            ..
+        } => SlotPool {
+            store,
+            removable: true,
+            away: None,
+        },
+        _ => SlotPool {
+            store: Store::open_recorded_removable(
+                &internal.control().join(POOL_DIR),
+                internal.max_active(),
+            )?,
+            removable: true,
+            away: Some(format!(
+                "removable volume {} is away; its slots are kept until it returns",
+                registration.mount_point.display()
+            )),
+        },
+    };
+    let control = removable_control(internal.control());
+    Ok(vec![
+        SlotPool {
+            store: internal.clone().with_sibling(&control, false),
+            removable: false,
+            away: None,
+        },
+        removable,
+    ])
+}
+
+/// Retire `checkout`'s sole-use idle slots across the internal pool and the
+/// registered removable pool, as `oxide clean --slots` does. The seam the
+/// command and its regression tests both run.
+pub fn retire_sole_use_slots(
+    internal: &Store,
+    checkout: &Path,
+    dry_run: bool,
+) -> Result<crate::store::SlotClean, String> {
+    let pools = slot_pools(internal)?;
+    let reaches: Vec<crate::store::Reach<'_>> = pools
+        .iter()
+        .map(|pool| crate::store::Reach {
+            removable: pool.removable,
+            away: pool.away.as_deref(),
+        })
+        .collect();
+    let scoped: Vec<(&Store, crate::store::Reach<'_>)> = pools
+        .iter()
+        .zip(reaches)
+        .map(|(pool, reach)| (&pool.store, reach))
+        .collect();
+    crate::store::retire_across(&scoped, checkout, dry_run)
 }
 
 /// The removable pool's control directory, kept in the internal pool's

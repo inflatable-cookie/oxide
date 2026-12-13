@@ -1677,20 +1677,30 @@ delete the shared build directory.
   users are only this checkout. It takes `--dry-run`, `--manifest-path` and the
   quiet, verbose, colour and offline flags. It refuses any target or selection
   flag, and it leaves the target and the checkout's affinity alone.
+  - **Pools:** the internal pool and, when one is registered, the removable pool
+    are both read. Each pool's ledger and control state decide its own slots, and
+    a removable slot is named as such, since slot numbers are per pool. The
+    checkout is the Cargo workspace root that `--manifest-path` resolves to, the
+    same root a build records, so a nested manifest that is a workspace member
+    names the root. When the removable volume is away, its recorded slots are
+    listed as kept with that reason; nothing there is evicted.
   - **Recorded users** come from the ledger alone: the slot's affinity checkout
     (cleared by a whole-target clean) and the checkout its last trusted compile
     origin names. A slot retires only when every recorded user is this checkout.
-    A missing, untrusted or foreign origin, or a checkout that is not this one,
-    keeps the slot and says why.
+    A missing or untrusted origin, or a foreign one, keeps a slot that this
+    checkout is recorded for and says why. A slot that no Oxide record ties to this
+    checkout is not listed at all.
   - **Kept, with the reason:** a slot held by a command, abandoned, retired after
     a lost or failed removable flush, or with a pending recovery; a slot whose
-    record lock is held; and a slot with no Oxide record. Barge refuses a held or
-    pinned root, so that slot is kept too.
+    record lock is held; and a slot whose removable volume is away. Barge refuses a
+    held or pinned root, so that slot is kept too.
   - **Retirement** is the library's idle eviction: the ledger row is dropped under
     the pool lock, Barge checks its hold and pin, and trash settles afterwards.
     Oxide then forgets the retired slot's control record. It adds no deletion of
     its own.
-  - **Refusal:** a clean running for this checkout refuses before any change.
+  - **Refusal:** a clean running for this checkout refuses before any change. The
+    run holds the internal pool's admission lock from the refusal check to the
+    last eviction in either pool, so no clean can begin between the two passes.
   - **Report:** each slot is listed as retired or kept. The summary gives the
     recorded bytes freed, and it names trash the settle pass could not delete. A
     dry run prints the same plan and changes nothing; Barge holds and pins are

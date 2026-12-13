@@ -146,7 +146,7 @@ pub(super) fn create_parents(path: &Path) -> Result<(), String> {
     }
 }
 
-pub(super) fn ensure_private_dir(path: &Path) -> Result<(), String> {
+pub(crate) fn ensure_private_dir(path: &Path) -> Result<(), String> {
     match fs::DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
