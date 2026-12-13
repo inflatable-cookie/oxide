@@ -44,6 +44,22 @@ Rules:
 - Arguments pass through unchanged. `--release` means `--profile release`.
   `--profile quick|debug|release` is Oxide's and is consumed. `--cargo-profile`
   is Cargo's.
+- When a leased command (`check`, `build`, `test`, `clippy`, `run`, `doc`,
+  `bench`, `nextest`, `exec`) finds no `Cargo.toml` from the working directory
+  upward and no `--manifest-path` was given, Oxide reads the covered-workspace
+  list from the Git-root `AGENTS.md` managed block (see
+  [adoption](#adoption-oxide-init-and-oxide-new)). Exactly one listed workspace
+  becomes the implicit manifest, with one line: `oxide: using workspace rust/
+  from AGENTS.md`. Several listed workspaces refuse, naming them and an
+  example `--manifest-path`. No block or list keeps Cargo's usual "could not
+  find `Cargo.toml`" error. An explicit `--manifest-path` and any `Cargo.toml`
+  Cargo itself would find always win. Modelled commands, the building
+  built-ins and `nextest` receive the implicit manifest as an injected
+  `--manifest-path`; `exec` and unknown external tools keep their arguments
+  unchanged and receive only the lease identity the implicit manifest selects,
+  exactly as with an explicit `exec --manifest-path`. Plain and exact
+  passthrough commands are unchanged: Cargo still does its own manifest
+  discovery there.
 - Refused before any effect: `--target-dir`; `--config` keys `build.build-dir`
   or `build.target-dir`; `--config` file paths; a leading `+toolchain`. Use
   `RUSTUP_TOOLCHAIN=<toolchain> oxide` or a `rust-toolchain` file instead.

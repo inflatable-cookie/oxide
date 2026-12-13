@@ -43,6 +43,9 @@ mod run_outputs;
 #[path = "cli_papercuts/trash_wait.rs"]
 mod trash_wait;
 
+#[path = "cli_papercuts/git_root_workspace.rs"]
+mod git_root_workspace;
+
 use serde_json::{json, Value};
 use sha2::Digest;
 use std::fs;

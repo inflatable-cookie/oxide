@@ -35,7 +35,7 @@ pub fn block(covers: Option<&[String]>) -> String {
         let listed: Vec<String> = covers.iter().map(|cover| format!("`{cover}`")).collect();
         let _ = write!(
             text,
-            "\nCovers Cargo workspaces {}, relative to this file's folder.\n",
+            "\nCovers Cargo workspaces {}, relative to this file's folder. From this folder, `oxide` uses the single covered workspace when no `Cargo.toml` is found from here; with several, pass `--manifest-path`.\n",
             listed.join(", ")
         );
     }

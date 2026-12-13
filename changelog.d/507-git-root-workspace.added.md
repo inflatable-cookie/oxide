@@ -1,0 +1,1 @@
+Leased commands run from the Git root now use the single Cargo workspace listed in the root `AGENTS.md` block when no `Cargo.toml` is found from there (several listed workspaces refuse with the `--manifest-path` to pass).
