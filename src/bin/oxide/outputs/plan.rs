@@ -19,9 +19,8 @@ const MAX_PLAN_BYTES: usize = 64 * 1024;
 /// Cooperative holders named in a plan.
 const MAX_HOLDERS: usize = 16;
 
-pub(in crate::outputs) fn plan_command() -> Result<u8, String> {
-    let context = Context::open()?;
-    let report = plan_report(&context)?;
+pub(in crate::outputs) fn plan_command(context: &Context) -> Result<u8, String> {
+    let report = plan_report(context)?;
     let bytes = serde_json::to_vec_pretty(&report)
         .map_err(|error| format!("cannot encode the output plan: {error}"))?;
     if bytes.len() > MAX_PLAN_BYTES {
@@ -330,16 +329,11 @@ pub(in crate::outputs) fn plan_report(context: &Context) -> Result<PlanReport, S
     }
 }
 
-pub(in crate::outputs) fn status_command() -> Result<u8, String> {
-    for line in status_lines_for_current()? {
+pub(in crate::outputs) fn status_command(context: &Context) -> Result<u8, String> {
+    for line in output_status_lines(context)? {
         println!("{line}");
     }
     Ok(0)
-}
-
-fn status_lines_for_current() -> Result<Vec<String>, String> {
-    let context = Context::open()?;
-    output_status_lines(&context)
 }
 
 /// Read-only owned-output lines for `oxide status --measure`. The control

@@ -295,3 +295,115 @@ fn git_root_without_a_block_keeps_the_plain_cargo_invocation() {
     assert_eq!(fixture.recorded().trim(), "check");
     assert!(!fixture.pool.exists());
 }
+
+/// oxide#524: the checkout-scoped `outputs` subcommands resolve the same
+/// implicit workspace as a build, and accept `--manifest-path` after the verb.
+#[test]
+fn outputs_subcommands_use_the_implicit_workspace_and_accept_manifest_path() {
+    let fixture = Fixture::new("cli-papercuts-outputs-implicit");
+    fs::write(fixture.repo.join("AGENTS.md"), block("rust")).unwrap();
+    let manifest = fixture.repo.join("rust/Cargo.toml");
+
+    let status = fixture.env().args(["outputs", "status"]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&status.stderr);
+    let stdout = String::from_utf8_lossy(&status.stdout);
+    assert!(status.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("oxide: using workspace rust/ from AGENTS.md"),
+        "{stderr}"
+    );
+    assert!(
+        stdout.contains(
+            &fixture
+                .repo
+                .join("rust/.oxide-outputs/local")
+                .display()
+                .to_string()
+        ),
+        "{stdout}"
+    );
+    assert!(
+        fixture.recorded().contains(&format!(
+            "locate-project --workspace --message-format plain --manifest-path {}",
+            manifest.display()
+        )),
+        "{}",
+        fixture.recorded()
+    );
+
+    // An explicit `--manifest-path` is taken by the verb, not printed as usage,
+    // and overrides the AGENTS.md list without the implicit-workspace notice.
+    fs::remove_file(&fixture.log).unwrap();
+    let explicit = fixture
+        .env()
+        .args(["outputs", "status", "--manifest-path", "rust/Cargo.toml"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&explicit.stderr);
+    assert!(explicit.status.success(), "{stderr}");
+    assert!(!stderr.contains("using workspace"), "{stderr}");
+    assert!(
+        fixture
+            .recorded()
+            .contains("--manifest-path rust/Cargo.toml"),
+        "{}",
+        fixture.recorded()
+    );
+
+    // The inline spelling is the same option.
+    fs::remove_file(&fixture.log).unwrap();
+    let inline = fixture
+        .env()
+        .args(["outputs", "plan", "--manifest-path=rust/Cargo.toml"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&inline.stderr);
+    assert!(inline.status.success(), "{stderr}");
+    assert!(!stderr.contains("using workspace"), "{stderr}");
+    assert!(
+        fixture
+            .recorded()
+            .contains("--manifest-path rust/Cargo.toml"),
+        "{}",
+        fixture.recorded()
+    );
+}
+
+/// Several covered workspaces refuse every checkout-scoped `outputs` verb
+/// before Cargo resolves a workspace or the pool is opened.
+#[test]
+fn outputs_subcommands_refuse_several_covers_before_cargo_or_pool() {
+    let fixture = Fixture::new("cli-papercuts-outputs-many");
+    fs::create_dir_all(fixture.repo.join("crates/app")).unwrap();
+    fs::write(fixture.repo.join("crates/app/Cargo.toml"), "[workspace]\n").unwrap();
+    fs::write(fixture.repo.join("AGENTS.md"), block("crates/app rust")).unwrap();
+
+    for verb in ["status", "plan", "adopt", "detach", "cancel-reservation"] {
+        let output = fixture.env().args(["outputs", verb]).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{verb}: {stderr}");
+        assert!(stderr.contains("crates/app, rust"), "{verb}: {stderr}");
+        assert!(
+            stderr.contains("--manifest-path crates/app/Cargo.toml"),
+            "{verb}: {stderr}"
+        );
+        assert!(
+            !fixture.log.exists(),
+            "{verb} ran Cargo despite the refusal"
+        );
+        assert!(
+            !fixture.pool.exists(),
+            "{verb} created a pool despite the refusal"
+        );
+    }
+
+    // An explicit manifest still resolves through the same refusal-free path.
+    let explicit = fixture
+        .env()
+        .args(["outputs", "status", "--manifest-path", "rust/Cargo.toml"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&explicit.stderr);
+    assert!(explicit.status.success(), "{stderr}");
+    assert!(!stderr.contains("using workspace"), "{stderr}");
+}

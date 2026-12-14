@@ -24,9 +24,8 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
 /// `oxide outputs adopt`: the explicit first conversion and later relinks.
-pub(in crate::outputs) fn adopt_command() -> Result<u8, String> {
-    let context = Context::open()?;
-    adopt_at(&context, output_store)
+pub(in crate::outputs) fn adopt_command(context: &Context) -> Result<u8, String> {
+    adopt_at(context, output_store)
 }
 
 /// Whether this explicit adoption can publish an output transition, and so must
@@ -649,9 +648,8 @@ pub(in crate::outputs) fn auto_adopt_fresh(
 /// `oxide outputs detach`: back to a real target directory, keeping roots.
 /// It is a per-checkout opt-out in either drive mode (oxide#124): the
 /// detached receipt stays, so automatic first conversion never follows it.
-pub(in crate::outputs) fn detach_command() -> Result<u8, String> {
-    let context = Context::open()?;
-    detach_at(&context, output_store)
+pub(in crate::outputs) fn detach_command(context: &Context) -> Result<u8, String> {
+    detach_at(context, output_store)
 }
 
 /// `oxide outputs detach` against one already-opened context and a **lazy**

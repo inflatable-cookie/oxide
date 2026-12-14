@@ -100,7 +100,8 @@ USAGE:
     oxide outputs plan|adopt|detach|cancel-reservation|status|prune
                                          permanent drive: plan, explicitly convert,
                                          detach, cancel an unused reservation,
-                                         inspect or prune owned outputs
+                                         inspect or prune owned outputs; the checkout
+                                         verbs accept --manifest-path <Cargo.toml>
     oxide status                         recorded pool, slots and waits; no walk or reconcile
     oxide status --json                  recorded slot inventory and recent build graphs
     oxide status --measure               bounded payload, slot, checkout and Cargo-home walks

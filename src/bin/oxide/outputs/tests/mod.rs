@@ -1095,3 +1095,27 @@ fn returned_artifact_in_plain_checkout_is_unchanged() {
             .join("target/aarch64-unknown-linux-gnu/release")
     ));
 }
+
+#[test]
+fn checkout_subcommands_take_only_one_manifest_path_option() {
+    let value = |words: &[&str]| -> Result<Option<PathBuf>, String> {
+        let words: Vec<std::ffi::OsString> = words.iter().map(std::ffi::OsString::from).collect();
+        checkout_manifest("status", &words)
+    };
+    assert_eq!(
+        value(&["--manifest-path", "rust/Cargo.toml"]).unwrap(),
+        Some(PathBuf::from("rust/Cargo.toml"))
+    );
+    assert_eq!(
+        value(&["--manifest-path=rust/Cargo.toml"]).unwrap(),
+        Some(PathBuf::from("rust/Cargo.toml"))
+    );
+    assert_eq!(value(&[]).unwrap(), None);
+    assert!(value(&["--manifest-path"])
+        .unwrap_err()
+        .contains("requires a value"));
+    assert!(value(&["--manifest-path", "a", "--manifest-path", "b"])
+        .unwrap_err()
+        .contains("only once"));
+    assert_eq!(value(&["--dry-run"]).unwrap_err(), USAGE);
+}
