@@ -49,6 +49,21 @@ const EMBEDDED_RELEASE_TAG: Option<&str> = option_env!("OXIDE_RELEASE_TAG");
 /// unstamped one.
 pub const IDENTITY_PROBE: &str = "__oxide-build-identity";
 
+/// The source pin this build's compiled-in stamp names, for records that need
+/// to say which binary produced them (oxide#523). The installer stamp wins
+/// over a release stamp, as it does in `--version`; a build with neither is
+/// `None`. Only the embedded stamps are read: no receipt, no filesystem, no
+/// `git`, so this costs nothing worth measuring.
+pub(crate) fn source_pin() -> Option<&'static str> {
+    source_pin_of(EMBEDDED_PIN, EMBEDDED_RELEASE_PIN)
+}
+
+/// The same precedence `--version` uses, with the stamps injected so tests
+/// never depend on how this build was stamped.
+fn source_pin_of<'a>(installer: Option<&'a str>, release: Option<&'a str>) -> Option<&'a str> {
+    wellformed_pin(installer).or_else(|| wellformed_pin(release))
+}
+
 /// `main` answers the installer's build-identity probe before any other work.
 pub fn hidden() -> Option<u8> {
     let mut args = std::env::args_os().skip(1);
@@ -568,6 +583,18 @@ mod tests {
     }
 
     const COMMIT: &str = "89abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn the_recorded_source_pin_prefers_the_installer_stamp_then_the_release_one() {
+        assert_eq!(source_pin_of(Some(PIN), None), Some(PIN));
+        assert_eq!(source_pin_of(Some(PIN), Some(COMMIT)), Some(PIN));
+        assert_eq!(source_pin_of(None, Some(COMMIT)), Some(COMMIT));
+        // A malformed stamp names no source, exactly as `--version` says.
+        assert_eq!(source_pin_of(None, None), None);
+        assert_eq!(source_pin_of(Some("not-a-pin"), None), None);
+        assert_eq!(source_pin_of(None, Some(&COMMIT.to_uppercase())), None);
+        assert_eq!(source_pin_of(Some(&PIN[..39]), Some(&COMMIT[..39])), None);
+    }
 
     #[test]
     fn a_release_stamp_names_the_commit_and_tag_and_never_verifies() {

@@ -1,0 +1,1 @@
+Each `OXIDE_TIMING` record now names the build that produced it, with the package version and the compiled-in source pin (or `null` when the build carries no stamp), so a benchmark can see a binary swap between commands (oxide#523).

@@ -506,8 +506,17 @@ Without it, output is unchanged. Other commands print nothing. Nested commands
 inherit the variable and print their own lines; `pid` tells them apart.
 
 ```text
-oxide: timing {"v":1,"pid":…,"wall_ms":…,"phases_ms":{…},"attempts":{…},"lock_waits":{…}}
+oxide: timing {"v":1,"build":{"version":…,"source_pin":…},"pid":…,"wall_ms":…,"phases_ms":{…},"attempts":{…},"lock_waits":{…}}
 ```
+
+`build` names the binary that produced the line, so a run that swaps binaries
+between commands (an install, or a rebuilt hand-off) is visible per record.
+`version` is the package version `oxide --version` prints. `source_pin` is the
+full commit its compiled-in stamp names: the installer's source pin when the
+build carries one, otherwise a release build's release commit, otherwise
+`null`. Only the compiled-in stamp is read: no install receipt, no filesystem
+and no `git`, so the field costs nothing measurable and proves nothing; check
+`oxide --version` for provenance. The field is additive, so `v` stays `1`.
 
 `wall_ms` runs from process creation (macOS; from the start of `main`
 elsewhere) to the line. Every phase is listed, and they add up to `wall_ms`:

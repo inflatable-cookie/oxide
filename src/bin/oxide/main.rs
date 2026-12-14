@@ -193,8 +193,8 @@ fn main() -> ExitCode {
         .as_deref()
         .and_then(OsStr::to_str)
     {
-        Some("1") => oxide_storage::timing::start(),
-        Some("trace") => oxide_storage::timing::start_lock_trace(),
+        Some("1") => oxide_storage::timing::start(version::source_pin()),
+        Some("trace") => oxide_storage::timing::start_lock_trace(version::source_pin()),
         _ => {}
     }
     let result = run(&std::env::args_os().skip(1).collect::<Vec<_>>());
