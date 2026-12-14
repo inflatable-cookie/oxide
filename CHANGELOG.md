@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+## [0.9.9] - 2026-12-14
+
+### Added
+- Each `OXIDE_TIMING` record now names the build that produced it, with the package version and the compiled-in source pin (or `null` when the build carries no stamp), so a benchmark can see a binary swap between commands (oxide#523).
+
+### Changed
+- Wait outside admission without leasing a slot when `<CARGO_HOME>/.package-cache` is held exclusively, fail with the holder report at the admission deadline, and include safe recovery guidance in pre-lease wait, in-slot watch, timeout and `oxide status` package-cache lines (oxide#521).
+- Integration tests now resolve companion binaries at run time instead of embedding Cargo’s slot-specific binary path at compile time.
+
+### Fixed
+- Skip the session-broker fallback test when task scratch leaves too little room for its Unix socket path.
+- `oxide clean --slots` now uses the single Cargo workspace the Git root's `AGENTS.md` block covers when no `Cargo.toml` is found, retiring the same checkout's slots as a build run there.
+- `oxide outputs plan`, `status`, `adopt`, `detach` and `cancel-reservation` now resolve the Cargo workspace declared in the Git root's `AGENTS.md` when no `Cargo.toml` is found, and accept `--manifest-path`, matching `oxide build` and `oxide clean --slots`.
+- The cross-checkout freshness gate now reads the slot's Cargo unit fingerprints and dep-info and refreshes only Cargo's tracked inputs (`CheckDepInfo`, build-script `rerun-if-changed`, and whole-package files only for build scripts without `rerun-if-changed`), leaving non-Rust trees untouched and refusing sharing when slot inputs cannot be established.
+
 ## [0.9.8] - 2026-12-13
 
 ### Added
