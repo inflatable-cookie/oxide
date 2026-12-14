@@ -79,53 +79,19 @@ fn resolve_implicit_workspace(invocation: &mut Invocation) -> Result<(), String>
     let Ok(cwd) = std::env::current_dir() else {
         return Ok(());
     };
-    match guidance::implicit_workspace(&cwd) {
-        guidance::ImplicitWorkspace::None => Ok(()),
-        guidance::ImplicitWorkspace::One { cover, manifest } => {
-            summary::eprint_note(&format!(
-                "using workspace {} from AGENTS.md",
-                guidance::cover_display(&cover)
-            ));
-            invocation.manifest_path = Some(manifest.clone());
-            let injects = invocation.command != "exec"
-                && (cli::models_profile_outputs(&invocation.command)
-                    || invocation.command == "nextest");
-            if injects && !invocation.cargo_args.is_empty() {
-                invocation.cargo_args.splice(
-                    1..1,
-                    [
-                        OsString::from("--manifest-path"),
-                        manifest.into_os_string(),
-                    ],
-                );
-            }
-            Ok(())
-        }
-        guidance::ImplicitWorkspace::Many { covers, root } => Err(format!(
-            "the Git root's AGENTS.md lists several Cargo workspaces ({}), and no Cargo.toml was found from here; specify one with --manifest-path, for example --manifest-path {}",
-            covers.join(", "),
-            manifest_example(&cwd, &root, &covers)
-        )),
-    }
-}
-
-/// One `--manifest-path` example for the refusal: root-relative at the Git
-/// root, absolute below it. `root` is the canonical worktree root resolution
-/// already found, and `cwd` is canonicalized only for the comparison.
-fn manifest_example(cwd: &Path, root: &Path, covers: &[String]) -> String {
-    let Some(cover) = covers.first() else {
-        return "Cargo.toml".to_owned();
+    let Some(manifest) = guidance::resolve_implicit_manifest(&cwd)? else {
+        return Ok(());
     };
-    let at_root = std::fs::canonicalize(cwd).is_ok_and(|cwd| cwd == root);
-    if at_root {
-        if cover == "." {
-            "Cargo.toml".to_owned()
-        } else {
-            format!("{cover}/Cargo.toml")
-        }
-    } else {
-        guidance::cover_manifest(root, cover).display().to_string()
+    invocation.manifest_path = Some(manifest.clone());
+    let injects = invocation.command != "exec"
+        && (cli::models_profile_outputs(&invocation.command) || invocation.command == "nextest");
+    if injects && !invocation.cargo_args.is_empty() {
+        invocation.cargo_args.splice(
+            1..1,
+            [OsString::from("--manifest-path"), manifest.into_os_string()],
+        );
     }
+    Ok(())
 }
 
 pub(crate) fn run_invocation(mut invocation: Invocation) -> Result<u8, String> {

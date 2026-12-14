@@ -13,7 +13,7 @@
 use crate::child_temp::Dir;
 use crate::config::Settings;
 use crate::outputs;
-use crate::{apply_storage, cargo_home, cli, identity, process, store, CARGO};
+use crate::{apply_storage, cargo_home, cli, guidance, identity, process, store, CARGO};
 use cli::Profile;
 use oxide_storage::storage::ROOT_MARKER;
 use std::ffi::{OsStr, OsString};
@@ -200,8 +200,7 @@ fn parse_slots(args: &[OsString]) -> Result<bool, String> {
 fn run_slots(args: &[OsString]) -> Result<u8, String> {
     let dry_run = parse_slots(args)?;
     cli::refuse_storage_overrides(args)?;
-    let manifest = cli::manifest_path(args);
-    let workspace = identity::locate_workspace(CARGO, manifest.as_deref())?;
+    let workspace = slot_workspace(args)?;
     let settings = store::settings()?;
     let Some(internal) = Store::open_existing_for_clean(&settings)? else {
         eprintln!("oxide: no slot pool exists; nothing to retire");
@@ -247,6 +246,22 @@ fn run_slots(args: &[OsString]) -> Result<u8, String> {
         );
     }
     Ok(0)
+}
+
+/// The checkout whose slots `--slots` retires: the Cargo workspace root an
+/// explicit `--manifest-path` resolves to, else the one workspace the Git
+/// root's `AGENTS.md` block covers when Cargo finds no manifest from here
+/// (oxide#507). That is the root a build run in the same directory records,
+/// so the slots it left are the ones this retires (oxide#520). Several listed
+/// workspaces refuse before the pool is opened, exactly as a build does.
+fn slot_workspace(args: &[OsString]) -> Result<PathBuf, String> {
+    if let Some(manifest) = cli::manifest_path(args) {
+        return identity::locate_workspace(CARGO, Some(&manifest));
+    }
+    let cwd = std::env::current_dir()
+        .map_err(|error| format!("cannot read the working directory: {error}"))?;
+    let implicit = guidance::resolve_implicit_manifest(&cwd)?;
+    identity::locate_workspace(CARGO, implicit.as_deref())
 }
 
 #[allow(clippy::cast_precision_loss, reason = "a size for display only")]

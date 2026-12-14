@@ -298,8 +298,8 @@ pub fn parse_covers(block: &str) -> Result<Option<Vec<String>>, String> {
     Ok(Some(covers))
 }
 
-/// What a leased command resolves from the Git root's `AGENTS.md` when Cargo
-/// itself finds no manifest (oxide#507). `None` keeps today's error.
+/// What a command resolves from the Git root's `AGENTS.md` when Cargo itself
+/// finds no manifest (oxide#507). `None` keeps today's error.
 #[derive(Debug, Eq, PartialEq)]
 pub enum ImplicitWorkspace {
     /// No usable covered-workspace list: no Git work tree, a `Cargo.toml`
@@ -374,6 +374,48 @@ pub fn implicit_workspace(cwd: &Path) -> ImplicitWorkspace {
         }
         [] => ImplicitWorkspace::None,
         _ => ImplicitWorkspace::Many { covers, root },
+    }
+}
+
+/// The manifest a command run in `cwd` should use when it named no
+/// `--manifest-path`: the one workspace the Git root's block covers, announced
+/// with the one-line notice (oxide#507), shared by leased commands and
+/// `clean --slots` (oxide#520). `Ok(None)` keeps Cargo's own discovery and its
+/// error; several listed workspaces refuse, naming them and an example flag.
+pub fn resolve_implicit_manifest(cwd: &Path) -> Result<Option<PathBuf>, String> {
+    match implicit_workspace(cwd) {
+        ImplicitWorkspace::None => Ok(None),
+        ImplicitWorkspace::One { cover, manifest } => {
+            crate::summary::eprint_note(&format!(
+                "using workspace {} from AGENTS.md",
+                cover_display(&cover)
+            ));
+            Ok(Some(manifest))
+        }
+        ImplicitWorkspace::Many { covers, root } => Err(format!(
+            "the Git root's AGENTS.md lists several Cargo workspaces ({}), and no Cargo.toml was found from here; specify one with --manifest-path, for example --manifest-path {}",
+            covers.join(", "),
+            manifest_example(cwd, &root, &covers)
+        )),
+    }
+}
+
+/// One `--manifest-path` example for the refusal: root-relative at the Git
+/// root, absolute below it. `root` is the canonical worktree root resolution
+/// already found, and `cwd` is canonicalized only for the comparison.
+fn manifest_example(cwd: &Path, root: &Path, covers: &[String]) -> String {
+    let Some(cover) = covers.first() else {
+        return "Cargo.toml".to_owned();
+    };
+    let at_root = fs::canonicalize(cwd).is_ok_and(|cwd| cwd == root);
+    if at_root {
+        if cover == "." {
+            "Cargo.toml".to_owned()
+        } else {
+            format!("{cover}/Cargo.toml")
+        }
+    } else {
+        cover_manifest(root, cover).display().to_string()
     }
 }
 
@@ -722,6 +764,40 @@ mod tests {
         // A single listed workspace whose manifest is missing.
         fs::write(root.join(AGENTS), adopt::block(Some(&["rust".to_owned()]))).expect("guidance");
         assert_eq!(implicit_workspace(&root), ImplicitWorkspace::None);
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn implicit_manifest_is_one_cover_or_a_refusal_naming_the_flag() {
+        let dir = scratch("implicit-manifest");
+        let repo = dir.join("repo");
+        fs::create_dir_all(repo.join("rust")).expect("rust");
+        fs::create_dir_all(repo.join("crates/app")).expect("app");
+        git(&repo, &["init", "-q"]);
+        let root = fs::canonicalize(&repo).expect("root");
+        fs::write(root.join("rust/Cargo.toml"), "[workspace]\n").expect("rust manifest");
+        fs::write(root.join("crates/app/Cargo.toml"), "[workspace]\n").expect("app manifest");
+        // No block: nothing is inferred, so Cargo's own error stands.
+        assert_eq!(resolve_implicit_manifest(&root).unwrap(), None);
+        // One cover becomes the manifest that commands and `clean --slots`
+        // resolve the same checkout from (oxide#520).
+        fs::write(root.join(AGENTS), adopt::block(Some(&["rust".to_owned()]))).expect("guidance");
+        assert_eq!(
+            resolve_implicit_manifest(&root).unwrap(),
+            Some(root.join("rust/Cargo.toml"))
+        );
+        // Several refuse, naming each cover and one example flag.
+        fs::write(
+            root.join(AGENTS),
+            adopt::block(Some(&["crates/app".to_owned(), "rust".to_owned()])),
+        )
+        .expect("guidance");
+        let refusal = resolve_implicit_manifest(&root).unwrap_err();
+        assert!(refusal.contains("crates/app, rust"), "{refusal}");
+        assert!(
+            refusal.contains("--manifest-path crates/app/Cargo.toml"),
+            "{refusal}"
+        );
         fs::remove_dir_all(&dir).expect("cleanup");
     }
 
