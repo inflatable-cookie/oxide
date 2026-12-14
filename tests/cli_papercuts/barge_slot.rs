@@ -643,8 +643,8 @@ fn in_slot_preserves_inherited_ignored_hangup() {
             "-c",
             "trap '' HUP; exec \"$1\" exec -- /bin/sh -c 'kill -HUP $PPID; sleep 0.1'",
             "sh",
-            super::OXIDE,
         ])
+        .arg(super::OXIDE.as_path())
         .env("BARGE_WORK_DIR", root)
         .env("BARGE_CACHE_DIR", &cache)
         .env("OXIDE_COMPILER_CACHE", "off")

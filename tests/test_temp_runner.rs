@@ -41,7 +41,10 @@ fn cargo_and_nextest_restore_test_temp_after_building() {
             .lines()
             .find_map(|line| line.strip_prefix("host: "))
             .unwrap();
-        let runner = format!("{} __oxide_test_temp_runner", env!("CARGO_BIN_EXE_oxide"));
+        let runner = format!(
+            "{} __oxide_test_temp_runner",
+            common::bin_exe("oxide").display()
+        );
         let mut command = Command::new("cargo");
         command
             .current_dir(root)

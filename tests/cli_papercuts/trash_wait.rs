@@ -295,7 +295,7 @@ fn a_nested_build_returns_its_borrowed_permit_and_does_not_wait_for_trash() {
     let mut child = fixture
         .command(&outer)
         .env("OXIDE_POOL_CAP", "6MiB")
-        .env("OXIDE", OXIDE)
+        .env("OXIDE", OXIDE.as_os_str())
         .env("HOLD", &fixture.hold)
         .env("PID_FILE", &fixture.worker_pid)
         .env("LOG", &log)

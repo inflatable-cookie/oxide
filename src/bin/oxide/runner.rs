@@ -1037,8 +1037,10 @@ fn prepare_invocation(
     if invocation.shares_test_slot() {
         // Leased tests share a slot with the commands that never compile a
         // checkout-target test unit, so the warm dependency units carry over.
-        // Slots keyed before this fact may hold test units with the shared
-        // checkout CARGO_BIN_EXE paths compiled into them and never match.
+        // Older test units that read CARGO_BIN_EXE at compile time remain
+        // path-sensitive; repository tests now resolve those binaries at run
+        // time, removing that direct input. Other Kache inputs still determine
+        // whether a unit matches across slots.
         destination.insert_str(0, cli::SHARED_TEST_SLOT_FACTS);
     }
     drop(outputs_span);

@@ -254,8 +254,8 @@ fn idle_exec_yields_and_concurrent_nested_builds_share_one_permit() {
             while [ ! -f "$GATES/outer.done" ]; do sleep 0.02; done
             "#,
                 "outer",
-                OXIDE,
-            ]),
+            ])
+            .arg(OXIDE.as_path()),
     );
     let idle = "held by exec /bin/sh (slot custody only; no host build permit)";
     let borrowed = "held by exec /bin/sh (host build permit borrowed)";
@@ -340,8 +340,8 @@ fn a_crashed_nested_build_returns_its_borrow_while_exec_keeps_the_slot() {
             while [ ! -f "$GATES/outer.done" ]; do sleep 0.02; done
             "#,
                 "outer",
-                OXIDE,
-            ]),
+            ])
+            .arg(OXIDE.as_path()),
     );
     // The nested build has no admission bound: it can only wait for cold
     // setup and the host permit, and the outer window ends it otherwise.
@@ -481,7 +481,8 @@ fn nested_execs_take_spare_slots_at_a_host_limit_of_one() {
             "-e",
         ])
         .arg(tool)
-        .args([OXIDE, "2"])
+        .arg(OXIDE.as_path())
+        .arg("2")
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
@@ -545,8 +546,8 @@ fn a_joined_slot_leaves_the_other_host_permit_available() {
             "$1" exec --admission-budget 60s -- /usr/bin/true
         "#,
             "outer",
-            OXIDE,
         ])
+        .arg(OXIDE.as_path())
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
@@ -584,8 +585,8 @@ fn a_nested_child_at_a_long_root_joins_the_outer_session_through_the_fallback() 
         "$1" exec --admission-budget 60s -- /usr/bin/true
         "#,
             "outer",
-            OXIDE,
         ])
+        .arg(OXIDE.as_path())
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
@@ -701,8 +702,8 @@ fn a_nested_command_that_joins_the_fallback_takes_the_outer_window() {
             while [ ! -f "$RELEASE" ]; do sleep 0.02; done
             "#,
                 "outer",
-                OXIDE,
-            ]),
+            ])
+            .arg(OXIDE.as_path()),
     );
     let (endpoint, token) = await_endpoint(&record, &mut outer);
     assert!(!Path::new(&endpoint).starts_with(&long));
