@@ -4,6 +4,29 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+const BIN_EXE_HELPER: &str = r#"
+fn bin_exe(name: &str) -> std::path::PathBuf {
+    for variable in [format!("NEXTEST_BIN_EXE_{name}"), format!("CARGO_BIN_EXE_{name}")] {
+        if let Some(path) = std::env::var_os(variable) {
+            return std::path::PathBuf::from(path);
+        }
+    }
+
+    let test_executable = std::env::current_exe().expect("current test executable");
+    let binary = test_executable
+        .parent()
+        .and_then(std::path::Path::parent)
+        .map(|profile_directory| {
+            profile_directory.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+        });
+    match binary {
+        Some(path) if path.is_file() => path,
+        Some(path) => panic!("could not find binary `{name}`: tried `{}`", path.display()),
+        None => panic!("could not find binary `{name}` from test executable `{}`", test_executable.display()),
+    }
+}
+"#;
+
 #[test]
 fn test_binary_survives_a_nested_build_of_the_same_checkout() {
     let rustup_home = std::env::var_os("RUSTUP_HOME").map_or_else(
@@ -37,7 +60,9 @@ fn test_binary_survives_a_nested_build_of_the_same_checkout() {
         .unwrap();
         fs::write(
             app.join("tests/spawn.rs"),
-            r#"
+            format!(
+                "{BIN_EXE_HELPER}\n{}",
+                r#"
 use std::process::Command;
 
 fn stdout(command: &mut Command) -> Vec<u8> {
@@ -48,14 +73,15 @@ fn stdout(command: &mut Command) -> Vec<u8> {
 
 #[test]
 fn keeps_its_own_binary() {
-    let binary = env!("CARGO_BIN_EXE_fixture");
-    assert_eq!(stdout(&mut Command::new(binary)), b"test\n");
+    let binary = bin_exe("fixture");
+    assert_eq!(stdout(&mut Command::new(&binary)), b"test\n");
     stdout(Command::new(std::env::var_os("TEST_OXIDE").unwrap())
         .args(["build", "--offline", "--features", "peer"]));
     assert_eq!(stdout(&mut Command::new("target/debug/fixture")), b"peer\n");
-    assert_eq!(stdout(&mut Command::new(binary)), b"test\n");
+    assert_eq!(stdout(&mut Command::new(&binary)), b"test\n");
 }
 "#,
+            ),
         )
         .unwrap();
 
@@ -67,7 +93,7 @@ fn keeps_its_own_binary() {
             .env("OXIDE_POOL_CAP", "64MiB")
             .env("OXIDE_MAX_ACTIVE", "1")
             .env("OXIDE_COMPILER_CACHE", "off")
-            .env("TEST_OXIDE", OXIDE)
+            .env("TEST_OXIDE", OXIDE.as_str())
             .arg(args[0])
             .args(["--admission-budget", "120s", "--execution-budget", "180s"])
             .args(&args[1..])
@@ -119,15 +145,18 @@ fn warm_reuse_app(root: &std::path::Path) -> PathBuf {
     .unwrap();
     fs::write(
         app.join("tests/own_binary.rs"),
-        r#"
+        format!(
+            "{BIN_EXE_HELPER}\n{}",
+            r#"
 #[test]
 fn runs_the_binary_in_the_private_test_target() {
-    let binary = env!("CARGO_BIN_EXE_fixture");
-    assert!(binary.contains("/test-target/"), "{binary}");
-    assert!(std::path::Path::new(binary).exists(), "{binary}");
+    let binary = bin_exe("fixture");
+    assert!(binary.to_string_lossy().contains("/test-target/"), "{}", binary.display());
+    assert!(binary.is_file(), "{}", binary.display());
     assert_eq!(fixture::value(), 1);
 }
 "#,
+        ),
     )
     .unwrap();
     app
@@ -322,14 +351,15 @@ fn main() {{
     fs::write(
         app.join("tests/own_binary.rs"),
         format!(
-            r#"{gate}
+            r#"{BIN_EXE_HELPER}
+{gate}
 #[test]
 fn owns_test_binary() {{
-    let binary = env!("CARGO_BIN_EXE_fixture");
-    assert!(binary.contains("/test-target/"), "{{binary}}");
-    assert!(std::path::Path::new(binary).is_file());
+    let binary = bin_exe("fixture");
+    assert!(binary.to_string_lossy().contains("/test-target/"), "{{}}", binary.display());
+    assert!(binary.is_file(), "{{}}", binary.display());
     hold("test");
-}}"#
+}}"#,
         ),
     )
     .unwrap();

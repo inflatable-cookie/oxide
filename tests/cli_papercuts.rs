@@ -60,7 +60,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const OXIDE: &str = env!("CARGO_BIN_EXE_oxide");
+static OXIDE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    common::bin_exe("oxide")
+        .into_os_string()
+        .into_string()
+        .expect("oxide binary path must be UTF-8")
+});
 
 mod common;
 use common::{internal_test_root, Scratch};
@@ -89,7 +94,7 @@ fn fake_cargo(scratch: &Path, manifest: &Path) -> (PathBuf, PathBuf) {
 /// A private environment: a fresh home, an absent config file and an absent
 /// pool outside any task scratch root, plus the fake Cargo first on `PATH`.
 fn private_env(scratch: &Path, bin: &Path, pool: &Path) -> Command {
-    private_env_for(Path::new(OXIDE), scratch, bin, pool)
+    private_env_for(Path::new(OXIDE.as_str()), scratch, bin, pool)
 }
 
 fn private_env_for(executable: &Path, scratch: &Path, bin: &Path, pool: &Path) -> Command {

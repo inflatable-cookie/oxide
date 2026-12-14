@@ -24,7 +24,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const OXIDE: &str = env!("CARGO_BIN_EXE_oxide");
+static OXIDE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    common::bin_exe("oxide")
+        .into_os_string()
+        .into_string()
+        .expect("oxide binary path must be UTF-8")
+});
 const TOOLCHAIN: &str = "1.100.0";
 const TOOLCHAIN_LINE: &str = "cargo 1.100.0 (3acc79c0c ";
 
@@ -82,7 +87,7 @@ fn backdate_tree(path: &Path, atime: SystemTime, mtime: SystemTime) {
 fn run_oxide(scratch: &Path, checkout: &Path, pool: &Path, args: &[&str]) -> Output {
     let home = scratch.join("home");
     fs::create_dir_all(&home).unwrap();
-    let mut command = Command::new(OXIDE);
+    let mut command = Command::new(OXIDE.as_str());
     command
         .current_dir(checkout)
         .env_clear()

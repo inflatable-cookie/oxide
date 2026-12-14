@@ -563,7 +563,10 @@ fn nested_oxide_exec_preserves_managed_kache_and_rejects_foreign_options() {
     let scratch = Scratch::new("cli-papercuts");
     let root = scratch.path();
     fixture(root);
-    let output = run(command(root).args(["exec", "--", super::OXIDE, "check"]));
+    let output = run(command(root)
+        .args(["exec", "--"])
+        .arg(super::OXIDE.as_str())
+        .arg("check"));
     let log = super::environment_file(&root.join("record"));
     assert_ne!(log["RUSTC_WRAPPER"], "");
     assert_eq!(log["KACHE_LOCAL_ONLY"], "1");
@@ -574,7 +577,7 @@ fn nested_oxide_exec_preserves_managed_kache_and_rejects_foreign_options() {
         "--",
         "env",
         "KACHE_FOREIGN=1",
-        super::OXIDE,
+        super::OXIDE.as_str(),
         "check",
     ]));
     let log = super::environment_file(&root.join("record"));

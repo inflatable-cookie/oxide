@@ -5,7 +5,12 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::Command;
 
-const OXIDE: &str = env!("CARGO_BIN_EXE_oxide");
+static OXIDE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    common::bin_exe("oxide")
+        .into_os_string()
+        .into_string()
+        .expect("oxide binary path must be UTF-8")
+});
 
 mod common;
 use common::Scratch;
@@ -25,7 +30,7 @@ fn scratch_declaration_is_inert_for_internal_status() {
     std::fs::create_dir(&home).unwrap();
     std::fs::create_dir(&cargo_home).unwrap();
     let run = |declared: bool| {
-        let mut cmd = Command::new(OXIDE);
+        let mut cmd = Command::new(OXIDE.as_str());
         cmd.arg("status")
             .env("HOME", &home)
             .env("CARGO_HOME", &cargo_home)
@@ -71,7 +76,7 @@ fn recorded_absent_scratch_status_is_read_only() {
     let name = oxide_storage::lower_hex(&hash);
     let record_path = records.join(format!("{name}.json"));
     let run = || {
-        Command::new(OXIDE)
+        Command::new(OXIDE.as_str())
             .arg("status")
             .current_dir(&scratch.0)
             .env("HOME", &home)

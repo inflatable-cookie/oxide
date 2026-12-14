@@ -1480,17 +1480,17 @@ from another slot, so integration tests need their own copy for the whole run.
 Slot eviction reclaims these artifacts along with the intermediates.
 Compile-only `--no-run` keeps publishing to the checkout.
 
-Test executables embed their binary path in `CARGO_BIN_EXE_<name>`, and Cargo
-calls a compiled test unit fresh when only the target directory changed. A
-slot therefore serves a leased test only if no command has compiled a test
-unit in it against the checkout target. Leased tests share a slot with the
-commands that provably compile none: `check` and `clippy` (which record a
-placeholder path and are never reused by a test), and `build` and `run`
-without `--tests`, `--test`, `--benches`, `--bench` or `--all-targets`. After
-such a `build`, `test` reuses the build's slot and its dependency and
-workspace units; only the test profile's units compile, and their binaries
-land in `<slot>/test-target`. Every other command (`test --no-run`, `bench`,
-`build --all-targets`, `exec`, an external subcommand) keeps slots of its own.
+An integration test that uses `env!("CARGO_BIN_EXE_<name>")` embeds its
+companion binary's output path in the test unit. Oxide's integration tests
+resolve those binaries at run time instead, so their compile inputs do not
+vary with the slot path. Leased test binaries land in `<slot>/test-target`.
+Leased tests share slots with commands that provably compile no test unit:
+`check` and `clippy` (which record a placeholder path and are never reused by a
+test), and `build` and `run` without `--tests`, `--test`, `--benches`,
+`--bench` or `--all-targets`. After such a `build`, `test` reuses the build's
+slot and its dependency and workspace units; only the test profile's units
+compile. Every other command (`test --no-run`, `bench`, `build --all-targets`,
+`exec`, an external subcommand) keeps slots of its own.
 
 - **Layouts.** The current (profile) layout keeps `<checkout>/target` as a real
   directory. Oxide-owned links sit at its profile members (`debug`, `release`,
@@ -1883,9 +1883,11 @@ run shows Cargo reused its artifacts. `warm` means the slot already existed,
 and `cache: kache` means the compiler wrapper was active. Those labels alone
 are insufficient to establish an artifact hit.
 
-Kache 2.5.0 keys integration tests that embed `CARGO_BIN_EXE_<name>` on that
-environment value. Changing the final test target directory can therefore
-cause a compiler-cache miss even when Kache can reuse other units across slots.
+Kache 2.5.0 keys integration tests that read `CARGO_BIN_EXE_<name>` at compile
+time on that environment value. Changing the final test target directory can
+therefore cause a compiler-cache miss. Oxide's repository tests use runtime
+binary lookup so those units can be reused across slots; `kache explain <crate>`
+shows whether another integration test still has a path-sensitive miss.
 
 ## Status and inspection
 
@@ -1997,9 +1999,10 @@ Dev directory:
   `oxide exec --`. A `CARGO_TARGET_DIR` set on the `oxide exec` call itself does not
   survive. Move it into the tool's own command, with `--target-dir`, or into its
   child environment.
-- **Sibling binaries.** Use `env!("CARGO_BIN_EXE_<name>")` to locate a final
-  binary from an integration test. Cargo builds the test executable and
-  publishes its companion binaries in separate directories.
+- **Sibling binaries.** In integration tests that need cache reuse across
+  slots, resolve companion binaries at run time: prefer `NEXTEST_BIN_EXE_<name>`,
+  then `CARGO_BIN_EXE_<name>`, then the profile directory above the test
+  executable. A compile-time `env!` embeds the output path in the test unit.
 - **Throwaway stages.** A stage outside Git, or one whose `.gitignore` cannot
   cover the member links, is an unconverted checkout. It builds into a real local
   `target/`, prints one notice, and needs no preparation. Keep stages under the

@@ -10,7 +10,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const OXIDE: &str = env!("CARGO_BIN_EXE_oxide");
+static OXIDE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    common::bin_exe("oxide")
+        .into_os_string()
+        .into_string()
+        .expect("oxide binary path must be UTF-8")
+});
 
 mod common;
 use common::Scratch;
@@ -53,7 +58,7 @@ fn oxide_command(
         ),
         None => std::env::var("PATH").unwrap_or_default(),
     };
-    let mut command = Command::new(OXIDE);
+    let mut command = Command::new(OXIDE.as_str());
     command
         .current_dir(cwd)
         .env_clear()
