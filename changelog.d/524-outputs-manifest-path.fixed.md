@@ -1,0 +1,1 @@
+`oxide outputs plan`, `status`, `adopt`, `detach` and `cancel-reservation` now resolve the Cargo workspace declared in the Git root's `AGENTS.md` when no `Cargo.toml` is found, and accept `--manifest-path`, matching `oxide build` and `oxide clean --slots`.

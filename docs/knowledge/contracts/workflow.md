@@ -59,8 +59,12 @@ Rules:
   unchanged and receive only the lease identity the implicit manifest selects,
   exactly as with an explicit `exec --manifest-path`. Plain and exact
   passthrough commands are unchanged: Cargo still does its own manifest
-  discovery there. `oxide clean --slots` resolves the same implicit manifest,
-  so it retires the slots a build run in that directory recorded.
+  discovery there. `oxide clean --slots` and the checkout-scoped `oxide outputs`
+  subcommands (`plan`, `status`, `adopt`, `detach`, `cancel-reservation`)
+  resolve the same implicit manifest, and the `outputs` verbs also accept an
+  explicit `--manifest-path`. That selects the same checkout a build records:
+  `clean --slots` retires its slots and `outputs` reads and writes its receipt
+  and links. `oxide outputs prune` is registry-wide and takes no manifest.
 - Refused before any effect: `--target-dir`; `--config` keys `build.build-dir`
   or `build.target-dir`; `--config` file paths; a leading `+toolchain`. Use
   `RUSTUP_TOOLCHAIN=<toolchain> oxide` or a `rust-toolchain` file instead.
@@ -1545,6 +1549,11 @@ compile. Every other command (`test --no-run`, `bench`, `build --all-targets`,
   prints `oxide: auto-adopted <target> -> <root> …` once.
 - **Explicit commands.** `oxide outputs status` and `oxide outputs plan` are
   read-only. `plan` prints bounded JSON (`oxide.outputs.plan/2`) and writes nothing.
+  The checkout-scoped `outputs` commands (`plan`, `status`, `adopt`, `detach`,
+  `cancel-reservation`) accept `--manifest-path` and otherwise resolve the one
+  Cargo workspace the Git root's `AGENTS.md` block covers when Cargo finds no
+  manifest from the working directory, with the same notice and refusal as
+  leased commands. That is the checkout `oxide status` and a build record.
   `oxide outputs adopt` converts a missing or empty real target (or a detached
   checkout). `oxide outputs detach` restores a real empty
   `target` and keeps every root and its bytes, and handles legacy whole-target

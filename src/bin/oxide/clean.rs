@@ -255,13 +255,11 @@ fn run_slots(args: &[OsString]) -> Result<u8, String> {
 /// so the slots it left are the ones this retires (oxide#520). Several listed
 /// workspaces refuse before the pool is opened, exactly as a build does.
 fn slot_workspace(args: &[OsString]) -> Result<PathBuf, String> {
-    if let Some(manifest) = cli::manifest_path(args) {
-        return identity::locate_workspace(CARGO, Some(&manifest));
-    }
     let cwd = std::env::current_dir()
         .map_err(|error| format!("cannot read the working directory: {error}"))?;
-    let implicit = guidance::resolve_implicit_manifest(&cwd)?;
-    identity::locate_workspace(CARGO, implicit.as_deref())
+    let explicit = cli::manifest_path(args);
+    let manifest = guidance::resolve_workspace_manifest(&cwd, explicit.as_deref())?;
+    identity::locate_workspace(CARGO, manifest.as_deref())
 }
 
 #[allow(clippy::cast_precision_loss, reason = "a size for display only")]

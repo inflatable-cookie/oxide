@@ -158,6 +158,8 @@ oxide outputs prune --dry-run   # preview removal of old output roots
 oxide outputs prune --plan <file> --plan-sha256 <hex>
 ```
 
+The checkout-scoped commands (`plan`, `status`, `adopt`, `detach`, `cancel-reservation`) take `--manifest-path <Cargo.toml>`. Without it, they use the same Cargo workspace as a leased build: the manifest Cargo finds from the current directory, else the one workspace the Git root's `AGENTS.md` block covers when there is no `Cargo.toml`. Several listed workspaces refuse, naming them and an example `--manifest-path`. `prune` is registry-wide and takes no `--manifest-path`.
+
 `prune` reclaims idle owned roots after the checkout disappears or the [output retention period](configuration.md#owned-outputs) passes. Held roots and roots with uncertain ownership are kept. `--dry-run` examines every candidate and reports on stderr how many roots it examined and how many it deferred, so a partial plan never looks complete.
 
 ## `oxide clean`

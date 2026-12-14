@@ -400,6 +400,23 @@ pub fn resolve_implicit_manifest(cwd: &Path) -> Result<Option<PathBuf>, String> 
     }
 }
 
+/// The manifest a checkout-scoped command run in `cwd` resolves its workspace
+/// from: an explicit `--manifest-path` always wins; without one it is the one
+/// workspace the Git root's block covers, announced with the one-line notice
+/// (oxide#507), as leased commands resolve it. Shared by `clean --slots`
+/// (oxide#520) and the checkout-scoped `outputs` subcommands (oxide#524).
+/// `Ok(None)` keeps Cargo's own discovery and its error; several listed
+/// workspaces refuse, naming them and an example flag.
+pub fn resolve_workspace_manifest(
+    cwd: &Path,
+    explicit: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
+    if explicit.is_some() {
+        return Ok(explicit.map(Path::to_path_buf));
+    }
+    resolve_implicit_manifest(cwd)
+}
+
 /// One `--manifest-path` example for the refusal: root-relative at the Git
 /// root, absolute below it. `root` is the canonical worktree root resolution
 /// already found, and `cwd` is canonicalized only for the comparison.

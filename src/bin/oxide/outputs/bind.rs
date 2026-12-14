@@ -1637,9 +1637,8 @@ pub(in crate::outputs) fn cancel_reservation(
 
 /// `oxide outputs cancel-reservation`: the explicit cancellation of this
 /// checkout's unused reservation, under its clean barrier and binding lock.
-pub(in crate::outputs) fn cancel_command() -> Result<u8, String> {
-    let context = Context::open()?;
-    cancel_at(&context, output_store)
+pub(in crate::outputs) fn cancel_command(context: &Context) -> Result<u8, String> {
+    cancel_at(context, output_store)
 }
 
 /// `oxide outputs cancel-reservation` against one already-opened context and a

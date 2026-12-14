@@ -74,10 +74,10 @@ pub(crate) fn adopt_checkout_for_tests(store: &Store, checkout: &Path) -> Result
     adopt::adopt_at(&context, move || Ok(Some(pool)))
 }
 
-use crate::identity;
 use crate::removable::{self, DriveMode};
 use crate::store::{self, CheckoutCustody, CleanGuard, Cleaning, Store, WaitAccounting};
 use crate::CARGO;
+use crate::{guidance, identity};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -99,12 +99,17 @@ pub(crate) const RECIPE_PUBLIC: &str = RECIPE;
 pub(crate) const MEMBER: &str = "target";
 
 const USAGE: &str = "\
-usage: oxide outputs plan      effect-free JSON plan for this checkout (oxide.outputs.plan/2)
-       oxide outputs adopt     explicitly convert this checkout's profile members
-       oxide outputs detach    restore a real <checkout>/target directory; roots are kept
-       oxide outputs status    read-only state of this checkout's owned outputs
-       oxide outputs cancel-reservation  drop this checkout's unused root reservation
-       oxide outputs prune     explicitly prune roots whose checkout is gone
+usage: oxide outputs plan [--manifest-path <Cargo.toml>]
+                           effect-free JSON plan for this checkout (oxide.outputs.plan/2)
+       oxide outputs adopt [--manifest-path <Cargo.toml>]
+                           explicitly convert this checkout's profile members
+       oxide outputs detach [--manifest-path <Cargo.toml>]
+                           restore a real <checkout>/target directory; roots are kept
+       oxide outputs status [--manifest-path <Cargo.toml>]
+                           read-only state of this checkout's owned outputs
+       oxide outputs cancel-reservation [--manifest-path <Cargo.toml>]
+                           drop this checkout's unused root reservation
+       oxide outputs prune  explicitly prune roots whose checkout is gone
 
 Permanent drive mode keeps `<checkout>/target` a real directory and owns one
 symlink per profile member (`debug`, `release`, `<triple>/debug`, ...). Those
@@ -178,27 +183,47 @@ impl TargetState {
     }
 }
 
+/// The `--manifest-path` of one checkout-scoped `outputs` verb. It is the
+/// only option those verbs take; an unknown word or option keeps the usage
+/// refusal instead of being ignored.
+fn checkout_manifest(verb: &str, args: &[OsString]) -> Result<Option<PathBuf>, String> {
+    let mut rest = args.to_vec();
+    let manifest = crate::cli::take_value_flag(&mut rest, "--manifest-path")
+        .map_err(|error| format!("outputs {verb}: {error}"))?;
+    if !rest.is_empty() {
+        return Err(USAGE.to_owned());
+    }
+    Ok(manifest.map(PathBuf::from))
+}
+
 /// `oxide outputs ...`
 pub fn run(args: &[OsString]) -> Result<u8, String> {
-    let args: Vec<&str> = args
-        .iter()
-        .map(|arg| arg.to_str().ok_or("arguments must be valid UTF-8"))
-        .collect::<Result<_, _>>()?;
-    match args.as_slice() {
-        ["plan"] => plan::plan_command(),
-        ["prune", ..] => crate::prune::run(
-            &args
-                .iter()
-                .map(|arg| OsString::from(*arg))
-                .collect::<Vec<_>>(),
-        ),
-        ["adopt"] => adopt::adopt_command(),
-        ["detach"] => adopt::detach_command(),
-        ["cancel-reservation"] => bind::cancel_command(),
-        ["status"] => plan::status_command(),
-        ["-h" | "--help"] | [] => {
-            println!("{USAGE}");
-            Ok(0)
+    let Some(first) = args.first() else {
+        println!("{USAGE}");
+        return Ok(0);
+    };
+    let verb = first
+        .to_str()
+        .ok_or("the outputs command must be valid UTF-8")?;
+    if args.len() == 1 && matches!(verb, "-h" | "--help") {
+        println!("{USAGE}");
+        return Ok(0);
+    }
+    if verb == "prune" {
+        return crate::prune::run(args);
+    }
+    match verb {
+        "plan" | "adopt" | "detach" | "cancel-reservation" | "status" => {
+            let manifest = checkout_manifest(verb, &args[1..])?;
+            let context = Context::open(manifest.as_deref())?;
+            match verb {
+                "plan" => plan::plan_command(&context),
+                "adopt" => adopt::adopt_command(&context),
+                "detach" => adopt::detach_command(&context),
+                "cancel-reservation" => bind::cancel_command(&context),
+                "status" => plan::status_command(&context),
+                _ => unreachable!("verb is one of the checkout subcommands"),
+            }
         }
         _ => Err(USAGE.to_owned()),
     }
@@ -232,9 +257,15 @@ pub(in crate::outputs) struct Context {
 }
 
 impl Context {
-    pub(in crate::outputs) fn open() -> Result<Self, String> {
+    pub(in crate::outputs) fn open(manifest_path: Option<&Path>) -> Result<Self, String> {
+        // Resolve the checkout before touching settings or pool state, so a
+        // several-workspace refusal is effect-free. An explicit manifest wins;
+        // otherwise the one AGENTS.md cover is used when Cargo finds none.
+        let cwd = std::env::current_dir()
+            .map_err(|error| format!("cannot read the working directory: {error}"))?;
+        let manifest = guidance::resolve_workspace_manifest(&cwd, manifest_path)?;
+        let workspace = identity::locate_workspace(CARGO, manifest.as_deref())?;
         let settings = store::settings()?;
-        let workspace = identity::locate_workspace(CARGO, None)?;
         let control = Store::open_recorded(&settings)?.map(|store| store.control().to_path_buf());
         Ok(Self::new(control, workspace))
     }
