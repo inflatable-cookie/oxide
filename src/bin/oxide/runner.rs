@@ -2410,14 +2410,21 @@ fn lease_with_gate(
         // process holds Cargo's package-cache lock exclusively (oxide#521).
         if let Ok(home) = crate::cargo_home::resolve() {
             let lock = cargo_lock::package_cache(&home);
-            let deadline = budget::admission_deadline()
+            let admission_deadline = budget::admission_deadline();
+            let deadline = admission_deadline
                 .unwrap_or_else(|| Instant::now() + budget::UNBUDGETED_LOCK_BOUND);
             match cargo_lock::wait_before_lease(&lock, deadline, process::received_signal) {
                 cargo_lock::PreLeaseOutcome::Clear => {}
                 cargo_lock::PreLeaseOutcome::Interrupted(signal) => {
                     return Ok(Err(Stop::Signal(signal)));
                 }
-                cargo_lock::PreLeaseOutcome::TimedOut(report) => return Err(report),
+                cargo_lock::PreLeaseOutcome::TimedOut(report) => {
+                    if admission_deadline.is_some() {
+                        summary::eprint_error(&report);
+                        return Ok(Err(Stop::Admission));
+                    }
+                    return Err(report);
+                }
             }
         }
         let reserved = grants.reserved.take();

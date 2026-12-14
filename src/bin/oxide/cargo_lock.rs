@@ -32,7 +32,7 @@ const PRE_LEASE_POLL: Duration = Duration::from_millis(200);
 const SHOWN_COMMAND: usize = 100;
 /// Short recovery guidance shared across pre-lease waits, in-slot watches,
 /// timeout reports and `oxide status`.
-const RECOVERY_HINT: &str = "to recover: stop the named holder if it is your own stuck process, never delete or edit .package-cache, avoid online cargo update/fetch while sharing the cache (use --offline), or as a last resort use a task-local CARGO_HOME (re-downloads the registry)";
+const RECOVERY_HINT: &str = "to recover: stop your own stuck holder (never delete/edit .package-cache); avoid online cargo update/fetch while sharing (use --offline); last resort: task-local CARGO_HOME (re-downloads registry)";
 
 /// The lock file under a Cargo home.
 pub(crate) fn package_cache(home: &Path) -> PathBuf {

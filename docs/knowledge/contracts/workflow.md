@@ -318,15 +318,18 @@ At the project slot cap, Oxide first prefers taking over an idle compatible slot
 
 Before taking a slot (outside the admission lock), Oxide checks whether the
 resolved Cargo home's `<CARGO_HOME>/.package-cache` lock is held exclusively.
-If it is, the command waits without holding a slot or admission lock, printing
-a line naming the lock, its holders, the wait age and short recovery guidance
-(kept separate from Oxide's slot-queue wording so Cargo's lock is clearly
-distinguished), repeating when the holders change or every 30 s. The wait is
-bounded by the command's admission deadline (or the 120 s bound for unbudgeted
-lock waits) and interrupted by signals; if the deadline expires while the lock
-remains exclusively held, the command fails with the holder report instead of
-leasing a slot. An in-slot `Watch` still covers the race where Cargo acquires
-the lock after the pre-lease check (see
+If it is, the command waits without holding a slot or admission lock (a
+`--platform`-placed local fallback retains its reserved host permit until it
+finishes or gives up), printing a line naming the lock, its holders, the wait
+age and short recovery guidance (kept separate from Oxide's slot-queue wording
+so Cargo's lock is clearly distinguished), repeating when the holders change or
+every 30 s. The wait is bounded by the command's admission deadline (or the
+120 s bound for unbudgeted lock waits) and interrupted by signals. If an
+admission budget expires while the lock remains exclusively held, Oxide prints
+the holder report, emits the `admission_deadline` budget outcome and exits 124
+without leasing a slot; an unbudgeted expiry fails with exit 1 and the holder
+report. An in-slot `Watch` still covers the race where Cargo acquires the lock
+after the pre-lease check (see
 [Cargo's package-cache lock](#cargos-package-cache-lock)).
 
 When ticket registration or slot preparation keeps racing pool or queue changes
@@ -1767,12 +1770,15 @@ things:
 
 - Before taking a slot (outside the admission lock), Oxide checks whether
   `<CARGO_HOME>/.package-cache` is held exclusively (`exclusively_held`). If it
-  is, Oxide waits without holding a slot and prints one line naming the lock,
-  its holders, the wait age and recovery guidance, kept separate from Oxide's
+  is, Oxide waits without holding a slot (a `--platform`-placed local fallback
+  retains its reserved host permit) and prints one line naming the lock, its
+  holders, the wait age and recovery guidance, kept separate from Oxide's
   slot-queue wording and repeated when holders change or every 30 s. When the
   lock frees, a line says so. The wait is bounded by the command's admission
   deadline (or the 120 s bound for unbudgeted lock waits) and interrupted by
-  signals; expiry fails with the holder report instead of leasing a slot.
+  signals; a budgeted expiry prints the holder report, emits the
+  `admission_deadline` outcome and exits 124 without leasing, while an
+  unbudgeted expiry fails with exit 1 and the holder report.
 - While a leased command's or freshness probe's process group has the lock file
   open and another process has it open too, Oxide prints one wait line naming
   the holders (and the mode they hold it in): each process's pid, its command

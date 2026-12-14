@@ -78,11 +78,8 @@ fn pool_slot_count(scratch: &Path, bin: &Path, pool: &Path, app: &Path) -> usize
 }
 
 fn assert_recovery_wording(text: &str) {
-    assert!(text.contains("stop the named holder"), "{text}");
-    assert!(
-        text.contains("never delete or edit .package-cache"),
-        "{text}"
-    );
+    assert!(text.contains("stop your own stuck holder"), "{text}");
+    assert!(text.contains("never delete/edit .package-cache"), "{text}");
     assert!(text.contains("--offline"), "{text}");
     assert!(text.contains("CARGO_HOME"), "{text}");
 }
@@ -163,7 +160,15 @@ fn pre_lease_wait_leases_no_slot_until_package_cache_lock_releases() {
 }
 
 #[test]
+#[allow(
+    unsafe_code,
+    reason = "Opens a nonblocking pipe for --budget-events across exec"
+)]
 fn pre_lease_wait_budget_timeout_fails_with_holder_report_without_leasing() {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
     let scratch = Scratch::new("cli-papercuts");
     let root = scratch.path();
     let app = create_project(root);
@@ -173,20 +178,38 @@ fn pre_lease_wait_budget_timeout_fails_with_holder_report_without_leasing() {
 
     let (_holder, lock, holder_pid) = hold_package_cache_exclusively(&cargo_home);
 
-    let output = private_env(root, &bin, &pool)
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    let fd = writer.as_raw_fd();
+    // SAFETY: the pipe is new and this test owns the write descriptor.
+    assert_eq!(
+        unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) },
+        0
+    );
+
+    let mut command = private_env(root, &bin, &pool);
+    command
         .current_dir(&app)
         .env("OXIDE_TASK_SCRATCH_ROOT", root)
         .env("OXIDE_POOL_CREATE", "1")
-        .args(["check", "--admission-budget", "2s"])
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+        .args(["check", "--admission-budget", "2s", "--budget-events"])
+        .arg(fd.to_string())
+        .stdin(Stdio::null());
+    // SAFETY: only fcntl is called in the child and `writer` stays alive until spawn.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(writer.as_raw_fd(), libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let output = command.output().unwrap();
+    drop(command);
 
-    assert!(
-        !output.status.success(),
-        "expected failure on budget timeout"
-    );
+    let mut events = String::new();
+    reader.read_to_string(&mut events).unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(124), "{stderr}");
     assert!(stderr.contains(&lock.display().to_string()), "{stderr}");
     assert!(stderr.contains("stayed held exclusively"), "{stderr}");
     assert!(
@@ -194,7 +217,21 @@ fn pre_lease_wait_budget_timeout_fails_with_holder_report_without_leasing() {
         "{stderr}"
     );
     assert!(stderr.contains("without leasing a slot"), "{stderr}");
+    assert!(
+        stderr.contains("stopped by the admission budget"),
+        "{stderr}"
+    );
     assert_recovery_wording(&stderr);
+
+    let finished: Value = events
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|event| event["event"] == "finished")
+        .unwrap_or_else(|| panic!("expected finished budget event, got {events:?}"));
+    assert_eq!(finished["outcome"], "admission_deadline", "{finished}");
+    assert_eq!(finished["stop_origin"], "admission", "{finished}");
+    assert_eq!(finished["lease"], "released", "{finished}");
+    assert_eq!(finished["exit_code"], 124, "{finished}");
 
     // No slot was leased and cargo check never ran.
     assert_eq!(pool_slot_count(root, &bin, &pool, &app), 0);
