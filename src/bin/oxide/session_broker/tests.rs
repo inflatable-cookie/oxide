@@ -263,17 +263,14 @@ fn writable_shared_dir(fixture: &SocketDirectory) -> PathBuf {
     shared.canonicalize().unwrap()
 }
 
-/// A trusted fallback base directly under the scratch root, not inside the
-/// socket fixture. Each level under the fixture costs bytes against the
-/// `sun_path` bound, so a nested base stops fitting at deep scratch roots
-/// and `in_fallback` refuses it by design. Names are caller-chosen, short for
-/// the same reason, and unique per test because tests run in parallel.
-fn shallow_trusted_base(name: &str) -> PathBuf {
-    let base = scratch_root().join(name);
-    let _ = fs::remove_dir_all(&base);
-    fs::create_dir(&base).unwrap();
-    fs::set_permissions(&base, Permissions::from_mode(0o700)).unwrap();
-    base.canonicalize().unwrap()
+/// Report a dynamic path-length gate outside libtest's captured output.
+fn report_gate(test: &str, decision: &str) {
+    let _ = Command::new("/bin/sh")
+        .arg("-c")
+        .arg("printf '%s\\n' \"$1\" >&2")
+        .arg("gate")
+        .arg(format!("{test}: {decision}"))
+        .status();
 }
 
 #[test]
@@ -309,11 +306,31 @@ fn an_unsafe_fallback_is_refused_and_the_error_names_both_paths() {
 
 #[test]
 fn an_untrusted_root_falls_back_to_a_trusted_base() {
+    let safe = scratch_root().canonicalize().unwrap();
+    let prefix = fallback_prefix();
+    let fallback_socket = safe.join(format!("{prefix}XXXXXX")).join(SOCKET_NAME);
+    if !socket_fits(&safe, &prefix) {
+        report_gate(
+            "an_untrusted_root_falls_back_to_a_trusted_base",
+            &format!(
+                "skipped; fallback socket path is {} bytes, over the {MAX_SOCKET_PATH_BYTES}-byte limit at this scratch depth",
+                fallback_socket.as_os_str().len()
+            ),
+        );
+        return;
+    }
+    report_gate(
+        "an_untrusted_root_falls_back_to_a_trusted_base",
+        &format!(
+            "runs; fallback socket path is {} bytes, within the {MAX_SOCKET_PATH_BYTES}-byte limit",
+            fallback_socket.as_os_str().len()
+        ),
+    );
+
     let fixture = fixture_dir();
     let shared = writable_shared_dir(&fixture);
     let root = shared.join("root");
     fs::create_dir(&root).unwrap();
-    let safe = shallow_trusted_base("safe1");
 
     let directory = SocketDirectory::create(&root, std::slice::from_ref(&safe)).unwrap();
     assert_eq!(directory.path.parent().unwrap(), safe);
@@ -323,7 +340,6 @@ fn an_untrusted_root_falls_back_to_a_trusted_base() {
     );
     assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
     drop(directory);
-    fs::remove_dir(safe).unwrap();
     fs::remove_dir(root).unwrap();
     fs::set_permissions(&shared, Permissions::from_mode(0o700)).unwrap();
     fs::remove_dir(shared).unwrap();
@@ -360,11 +376,12 @@ fn an_untrusted_root_and_unsafe_fallback_report_both_reasons() {
 #[test]
 fn a_link_as_the_fallback_is_refused_even_to_a_safe_directory() {
     let fixture = fixture_dir();
-    let safe = shallow_trusted_base("safe2");
+    let safe = fixture.path.clone();
     let planted = fixture.path.join("planted");
     std::os::unix::fs::symlink(&safe, &planted).unwrap();
     let root = overlong_root(&fixture);
     fs::create_dir(&root).unwrap();
+    let entries_before = fs::read_dir(&safe).unwrap().count();
 
     let error = SessionBroker::bind_with(
         &root,
@@ -376,10 +393,9 @@ fn a_link_as_the_fallback_is_refused_even_to_a_safe_directory() {
     .expect("a link should refuse binding");
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     assert!(error.to_string().contains("symbolic link"), "{error}");
-    assert_eq!(fs::read_dir(&safe).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&safe).unwrap().count(), entries_before);
 
     fs::remove_file(planted).unwrap();
-    fs::remove_dir(safe).unwrap();
     fs::remove_dir(root).unwrap();
 }
 
