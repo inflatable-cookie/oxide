@@ -1,0 +1,1 @@
+Wait outside admission without leasing a slot when `<CARGO_HOME>/.package-cache` is held exclusively, fail with the holder report at the admission deadline, and include safe recovery guidance in pre-lease wait, in-slot watch, timeout and `oxide status` package-cache lines (oxide#521).

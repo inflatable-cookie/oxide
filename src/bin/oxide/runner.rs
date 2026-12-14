@@ -2406,6 +2406,20 @@ fn lease_with_gate(
     // new or evicted slot. At most one grant per project slot plus one cold
     // fallback (oxide#118, oxide#177).
     while grants.remaining > 0 {
+        // Wait outside admission and without holding a slot while another
+        // process holds Cargo's package-cache lock exclusively (oxide#521).
+        if let Ok(home) = crate::cargo_home::resolve() {
+            let lock = cargo_lock::package_cache(&home);
+            let deadline = budget::admission_deadline()
+                .unwrap_or_else(|| Instant::now() + budget::UNBUDGETED_LOCK_BOUND);
+            match cargo_lock::wait_before_lease(&lock, deadline, process::received_signal) {
+                cargo_lock::PreLeaseOutcome::Clear => {}
+                cargo_lock::PreLeaseOutcome::Interrupted(signal) => {
+                    return Ok(Err(Stop::Signal(signal)));
+                }
+                cargo_lock::PreLeaseOutcome::TimedOut(report) => return Err(report),
+            }
+        }
         let reserved = grants.reserved.take();
         let admission = match (request.joined, reserved.as_deref()) {
             (_, Some(permit)) => Admission::Reserved(permit),
