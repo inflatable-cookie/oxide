@@ -565,21 +565,17 @@ fn nested_oxide_exec_preserves_managed_kache_and_rejects_foreign_options() {
     fixture(root);
     let output = run(command(root)
         .args(["exec", "--"])
-        .arg(super::OXIDE.as_str())
+        .arg(super::OXIDE.as_path())
         .arg("check"));
     let log = super::environment_file(&root.join("record"));
     assert_ne!(log["RUSTC_WRAPPER"], "");
     assert_eq!(log["KACHE_LOCAL_ONLY"], "1");
     assert!(!String::from_utf8_lossy(&output.stderr).contains("disabled (inherited"));
 
-    let output = run(command(root).args([
-        "exec",
-        "--",
-        "env",
-        "KACHE_FOREIGN=1",
-        super::OXIDE.as_str(),
-        "check",
-    ]));
+    let output = run(command(root)
+        .args(["exec", "--", "env", "KACHE_FOREIGN=1"])
+        .arg(super::OXIDE.as_path())
+        .arg("check"));
     let log = super::environment_file(&root.join("record"));
     assert_eq!(log["RUSTC_WRAPPER"], "");
     assert!(String::from_utf8_lossy(&output.stderr).contains("disabled (inherited"));

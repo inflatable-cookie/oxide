@@ -1039,7 +1039,8 @@ fn prepare_invocation(
         // checkout-target test unit, so the warm dependency units carry over.
         // Older test units that read CARGO_BIN_EXE at compile time remain
         // path-sensitive; repository tests now resolve those binaries at run
-        // time, so their units can match across slots.
+        // time, removing that direct input. Other Kache inputs still determine
+        // whether a unit matches across slots.
         destination.insert_str(0, cli::SHARED_TEST_SLOT_FACTS);
     }
     drop(outputs_span);

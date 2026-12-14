@@ -1481,9 +1481,10 @@ Slot eviction reclaims these artifacts along with the intermediates.
 Compile-only `--no-run` keeps publishing to the checkout.
 
 An integration test that uses `env!("CARGO_BIN_EXE_<name>")` embeds its
-companion binary's output path in the test unit. Oxide's integration tests
-resolve those binaries at run time instead, so their compile inputs do not
-vary with the slot path. Leased test binaries land in `<slot>/test-target`.
+companion binary's output path in the test unit. This repository's integration
+tests resolve those binaries at run time instead, so their test code no longer
+embeds that slot-specific path. Leased test binaries land in
+`<slot>/test-target`.
 Leased tests share slots with commands that provably compile no test unit:
 `check` and `clippy` (which record a placeholder path and are never reused by a
 test), and `build` and `run` without `--tests`, `--test`, `--benches`,
@@ -1885,9 +1886,11 @@ are insufficient to establish an artifact hit.
 
 Kache 2.5.0 keys integration tests that read `CARGO_BIN_EXE_<name>` at compile
 time on that environment value. Changing the final test target directory can
-therefore cause a compiler-cache miss. Oxide's repository tests use runtime
-binary lookup so those units can be reused across slots; `kache explain <crate>`
-shows whether another integration test still has a path-sensitive miss.
+therefore cause a compiler-cache miss. This repository's tests now resolve
+companion binaries at run time, removing the explicit compile-time read. A
+2026-12-14 comparison still missed `scratch_status` across two target slots;
+`kache explain scratch_status` named `CARGO_BIN_EXE_oxide` as a differing
+input, so the expected cross-slot hit remains unverified.
 
 ## Status and inspection
 

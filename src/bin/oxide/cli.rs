@@ -436,10 +436,12 @@ impl Invocation {
     /// Whether this command's slot may be shared between local leased tests
     /// and the checkout-target commands that never compile a test unit.
     ///
-    /// A test unit that uses `env!("CARGO_BIN_EXE_<name>")` embeds a
-    /// target-specific path and cannot match across target directories. The
-    /// repository's tests resolve binaries at run time so Kache can reuse the
-    /// unit across slots. Leased test binaries stay in `<slot>/test-target`.
+    /// A checkout-target test unit that uses `env!("CARGO_BIN_EXE_<name>")`
+    /// embeds its target-specific path, and its binary is not the copy kept in
+    /// `<slot>/test-target` for a leased run. This repository's tests resolve
+    /// companion binaries at run time instead of embedding that path in test
+    /// code; Kache inputs still determine whether units match across slots.
+    /// Leased test binaries stay in `<slot>/test-target`.
     /// Plain `build` and `run` compile no test unit; `check` and `clippy` write
     /// placeholders instead of the path and are never reused by a test.
     /// Anything else (`test --no-run`, `bench`, an `--all-targets` or

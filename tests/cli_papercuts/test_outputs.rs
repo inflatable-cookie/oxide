@@ -7,8 +7,10 @@ use std::time::{Duration, Instant};
 const BIN_EXE_HELPER: &str = r#"
 fn bin_exe(name: &str) -> std::path::PathBuf {
     for variable in [format!("NEXTEST_BIN_EXE_{name}"), format!("CARGO_BIN_EXE_{name}")] {
-        if let Some(path) = std::env::var_os(variable) {
-            return std::path::PathBuf::from(path);
+        if let Some(path) = std::env::var_os(&variable) {
+            let path = std::path::PathBuf::from(path);
+            assert!(path.is_file(), "binary path from `{variable}` does not exist: `{}`", path.display());
+            return path;
         }
     }
 
@@ -93,7 +95,7 @@ fn keeps_its_own_binary() {
             .env("OXIDE_POOL_CAP", "64MiB")
             .env("OXIDE_MAX_ACTIVE", "1")
             .env("OXIDE_COMPILER_CACHE", "off")
-            .env("TEST_OXIDE", OXIDE.as_str())
+            .env("TEST_OXIDE", OXIDE.as_os_str())
             .arg(args[0])
             .args(["--admission-budget", "120s", "--execution-budget", "180s"])
             .args(&args[1..])
@@ -311,8 +313,7 @@ fn test_after_a_build_of_test_units_keeps_its_own_slot() {
     let root = scratch.path();
     let app = warm_reuse_app(root);
 
-    // The checkout-target build bakes the shared checkout path into the
-    // integration test. A leased test never reuses that unit.
+    // `build --all-targets` keeps a slot of its own by contract.
     let (_, build) = oxide_in(root, &app, &["build", "--all-targets"]);
     let (_, test) = oxide_in(root, &app, &["test"]);
 

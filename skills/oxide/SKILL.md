@@ -337,6 +337,6 @@ When switching selectors:
   - scripts that set their own `CARGO_TARGET_DIR`, because Oxide replaces it;
   - tools that run Cargo themselves, such as the Tauri CLI, unless run through `oxide exec` and checked in that project;
   - container builds;
-  - tests that find sibling binaries from `current_exe()`, unless repaired. Test executables run from the slot, not `target/`. Use `env!("CARGO_BIN_EXE_<name>")` or `$CARGO_TARGET_DIR`.
+  - integration tests that need sibling binaries and must remain safe across target directories. Resolve them at run time, preferring `NEXTEST_BIN_EXE_<name>`, then `CARGO_BIN_EXE_<name>`, then the profile directory above `current_exe()`. A compile-time `env!` embeds a slot-specific path in the test unit.
 
   Full rules: [workflow](../../docs/knowledge/contracts/workflow.md#switching-an-existing-project).
