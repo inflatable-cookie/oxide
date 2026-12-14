@@ -136,6 +136,19 @@ fn timing_is_opt_in_and_partitions_the_wall_time_of_a_waiting_command() {
     let lines = timing_lines(&text);
     assert_eq!(lines.len(), 1, "{text}");
     let timing = &lines[0];
+    // The record names the build that produced it (oxide#523). Its version is
+    // this package's; the pin is only present when the build was stamped.
+    assert_eq!(timing["v"], 1, "{text}");
+    assert_eq!(
+        timing["build"]["version"],
+        env!("CARGO_PKG_VERSION"),
+        "{text}"
+    );
+    let pin = &timing["build"]["source_pin"];
+    assert!(
+        pin.is_null() || pin.as_str().is_some_and(|pin| pin.len() == 40),
+        "{text}"
+    );
     let phases = timing["phases_ms"].as_object().unwrap();
     let ms = |name: &str| phases[name].as_f64().unwrap();
     let wall = timing["wall_ms"].as_f64().unwrap();

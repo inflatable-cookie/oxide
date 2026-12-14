@@ -9,6 +9,11 @@
 //!
 //! The phase definitions are in the workflow contract
 //! (`docs/knowledge/contracts/workflow.md`, "Phase timing").
+//!
+//! Each record also names the build that produced it: this package's version
+//! and the source pin its compiled-in stamp carries (oxide#523). The pin is
+//! supplied by the binary, which owns reading the stamp; a build without one
+//! reports `null`. Nothing here reads a receipt or the filesystem.
 
 use std::cell::RefCell;
 use std::fmt::Write as _;
@@ -71,10 +76,21 @@ struct Frame {
     own: Duration,
 }
 
+/// This package's version, the figure `oxide --version` prints.
+const BUILD_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// A JSON string for a value the binary validates before it gets here (the
+/// version and a 40-hex pin), so the record cannot be broken by its content.
+fn json_string(text: &str) -> String {
+    serde_json::Value::String(text.to_owned()).to_string()
+}
+
 struct Recorder {
     started: Instant,
     /// Time already spent when recording started.
     startup: Duration,
+    /// The source pin this build's compiled-in stamp names, if it carries one.
+    source_pin: Option<&'static str>,
     /// The last instant time was attributed up to.
     changed: Instant,
     open: Vec<Frame>,
@@ -152,12 +168,13 @@ impl LockTrace {
 }
 
 impl Recorder {
-    fn new(startup: Duration, now: Instant) -> Self {
+    fn new(startup: Duration, now: Instant, source_pin: Option<&'static str>) -> Self {
         let mut totals = [Duration::ZERO; COUNT];
         totals[Phase::Startup as usize] = startup;
         Self {
             started: now,
             startup,
+            source_pin,
             changed: now,
             open: Vec::new(),
             totals,
@@ -258,7 +275,9 @@ impl Recorder {
         let wall = self.startup + now.saturating_duration_since(self.started);
         let ms = |duration: Duration| format!("{:.3}", duration.as_secs_f64() * 1000.0);
         let mut line = format!(
-            "oxide: timing {{\"v\":1,\"pid\":{},\"wall_ms\":{},\"phases_ms\":{{",
+            "oxide: timing {{\"v\":1,\"build\":{{\"version\":{},\"source_pin\":{}}},\"pid\":{},\"wall_ms\":{},\"phases_ms\":{{",
+            json_string(BUILD_VERSION),
+            self.source_pin.map_or_else(|| "null".to_owned(), json_string),
             std::process::id(),
             ms(wall)
         );
@@ -353,9 +372,13 @@ fn with<R>(action: impl FnOnce(&mut Recorder) -> R) -> Option<R> {
 
 /// Start recording this thread's command. The time since the process was
 /// created counts as `startup` where the kernel reports it (macOS).
-pub fn start() {
+/// `source_pin` is the pin the build's compiled-in stamp names; `None` records
+/// `null`.
+pub fn start(source_pin: Option<&'static str>) {
     let startup = since_process_creation();
-    RECORDER.with(|cell| *cell.borrow_mut() = Some(Recorder::new(startup, Instant::now())));
+    RECORDER.with(|cell| {
+        *cell.borrow_mut() = Some(Recorder::new(startup, Instant::now(), source_pin));
+    });
 }
 
 /// Start the pre-child measurement at the same instant as the admission budget.
@@ -369,9 +392,9 @@ pub fn admission_finished(now: Instant) {
 }
 
 /// Also record individual wait and hold intervals for cross-process comparison.
-pub fn start_lock_trace() {
+pub fn start_lock_trace(source_pin: Option<&'static str>) {
     let startup = since_process_creation();
-    let mut recorder = Recorder::new(startup, Instant::now());
+    let mut recorder = Recorder::new(startup, Instant::now(), source_pin);
     recorder.lock_trace = LockTrace::new();
     RECORDER.with(|cell| *cell.borrow_mut() = Some(recorder));
 }
@@ -708,7 +731,7 @@ mod tests {
     #[test]
     fn nested_phases_partition_the_whole_wall_time() {
         let base = Instant::now();
-        let mut recorder = Recorder::new(Duration::from_millis(7), base);
+        let mut recorder = Recorder::new(Duration::from_millis(7), base, None);
         // 0..10 other, 10..20 lease, 20..50 admission lock, 50..55 lease,
         // 55..90 other.
         let lease = recorder.push(Phase::Lease, at(base, 10));
@@ -730,9 +753,25 @@ mod tests {
     }
 
     #[test]
+    fn the_record_names_the_build_and_its_source_pin_or_null() {
+        let base = Instant::now();
+        let pin = "0123456789abcdef0123456789abcdef01234567";
+        // An installer-stamped build names its version and pin, and the record
+        // stays at v1 because the field is additive.
+        let stamped = report(&Recorder::new(Duration::ZERO, base, Some(pin)).finish(base));
+        assert_eq!(stamped["v"], 1);
+        assert_eq!(stamped["build"]["version"], BUILD_VERSION);
+        assert_eq!(stamped["build"]["source_pin"], pin);
+        // An unstamped build says so instead of guessing at a checkout.
+        let unstamped = report(&Recorder::new(Duration::ZERO, base, None).finish(base));
+        assert_eq!(unstamped["build"]["version"], BUILD_VERSION);
+        assert_eq!(unstamped["build"]["source_pin"], serde_json::Value::Null);
+    }
+
+    #[test]
     fn a_renamed_span_and_a_nested_lock_report_under_their_own_phases() {
         let base = Instant::now();
-        let mut recorder = Recorder::new(Duration::ZERO, base);
+        let mut recorder = Recorder::new(Duration::ZERO, base, None);
         let attempt = recorder.push(Phase::Lease, base);
         recorder.open[attempt].phase = Phase::AdmissionPoll;
         recorder.close(attempt, at(base, 4));
@@ -753,7 +792,7 @@ mod tests {
         drop(span(Phase::Lease));
         attempt(true, Duration::from_secs(1));
         assert!(take_line().is_none());
-        start();
+        start(None);
         let outer = span(Phase::Release);
         std::thread::scope(|scope| {
             // Another thread's spans are not this command's wall time.
@@ -782,7 +821,7 @@ mod tests {
     #[test]
     fn admission_counts_only_waits_and_holds_between_budget_and_child_start() {
         let base = Instant::now();
-        let mut recorder = Recorder::new(Duration::ZERO, base);
+        let mut recorder = Recorder::new(Duration::ZERO, base, None);
         let front_door = recorder.push(Phase::FrontDoor, base);
         let lock = recorder.push(Phase::AdmissionLock, at(base, 2));
         recorder.close(lock, at(base, 4));
@@ -816,7 +855,7 @@ mod tests {
         // The wait began five seconds before the lock was taken; only the time
         // it was held is hold time.
         let waiting = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
-        start();
+        start(None);
         let lock = AdmissionLock::acquired(File::open("/dev/null").unwrap(), waiting);
         std::thread::sleep(Duration::from_millis(20));
         drop(lock);
@@ -910,7 +949,7 @@ mod tests {
             .unwrap();
         assert!(crate::lock_retry::exclusive(&contender).unwrap());
 
-        start();
+        start(None);
         let lock =
             AdmissionLock::acquired_for(File::open("/dev/null").unwrap(), Instant::now(), &control);
         let slept = {

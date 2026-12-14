@@ -1472,7 +1472,7 @@ fn paired_admission_does_not_hold_internal_while_waiting_for_removable() {
     flock_blocking(&holder).unwrap();
     std::thread::scope(|scope| {
         let waiter = scope.spawn(|| {
-            oxide_storage::timing::start_lock_trace();
+            oxide_storage::timing::start_lock_trace(None);
             removable
                 .checkout_custody(Path::new("/checkout"), 0)
                 .unwrap();
@@ -1516,7 +1516,7 @@ fn output_initialization_does_not_hold_internal_while_waiting_for_removable() {
     flock_blocking(&holder).unwrap();
     std::thread::scope(|scope| {
         let waiter = scope.spawn(|| {
-            oxide_storage::timing::start_lock_trace();
+            oxide_storage::timing::start_lock_trace(None);
             internal
                 .initialize_outputs(&"f".repeat(32), None, &|_, _| Ok(()))
                 .unwrap();
@@ -1690,7 +1690,7 @@ fn a_blocked_poll_takes_admission_once_and_writes_only_when_state_changes() {
     // A replacement is a new file, so an unchanged inode is no write.
     let inode = || fs::metadata(&document).unwrap().ino();
     let poll = |ticket| {
-        timing::start();
+        timing::start(None);
         let outcome = internal.attempt(ticket, &key, Profile::Quick, Some(2), false, None);
         let line = timing::take_line().expect("the poll has a timing report");
         let json = line
@@ -1753,7 +1753,7 @@ fn a_full_host_herd_keeps_fifo_without_hammering_admission() {
                     .map(|(ticket, _)| {
                         let (store, key, step) = (&store, &key, &step);
                         scope.spawn(move || {
-                            timing::start_lock_trace();
+                            timing::start_lock_trace(None);
                             let mut outcomes = Vec::new();
                             for _ in 0..ROUNDS {
                                 step.wait();
