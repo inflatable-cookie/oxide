@@ -1,20 +1,25 @@
 //! Cross-checkout freshness gate (W-8).
 //!
-//! Cargo 1.97.1 and 1.100.0 key workspace units by relative path and treat an input as
-//! fresh when its mtime is not newer than the unit's dep-info. A slot shared
-//! by two checkouts therefore needs the second checkout's differing files to
-//! look newer than the slot's last build. Each slot records its last compile
-//! origin; before Cargo runs, the gate sets mtime to now on every checkout
-//! file whose content may differ from what the slot compiled and that is not
-//! newer than the build anchor. On a checkout-path change it does the same
-//! for every file of every local package under the checkout, as Cargo's
-//! effect-free metadata names them under the guarded command's own lock,
-//! network and config arguments. File contents, Cargo fingerprints
-//! and the slot are never touched. Inputs outside Git or ignored by it are
-//! not covered. A symlink to a directory is an entry keyed by its target text,
-//! and the files it reaches are entries of their own. Only a
-//! [verified Cargo release](VERIFIED_CARGO) shares a slot; any other keeps it
-//! with one checkout.
+//! Cargo 1.95.0–1.100.0 key workspace units by relative path and treat an
+//! input as fresh when its mtime is not newer than the unit's dep-info. A
+//! slot shared by two checkouts therefore needs the second checkout's Cargo
+//! inputs to look newer than the slot's last build. Each slot records its
+//! last compile origin; before Cargo runs on another checkout's slot, the
+//! gate reads the slot's compiled unit fingerprints (`CheckDepInfo` dep-info
+//! inputs, build-script `RerunIfChanged` paths, and whole-package files only
+//! where a build script recorded `Precalculated`), maps origin-checkout paths
+//! to the current checkout, intersects today's candidate set with that input
+//! set, and sets mtime to now only on those inputs that are not newer than
+//! the build anchor. Files outside Cargo's input set are never touched. If
+//! the slot's inputs cannot be established with confidence, sharing is
+//! refused rather than falling back to a broad touch. File contents, Cargo
+//! fingerprints and the slot are never modified. Inputs outside Git or
+//! ignored by it are not covered. A symlink to a directory is an entry keyed
+//! by its target text, and the files it reaches are entries of their own.
+//! Only a [verified Cargo release](VERIFIED_CARGO) shares a slot; any other
+//! keeps it with one checkout.
+
+mod slot_inputs;
 
 use crate::cargo_lock;
 use crate::cli::Resolution;
@@ -316,10 +321,16 @@ impl Gate {
     }
 }
 
-/// Run the gate for `checkout` before Cargo. `request` is the guarded
-/// command's resolution request (`cli::resolution`). An error means the
-/// caller must not run Cargo on the slot.
-pub fn prepare(checkout: &Path, prior: &Prior, request: &Resolution) -> Result<Gate, Refusal> {
+/// Run the gate for `checkout` before Cargo. `build_dir` is the leased slot's
+/// Cargo build directory, read when reconciling another checkout's build.
+/// `request` is the guarded command's resolution request (`cli::resolution`).
+/// An error means the caller must not run Cargo on the slot.
+pub fn prepare(
+    checkout: &Path,
+    build_dir: &Path,
+    prior: &Prior,
+    request: &Resolution,
+) -> Result<Gate, Refusal> {
     match prior {
         Prior::Unknown => Err(Refusal::Unvouched(
             "the slot has no trusted build record".to_owned(),
@@ -365,39 +376,38 @@ pub fn prepare(checkout: &Path, prior: &Prior, request: &Resolution) -> Result<G
             if cross || !changed.is_empty() {
                 verified_cargo()?;
             }
-            let mut stale: BTreeSet<&String> = changed.iter().collect();
-            if cross {
-                stale.extend(&origin.uncertain);
-            }
-            // A changed gitlink is a directory: its path is skipped below,
-            // and an initialized child's own tracked files carry the change.
-            let mut refresh_paths: BTreeSet<String> =
-                stale.iter().map(|path| (*path).clone()).collect();
-            for path in &changed {
-                if let Some(SubmoduleState::Exact { .. }) = current.content.submodules.get(path) {
-                    if let Some(files) = current.children.get(path) {
-                        refresh_paths.extend(files.iter().cloned());
-                    }
-                }
-            }
-            let mut refreshed = refresh(
-                &current.top,
-                &refresh_paths,
-                origin.anchor_ns,
-                &current.content.submodules,
-            )?;
-            let mut packages = 0;
-            if cross {
+            let (packages, refreshed) = if cross {
                 let metadata = cargo_metadata(checkout, request)?;
-                let (count, files) = local_package_files(&mut git, &current, &metadata)?;
-                packages = count;
-                refreshed += refresh(
+                let (count, files) = cross_checkout_files(
+                    &mut git, &current, checkout, build_dir, origin, &changed, &metadata,
+                )?;
+                let refreshed = refresh(
                     &current.top,
                     &files,
                     origin.anchor_ns,
                     &current.content.submodules,
                 )?;
-            }
+                (count, refreshed)
+            } else {
+                // A changed gitlink is a directory: its path is skipped below,
+                // and an initialized child's own tracked files carry the change.
+                let mut refresh_paths = changed.clone();
+                for path in &changed {
+                    if let Some(SubmoduleState::Exact { .. }) = current.content.submodules.get(path)
+                    {
+                        if let Some(files) = current.children.get(path) {
+                            refresh_paths.extend(files.iter().cloned());
+                        }
+                    }
+                }
+                let refreshed = refresh(
+                    &current.top,
+                    &refresh_paths,
+                    origin.anchor_ns,
+                    &current.content.submodules,
+                )?;
+                (0, refreshed)
+            };
             Ok(Gate {
                 before: Some((current.top, current.content)),
                 changed,
@@ -1401,18 +1411,19 @@ fn touch(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Files to refresh for a checkout-path change. Cargo's resolved graph
-/// names the packages: local ones have no registry or Git source, workspace
-/// members and in-repo path dependencies alike. Every Git-listed file under
-/// the checkout is refreshed unless its deepest package directory belongs to
-/// a registry or Git package (vendored sources), including the tracked files
-/// of an initialized submodule. So a local unit rebuilds whatever it reads,
-/// inside or outside its own directory. A local target or a followed symlink
-/// inside a vendored package is ambiguous and refused. Returns the local
-/// package count and the files.
-fn local_package_files(
+/// Files to refresh for a cross-checkout slot reuse: the intersection of
+/// today's candidate set (Git-listed owned files, differing paths, origin
+/// uncertain paths, and changed submodule files) with the actual Cargo input
+/// set read from the slot's compiled unit fingerprints and dep-info. Files
+/// outside Cargo's input set are never touched. If the slot's inputs cannot
+/// be established with confidence, returns an error so the slot is not shared.
+fn cross_checkout_files(
     git: &mut Git,
     snapshot: &Snapshot,
+    checkout: &Path,
+    build_dir: &Path,
+    origin: &Origin,
+    changed: &BTreeSet<String>,
     metadata: &serde_json::Value,
 ) -> Result<(usize, Vec<String>), String> {
     let top = &snapshot.top;
@@ -1426,8 +1437,13 @@ fn local_package_files(
             })
             .collect::<Result<Vec<_>, _>>()
     };
-    let local = package_dirs(top, &canonical(&graph.local)?)?;
-    let foreign = package_dirs(top, &canonical(&graph.foreign)?)?;
+    let local_manifests: Vec<PathBuf> = graph.local.iter().map(|(_, path)| path.clone()).collect();
+    let foreign_manifests: Vec<PathBuf> =
+        graph.foreign.iter().map(|(_, path)| path.clone()).collect();
+    let canonical_local = canonical(&local_manifests)?;
+    let canonical_foreign = canonical(&foreign_manifests)?;
+    let local = package_dirs(top, &canonical_local)?;
+    let foreign = package_dirs(top, &canonical_foreign)?;
     if let Some(dir) = local.intersection(&foreign).next() {
         return Err(format!("two packages claim {dir:?}"));
     }
@@ -1451,7 +1467,64 @@ fn local_package_files(
     if listed.len() > MAX_LISTED {
         return Err(format!("more than {MAX_LISTED} repository files"));
     }
-    let files = owned_files(&local, &foreign, &targets, &listed)?;
+    let owned = owned_files(&local, &foreign, &targets, &listed)?;
+
+    let mut local_in_checkout = BTreeMap::new();
+    let mut known_external = BTreeSet::new();
+    for ((name, _), manifest) in graph.local.iter().zip(&canonical_local) {
+        let dir = manifest
+            .parent()
+            .ok_or_else(|| format!("{} has no directory", manifest.display()))?;
+        if let Ok(rel) = dir.strip_prefix(top) {
+            let rel = rel
+                .to_str()
+                .ok_or_else(|| format!("{} is not UTF-8", dir.display()))?;
+            if local_in_checkout
+                .insert(name.clone(), rel.to_owned())
+                .is_some()
+            {
+                return Err(format!("two local packages share the name `{name}`"));
+            }
+        } else {
+            known_external.insert(name.clone());
+        }
+    }
+    for (name, _) in &graph.foreign {
+        known_external.insert(name.clone());
+    }
+
+    let package_map = slot_inputs::PackageMap {
+        local_in_checkout,
+        known_external,
+        local_dirs: local.clone(),
+        foreign_dirs: foreign.clone(),
+    };
+    let inputs = slot_inputs::collect_slot_inputs(
+        build_dir,
+        &origin.checkout,
+        checkout,
+        top,
+        &package_map,
+        &owned,
+    )?;
+
+    let mut candidates: BTreeSet<String> = owned.into_iter().collect();
+    candidates.extend(changed.iter().cloned());
+    candidates.extend(origin.uncertain.iter().cloned());
+    for path in changed {
+        if let Some(SubmoduleState::Exact { .. }) = snapshot.content.submodules.get(path) {
+            if let Some(files) = snapshot.children.get(path) {
+                candidates.extend(files.iter().cloned());
+            }
+        }
+    }
+    let foreign_owned =
+        |path: &str| deepest_owner(&local, &foreign, path).is_some_and(|dir| foreign.contains(dir));
+    let files: Vec<String> = inputs
+        .into_iter()
+        .filter(|path| candidates.contains(path) && !foreign_owned(path))
+        .collect();
+
     // A followed symlink must not reach a registry or Git package's file.
     // `git ls-files --cached` still lists tracked files deleted in the working
     // tree; skip absent paths and dangling symlinks here, matching `refresh`,
@@ -1992,15 +2065,15 @@ fn read_capped(reader: impl Read, cap: u64) -> std::io::Result<(Vec<u8>, bool)> 
 /// Package manifests and local target sources from `cargo metadata`.
 #[derive(Debug, Default)]
 struct Graph {
-    /// Packages with no registry or Git source.
-    local: Vec<PathBuf>,
-    /// Registry and Git packages.
-    foreign: Vec<PathBuf>,
+    /// Packages with no registry or Git source: `(name, manifest_path)`.
+    local: Vec<(String, PathBuf)>,
+    /// Registry and Git packages: `(name, manifest_path)`.
+    foreign: Vec<(String, PathBuf)>,
     /// Every target source of a local package, build scripts included.
     targets: Vec<PathBuf>,
 }
 
-/// Split Cargo's resolved packages by source. A package whose source,
+/// Split Cargo's resolved packages by source. A package whose name, source,
 /// manifest or targets cannot be read is refused.
 fn resolve_graph(metadata: &serde_json::Value) -> Result<Graph, String> {
     let packages = metadata
@@ -2009,6 +2082,12 @@ fn resolve_graph(metadata: &serde_json::Value) -> Result<Graph, String> {
         .ok_or("Cargo metadata lists no packages")?;
     let mut graph = Graph::default();
     for package in packages {
+        let name = package
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .ok_or("Cargo metadata has a package without a name")?;
         let manifest = package
             .get("manifest_path")
             .and_then(serde_json::Value::as_str)
@@ -2016,10 +2095,10 @@ fn resolve_graph(metadata: &serde_json::Value) -> Result<Graph, String> {
             .ok_or("Cargo metadata has a package without a manifest path")?;
         match package.get("source") {
             Some(serde_json::Value::String(_)) => {
-                graph.foreign.push(manifest);
+                graph.foreign.push((name, manifest));
                 continue;
             }
-            Some(serde_json::Value::Null) => graph.local.push(manifest),
+            Some(serde_json::Value::Null) => graph.local.push((name, manifest)),
             _ => return Err("Cargo metadata has a package with an unreadable source".to_owned()),
         }
         let targets = package
@@ -2354,16 +2433,25 @@ mod tests {
              "manifest_path": "/repo/vendor/dep/Cargo.toml"},
         ]});
         let graph = resolve_graph(&metadata).expect("reads");
+        let named = |items: &[(&str, &str)]| {
+            items
+                .iter()
+                .map(|(name, path)| ((*name).to_owned(), PathBuf::from(path)))
+                .collect::<Vec<_>>()
+        };
         let paths = |items: &[&str]| items.iter().map(PathBuf::from).collect::<Vec<_>>();
         assert_eq!(
             graph.local,
-            paths(&["/repo/pkg/Cargo.toml", "/outside/Cargo.toml"])
+            named(&[
+                ("app", "/repo/pkg/Cargo.toml"),
+                ("outside", "/outside/Cargo.toml")
+            ])
         );
         assert_eq!(
             graph.foreign,
-            paths(&[
-                "/repo/vendor/serde/Cargo.toml",
-                "/repo/vendor/dep/Cargo.toml"
+            named(&[
+                ("serde", "/repo/vendor/serde/Cargo.toml"),
+                ("dep", "/repo/vendor/dep/Cargo.toml")
             ])
         );
         assert_eq!(
@@ -2372,6 +2460,8 @@ mod tests {
         );
         for broken in [
             serde_json::json!({}),
+            serde_json::json!({"packages": [{"source": null, "manifest_path": "/r/Cargo.toml", "targets": []}]}),
+            serde_json::json!({"packages": [{"name": "", "source": null, "manifest_path": "/r/Cargo.toml", "targets": []}]}),
             serde_json::json!({"packages": [{"name": "x", "manifest_path": "/r/Cargo.toml", "targets": []}]}),
             serde_json::json!({"packages": [{"name": "x", "source": 1, "manifest_path": "/r/Cargo.toml"}]}),
             serde_json::json!({"packages": [{"name": "x", "source": null, "targets": []}]}),
@@ -2480,12 +2570,19 @@ mod tests {
 
     #[test]
     fn untrusted_or_foreign_affine_slots_refuse_the_gate() {
-        assert!(prepare(Path::new("/b"), &Prior::Unknown, &Resolution::default()).is_err());
+        let unused = Path::new("/unused-slot");
+        assert!(prepare(
+            Path::new("/b"),
+            unused,
+            &Prior::Unknown,
+            &Resolution::default()
+        )
+        .is_err());
         let affine = Prior::Known(Built::Affine(PathBuf::from("/a")));
-        assert!(prepare(Path::new("/b"), &affine, &Resolution::default()).is_err());
+        assert!(prepare(Path::new("/b"), unused, &affine, &Resolution::default()).is_err());
         assert_eq!(affine.foreign(Path::new("/b")), Some(PathBuf::from("/a")));
-        let own =
-            prepare(Path::new("/a"), &affine, &Resolution::default()).expect("own affine slot");
+        let own = prepare(Path::new("/a"), unused, &affine, &Resolution::default())
+            .expect("own affine slot");
         assert!(!own.cross && own.describe().is_none());
         assert!(
             matches!(own.finish(Path::new("/a")), Some(Built::Affine(path)) if path == Path::new("/a"))
@@ -3504,12 +3601,55 @@ mod tests {
 
     /// Record `checkout`'s content as a new slot's origin, as a finished command does.
     fn record(checkout: &Path) -> Origin {
-        let gate =
-            prepare(checkout, &Prior::Fresh, &Resolution::default()).expect("a new slot prepares");
+        let gate = prepare(
+            checkout,
+            Path::new("/unused-fresh-slot"),
+            &Prior::Fresh,
+            &Resolution::default(),
+        )
+        .expect("a new slot prepares");
         match gate.finish(checkout) {
             Some(Built::Content(origin)) => origin,
             other => panic!("expected a content origin, got {other:?}"),
         }
+    }
+
+    /// Write a minimal valid layout-v2 slot build directory for `probe` with
+    /// `src/lib.rs` in `CheckDepInfo` and optional `RerunIfChanged` paths.
+    fn synthetic_probe_slot(root: &Path, rerun_paths: &[&str]) -> PathBuf {
+        let slot = root.join("slot");
+        let fp = slot.join("debug/build/probe/0123456789abcdef/fingerprint");
+        fs::create_dir_all(&fp).expect("fingerprint dir");
+        let mut dep = vec![1, 0, 0, 0, 0xff, 1];
+        dep.extend_from_slice(&1u32.to_le_bytes());
+        dep.push(0); // PackageRootRelative
+        let lib = b"src/lib.rs";
+        dep.extend_from_slice(&u32::try_from(lib.len()).expect("len").to_le_bytes());
+        dep.extend_from_slice(lib);
+        dep.push(0); // mtime
+        dep.extend_from_slice(&0u32.to_le_bytes()); // 0 env vars
+        fs::write(fp.join("dep-lib-probe"), &dep).expect("dep-info");
+        let mut local = vec![serde_json::json!({
+            "CheckDepInfo": {
+                "dep_info": "debug/build/probe/0123456789abcdef/fingerprint/dep-lib-probe",
+                "fingerprint": "mtime"
+            }
+        })];
+        if !rerun_paths.is_empty() {
+            local.push(serde_json::json!({
+                "RerunIfChanged": {
+                    "output": "debug/build/probe/0123456789abcdef/run/stdout",
+                    "paths": rerun_paths
+                }
+            }));
+        }
+        let json = serde_json::json!({ "local": local });
+        fs::write(
+            fp.join("lib-probe.json"),
+            serde_json::to_vec(&json).expect("json"),
+        )
+        .expect("fingerprint json");
+        slot
     }
 
     fn retarget(checkout: &Path, target: &str) {
@@ -3533,17 +3673,20 @@ mod tests {
     }
 
     /// A tracked symlink to a directory inside the checkout, unchanged, across
-    /// two checkouts. Its directory's files reached through it are refreshed, so
-    /// the second checkout's copies rebuild, and the slot is shared.
+    /// two checkouts. When Cargo tracks that link (via `rerun-if-changed`),
+    /// the directory's files reached through it are refreshed so the second
+    /// checkout's copies rebuild, and the slot is shared.
     #[test]
     fn unchanged_tracked_symlink_to_a_directory_reuses_across_checkouts() {
         let root = Fixture::new("link-unchanged");
         let (first, second) = symlink_checkouts(&root.0, &[(LINK, SKILL_V)]);
+        let slot = synthetic_probe_slot(&root.0, &[LINK]);
         let origin = record(&first);
         let skill = second.join(".cursor/skills/v/SKILL.md");
         set_old_mtime(&skill);
         let gate = prepare(
             &second,
+            &slot,
             &Prior::Known(Built::Content(origin.clone())),
             &Resolution::default(),
         )
@@ -3561,10 +3704,12 @@ mod tests {
     fn retargeted_symlink_to_a_directory_refuses_within_one_checkout() {
         let root = Fixture::new("link-retarget-same");
         let (first, _second) = symlink_checkouts(&root.0, &[(LINK, SKILL_V)]);
+        let slot = synthetic_probe_slot(&root.0, &[LINK]);
         let origin = record(&first);
         retarget(&first, SKILL_W);
         let refusal = prepare(
             &first,
+            &slot,
             &Prior::Known(Built::Content(origin)),
             &Resolution::default(),
         )
@@ -3576,18 +3721,20 @@ mod tests {
         assert!(message.contains("is a symlink to a directory"), "{message}");
     }
 
-    /// Retargeted in another checkout: the new directory's listed files are
-    /// refreshed by the path-change step, so the slot is shared.
+    /// Retargeted in another checkout: when Cargo tracks the symlink, the new
+    /// directory's listed files are refreshed, so the slot is shared.
     #[test]
     fn retargeted_symlink_to_a_directory_refreshes_its_files_across_checkouts() {
         let root = Fixture::new("link-retarget-cross");
         let (first, second) = symlink_checkouts(&root.0, &[(LINK, SKILL_V)]);
+        let slot = synthetic_probe_slot(&root.0, &[LINK]);
         let origin = record(&first);
         retarget(&second, SKILL_W);
         let reached = second.join(".cursor/skills/w/SKILL.md");
         set_old_mtime(&reached);
         let gate = prepare(
             &second,
+            &slot,
             &Prior::Known(Built::Content(origin.clone())),
             &Resolution::default(),
         )
@@ -3608,9 +3755,11 @@ mod tests {
         fs::write(outside.join("SKILL.md"), "outside\n").expect("outside file");
         let outside_text = outside.to_str().expect("UTF-8 path");
         let (first, second) = symlink_checkouts(&root.0, &[("escape", outside_text)]);
+        let slot = synthetic_probe_slot(&root.0, &["escape"]);
         let origin = record(&first);
         let refusal = prepare(
             &second,
+            &slot,
             &Prior::Known(Built::Content(origin)),
             &Resolution::default(),
         )
@@ -3668,6 +3817,7 @@ mod tests {
 
         let root = Fixture::new("deleted-tracked-file");
         let (first, second) = symlink_checkouts(&root.0, &[]);
+        let slot = synthetic_probe_slot(&root.0, &["config/containers.toml"]);
         let tracked = first.join("config/containers.toml");
         fs::create_dir_all(tracked.parent().expect("config dir")).expect("create config dir");
         fs::write(&tracked, "image = \"rust:1\"\n").expect("write tracked file");
@@ -3696,6 +3846,7 @@ mod tests {
 
         let gate = prepare(
             &second,
+            &slot,
             &Prior::Known(Built::Content(origin.clone())),
             &Resolution::default(),
         )
@@ -3717,6 +3868,7 @@ mod tests {
         fs::set_permissions(&secret_dir, fs::Permissions::from_mode(0o000)).expect("chmod 000");
         let refusal = prepare(
             &second,
+            &slot,
             &Prior::Known(Built::Content(origin)),
             &Resolution::default(),
         );
@@ -3729,5 +3881,486 @@ mod tests {
             message.contains("cannot read config/containers.toml"),
             "{message}"
         );
+    }
+
+    /// Two clones of a mixed repository (a root Cargo package alongside a
+    /// `web/` tree), with `extra_files` committed as `(relative_path, content)`.
+    fn mixed_repo_checkouts(root: &Path, extra_files: &[(&str, &str)]) -> (PathBuf, PathBuf) {
+        let origin = root.join("origin");
+        fs::create_dir_all(origin.join("src")).expect("src");
+        fs::create_dir_all(origin.join("web")).expect("web");
+        fs::write(
+            origin.join("Cargo.toml"),
+            "[package]\nname = \"mixed\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .expect("manifest");
+        fs::write(
+            origin.join("src/lib.rs"),
+            "pub fn val() -> &'static str { \"v1\" }\n",
+        )
+        .expect("lib");
+        fs::write(
+            origin.join("src/main.rs"),
+            "fn main() { println!(\"{}\", mixed::val()); }\n",
+        )
+        .expect("main");
+        fs::write(
+            origin.join("web/vite.config.ts"),
+            "export default { port: 5173 };\n",
+        )
+        .expect("vite");
+        fs::write(origin.join("web/svelte.config.js"), "export default {};\n").expect("svelte");
+        for (rel, body) in extra_files {
+            let path = origin.join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).expect("parent dir");
+            }
+            fs::write(&path, body).expect("extra file");
+        }
+        let lock = Command::new(crate::CARGO)
+            .arg("generate-lockfile")
+            .current_dir(&origin)
+            .status()
+            .expect("cargo generate-lockfile");
+        assert!(lock.success());
+        git_in(&origin, &["init", "-q"]);
+        git_in(&origin, &["add", "-A"]);
+        git_in(&origin, &["commit", "-q", "-m", "fixture"]);
+        let mut checkouts = Vec::new();
+        for name in ["first", "second"] {
+            let path = root.join(name);
+            let clone = Command::new("git")
+                .args(["clone", "-q"])
+                .arg(&origin)
+                .arg(&path)
+                .status()
+                .expect("git clone");
+            assert!(clone.success());
+            checkouts.push(fs::canonicalize(&path).expect("checkout"));
+        }
+        let second = checkouts.pop().expect("second checkout");
+        let first = checkouts.pop().expect("first checkout");
+        (first, second)
+    }
+
+    fn run_cargo_in_slot(checkout: &Path, slot: &Path, v1_opt_out: bool) -> String {
+        let mut cmd = crate::cargo_layout::support::cargo_1_100(checkout);
+        cmd.args(["run", "-q"])
+            .env("CARGO_BUILD_BUILD_DIR", slot)
+            .env("CARGO_TARGET_DIR", checkout.join("target"));
+        if v1_opt_out {
+            cmd.env("__CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT", "1");
+        }
+        let output = cmd.output().expect("cargo run");
+        assert!(
+            output.status.success(),
+            "cargo run failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    /// Regression (oxide#526): a cross-checkout build on a root Cargo package
+    /// alongside a `web/` tree leaves non-Rust files' mtimes unchanged (even
+    /// when they differ or appear in `origin.uncertain`), still rebuilds when
+    /// a Rust source differs, and still rebuilds when a new `.rs` module is
+    /// added and referenced in the second checkout.
+    #[test]
+    fn cross_checkout_mixed_repo_leaves_web_untouched_and_rebuilds_rust_changes() {
+        if !crate::cargo_layout::support::toolchain_installed() {
+            eprintln!("skipped: Cargo 1.100.0 is not installed");
+            return;
+        }
+        let root = Fixture::new("mixed-web-untouched");
+        let (first, second) = mixed_repo_checkouts(&root.0, &[]);
+        let slot = root.0.join("slot");
+
+        assert_eq!(run_cargo_in_slot(&first, &slot, false), "v1");
+        let mut origin = record(&first);
+        // Simulate a non-Rust file carried in `origin.uncertain`.
+        origin.uncertain.insert("web/svelte.config.js".to_owned());
+
+        // Second checkout changes both `src/lib.rs` and `web/vite.config.ts`,
+        // with old mtimes on every file.
+        fs::write(
+            second.join("src/lib.rs"),
+            "pub fn val() -> &'static str { \"v2\" }\n",
+        )
+        .expect("update lib");
+        fs::write(
+            second.join("web/vite.config.ts"),
+            "export default { port: 5174 };\n",
+        )
+        .expect("update vite");
+        let vite = second.join("web/vite.config.ts");
+        let svelte = second.join("web/svelte.config.js");
+        let lib = second.join("src/lib.rs");
+        let main = second.join("src/main.rs");
+        for path in [&vite, &svelte, &lib, &main] {
+            set_old_mtime(path);
+        }
+        let vite_before = mtime_of(&vite);
+        let svelte_before = mtime_of(&svelte);
+
+        let gate = prepare(
+            &second,
+            &slot,
+            &Prior::Known(Built::Content(origin.clone())),
+            &Resolution::default(),
+        )
+        .expect("cross-checkout gate succeeds");
+        assert!(gate.cross);
+        assert_eq!(
+            mtime_of(&vite),
+            vite_before,
+            "differing web/vite.config.ts must not be touched"
+        );
+        assert_eq!(
+            mtime_of(&svelte),
+            svelte_before,
+            "uncertain web/svelte.config.js must not be touched"
+        );
+        assert!(mtime_of(&lib) > origin.anchor_ns, "src/lib.rs is refreshed");
+        assert_eq!(run_cargo_in_slot(&second, &slot, false), "v2");
+
+        // New input: add a new module `src/extra.rs` referenced from `src/lib.rs`
+        // in `first` (now taking `second`'s slot), both carrying old mtimes.
+        let second_origin = gate.finish(&second).expect("record second origin");
+        let Built::Content(second_origin) = second_origin else {
+            panic!("expected content origin");
+        };
+        fs::write(
+            first.join("src/extra.rs"),
+            "pub const MSG: &str = \"v3-new\";\n",
+        )
+        .expect("new module");
+        fs::write(
+            first.join("src/lib.rs"),
+            "mod extra;\npub fn val() -> &'static str { extra::MSG }\n",
+        )
+        .expect("reference new module");
+        let first_vite = first.join("web/vite.config.ts");
+        for path in [
+            first.join("src/extra.rs"),
+            first.join("src/lib.rs"),
+            first_vite.clone(),
+        ] {
+            set_old_mtime(&path);
+        }
+        let first_vite_before = mtime_of(&first_vite);
+        let gate2 = prepare(
+            &first,
+            &slot,
+            &Prior::Known(Built::Content(second_origin)),
+            &Resolution::default(),
+        )
+        .expect("cross-checkout gate with new module succeeds");
+        assert!(gate2.cross);
+        assert_eq!(mtime_of(&first_vite), first_vite_before);
+        assert_eq!(run_cargo_in_slot(&first, &slot, false), "v3-new");
+    }
+
+    /// Regression (oxide#526): a build script with `rerun-if-changed` refreshes
+    /// only those paths (leaving `web/` untouched), while a build script without
+    /// `rerun-if-changed` (Cargo's default `Precalculated`) still refreshes the
+    /// package files.
+    #[test]
+    fn cross_checkout_build_script_rerun_if_changed_vs_default() {
+        if !crate::cargo_layout::support::toolchain_installed() {
+            eprintln!("skipped: Cargo 1.100.0 is not installed");
+            return;
+        }
+
+        // Case 1: explicit `cargo::rerun-if-changed`.
+        let root_explicit = Fixture::new("mixed-bs-explicit");
+        let (first, second) = mixed_repo_checkouts(
+            &root_explicit.0,
+            &[
+                ("assets/spec.txt", "spec-v1"),
+                (
+                    "build.rs",
+                    "fn main() {\n\
+                     let s = std::fs::read_to_string(\"assets/spec.txt\").unwrap();\n\
+                     println!(\"cargo::rustc-env=SPEC_VAL={}\", s.trim());\n\
+                     println!(\"cargo::rerun-if-changed=assets/spec.txt\");\n\
+                     println!(\"cargo::rerun-if-changed=build.rs\");\n\
+                     }\n",
+                ),
+                (
+                    "src/lib.rs",
+                    "pub fn val() -> &'static str { env!(\"SPEC_VAL\") }\n",
+                ),
+            ],
+        );
+        let slot = root_explicit.0.join("slot");
+        assert_eq!(run_cargo_in_slot(&first, &slot, false), "spec-v1");
+        let origin = record(&first);
+
+        fs::write(second.join("assets/spec.txt"), "spec-v2").expect("update spec");
+        let spec = second.join("assets/spec.txt");
+        let vite = second.join("web/vite.config.ts");
+        for path in [
+            &spec,
+            &vite,
+            &second.join("build.rs"),
+            &second.join("src/lib.rs"),
+        ] {
+            set_old_mtime(path);
+        }
+        let vite_before = mtime_of(&vite);
+
+        let gate = prepare(
+            &second,
+            &slot,
+            &Prior::Known(Built::Content(origin.clone())),
+            &Resolution::default(),
+        )
+        .expect("explicit rerun-if-changed gate succeeds");
+        assert!(gate.cross);
+        assert_eq!(
+            mtime_of(&vite),
+            vite_before,
+            "web/vite.config.ts must stay untouched when build.rs declares rerun-if-changed"
+        );
+        assert!(
+            mtime_of(&spec) > origin.anchor_ns,
+            "assets/spec.txt must be refreshed"
+        );
+        assert_eq!(run_cargo_in_slot(&second, &slot, false), "spec-v2");
+
+        // Case 2: build script WITHOUT `rerun-if-changed` (Cargo's default).
+        let root_default = Fixture::new("mixed-bs-default");
+        let (first, second) = mixed_repo_checkouts(
+            &root_default.0,
+            &[
+                ("assets/spec.txt", "default-v1"),
+                (
+                    "build.rs",
+                    "fn main() {\n\
+                     let s = std::fs::read_to_string(\"assets/spec.txt\").unwrap();\n\
+                     println!(\"cargo::rustc-env=SPEC_VAL={}\", s.trim());\n\
+                     }\n",
+                ),
+                (
+                    "src/lib.rs",
+                    "pub fn val() -> &'static str { env!(\"SPEC_VAL\") }\n",
+                ),
+            ],
+        );
+        let slot = root_default.0.join("slot");
+        assert_eq!(run_cargo_in_slot(&first, &slot, false), "default-v1");
+        let origin = record(&first);
+
+        fs::write(second.join("assets/spec.txt"), "default-v2").expect("update spec");
+        let spec = second.join("assets/spec.txt");
+        let vite = second.join("web/vite.config.ts");
+        for path in [&spec, &vite, &second.join("build.rs")] {
+            set_old_mtime(path);
+        }
+
+        let gate = prepare(
+            &second,
+            &slot,
+            &Prior::Known(Built::Content(origin.clone())),
+            &Resolution::default(),
+        )
+        .expect("default build script gate succeeds");
+        assert!(gate.cross);
+        assert!(
+            mtime_of(&spec) > origin.anchor_ns,
+            "default build script refreshes package files"
+        );
+        assert!(
+            mtime_of(&vite) > origin.anchor_ns,
+            "default build script at root refreshes whole root package per Cargo's default"
+        );
+        assert_eq!(run_cargo_in_slot(&second, &slot, false), "default-v2");
+    }
+
+    /// Regression (oxide#526): a changed non-`.rs` `include_str!` target still
+    /// rebuilds across checkouts while `web/` files stay untouched.
+    #[test]
+    fn cross_checkout_changed_include_str_non_rs_target_rebuilds() {
+        if !crate::cargo_layout::support::toolchain_installed() {
+            eprintln!("skipped: Cargo 1.100.0 is not installed");
+            return;
+        }
+        let root = Fixture::new("mixed-include-str");
+        let (first, second) = mixed_repo_checkouts(
+            &root.0,
+            &[
+                ("data/message.txt", "hello-v1"),
+                (
+                    "src/lib.rs",
+                    "pub fn val() -> &'static str { include_str!(\"../data/message.txt\").trim() }\n",
+                ),
+            ],
+        );
+        let slot = root.0.join("slot");
+        assert_eq!(run_cargo_in_slot(&first, &slot, false), "hello-v1");
+        let origin = record(&first);
+
+        let data = second.join("data/message.txt");
+        let vite = second.join("web/vite.config.ts");
+        fs::write(&data, "hello-v2").expect("update included text");
+        for path in [&data, &vite, &second.join("src/lib.rs")] {
+            set_old_mtime(path);
+        }
+        let vite_before = mtime_of(&vite);
+
+        let gate = prepare(
+            &second,
+            &slot,
+            &Prior::Known(Built::Content(origin.clone())),
+            &Resolution::default(),
+        )
+        .expect("include_str cross-checkout gate succeeds");
+        assert!(gate.cross);
+        assert_eq!(mtime_of(&vite), vite_before, "web/ must stay untouched");
+        assert!(
+            mtime_of(&data) > origin.anchor_ns,
+            "included non-.rs file must be refreshed"
+        );
+        assert_eq!(run_cargo_in_slot(&second, &slot, false), "hello-v2");
+    }
+
+    /// Regression (oxide#526): unreadable, corrupt, empty or unmapped slot
+    /// inputs refuse sharing without touching any file in the checkout.
+    #[test]
+    fn unreadable_slot_inputs_refuse_sharing_without_broad_touching() {
+        if !crate::cargo_layout::support::toolchain_installed() {
+            eprintln!("skipped: Cargo 1.100.0 is not installed");
+            return;
+        }
+        let root = Fixture::new("mixed-unreadable-slot");
+        let (first, second) = mixed_repo_checkouts(&root.0, &[]);
+        let slot = root.0.join("slot");
+        assert_eq!(run_cargo_in_slot(&first, &slot, false), "v1");
+        let origin = record(&first);
+
+        let vite = second.join("web/vite.config.ts");
+        let lib = second.join("src/lib.rs");
+        set_old_mtime(&vite);
+        set_old_mtime(&lib);
+        let vite_before = mtime_of(&vite);
+        let lib_before = mtime_of(&lib);
+
+        // 1. Empty slot build directory refuses without touching anything.
+        let empty_slot = root.0.join("empty-slot");
+        fs::create_dir_all(&empty_slot).expect("empty slot");
+        assert!(prepare(
+            &second,
+            &empty_slot,
+            &Prior::Known(Built::Content(origin.clone())),
+            &Resolution::default(),
+        )
+        .is_err());
+        assert_eq!(mtime_of(&vite), vite_before);
+        assert_eq!(mtime_of(&lib), lib_before);
+
+        // 2. Unit outside Cargo metadata refuses without touching anything.
+        let ghost_fp = slot.join("debug/build/ghost-pkg/0123456789abcdef/fingerprint");
+        fs::create_dir_all(&ghost_fp).expect("ghost dir");
+        fs::write(ghost_fp.join("lib-ghost.json"), r#"{"local":[]}"#).expect("ghost json");
+        let refusal = prepare(
+            &second,
+            &slot,
+            &Prior::Known(Built::Content(origin.clone())),
+            &Resolution::default(),
+        )
+        .err()
+        .expect("unmapped unit must refuse");
+        assert!(
+            matches!(refusal, Refusal::Unvouched(ref msg) if msg.contains("ghost-pkg")),
+            "{refusal:?}"
+        );
+        assert_eq!(mtime_of(&vite), vite_before);
+        assert_eq!(mtime_of(&lib), lib_before);
+        fs::remove_dir_all(slot.join("debug/build/ghost-pkg")).expect("remove ghost");
+
+        // 3. Corrupt dep-info refuses without touching anything.
+        let mut dep_file = None;
+        for entry in fs::read_dir(slot.join("debug/build/mixed")).expect("mixed units") {
+            let fp = entry.expect("unit").path().join("fingerprint");
+            for item in fs::read_dir(&fp).expect("fp") {
+                let path = item.expect("item").path();
+                if path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("dep-"))
+                {
+                    dep_file = Some(path);
+                    break;
+                }
+            }
+        }
+        let dep_file = dep_file.expect("dep-info file");
+        fs::write(&dep_file, b"corrupt").expect("corrupt dep-info");
+        let refusal = prepare(
+            &second,
+            &slot,
+            &Prior::Known(Built::Content(origin.clone())),
+            &Resolution::default(),
+        )
+        .err()
+        .expect("corrupt dep-info must refuse");
+        assert!(
+            matches!(refusal, Refusal::Unvouched(ref msg) if msg.contains("dep-info")),
+            "{refusal:?}"
+        );
+        assert_eq!(mtime_of(&vite), vite_before);
+        assert_eq!(mtime_of(&lib), lib_before);
+
+        // 4. Missing dep-info refuses without touching anything.
+        fs::remove_file(&dep_file).expect("remove dep-info");
+        assert!(prepare(
+            &second,
+            &slot,
+            &Prior::Known(Built::Content(origin)),
+            &Resolution::default(),
+        )
+        .is_err());
+        assert_eq!(mtime_of(&vite), vite_before);
+        assert_eq!(mtime_of(&lib), lib_before);
+    }
+
+    /// Regression (oxide#526): layout v1 slots (`.fingerprint/<pkg>-<hash>/`)
+    /// also refresh only Cargo's real inputs and leave `web/` untouched.
+    #[test]
+    fn cross_checkout_layout_v1_leaves_web_untouched_and_rebuilds() {
+        if !crate::cargo_layout::support::toolchain_installed() {
+            eprintln!("skipped: Cargo 1.100.0 is not installed");
+            return;
+        }
+        let root = Fixture::new("mixed-layout-v1");
+        let (first, second) = mixed_repo_checkouts(&root.0, &[]);
+        let slot = root.0.join("slot");
+
+        assert_eq!(run_cargo_in_slot(&first, &slot, true), "v1");
+        assert!(slot.join("debug/.fingerprint").is_dir());
+        let origin = record(&first);
+
+        fs::write(
+            second.join("src/lib.rs"),
+            "pub fn val() -> &'static str { \"v1-rebuilt\" }\n",
+        )
+        .expect("update lib");
+        let vite = second.join("web/vite.config.ts");
+        let lib = second.join("src/lib.rs");
+        set_old_mtime(&vite);
+        set_old_mtime(&lib);
+        let vite_before = mtime_of(&vite);
+
+        let gate = prepare(
+            &second,
+            &slot,
+            &Prior::Known(Built::Content(origin.clone())),
+            &Resolution::default(),
+        )
+        .expect("layout v1 cross-checkout gate succeeds");
+        assert!(gate.cross);
+        assert_eq!(mtime_of(&vite), vite_before);
+        assert!(mtime_of(&lib) > origin.anchor_ns);
+        assert_eq!(run_cargo_in_slot(&second, &slot, true), "v1-rebuilt");
     }
 }
