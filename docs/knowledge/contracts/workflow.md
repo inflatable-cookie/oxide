@@ -59,7 +59,8 @@ Rules:
   unchanged and receive only the lease identity the implicit manifest selects,
   exactly as with an explicit `exec --manifest-path`. Plain and exact
   passthrough commands are unchanged: Cargo still does its own manifest
-  discovery there.
+  discovery there. `oxide clean --slots` resolves the same implicit manifest,
+  so it retires the slots a build run in that directory recorded.
 - Refused before any effect: `--target-dir`; `--config` keys `build.build-dir`
   or `build.target-dir`; `--config` file paths; a leading `+toolchain`. Use
   `RUSTUP_TOOLCHAIN=<toolchain> oxide` or a `rust-toolchain` file instead.
@@ -1693,10 +1694,13 @@ delete the shared build directory.
   - **Pools:** the internal pool and, when one is registered, the removable pool
     are both read. Each pool's ledger and control state decide its own slots, and
     a removable slot is named as such, since slot numbers are per pool. The
-    checkout is the Cargo workspace root that `--manifest-path` resolves to, the
-    same root a build records, so a nested manifest that is a workspace member
-    names the root. When the removable volume is away, its recorded slots are
-    listed as kept with that reason; nothing there is evicted.
+    checkout is the Cargo workspace root that `--manifest-path` resolves to,
+    else the one workspace the Git root's `AGENTS.md` block covers when Cargo
+    finds no manifest from here — the same root a build records, with the same
+    one-line notice and the same refusal when several are listed. So a nested
+    manifest that is a workspace member names the root. When the removable
+    volume is away, its recorded slots are listed as kept with that reason;
+    nothing there is evicted.
   - **Recorded users** come from the ledger alone: the slot's affinity checkout
     (cleared by a whole-target clean) and the checkout its last trusted compile
     origin names. A slot retires only when every recorded user is this checkout.
