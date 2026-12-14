@@ -26,8 +26,13 @@ const LOCK_FILE: &str = ".package-cache";
 const INTERVAL: Duration = Duration::from_secs(1);
 /// How often an unchanged wait is repeated with its elapsed time.
 const HEARTBEAT: Duration = Duration::from_secs(30);
+/// How often the pre-lease check polls `exclusively_held` for release.
+const PRE_LEASE_POLL: Duration = Duration::from_millis(200);
 /// Command text shown for a holder, cut to keep one line readable.
 const SHOWN_COMMAND: usize = 100;
+/// Short recovery guidance shared across pre-lease waits, in-slot watches,
+/// timeout reports and `oxide status`.
+const RECOVERY_HINT: &str = "to recover: stop your own stuck holder (never delete/edit .package-cache); avoid online cargo update/fetch while sharing (use --offline); last resort: task-local CARGO_HOME (re-downloads registry)";
 
 /// The lock file under a Cargo home.
 pub(crate) fn package_cache(home: &Path) -> PathBuf {
@@ -210,7 +215,122 @@ pub(crate) fn blocked_report(lock: &Path, waited: Duration) -> Option<String> {
     };
     let holders = describe_holders(&listed.unwrap_or_default());
     Some(format!(
-        "oxide: Cargo's package-cache lock blocked the freshness check: the lock at {} is {held}, open by {holders}; waited {} for it, so no other slot was tried; retry when the lock is released",
+        "oxide: Cargo's package-cache lock blocked the freshness check: the lock at {} is {held}, open by {holders}; waited {} for it, so no other slot was tried; {RECOVERY_HINT}",
+        lock.display(),
+        secs(waited)
+    ))
+}
+
+/// Outcome of waiting for Cargo's package-cache lock before leasing a slot.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum PreLeaseOutcome {
+    /// The lock is not held exclusively (initially free or released).
+    Clear,
+    /// A signal arrived while waiting.
+    Interrupted(i32),
+    /// The deadline expired while another process still held the lock; carries
+    /// the holder report.
+    TimedOut(String),
+}
+
+/// Wait outside admission before leasing a slot while `<CARGO_HOME>/.package-cache`
+/// is held exclusively. Bounded by `deadline`; returns a holder report when
+/// the deadline expires instead of taking a slot.
+pub(crate) fn wait_before_lease(
+    lock: &Path,
+    deadline: Instant,
+    received_signal: impl FnMut() -> Option<i32>,
+) -> PreLeaseOutcome {
+    wait_before_lease_with(
+        lock,
+        deadline,
+        PRE_LEASE_POLL,
+        INTERVAL,
+        HEARTBEAT,
+        received_signal,
+        |line| eprintln!("{line}"),
+    )
+}
+
+fn wait_before_lease_with(
+    lock: &Path,
+    deadline: Instant,
+    poll: Duration,
+    sample_interval: Duration,
+    heartbeat: Duration,
+    mut received_signal: impl FnMut() -> Option<i32>,
+    mut emit: impl FnMut(String),
+) -> PreLeaseOutcome {
+    if !exclusively_held(lock) {
+        return PreLeaseOutcome::Clear;
+    }
+    let started = Instant::now();
+    let mut wait = Wait::default();
+    let mut last_sample: Option<Instant> = None;
+    let mut last_holders: Option<Vec<Opener>> = None;
+    let sample_every = sample_interval.min(heartbeat);
+    loop {
+        if let Some(signal) = received_signal() {
+            return PreLeaseOutcome::Interrupted(signal);
+        }
+        let now = Instant::now();
+        if !exclusively_held(lock) {
+            if let Some(since) = wait.clear() {
+                emit(format!(
+                    "oxide: Cargo's package-cache lock at {} is free (waited {})",
+                    lock.display(),
+                    secs(now.saturating_duration_since(since))
+                ));
+            }
+            return PreLeaseOutcome::Clear;
+        }
+        if now >= deadline {
+            let list = openers(lock)
+                .filter(|list| !list.is_empty())
+                .or(last_holders)
+                .unwrap_or_default();
+            let holders = describe_holders(&list);
+            let waited = now.saturating_duration_since(started);
+            return PreLeaseOutcome::TimedOut(format!(
+                "oxide: Cargo's package-cache lock at {} stayed held exclusively, open by {holders}; waited {} without leasing a slot; {RECOVERY_HINT}",
+                lock.display(),
+                secs(waited)
+            ));
+        }
+        if last_sample.is_none_or(|at| now.saturating_duration_since(at) >= sample_every) {
+            last_sample = Some(now);
+            if let Some(line) = pre_lease_step(&mut wait, lock, now, heartbeat, &mut last_holders) {
+                emit(line);
+            } else if wait.since.is_none() && !exclusively_held(lock) {
+                return PreLeaseOutcome::Clear;
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let slice = poll.min(sample_every).min(remaining);
+        if !slice.is_zero() {
+            let _sleeping = oxide_storage::timing::span(oxide_storage::timing::Phase::OtherWait);
+            std::thread::sleep(slice);
+        }
+    }
+}
+
+fn pre_lease_step(
+    wait: &mut Wait,
+    lock: &Path,
+    now: Instant,
+    heartbeat: Duration,
+    last_holders: &mut Option<Vec<Opener>>,
+) -> Option<String> {
+    let list = openers(lock).unwrap_or_default();
+    if !exclusively_held(lock) {
+        return None;
+    }
+    let pids: Vec<i32> = list.iter().map(|opener| opener.pid).collect();
+    *last_holders = Some(list);
+    let waited = wait.notice_within(pids, now, heartbeat)?;
+    let holders = describe_holders(last_holders.as_deref().unwrap_or(&[]));
+    Some(format!(
+        "oxide: Cargo's package-cache lock at {} is held exclusively, open by {holders}; waiting before leasing a slot (waited {}); {RECOVERY_HINT}",
         lock.display(),
         secs(waited)
     ))
@@ -241,7 +361,7 @@ pub(crate) fn status_line(home: &Path) -> String {
     }
     let holders = describe_holders(&openers(&lock).unwrap_or_default());
     format!(
-        "package cache lock: held exclusively ({}), open by {holders}",
+        "package cache lock: held exclusively ({}), open by {holders}; {RECOVERY_HINT}",
         lock.display()
     )
 }
@@ -537,11 +657,20 @@ impl Wait {
     }
 
     fn notice(&mut self, pids: Vec<i32>, now: Instant) -> Option<Duration> {
+        self.notice_within(pids, now, HEARTBEAT)
+    }
+
+    fn notice_within(
+        &mut self,
+        pids: Vec<i32>,
+        now: Instant,
+        heartbeat: Duration,
+    ) -> Option<Duration> {
         let since = *self.since.get_or_insert(now);
         if self
             .shown
             .as_ref()
-            .is_some_and(|(shown, at)| *shown == pids && now.duration_since(*at) < HEARTBEAT)
+            .is_some_and(|(shown, at)| *shown == pids && now.duration_since(*at) < heartbeat)
         {
             return None;
         }
@@ -581,7 +710,7 @@ impl Wait {
             "held under a shared lock"
         };
         Some(format!(
-            "oxide: {who} is waiting on Cargo's package cache lock at {}: {held}, open by {}; waited {}",
+            "oxide: {who} is waiting on Cargo's package cache lock at {}: {held}, open by {}; waited {}; {RECOVERY_HINT}",
             lock.display(),
             describe_holders(&others),
             secs(waited)
@@ -755,6 +884,221 @@ mod tests {
         let report = blocked_report(&path, Duration::from_secs(60)).expect("held");
         assert!(report.contains("held exclusively"), "{report}");
         assert!(report.contains("no other slot was tried"), "{report}");
+        assert!(report.contains(RECOVERY_HINT), "{report}");
         drop(exclusive);
+    }
+
+    struct LockHolder(std::process::Child);
+
+    impl Drop for LockHolder {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn spawn_exclusive_holder(lock: &Path, hold: Duration) -> (LockHolder, i32) {
+        let ready = lock.with_file_name("holder-ready");
+        let _ = std::fs::remove_file(&ready);
+        let child = Command::new("python3")
+            .args([
+                "-c",
+                "import fcntl,sys,time; f=open(sys.argv[1],'r+'); \
+                 fcntl.flock(f, fcntl.LOCK_EX); \
+                 open(sys.argv[3],'w').write('x'); time.sleep(float(sys.argv[2]))",
+            ])
+            .arg(lock)
+            .arg(hold.as_secs_f64().to_string())
+            .arg(&ready)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("fixture lock holder");
+        let limit = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() {
+            assert!(Instant::now() < limit, "fixture holder never took the lock");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pid = i32::try_from(child.id()).expect("child pid fits in i32");
+        (LockHolder(child), pid)
+    }
+
+    #[test]
+    fn status_line_names_holder_and_recovery_when_exclusively_held() {
+        let (fixture, path) = lock_file("status");
+        let free = status_line(&fixture.0);
+        assert!(free.starts_with("package cache lock: free "), "{free}");
+        assert!(!free.contains("to recover:"), "{free}");
+
+        let (_holder, pid) = spawn_exclusive_holder(&path, Duration::from_secs(30));
+        let held = status_line(&fixture.0);
+        assert!(
+            held.contains("package cache lock: held exclusively"),
+            "{held}"
+        );
+        assert!(held.contains(&format!("open by pid {pid} ")), "{held}");
+        assert!(held.contains(RECOVERY_HINT), "{held}");
+    }
+
+    #[test]
+    fn in_slot_watch_includes_recovery_guidance() {
+        use std::os::unix::process::CommandExt;
+
+        let (_fixture, path) = lock_file("in-slot-watch");
+        let (_holder, holder_pid) = spawn_exclusive_holder(&path, Duration::from_secs(30));
+        // A separate child in its own process group opening and waiting on the
+        // lock lets Wait::step classify the group as waiting behind `holder_pid`.
+        let waiter = Command::new("python3")
+            .args([
+                "-c",
+                "import fcntl,sys,time; f=open(sys.argv[1],'r+'); fcntl.flock(f, fcntl.LOCK_EX); time.sleep(10)",
+            ])
+            .arg(&path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .expect("fixture waiter");
+        let waiter_guard = LockHolder(waiter);
+        let group = i32::try_from(waiter_guard.0.id()).expect("group id fits in i32");
+        let mut wait = Wait::default();
+        let limit = Instant::now() + Duration::from_secs(10);
+        let line = loop {
+            if let Some(line) = wait.step(group, &path, "this command's Cargo", Instant::now()) {
+                break line;
+            }
+            assert!(
+                Instant::now() < limit,
+                "in-slot waiter never appeared in lsof"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(
+            line.contains("waiting on Cargo's package cache lock"),
+            "{line}"
+        );
+        assert!(
+            line.contains(&format!("open by pid {holder_pid} ")),
+            "{line}"
+        );
+        assert!(line.contains(RECOVERY_HINT), "{line}");
+    }
+
+    #[test]
+    fn pre_lease_wait_repeats_with_growing_age_and_times_out_with_holder_report() {
+        let (_fixture, path) = lock_file("pre-lease-timeout");
+        let (_holder, holder_pid) = spawn_exclusive_holder(&path, Duration::from_secs(30));
+
+        let mut lines = Vec::new();
+        let outcome = wait_before_lease_with(
+            &path,
+            Instant::now() + Duration::from_millis(2400),
+            Duration::from_millis(100),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            || None,
+            |line| lines.push(line),
+        );
+        assert!(
+            lines.len() >= 2,
+            "expected repeated wait lines with growing age, got {lines:?}"
+        );
+        assert!(lines[0].contains("waited 0 s"), "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .skip(1)
+                .any(|line| line.contains("waited 1 s") || line.contains("waited 2 s")),
+            "expected a growing wait age in repeated lines: {lines:?}"
+        );
+        for line in &lines {
+            assert!(line.contains(&path.display().to_string()), "{line}");
+            assert!(
+                line.contains(&format!("open by pid {holder_pid} ")),
+                "{line}"
+            );
+            assert!(line.contains("waiting before leasing a slot"), "{line}");
+            assert!(!line.contains("oxide: waiting for "), "{line}");
+            assert!(line.contains(RECOVERY_HINT), "{line}");
+        }
+        match outcome {
+            PreLeaseOutcome::TimedOut(report) => {
+                assert!(report.contains(&path.display().to_string()), "{report}");
+                assert!(report.contains("stayed held exclusively"), "{report}");
+                assert!(
+                    report.contains(&format!("open by pid {holder_pid} ")),
+                    "{report}"
+                );
+                assert!(report.contains("without leasing a slot"), "{report}");
+                assert!(report.contains(RECOVERY_HINT), "{report}");
+            }
+            other => panic!("expected PreLeaseOutcome::TimedOut, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pre_lease_wait_clears_after_release_and_honors_signal() {
+        let (_fixture, path) = lock_file("pre-lease-release");
+        // Release the holder only after the waiter announces its wait.
+        let (holder, _holder_pid) = spawn_exclusive_holder(&path, Duration::from_secs(30));
+        let mut holder = Some(holder);
+        let mut lines = Vec::new();
+        let outcome = wait_before_lease_with(
+            &path,
+            Instant::now() + Duration::from_secs(10),
+            Duration::from_millis(50),
+            Duration::from_secs(1),
+            HEARTBEAT,
+            || None,
+            |line| {
+                if line.contains("waiting before leasing a slot") {
+                    drop(holder.take());
+                }
+                lines.push(line);
+            },
+        );
+        drop(holder);
+        assert_eq!(outcome, PreLeaseOutcome::Clear);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("waiting before leasing a slot")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .last()
+                .is_some_and(|line| line.contains("is free (waited ")),
+            "{lines:?}"
+        );
+
+        // Signal cancels immediately.
+        let (_holder, _) = spawn_exclusive_holder(&path, Duration::from_secs(30));
+        let interrupted = wait_before_lease_with(
+            &path,
+            Instant::now() + Duration::from_secs(10),
+            Duration::from_millis(50),
+            Duration::from_secs(1),
+            HEARTBEAT,
+            || Some(2),
+            |_| {},
+        );
+        assert_eq!(interrupted, PreLeaseOutcome::Interrupted(2));
+    }
+
+    #[test]
+    fn wait_notice_repeats_at_heartbeat_and_on_holder_change() {
+        let mut wait = Wait::default();
+        let start = Instant::now();
+        assert_eq!(wait.notice(vec![10], start), Some(Duration::ZERO));
+        assert_eq!(wait.notice(vec![10], start + Duration::from_secs(15)), None);
+        assert_eq!(wait.notice(vec![10], start + HEARTBEAT), Some(HEARTBEAT));
+        // A different holder PID prints immediately even inside the heartbeat.
+        assert_eq!(
+            wait.notice(vec![10, 20], start + HEARTBEAT + Duration::from_secs(1)),
+            Some(HEARTBEAT + Duration::from_secs(1))
+        );
     }
 }

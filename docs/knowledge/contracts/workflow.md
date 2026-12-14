@@ -317,6 +317,22 @@ At the project slot cap, Oxide first prefers taking over an idle compatible slot
 
 ### Choosing a slot and waiting
 
+Before taking a slot (outside the admission lock), Oxide checks whether the
+resolved Cargo home's `<CARGO_HOME>/.package-cache` lock is held exclusively.
+If it is, the command waits without holding a slot or admission lock (a
+`--platform`-placed local fallback retains its reserved host permit until it
+finishes or gives up), printing a line naming the lock, its holders, the wait
+age and short recovery guidance (kept separate from Oxide's slot-queue wording
+so Cargo's lock is clearly distinguished), repeating when the holders change or
+every 30 s. The wait is bounded by the command's admission deadline (or the
+120 s bound for unbudgeted lock waits) and interrupted by signals. If an
+admission budget expires while the lock remains exclusively held, Oxide prints
+the holder report, emits the `admission_deadline` budget outcome and exits 124
+without leasing a slot; an unbudgeted expiry fails with exit 1 and the holder
+report. An in-slot `Watch` still covers the race where Cargo acquires the lock
+after the pre-lease check (see
+[Cargo's package-cache lock](#cargos-package-cache-lock)).
+
 When ticket registration or slot preparation keeps racing pool or queue changes
 for 120 seconds, an unbudgeted command yields and retries. Once registered it
 keeps its FIFO ticket. Registration and preparation share three yields per
@@ -557,7 +573,9 @@ other threads counts only while the command waits for it.
 
 1. Resolve the workspace, identity, profile, recipe and toolchain. Help requests,
    `clean`, `init`, `new` and passthrough classes take no lease.
-2. Lease a slot as above, printing wait reasons as they change.
+2. Before leasing a slot, check `<CARGO_HOME>/.package-cache` outside the
+   admission lock and wait without a slot if it is held exclusively; then lease
+   a slot as above, printing wait reasons as they change.
 3. Run the freshness gate when the slot's compile origin differs from this
    checkout.
 4. Run Cargo as the leader of a new process group, with the build directory on
@@ -1750,14 +1768,27 @@ wait is part of Cargo execution and counts toward its usual execution budget.
 
 Cargo holds `<CARGO_HOME>/.package-cache` while it works on the registry, and a
 Cargo waiting for the lock says so only on its own error output. Oxide watches
-the lock for the two commands that can wait on it, the freshness probe
-(`cargo metadata`) and a leased command's Cargo, and does three things:
+the lock before slot admission and for the two commands that can wait on it, the
+freshness probe (`cargo metadata`) and a leased command's Cargo, and does four
+things:
 
-- While the command's process group has the lock file open and another process
-  has it open too, Oxide prints one wait line naming the holders (and the mode
-  they hold it in): each process's pid, its command (cut to 100 characters) and
-  how long it has run, plus how long the waiter has waited. The line repeats when
-  the holders change and every 30 s after that. When the wait ends, a line says so.
+- Before taking a slot (outside the admission lock), Oxide checks whether
+  `<CARGO_HOME>/.package-cache` is held exclusively (`exclusively_held`). If it
+  is, Oxide waits without holding a slot (a `--platform`-placed local fallback
+  retains its reserved host permit) and prints one line naming the lock, its
+  holders, the wait age and recovery guidance, kept separate from Oxide's
+  slot-queue wording and repeated when holders change or every 30 s. When the
+  lock frees, a line says so. The wait is bounded by the command's admission
+  deadline (or the 120 s bound for unbudgeted lock waits) and interrupted by
+  signals; a budgeted expiry prints the holder report, emits the
+  `admission_deadline` outcome and exits 124 without leasing, while an
+  unbudgeted expiry fails with exit 1 and the holder report.
+- While a leased command's or freshness probe's process group has the lock file
+  open and another process has it open too, Oxide prints one wait line naming
+  the holders (and the mode they hold it in): each process's pid, its command
+  (cut to 100 characters) and how long it has run, plus how long the waiter has
+  waited, followed by short recovery guidance. The line repeats when the
+  holders change and every 30 s after that. When the wait ends, a line says so.
 - A freshness probe separates lock waiting from probe work. While its
   `cargo metadata` waits on the lock, the wait runs under the command's admission
   deadline (an inherited outer deadline included), not the probe's 60 s allowance;
@@ -1783,8 +1814,15 @@ the lock for the two commands that can wait on it, the freshness probe
   starvation under a continuous stream of brief exclusive acquisitions, not a
   check that is merely compiling.
 - `oxide status` prints the lock state under the Cargo home: `free`, or `held
-  exclusively` with each process that has the file open, its command and its
-  run time.
+  exclusively` with each process that has the file open, its command, its run
+  time and the recovery guidance.
+
+Wait, timeout and `oxide status` holder lines advise how to recover without
+corrupting Cargo's cache: stop the named holder if it is your own stuck process,
+never delete or edit `.package-cache`, avoid online `cargo update` or
+`cargo fetch` while other builds share the cache (use `--offline` instead), or as
+a last resort use a task-local `CARGO_HOME` (which avoids the wait at the cost
+of re-downloading the registry).
 
 Holders come from `lsof` and `ps`, reached only past a cheap gate: a
 nonblocking exclusive attempt on a separate descriptor (which briefly holds the

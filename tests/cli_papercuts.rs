@@ -49,6 +49,9 @@ mod trash_wait;
 #[path = "cli_papercuts/git_root_workspace.rs"]
 mod git_root_workspace;
 
+#[path = "cli_papercuts/cargo_cache_lock.rs"]
+mod cargo_cache_lock;
+
 use serde_json::{json, Value};
 use sha2::Digest;
 use std::fs;
