@@ -1,1 +1,0 @@
-The cross-checkout freshness gate now reads the slot's Cargo unit fingerprints and dep-info and refreshes only Cargo's tracked inputs (`CheckDepInfo`, build-script `rerun-if-changed`, and whole-package files only for build scripts without `rerun-if-changed`), leaving non-Rust trees untouched and refusing sharing when slot inputs cannot be established.
