@@ -1116,17 +1116,42 @@ recorded origin differs from the current checkout:
    origin: the canonical checkout path, the `HEAD` tree, the Git blob digest of
    each dirty or untracked non-ignored file, the state of each declared submodule,
    and a build anchor (the time after Cargo's group is empty).
-2. Oxide diffs the two states with Git. Each differing file whose mtime is not
-   newer than the anchor gets its mtime set to now, so Cargo rebuilds it. The
-   gate never changes file content, Cargo's fingerprints or the slot itself.
-3. If the checkout path changed, every local package under the checkout is
-   rebuilt. Oxide asks `cargo metadata` for the local packages, in the command's
-   own context, with `--offline --locked` added so metadata never downloads or
-   writes the lock. Registry, Git and outside-checkout path dependencies stay warm.
-   Any metadata failure, oversize output, a local manifest Git cannot see, or two
-   packages in one directory refuses sharing, and the command builds cold.
-   Tracked files deleted in the working tree (and dangling symlinks) are treated
-   as changed content rather than read failures; unreadable entries still refuse.
+2. Oxide diffs the two states with Git. Within one checkout, each differing
+   file whose mtime is not newer than the anchor gets its mtime set to now, so
+   Cargo rebuilds it. The gate never changes file content, Cargo's fingerprints
+   or the slot itself.
+3. If the checkout path changed, Oxide refreshes only the files Cargo actually
+   fingerprints for the slot's compiled local units, never every tracked file in
+   the repository. Oxide asks `cargo metadata` for the local packages, in the
+   command's own context, with `--offline --locked` added so metadata never
+   downloads or writes the lock, and reads the slot's compiled unit
+   fingerprints and encoded dep-info under its held lease (both layout v1
+   `<profile>/.fingerprint/<pkg>-<16-hex>/` and layout v2
+   `<profile>/build/<pkg>/<16-hex>/fingerprint/`):
+   - `CheckDepInfo` binary `dep-*` inputs for compiled workspace units, mapping
+     package-relative and origin-checkout absolute paths to the current
+     checkout;
+   - `RerunIfChanged` paths for build scripts that declared them (expanding
+     directories and inside-checkout directory symlinks to their Git-listed
+     files);
+   - whole-package file lists only for packages whose build script recorded
+     `Precalculated` (Cargo's default when no `rerun-if-changed` was declared).
+
+   Oxide intersects today's candidate set (Git-listed non-foreign files,
+   differing paths, origin uncertain paths and changed submodule files) with
+   that Cargo input set. Files outside Cargo's input set — such as non-Rust
+   trees alongside a root Cargo package — are never touched. New inputs in the
+   current checkout still rebuild because any newly referenced source or
+   included file changes its referencing input (which is in dep-info), new
+   targets have no prior unit in the slot, and `RerunIfChanged` directories or
+   `Precalculated` packages expand against the current checkout's Git listing.
+   Registry, Git and outside-checkout path dependencies stay warm. Any metadata
+   failure, oversize output, a local manifest Git cannot see, two packages in
+   one directory or sharing a name, or unreadable/corrupt/unmapped/checksum-mode
+   slot inputs refuses sharing before touching any file, and the command tries
+   another slot or builds cold. Tracked files deleted in the working tree (and
+   dangling symlinks) are treated as changed content rather than read failures;
+   unreadable entries still refuse.
 4. A built-in build command may get a missing `Cargo.lock` generated offline by
    `cargo generate-lockfile`, with its own arguments. A stale lock, an uncertain
    offline answer, or a help request refuses the slot. Cargo's own `--locked` and
@@ -1162,8 +1187,10 @@ content, and a refresh reaches the target, as Cargo does. A link to a directory
 inside the checkout is digested by its target text, since no Git blob holds the
 directory. Its files are covered as the Git-listed entries they are. Within one
 checkout, a link to a directory that changed refuses, because nothing in that
-checkout's listing names what it now reaches. Across checkouts, the path-change
-step refreshes those files. A link that resolves outside the checkout refuses.
+checkout's listing names what it now reaches. Across checkouts, when Cargo
+tracks that symlink (for example through `rerun-if-changed` or a default build
+script), the gate expands and refreshes the reached files. A tracked link that
+resolves outside the checkout refuses.
 A tracked symlink that has become a real directory refuses with
 `<path> is tracked as a symlink but is a directory here`. Submodules are unchanged.
 
@@ -1198,10 +1225,13 @@ prefix. Oxide itself is pinned to 1.100.0 in `rust-toolchain.toml`.
   Cargo 1.100.0's private opt-out (`__CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT`)
   writes v1 there, and a v1 profile's `build/` keeps its old meaning: build-script
   output, not counted.
-- The gate reads no slot dep-info or fingerprint. It relies on Cargo's
-  `path_mtime <= reference_mtime` rule, and on 1.100.0 the reference is the v2
-  `build/<pkg>/<meta>/fingerprint/dep-*` file. Fixture runs showed a copied file
-  with an old mtime stays fresh and a refreshed one rebuilds.
+- On a cross-checkout reuse, the gate reads the slot's compiled unit
+  fingerprint JSON (`CheckDepInfo`, `RerunIfChanged`, `RerunIfEnvChanged`,
+  `Precalculated`) and binary encoded `dep-*` files (never writing to the slot)
+  to establish Cargo's real input set, and relies on Cargo's
+  `path_mtime <= reference_mtime` rule (on 1.100.0 the reference is the v2
+  `build/<pkg>/<meta>/fingerprint/dep-*` file). Fixture runs showed a copied
+  file with an old mtime stays fresh and a refreshed one rebuilds.
 - Cargo 1.100.0 facts rechecked against `3acc79c0c` source and real output: the stale-file
   rule, the encoded dep-info marker `01 00 00 00 ff` with version 1, workspace-relative
   local paths, `cargo metadata --format-version 1`, and the `--locked` refusal wording.

@@ -2418,7 +2418,12 @@ fn lease_with_gate(
         };
         grants.taken();
         let refusal = timing::timed(Phase::Freshness, || {
-            freshness::prepare(&request.key.checkout, &held.prior, request.resolution)
+            freshness::prepare(
+                &request.key.checkout,
+                &held.build_dir,
+                &held.prior,
+                request.resolution,
+            )
         });
         // Taken just now, or left on this checkout's record by a command
         // that died before Cargo.
