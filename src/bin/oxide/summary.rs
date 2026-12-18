@@ -823,6 +823,31 @@ mod tests {
     }
 
     #[test]
+    fn disabled_compiler_cache_names_its_reason_once_by_default() {
+        let reason =
+            "disabled (cannot verify Kache store marker: No such file or directory (os error 2))";
+        let disabled = sample_local(
+            OutputsSummary::TargetDir { verbose_note: None },
+            CacheSummary::Disabled {
+                reason,
+                wrapper_note: None,
+            },
+            None,
+            None,
+        );
+        let lines = render_local(&disabled, false, false);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(
+            lines[0],
+            "oxide: release · slot 12890 warm · 45.0s · cache: disabled"
+        );
+        assert_eq!(
+            lines[1],
+            format!("oxide: warning: compiler cache: {reason}")
+        );
+    }
+
+    #[test]
     fn remote_summary_matches_shared_format_and_verbose_detail() {
         let remote = RemoteSummary {
             profile: "quick",
