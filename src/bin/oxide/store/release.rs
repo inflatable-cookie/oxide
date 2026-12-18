@@ -119,10 +119,18 @@ impl Store {
         };
         let admission =
             oxide_storage::release_trace::phase("admission lock", || self.release_admission(None))?;
-        if !self.record_flush(&held.slot_id, held.record, outcome)? {
-            return Ok(ReleaseDisposition::Deferred);
+        if outcome.as_ref().is_some_and(Result::is_err) {
+            let _control = timing::span(timing::Phase::ReleaseControl);
+            if !self.record_flush(&held.slot_id, held.record, outcome)? {
+                return Ok(ReleaseDisposition::Deferred);
+            }
+            unreachable!("a failed flush always retires the slot");
         }
         if let Err(error) = release_prepared(&self.pool, &held.lease_id, size.as_ref()) {
+            let _control = timing::span(timing::Phase::ReleaseControl);
+            if outcome.is_some() {
+                let _ = self.record_flush(&held.slot_id, held.record, outcome);
+            }
             if kind == ReleaseKind::FinishedChild
                 && can_defer_release(&held, &error, || {
                     self.load()
@@ -144,7 +152,11 @@ impl Store {
             return Err(lease_error("could not release the slot", &error));
         }
         let record = oxide_storage::release_trace::phase("origin and control write", || {
+            let _control = timing::span(timing::Phase::ReleaseControl);
             let mut state = self.load()?;
+            if let Some(outcome) = outcome {
+                let _ = self.record_return_flush(&mut state, &held.slot_id, held.record, &outcome);
+            }
             let index = state
                 .records
                 .iter()
@@ -183,12 +195,20 @@ impl Store {
             None
         };
         let _admission = self.release_admission(Some(crate::budget::UNBUDGETED_LOCK_BOUND))?;
-        if !self.record_flush(&held.slot_id, held.record, outcome)? {
-            return Ok(());
+        if outcome.as_ref().is_some_and(Result::is_err) {
+            let _control = timing::span(timing::Phase::ReleaseControl);
+            if !self.record_flush(&held.slot_id, held.record, outcome)? {
+                return Ok(());
+            }
+            unreachable!("a failed flush always retires the slot");
         }
         release_prepared(&self.pool, &held.lease_id, size.as_ref())
             .map_err(|error| lease_error("could not release the slot", &error))?;
+        let _control = timing::span(timing::Phase::ReleaseControl);
         let mut state = self.load()?;
+        if let Some(outcome) = outcome {
+            let _ = self.record_return_flush(&mut state, &held.slot_id, held.record, &outcome);
+        }
         if let Some(index) = state
             .records
             .iter()
@@ -242,14 +262,22 @@ impl Store {
         // before admission; its outcome is recorded under admission.
         let outcome = self.flush_outside_admission(Self::sample_return_flush);
         let _admission = self.release_admission(Some(crate::budget::UNBUDGETED_LOCK_BOUND))?;
-        if !self.record_flush(&held.slot_id, held.record, outcome)? {
-            return Ok(());
+        if outcome.as_ref().is_some_and(Result::is_err) {
+            let _control = timing::span(timing::Phase::ReleaseControl);
+            if !self.record_flush(&held.slot_id, held.record, outcome)? {
+                return Ok(());
+            }
+            unreachable!("a failed flush always retires the slot");
         }
         release_prepared(&self.pool, &held.lease_id, None)
             .map_err(|error| lease_error("could not release the slot", &error))?;
         evict_idle_slot(&self.pool, &held.slot_id)
             .map_err(|error| lease_error("cannot evict an untrusted slot", &error))?;
+        let _control = timing::span(timing::Phase::ReleaseControl);
         let mut state = self.load()?;
+        if let Some(outcome) = outcome {
+            let _ = self.record_return_flush(&mut state, &held.slot_id, held.record, &outcome);
+        }
         self.forget_record(&mut state, held.record);
         self.save(&state)
     }

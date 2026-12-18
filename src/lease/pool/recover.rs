@@ -517,6 +517,7 @@ impl Pool {
         lease_id: &str,
         prepared: Option<&super::managed::PreparedRelease<'_>>,
     ) -> Result<ReleaseReceipt, LeaseError> {
+        let _timing = crate::timing::span(crate::timing::Phase::ReleaseLedger);
         validate_lease_id(lease_id)?;
         let Some(index) = self.ledger.slots.iter().position(|slot| {
             slot.last_lease_id == lease_id || slot.lease_id.as_deref() == Some(lease_id)

@@ -57,8 +57,9 @@ pub(crate) use admission::{
     Acquired, Admission, ExecPermit, HostPermit, Lease, PlacementCapacity, WaitAccounting,
     PROJECT_SLOT_CAP,
 };
-pub(crate) use barrier::publication_guard;
-pub(crate) use barrier::{CheckoutCustody, CleanGuard, Cleaning};
+pub(crate) use barrier::{
+    paired_publication_guards, publication_guard, CheckoutCustody, CleanGuard, Cleaning,
+};
 #[cfg(test)]
 pub(crate) use control_io::hold_record_for_tests;
 pub(crate) use control_io::{

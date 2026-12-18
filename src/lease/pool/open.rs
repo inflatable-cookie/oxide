@@ -330,7 +330,13 @@ pub(super) fn measurement_remaining(deadline: std::time::Instant) -> Result<(), 
 #[derive(Clone, Copy)]
 enum Reconcile {
     Skip,
-    Prepared { allow_retry: bool },
+    /// Release of one known slot: fence the control writer and resolve any
+    /// matching held-eviction intent, without scanning other slots or running
+    /// full-pool reconciliation under the admission lock (oxide#528).
+    Release,
+    Prepared {
+        allow_retry: bool,
+    },
     Fallback,
 }
 
@@ -386,7 +392,16 @@ impl Pool {
         root: &Path,
         lease_id: Option<&str>,
     ) -> Result<Self, LeaseError> {
-        Self::open_inner(root, true, lease_id, true, None)
+        let options = OpenOptions {
+            trace_release: true,
+            releasing: lease_id,
+            observed_phase: None,
+            reconcile: Reconcile::Release,
+        };
+        match Self::open_with_prelock(root, options, None)? {
+            prelock::LockedOutcome::Done(pool) => Ok(pool),
+            prelock::LockedOutcome::Retry => unreachable!("release open never retries"),
+        }
     }
 
     pub(super) fn open_held_eviction(root: &Path) -> Result<Self, LeaseError> {
@@ -446,21 +461,22 @@ impl Pool {
             observed_phase,
             reconcile: mode,
         } = options;
-        let reconcile = !matches!(mode, Reconcile::Skip);
+        let full_reconcile = matches!(mode, Reconcile::Prepared { .. } | Reconcile::Fallback);
+        let fence_writer = !matches!(mode, Reconcile::Skip);
         let allow_retry = matches!(mode, Reconcile::Prepared { allow_retry: true });
         let _timing = crate::timing::span(crate::timing::Phase::PoolOpen);
         let root = canonical_existing_dir(root, true)?;
         refuse_foreign_pool_entries(&root)?;
         refuse_retired_image_pool(&root)?;
         #[cfg(test)]
-        if reconcile {
+        if full_reconcile {
             run_before_lock_hook();
         }
         let lock = if trace_release {
             crate::release_trace::phase("pool lock", || {
                 lock_pool_inner(&root, LockPhase::Release, true, true)
             })?
-        } else if reconcile {
+        } else if full_reconcile {
             lock_pool(
                 &root,
                 observed_phase.map_or(LockPhase::PoolOpen, LockPhase::from),
@@ -472,7 +488,7 @@ impl Pool {
         if matches!(mode, Reconcile::Fallback) {
             admission_cost::counted_fallback();
         }
-        let pending = if reconcile {
+        let pending = if fence_writer {
             held_eviction::HeldEvictionIntent::read(&root)?
         } else {
             None
@@ -481,7 +497,7 @@ impl Pool {
         // state reaches the current fence version before this open can start a
         // recovery journal or finish a recorded deletion. A library fixture
         // has no control state and nothing to fence.
-        if reconcile {
+        if fence_writer {
             super::fence_managed_control(&root)?;
         } else {
             super::check_control_writer(&root.join(MANAGED_NAME))?;
@@ -514,8 +530,8 @@ impl Pool {
             reconciliation_blocked: false,
             orphaned_checkouts: std::collections::BTreeSet::new(),
         };
-        if reconcile {
-            if let Some(intent) = pending {
+        if let Some(intent) = pending {
+            if full_reconcile || intent.applies_to_release(releasing) {
                 // A valid intent this open cannot prove — a substituted parent,
                 // another volume, an unreadable root — is quarantined rather
                 // than allowed to refuse every lease, release and prepare. Its
@@ -532,6 +548,8 @@ impl Pool {
                     pool.reconciliation_blocked = true;
                 }
             }
+        }
+        if full_reconcile {
             match pre_open {
                 Some(mut pre) if pre.config == pool.config => {
                     pool.storage = match pre.storage.take() {

@@ -282,7 +282,7 @@ impl Store {
         Ok(flushed)
     }
 
-    fn record_return_flush(
+    pub(super) fn record_return_flush(
         &self,
         state: &mut State,
         slot_id: &str,
@@ -808,12 +808,21 @@ impl Store {
             None
         };
         let _admission = self.admission()?;
-        if !self.record_flush(&recovery.slot_id, record_id, outcome)? {
+        if outcome.as_ref().is_some_and(Result::is_err)
+            && !self.record_flush(&recovery.slot_id, record_id, outcome.clone())?
+        {
             return Err(format!(
                 "slot {slot_id} stays held: the removable volume flush failed"
             ));
         }
+        release_prepared(&self.pool, &recovery.lease_id, size.as_ref())
+            .map_err(|error| lease_error("cannot recover the slot", &error))?;
+        let _control_timing =
+            oxide_storage::timing::span(oxide_storage::timing::Phase::ReleaseControl);
         let mut state = self.load()?;
+        if let Some(outcome) = outcome {
+            let _ = self.record_return_flush(&mut state, &recovery.slot_id, record_id, &outcome);
+        }
         // The pre-flush index is not an identity across the reload (the flush
         // and its receipt write may have moved or dropped records), so
         // re-locate this record by ID (oxide#337).
@@ -822,8 +831,6 @@ impl Store {
             .iter()
             .position(|record| record.id == record_id)
             .ok_or_else(|| format!("slot {slot_id}'s record vanished while it was recovered"))?;
-        release_prepared(&self.pool, &recovery.lease_id, size.as_ref())
-            .map_err(|error| lease_error("cannot recover the slot", &error))?;
         state.records[index].pending_recovery = None;
         state.log_recovery(recovery);
         state.settle_idle(index);

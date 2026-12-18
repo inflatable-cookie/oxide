@@ -65,11 +65,14 @@ publish the control changes. The pool lock keeps the checked ledger
 generation stable across the control claim and ledger grant. A claim that already holds
 the pool lock probes admission once and releases the pool lock on contention,
 so it cannot block a return that holds admission and needs the pool lock.
-Slot readiness, checkout custody, the removable clean barrier and output
-initialization release the internal gate when the removable gate is busy,
-then retry both in order.
+Slot readiness, checkout custody, the removable clean barrier, output
+initialization, removable drive selection and cross-pool slot retirement
+release the internal gate when the removable gate is busy, then retry both in
+order.
 Slot return announces itself
-with a shared flock on the pool's release priority file. New front-door
+with a shared flock on the pool's release priority file, opens the pool only
+to settle its own slot without scanning or reconciling other slots under
+admission, and folds a successful removable flush into its single control save. New front-door
 contenders take a brief exclusive probe there across their nonblocking
 admission attempt, so an announced return can take the writer lock next.
 The kernel clears the announcement on process exit. See

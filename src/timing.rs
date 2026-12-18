@@ -40,6 +40,7 @@ phases! {
     Handoff => "handoff",
     Placement => "placement",
     StoreOpen => "store_open",
+    RemovableDeclare => "removable_declare",
     Workspace => "workspace",
     Outputs => "outputs",
     Queue => "queue",
@@ -62,6 +63,8 @@ phases! {
     Trash => "trash",
     Flush => "flush",
     Release => "release",
+    ReleaseLedger => "release_ledger",
+    ReleaseControl => "release_control",
     Closeout => "closeout",
     Other => "other",
 }
@@ -994,5 +997,26 @@ mod tests {
             "{line}"
         );
         assert!(line.ends_with("at phase prune)"), "{line}");
+    }
+
+    #[test]
+    fn long_hold_distinguishes_removable_declare_release_ledger_and_release_control() {
+        for (outer, inner, expected) in [
+            (
+                Phase::StoreOpen,
+                Phase::RemovableDeclare,
+                "removable_declare",
+            ),
+            (Phase::Release, Phase::ReleaseLedger, "release_ledger"),
+            (Phase::Release, Phase::ReleaseControl, "release_control"),
+        ] {
+            let _outer = span(outer);
+            let hold = begin_hold();
+            {
+                let _inner = span(inner);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(end_hold(hold), expected);
+        }
     }
 }

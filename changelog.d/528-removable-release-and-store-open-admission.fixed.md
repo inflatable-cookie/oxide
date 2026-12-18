@@ -1,0 +1,1 @@
+Skip full-pool inventory scanning and reconciliation during slot release under admission, avoid holding internal admission while waiting for the removable gate during drive selection and `clean --slots`, and add finer long-hold phases (`removable_declare`, `release_ledger`, `release_control`).

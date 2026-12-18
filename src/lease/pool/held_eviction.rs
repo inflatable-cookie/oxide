@@ -38,6 +38,10 @@ pub(crate) struct HeldEvictionIntent {
 }
 
 impl HeldEvictionIntent {
+    pub(super) fn applies_to_release(&self, releasing: Option<&str>) -> bool {
+        releasing.is_none_or(|lease_id| self.lease_id == lease_id)
+    }
+
     fn path(pool: &Path) -> PathBuf {
         pool.join(MANAGED_NAME).join(INTENT_NAME)
     }
