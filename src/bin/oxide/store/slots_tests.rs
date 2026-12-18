@@ -877,3 +877,75 @@ fn a_removable_pool_whose_volume_is_away_keeps_its_slots_with_the_reason() {
     assert!(kept.removable);
     assert_eq!(ledger_ids(&removable), [slot_a]);
 }
+
+/// `oxide clean --slots` across internal and removable pools does not hold
+/// internal admission while waiting for a busy removable gate (oxide#528).
+#[test]
+fn retire_across_does_not_hold_internal_while_waiting_for_removable() {
+    let (root, internal, key) = lease_fixture("slots-paired-contention-internal");
+    let (_other_root, removable, _) = lease_fixture("slots-paired-contention-removable");
+    let a = checkout_dir(&root, "a");
+    let _ = build_in(&internal, &key, &a, false, Some(trusted_content_origin(&a)));
+    let _ = build_in(
+        &removable,
+        &key,
+        &a,
+        false,
+        Some(trusted_content_origin(&a)),
+    );
+
+    let holder = super::control_io::open_admission_file(&removable.control)
+        .unwrap()
+        .unwrap();
+    assert!(super::control_io::flock_nonblocking(&holder).unwrap());
+
+    std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            oxide_storage::timing::start_lock_trace(None);
+            let clean = retire_across(
+                &[
+                    (&internal, INTERNAL),
+                    (
+                        &removable,
+                        Reach {
+                            removable: true,
+                            away: None,
+                        },
+                    ),
+                ],
+                &a,
+                true,
+            )
+            .unwrap();
+            let line = oxide_storage::timing::take_line().unwrap();
+            (clean, line)
+        });
+        std::thread::sleep(Duration::from_millis(400));
+        let available = (0..20).any(|_| {
+            let probe = super::control_io::open_admission_file(&internal.control)
+                .unwrap()
+                .unwrap();
+            let available = super::control_io::flock_nonblocking(&probe).unwrap();
+            if !available {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            available
+        });
+        drop(holder);
+        let (clean, line) = waiter.join().unwrap();
+        assert_eq!(retired_ids(&clean).len(), 2, "{clean:?}");
+        let report: serde_json::Value =
+            serde_json::from_str(line.strip_prefix("oxide: timing ").unwrap()).unwrap();
+        assert!(
+            report["lock_waits"]["admission_lock"]["longest_ms"]
+                .as_f64()
+                .unwrap()
+                >= 200.0,
+            "{line}"
+        );
+        assert!(
+            available,
+            "internal admission remained held while removable admission was busy: {line}"
+        );
+    });
+}

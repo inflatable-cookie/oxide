@@ -19,8 +19,9 @@ use super::admission::{Wait, WaitAccounting, WAIT_POLL};
 #[cfg(test)]
 use super::control_io::lock_named_admission;
 use super::control_io::{
-    ensure_private_dir, flock_shared_nonblocking, lock_admission, observe_lock, private_file,
-    probe_lock, publish_writer_generation, read_control_state_if_present, Probe,
+    ensure_private_dir, flock_shared_nonblocking, lock_admission, observe_lock,
+    open_admission_file, open_control_directory, private_file, probe_lock,
+    publish_writer_generation, read_control_state_if_present, try_admission, Probe,
 };
 use super::recovery::{boot_session, closed_by_boot};
 
@@ -158,6 +159,83 @@ pub(crate) fn publication_guard(control: &Path) -> Result<PublicationGuard, Stri
         control: control.to_path_buf(),
         nested: false,
         _file: Some(file),
+    })
+}
+
+/// Internal and removable publication guards held together, internal first,
+/// without retaining the internal gate while waiting for the removable gate
+/// (oxide#528).
+pub(crate) struct PairedPublicationGuards {
+    _removable: Option<PublicationGuard>,
+    _internal: PublicationGuard,
+}
+
+pub(crate) fn paired_publication_guards(
+    internal: &Path,
+    removable: &Path,
+) -> Result<PairedPublicationGuards, String> {
+    let internal_held =
+        HELD_PUBLICATION.with(|held| held.borrow().iter().any(|path| path == internal));
+    let removable_held =
+        HELD_PUBLICATION.with(|held| held.borrow().iter().any(|path| path == removable));
+    if internal_held || removable_held || open_control_directory(removable)?.is_none() {
+        let internal_guard = publication_guard(internal)?;
+        let removable_guard = if open_control_directory(removable)?.is_some() {
+            Some(publication_guard(removable)?)
+        } else {
+            None
+        };
+        return Ok(PairedPublicationGuards {
+            _removable: removable_guard,
+            _internal: internal_guard,
+        });
+    }
+    let mut acquired = None;
+    crate::budget::lock_with("admission", || {
+        let internal_file = open_admission_file(internal)?
+            .ok_or_else(|| format!("{} does not exist", internal.display()))?;
+        let Some(internal_lock) = try_admission(internal, internal_file)? else {
+            return Ok(false);
+        };
+        let removable_lock = if open_control_directory(removable)?.is_some() {
+            let removable_file = open_admission_file(removable)?
+                .ok_or_else(|| format!("{} does not exist", removable.display()))?;
+            let Some(lock) = try_admission(removable, removable_file)? else {
+                // Dropping `internal_lock` releases the internal gate before
+                // retrying, so a busy removable gate cannot stall internal.
+                return Ok(false);
+            };
+            Some(lock)
+        } else {
+            None
+        };
+        publish_writer_generation(internal)?;
+        if removable_lock.is_some() {
+            publish_writer_generation(removable)?;
+        }
+        acquired = Some((internal_lock, removable_lock));
+        Ok(true)
+    })?;
+    let (internal_lock, removable_lock) =
+        acquired.expect("a successful paired publication attempt holds internal");
+    HELD_PUBLICATION.with(|held| {
+        let mut held = held.borrow_mut();
+        held.push(internal.to_path_buf());
+        if removable_lock.is_some() {
+            held.push(removable.to_path_buf());
+        }
+    });
+    Ok(PairedPublicationGuards {
+        _removable: removable_lock.map(|lock| PublicationGuard {
+            control: removable.to_path_buf(),
+            nested: false,
+            _file: Some(lock),
+        }),
+        _internal: PublicationGuard {
+            control: internal.to_path_buf(),
+            nested: false,
+            _file: Some(internal_lock),
+        },
     })
 }
 

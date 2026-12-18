@@ -974,13 +974,12 @@ pub fn select(internal: Store) -> Result<Selected, String> {
         .join(oxide_storage::lease::MANAGED_NAME);
     let area = {
         // Declaration can import or update Barge state before pool open.
-        let _internal = store::publication_guard(internal.control())?;
-        let _removable = if store::open_control_directory(&control)?.is_some() {
-            Some(store::publication_guard(&control)?)
-        } else {
-            None
-        };
-        registered_area(&control, &registration)?
+        // Acquire both gates together without retaining internal while waiting
+        // for removable (oxide#528).
+        let _guards = store::paired_publication_guards(internal.control(), &control)?;
+        oxide_storage::timing::timed(oxide_storage::timing::Phase::RemovableDeclare, || {
+            registered_area(&control, &registration)
+        })?
     };
     let absent = match &area {
         None => true,

@@ -452,7 +452,10 @@ whether Oxide can use a slot that matches the selection.
   busy or a return has announced priority, the claim drops the pool lock before
   retrying. See the [local lease contract](local-lease.md#admission-observations-oxide317).
 - **Returning a slot:** after writer closure, Oxide samples the slot under
-  its own hold before taking admission. The return records the size only if
+  its own hold before taking admission. Under admission, release opens the pool
+  only to settle its own slot (without scanning or reconciling other slots'
+  holds, roots or pending evictions) and folds a successful removable flush
+  into the single control save. The return records the size only if
   the lease generation and root identity still match. An incomplete or stale
   result leaves the size unknown. Automatic crash recovery returns the slot
   with an unknown size for later fresh-slot accounting.
@@ -535,6 +538,7 @@ other threads counts only while the command waits for it.
 | `handoff` | The [installed-binary hand-off](#installed-binary-hand-off) check. |
 | `placement` | [Platform placement](#platform-runs), and a remote run. |
 | `store_open` | Config, pool open and drive selection, including the Time Machine check. |
+| `removable_declare` | Declaring or verifying the registered removable Barge area under paired publication guards during drive selection. |
 | `workspace` | Cargo, `rustc` and Git queries that identify the slot. |
 | `outputs` | [Final output](#final-outputs) planning, reservation and binding. |
 | `queue` | Sleeping behind earlier waiting commands. |
@@ -554,7 +558,9 @@ other threads counts only while the command waits for it.
 | `prune` | [Stale-unit pruning](#stale-unit-pruning-layout-v2). |
 | `trash` | Barge reserve pruning and non-blocking hand-off of evicted-slot trash to the detached settle worker. |
 | `flush` | The removable volume flush. |
-| `release` | Releasing the slot. |
+| `release` | Releasing the slot outside its finer ledger and control sub-phases. |
+| `release_ledger` | Settling the releasing slot's ledger row, rank and prepared size under the pool lock. |
+| `release_control` | Recording a flush outcome, compile origin and idle control state under the admission lock. |
 | `closeout` | Other work after the child, such as the summary. |
 | `other` | Anything outside the phases above. Normally near zero. |
 

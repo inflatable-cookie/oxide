@@ -367,6 +367,88 @@ fn release_discards_a_sample_when_the_slot_root_changes() {
 }
 
 #[test]
+fn release_prepared_skips_full_pool_inventory_scan_and_reconciliation() {
+    use super::admission_cost::front;
+
+    let fixture = Fixture::new("release-skips-inventory-scan");
+    let pool = fixture.pool();
+    let control = pool.join(super::MANAGED_NAME);
+
+    // Populate several idle slots, then lease both the active slot and a
+    // second slot whose hold is abandoned before release runs.
+    for i in 0..8 {
+        let project = fixture.dir(&format!("idle-{i}"));
+        let leased = managed::lease(request(&pool, &project, &project, "idle")).unwrap();
+        managed::release(&pool, &leased.grant.lease_id).unwrap();
+    }
+    let abandoned_project = fixture.dir("abandoned");
+    let abandoned = managed::lease(request(
+        &pool,
+        &abandoned_project,
+        &abandoned_project,
+        "dead",
+    ))
+    .unwrap();
+    let abandoned_slot_id = abandoned.grant.slot_id.clone();
+
+    let active_project = fixture.dir("active");
+    let active = managed::lease(request(&pool, &active_project, &active_project, "live")).unwrap();
+    let active_slot_id = active.grant.slot_id.clone();
+    drop(abandoned);
+    fill(&active, 4096);
+    let lease_id = active.grant.lease_id.clone();
+    drop(super::open_control_admission(&control, true).unwrap());
+    let size = managed::prepare_release(&pool, &lease_id, active.hold.as_ref()).unwrap();
+
+    let _tracking = front::track();
+    let started = std::time::Instant::now();
+    let file = super::test_open_control_admission(&control).unwrap();
+    let admission = crate::timing::AdmissionLock::acquired_for(file, started, &control);
+    managed::release_prepared(&pool, &lease_id, Some(&size)).unwrap();
+    drop(admission);
+
+    // Release must not run `prepare_open` or probe the rest of the inventory
+    // under the admission lock (oxide#528): only the single releasing slot's
+    // root identity is rechecked for the prepared size (O(1), not O(slots)).
+    let samples = front::samples(&pool).unwrap();
+    let last = samples.last().unwrap();
+    assert!(
+        last.entry_probes <= 1,
+        "release scanned other slots under admission ({} entry probes)",
+        last.entry_probes
+    );
+    assert_eq!(
+        last.walks, 0,
+        "release walked slot contents under admission ({} walks)",
+        last.walks
+    );
+    let snapshot = managed::snapshot(&pool).unwrap();
+    let released_slot = snapshot
+        .slots
+        .iter()
+        .find(|slot| slot.slot_id == active_slot_id)
+        .unwrap();
+    assert_eq!(released_slot.state, SlotOccupancy::Idle);
+    assert!(released_slot.recorded.unwrap().logical_bytes >= 4096);
+
+    // The abandoned slot stays untouched until the next reconciling open,
+    // which reconciles it outside admission as usual.
+    let before_reconcile = snapshot
+        .slots
+        .iter()
+        .find(|slot| slot.slot_id == abandoned_slot_id)
+        .unwrap();
+    assert_eq!(before_reconcile.state, SlotOccupancy::Held);
+    let reconciled = managed::prepare_pool(&pool).unwrap();
+    let after_reconcile = reconciled
+        .slots
+        .iter()
+        .find(|slot| slot.slot_id == abandoned_slot_id)
+        .unwrap();
+    assert_eq!(after_reconcile.state, SlotOccupancy::Idle);
+}
+
+#[test]
 fn opening_a_pool_reconciles_an_abandoned_hold_without_a_barge_activity_update() {
     let fixture = Fixture::new("open-abandoned-without-sizing");
     let pool = fixture.pool();
