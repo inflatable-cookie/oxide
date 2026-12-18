@@ -379,10 +379,11 @@ pub(crate) fn render_local(summary: &LocalSummary<'_>, verbose: bool, color: boo
         CacheSummary::Unqualified { warning, .. } => {
             lines.push(format_warning(warning, color));
         }
+        // Verbose mode names the reason once in the `cache:` detail line below.
         CacheSummary::Disabled {
             reason,
             wrapper_note,
-        } => {
+        } if !verbose => {
             let mut detail = format!("compiler cache: {reason}");
             if let Some(note) = wrapper_note {
                 let _ = write!(detail, "; {note}");
@@ -820,6 +821,41 @@ mod tests {
         let retired_coloured = render_local(&retired, false, true);
         assert!(retired_coloured[1].starts_with("oxide: \x1b[1;31merror:\x1b[0m"));
         assert!(retired_coloured[1].contains("retired: its flush failed"));
+    }
+
+    #[test]
+    fn disabled_compiler_cache_names_its_reason_once_in_both_modes() {
+        let reason =
+            "disabled (cannot verify Kache store marker: No such file or directory (os error 2))";
+        let disabled = sample_local(
+            OutputsSummary::TargetDir { verbose_note: None },
+            CacheSummary::Disabled {
+                reason,
+                wrapper_note: None,
+            },
+            None,
+            None,
+        );
+        let lines = render_local(&disabled, false, false);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(
+            lines[0],
+            "oxide: release · slot 12890 warm · 45.0s · cache: disabled"
+        );
+        assert_eq!(
+            lines[1],
+            format!("oxide: warning: compiler cache: {reason}")
+        );
+
+        let verbose = render_local(&disabled, true, false);
+        let mentions = verbose.iter().filter(|line| line.contains(reason)).count();
+        assert_eq!(mentions, 1, "{verbose:?}");
+        assert!(
+            verbose
+                .iter()
+                .any(|line| line.contains("cache: disabled (")),
+            "{verbose:?}"
+        );
     }
 
     #[test]

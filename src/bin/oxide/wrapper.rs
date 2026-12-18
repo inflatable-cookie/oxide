@@ -462,7 +462,7 @@ impl Kache {
     /// Create or verify private state before activating the wrapper.
     pub fn prepare(&self) -> Result<(), String> {
         private_cache_dir(&self.cache)?;
-        private_cache_dir(&self.runtime)?;
+        private_runtime_dir(&self.runtime)?;
         write_private_file(&self.config, self.config_text()?.as_bytes(), 0o600)?;
         write_private_file(&self.shim, self.shim_text()?.as_bytes(), 0o700)?;
         Ok(())
@@ -554,7 +554,25 @@ fn verify_private_file(path: &Path, text: &[u8], mode: u32) -> Result<(), String
     Ok(())
 }
 
+/// Which Kache directory setup is verifying. The store holds cache data, so an
+/// unmarked existing store is refused. The runtime holds only rebuildable state
+/// and can lose its marker to macOS's `/tmp` cleaner while the owner-only
+/// directory survives, so a verified runtime without its marker is marked again.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum KacheDir {
+    Store,
+    Runtime,
+}
+
 fn private_cache_dir(path: &Path) -> Result<(), String> {
+    private_kache_dir(path, KacheDir::Store)
+}
+
+fn private_runtime_dir(path: &Path) -> Result<(), String> {
+    private_kache_dir(path, KacheDir::Runtime)
+}
+
+fn private_kache_dir(path: &Path, kind: KacheDir) -> Result<(), String> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
     // A stable parent lock serializes creation and the marker, so an existing
     // unmarked directory is never claimed by a concurrent setup.
@@ -592,14 +610,21 @@ fn private_cache_dir(path: &Path) -> Result<(), String> {
         Err(error) => return Err(format!("cannot create {}: {error}", path.display())),
     };
     private_dir(path)?;
-    if created {
-        write_private_file(
-            &path.join(".oxide-kache-v1"),
-            b"oxide kache store v1\n",
-            0o600,
-        )?;
+    // Only a verified owner-only runtime may be re-marked; a present but wrong
+    // marker, or a missing store marker, still refuses in `verify_cache_marker`.
+    let marker = path.join(".oxide-kache-v1");
+    let recover = kind == KacheDir::Runtime && marker_absent(&marker);
+    if created || recover {
+        write_private_file(&marker, b"oxide kache store v1\n", 0o600)?;
     }
     verify_cache_marker(path)
+}
+
+fn marker_absent(marker: &Path) -> bool {
+    matches!(
+        std::fs::symlink_metadata(marker),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
 }
 
 fn verify_cache_marker(path: &Path) -> Result<(), String> {
@@ -1231,6 +1256,102 @@ mod tests {
             std::fs::read(root.path().join(CHILD_MARKER)).expect("child ran the FIFO case"),
             b"entered"
         );
+    }
+
+    fn kache_fixture(root: &Path) -> Kache {
+        let runtime = root.join("runtime");
+        Kache {
+            program: root.join("kache"),
+            cache: root.join("cache"),
+            config: runtime.join("kache.toml"),
+            socket: runtime.join("k.sock"),
+            shim: runtime.join("shim-test"),
+            runtime,
+            max_size: None,
+        }
+    }
+
+    fn owner_only_dir(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir(path).expect("Kache test directory");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+            .expect("Kache test directory mode");
+    }
+
+    #[test]
+    fn runtime_without_marker_is_recovered_and_the_cache_is_active() {
+        let root = Fixture::new("runtime-recover");
+        let candidate = kache_fixture(root.path());
+        // macOS's /tmp cleaner removed the marker, config and shim; the
+        // owner-only runtime directory survived.
+        owner_only_dir(&candidate.runtime, 0o700);
+
+        candidate.prepare().expect("runtime marker is recovered");
+
+        assert_eq!(
+            std::fs::read(candidate.runtime.join(".oxide-kache-v1")).expect("recovered marker"),
+            b"oxide kache store v1\n"
+        );
+        assert!(candidate.config.exists(), "config is rewritten");
+        assert!(candidate.shim.exists(), "shim is rewritten");
+        candidate.inspect().expect("recovered state inspects clean");
+    }
+
+    #[test]
+    fn runtime_with_a_wrong_marker_still_refuses() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = Fixture::new("runtime-wrong-marker");
+        let candidate = kache_fixture(root.path());
+        owner_only_dir(&candidate.runtime, 0o700);
+        let marker = candidate.runtime.join(".oxide-kache-v1");
+        std::fs::write(&marker, b"someone else's marker\n").expect("wrong marker");
+        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600))
+            .expect("wrong marker mode");
+
+        let error = private_runtime_dir(&candidate.runtime).expect_err("wrong marker refuses");
+        assert!(error.contains("no valid Oxide ownership marker"), "{error}");
+        assert_eq!(
+            std::fs::read(&marker).expect("wrong marker is kept"),
+            b"someone else's marker\n"
+        );
+    }
+
+    #[test]
+    fn runtime_with_the_wrong_mode_is_refused_without_a_marker() {
+        let root = Fixture::new("runtime-wrong-mode");
+        let candidate = kache_fixture(root.path());
+        owner_only_dir(&candidate.runtime, 0o755);
+
+        let error = private_runtime_dir(&candidate.runtime).expect_err("wrong mode refuses");
+        assert!(error.contains("must be an owner-only directory"), "{error}");
+        assert!(!candidate.runtime.join(".oxide-kache-v1").exists());
+    }
+
+    #[test]
+    fn runtime_symlink_without_marker_is_refused_without_marking_its_target() {
+        use std::os::unix::fs::symlink;
+        let root = Fixture::new("runtime-symlink");
+        let candidate = kache_fixture(root.path());
+        let target = root.path().join("symlink-target");
+        owner_only_dir(&target, 0o700);
+        symlink(&target, &candidate.runtime).expect("runtime symlink");
+
+        private_runtime_dir(&candidate.runtime).expect_err("runtime symlink refuses");
+        assert!(!target.join(".oxide-kache-v1").exists());
+    }
+
+    #[test]
+    fn store_without_its_marker_still_refuses() {
+        let root = Fixture::new("store-no-marker");
+        let store = root.path().join("cache");
+        owner_only_dir(&store, 0o700);
+
+        let error = private_cache_dir(&store).expect_err("unmarked store refuses");
+        assert!(
+            error.starts_with("cannot verify Kache store marker:"),
+            "{error}"
+        );
+        assert!(!store.join(".oxide-kache-v1").exists());
     }
 
     #[test]

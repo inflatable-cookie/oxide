@@ -1,0 +1,1 @@
+Restore the compiler cache on the next build after macOS's `/tmp` cleaner removes the Kache runtime directory's ownership marker, instead of leaving it disabled until the directory is replaced (oxide#527).
