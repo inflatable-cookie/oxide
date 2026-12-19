@@ -359,7 +359,11 @@ pub(crate) fn create(settings: &Settings, uuid: &str, budget: u64) -> Result<(),
             Err(error) => return Err(error.to_string()),
         }
     };
+    #[cfg(debug_assertions)]
+    test_pause("after-leaf");
     mark_leaf(&pool, &binding)?;
+    #[cfg(debug_assertions)]
+    test_pause("after-binding");
     publish_record_or_compensate(&leaf, &binding, record_path(&pool), &record)?;
     volume.verify().map_err(|_| "scratch-binding-mismatch")?;
     eprintln!(
@@ -405,6 +409,24 @@ fn wait_for_concurrent_creation(
             ));
         }
         std::thread::sleep(CONCURRENT_CREATE_POLL.min(deadline.saturating_duration_since(now)));
+    }
+}
+
+/// Debug-only test handshake: pause this creator at a named phase until the
+/// test writes `<phase>.release` inside the configured gate directory.
+#[cfg(debug_assertions)]
+fn test_pause(phase: &str) {
+    let Some(directory) = std::env::var_os("OXIDE_TEST_SCRATCH_CREATE_GATE").map(PathBuf::from)
+    else {
+        return;
+    };
+    if fs::write(directory.join(format!("{phase}.entered")), b"").is_err() {
+        return;
+    }
+    let release = directory.join(format!("{phase}.release"));
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !release.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 

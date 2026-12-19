@@ -42,11 +42,19 @@ the record before unlocking. Wait notices and timeouts read this bounded,
 advisory record. A vanished PID makes the record stale and the current holder
 unknown. Empty, unreadable or malformed records also leave the holder unknown.
 Older binaries can keep using the same lock. The record needs no disk flush
-and carries no admission or recovery authority. Two callers creating the same
-new pool tolerate each other: directory-creation contention retries into the
-empty/lock-only preparation, an active initializer is waited for without
-writing, one caller initializes config and ledger under the init lock, and the
-concurrent caller then receives only the fixed already-initialized refusal.
+and carries no admission or recovery authority.
+
+Two callers opening or creating the same new pool tolerate each other. An
+exclusive advisory lock in the account state directory, keyed by the
+normalized pool path, is held from before directory or leaf creation through
+config and ledger initialization. An opener that finds the pool absent or
+without config waits on it before judging, then opens the completed pool; a
+dead creator releases the lock immediately, so an abandoned incomplete pool
+still refuses promptly. Within the library, directory-creation contention
+retries into the empty/lock-only preparation, an active initializer is waited
+for without writing, one caller initializes config and ledger under the init
+lock, and a concurrent library caller receives only the fixed
+already-initialized refusal, which the front door treats as success.
 
 Pool preparation adopts an idle legacy row only when the kernel confirms its
 recorded Oxide holder PID is absent. A live or unverifiable holder keeps the row

@@ -253,6 +253,14 @@ impl Store {
         // ordinary directory both get the hint instead of the generic open
         // error (oxide#182).
         config::pool_annotation_refused(&path, source)?;
+        // Hold first-creation coordination across evaluation, creation and the
+        // initial open so a concurrent opener never judges a partial leaf or
+        // directory. A pool whose config is present skips this lock.
+        let _creation = if crate::pool_creation::needed(&path) {
+            Some(crate::pool_creation::lock(&path)?)
+        } else {
+            None
+        };
         let scratch = crate::scratch_io::evaluate(&settings, false).map_err(|error| {
             if matches!(source, config::Source::Environment("OXIDE_POOL")) {
                 format!("OXIDE_POOL names {}: {error}", path.display())
@@ -387,6 +395,13 @@ impl Store {
     }
 
     fn open_existing_mode(settings: &Settings, repair: bool) -> Result<Option<Self>, String> {
+        // Wait out any active first creator before inspecting or repairing the
+        // scratch binding or record.
+        let _creation = if crate::pool_creation::needed(&settings.pool) {
+            Some(crate::pool_creation::lock(&settings.pool)?)
+        } else {
+            None
+        };
         // A declared scratch root is judged before the pool is inspected, so
         // its refusal holds even for an absent pool. That judgement is reused
         // for the repair below instead of being evaluated a second time.

@@ -49,6 +49,10 @@ mod trash_wait;
 #[path = "cli_papercuts/git_root_workspace.rs"]
 mod git_root_workspace;
 
+#[cfg(all(target_os = "macos", debug_assertions))]
+#[path = "cli_papercuts/scratch_concurrent.rs"]
+mod scratch_concurrent;
+
 #[path = "cli_papercuts/cargo_cache_lock.rs"]
 mod cargo_cache_lock;
 

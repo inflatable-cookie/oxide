@@ -145,11 +145,10 @@ fn inspect_init_directory(pool: &Path) -> Result<InitDirectoryState, LeaseError>
             if read_ledger(pool).is_ok() {
                 return Ok(InitDirectoryState::Initialized);
             }
-            return Ok(if pool_lock_held(pool)? {
-                InitDirectoryState::InProgress
-            } else {
-                InitDirectoryState::Occupied
-            });
+            if pool_lock_held(pool)? {
+                return Ok(InitDirectoryState::InProgress);
+            }
+            continue;
         }
         if progress.is_empty() {
             return Ok(InitDirectoryState::EmptyOrLock);
@@ -161,8 +160,11 @@ fn inspect_init_directory(pool: &Path) -> Result<InitDirectoryState, LeaseError>
                         .to_str()
                         .is_some_and(|name| name.starts_with("ledger.tmp-"))
             });
-        if in_progress_shape && pool_lock_held(pool)? {
-            return Ok(InitDirectoryState::InProgress);
+        if in_progress_shape {
+            if pool_lock_held(pool)? {
+                return Ok(InitDirectoryState::InProgress);
+            }
+            continue;
         }
         return Ok(InitDirectoryState::Occupied);
     }

@@ -79,8 +79,12 @@ at the same mount point is warm reuse.
   every scratch pool. It survives detach, so the absent-volume refusal and
   `status` can name the volume. It is identity metadata, not a pool list.
 - **Write order.** Leaf, then on-volume binding, then host record, then pool
-  initialisation. If the host record cannot be written, the invocation removes
-  only the leaf it just created and refuses.
+  initialisation. The creator holds an exclusive advisory lock in the account
+  state directory, keyed by the normalized pool path, from before creating the
+  leaf through the pool's initialization; an opener finding the pool absent or
+  without config waits on that lock before judging it. If the host record
+  cannot be written, the invocation removes only the leaf it just created and
+  refuses.
 - **Repair.** A leased open with the volume present, a matching on-volume
   binding and no host record writes the record once. `status` never writes.
 - **Re-verification.** Every leased open requires the declaration to name the
@@ -97,9 +101,11 @@ at the same mount point is warm reuse.
   no internal fallback, shadow directory or recreated mount point.
 - **Incomplete.** A leaf with a valid binding but no pool config is a prepared,
   uninitialised pool. The creating invocation completes it; a later invocation
-  refuses. A concurrent first invocation that loses exclusive leaf creation
-  waits, bounded, for the creator's complete pool and then opens it; if the
-  creator compensated and removed the leaf, it retries creation. A pool
+  refuses. A concurrent first invocation finding the leaf absent or
+  config-less waits on the creator's lock before judging, then opens the
+  completed pool; if the creator compensated and removed the leaf, it retries
+  creation after the lock is released. A dead creator releases the lock at
+  once, so an abandoned incomplete leaf still refuses promptly. A pool
   directory at a scratch path with no binding is never adopted, initialised or
   chmodded.
 - **Removable volumes.** A registered removable volume passes these checks
