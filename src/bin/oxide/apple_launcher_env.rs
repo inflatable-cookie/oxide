@@ -3,21 +3,24 @@
 //!
 //! When `SDKROOT` is unset or empty, Apple's `xcode-select` stub launchers
 //! inject a four-variable signature into every child process:
-//! - `SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk`
+//! - `SDKROOT` set to `/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk`
+//!   (when Command Line Tools are installed) or
+//!   `<developer_dir>/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk`
+//!   (on Xcode-only hosts without Command Line Tools)
 //! - `CPATH=/usr/local/include` (or `<existing>:/usr/local/include`)
 //! - `LIBRARY_PATH=/usr/local/lib` (or `<existing>:/usr/local/lib`)
 //! - `MANPATH` starting with one or more blocks of:
-//!   `/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/share/man`,
+//!   `<SDKROOT>/usr/share/man`,
 //!   an optional `<developer_dir>/Platforms/MacOSX.platform/usr/share/man`,
 //!   `<developer_dir>/usr/share/man`, and
 //!   `<developer_dir>/Toolchains/XcodeDefault.xctoolchain/usr/share/man`,
 //!   followed by `:` and any pre-existing `MANPATH`.
 //!
-//! When `SDKROOT` was already set (even to the same Command Line Tools SDK
-//! path), Apple's launcher does not modify `CPATH` or `LIBRARY_PATH`.
-//! Requiring all four variables to match, and `DEVELOPER_DIR` to be unset or
-//! empty, distinguishes a leaked `SDKROOT` from a deliberate one without
-//! spawning `xcrun` or `xcode-select`.
+//! When `SDKROOT` was already set (even to the same SDK path), Apple's
+//! launcher does not modify `CPATH` or `LIBRARY_PATH`. Requiring all four
+//! variables to match, and `DEVELOPER_DIR` to be unset or empty,
+//! distinguishes a leaked `SDKROOT` from a deliberate one without spawning
+//! `xcrun` or `xcode-select`.
 
 use std::process::Command;
 
@@ -29,6 +32,8 @@ use std::os::unix::ffi::OsStrExt;
 #[cfg(any(target_os = "macos", test))]
 const CLT_SDKROOT: &[u8] = b"/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk";
 #[cfg(any(target_os = "macos", test))]
+const XCODE_SDKROOT_SUFFIX: &[u8] = b"/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk";
+#[cfg(any(target_os = "macos", test))]
 const LAUNCHER_CPATH: &[u8] = b"/usr/local/include";
 #[cfg(any(target_os = "macos", test))]
 const LAUNCHER_CPATH_SUFFIX: &[u8] = b":/usr/local/include";
@@ -37,8 +42,7 @@ const LAUNCHER_LIBRARY_PATH: &[u8] = b"/usr/local/lib";
 #[cfg(any(target_os = "macos", test))]
 const LAUNCHER_LIBRARY_PATH_SUFFIX: &[u8] = b":/usr/local/lib";
 #[cfg(any(target_os = "macos", test))]
-const LAUNCHER_MANPATH_SDK_PREFIX: &[u8] =
-    b"/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/share/man:";
+const MANPATH_SDK_SUFFIX: &[u8] = b"/usr/share/man";
 #[cfg(any(target_os = "macos", test))]
 const MANPATH_PLATFORM_SUFFIX: &[u8] = b"/Platforms/MacOSX.platform/usr/share/man";
 #[cfg(any(target_os = "macos", test))]
@@ -123,6 +127,39 @@ fn detect_current() -> Option<Sanitization> {
 }
 
 #[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy)]
+enum LauncherSdk<'a> {
+    Clt,
+    Xcode {
+        sdkroot: &'a [u8],
+        dev_dir: &'a [u8],
+    },
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl<'a> LauncherSdk<'a> {
+    fn parse(bytes: &'a [u8]) -> Option<Self> {
+        if bytes == CLT_SDKROOT {
+            Some(Self::Clt)
+        } else if let Some(dev_dir) = bytes.strip_suffix(XCODE_SDKROOT_SUFFIX) {
+            is_developer_dir_prefix(dev_dir).then_some(Self::Xcode {
+                sdkroot: bytes,
+                dev_dir,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn sdkroot(self) -> &'a [u8] {
+        match self {
+            Self::Clt => CLT_SDKROOT,
+            Self::Xcode { sdkroot, .. } => sdkroot,
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn detect_from<F>(mut get: F) -> Option<Sanitization>
 where
     F: FnMut(&str) -> Option<OsString>,
@@ -131,9 +168,7 @@ where
         return None;
     }
     let sdkroot = get("SDKROOT")?;
-    if sdkroot.as_os_str().as_bytes() != CLT_SDKROOT {
-        return None;
-    }
+    let sdk = LauncherSdk::parse(sdkroot.as_os_str().as_bytes())?;
     let cpath = strip_appended_path(
         get("CPATH")?.as_os_str(),
         LAUNCHER_CPATH,
@@ -144,7 +179,7 @@ where
         LAUNCHER_LIBRARY_PATH,
         LAUNCHER_LIBRARY_PATH_SUFFIX,
     )?;
-    let manpath = strip_launcher_manpath(get("MANPATH")?.as_os_str())?;
+    let manpath = strip_launcher_manpath(get("MANPATH")?.as_os_str(), sdk)?;
     Some(Sanitization {
         cpath,
         library_path,
@@ -165,10 +200,10 @@ fn strip_appended_path(value: &OsStr, exact: &[u8], suffix: &[u8]) -> Option<Var
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn strip_launcher_manpath(value: &OsStr) -> Option<VarUpdate> {
+fn strip_launcher_manpath(value: &OsStr, sdk: LauncherSdk<'_>) -> Option<VarUpdate> {
     let mut rest = value.as_bytes();
     let mut stripped = false;
-    while let Some(next) = strip_one_manpath_block(rest) {
+    while let Some(next) = strip_one_manpath_block(rest, sdk) {
         rest = next;
         stripped = true;
     }
@@ -183,12 +218,20 @@ fn strip_launcher_manpath(value: &OsStr) -> Option<VarUpdate> {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn strip_one_manpath_block(bytes: &[u8]) -> Option<&[u8]> {
-    let rest = bytes.strip_prefix(LAUNCHER_MANPATH_SDK_PREFIX)?;
+fn strip_one_manpath_block<'a>(bytes: &'a [u8], sdk: LauncherSdk<'_>) -> Option<&'a [u8]> {
+    let (seg0, rest) = split_colon(bytes)?;
+    if seg0.strip_suffix(MANPATH_SDK_SUFFIX) != Some(sdk.sdkroot()) {
+        return None;
+    }
     let (seg1, after1) = split_colon(rest)?;
     if let Some(dev) = seg1.strip_suffix(MANPATH_PLATFORM_SUFFIX) {
         if !is_developer_dir_prefix(dev) {
             return None;
+        }
+        if let LauncherSdk::Xcode { dev_dir, .. } = sdk {
+            if dev != dev_dir {
+                return None;
+            }
         }
         let (seg2, after2) = split_colon(after1)?;
         if seg2.strip_suffix(MANPATH_DEVELOPER_SUFFIX) != Some(dev) {
@@ -199,7 +242,8 @@ fn strip_one_manpath_block(bytes: &[u8]) -> Option<&[u8]> {
             return None;
         }
         Some(after3)
-    } else if let Some(dev) = seg1.strip_suffix(MANPATH_DEVELOPER_SUFFIX) {
+    } else if matches!(sdk, LauncherSdk::Clt) {
+        let dev = seg1.strip_suffix(MANPATH_DEVELOPER_SUFFIX)?;
         if !is_developer_dir_prefix(dev) {
             return None;
         }
@@ -275,6 +319,31 @@ mod tests {
             ("CPATH", "/usr/local/include"),
             ("LIBRARY_PATH", "/usr/local/lib"),
             ("MANPATH", XCODE_MANPATH),
+        ]);
+        assert_eq!(
+            got,
+            Some(Sanitization {
+                cpath: VarUpdate::Remove,
+                library_path: VarUpdate::Remove,
+                manpath: VarUpdate::Remove,
+            })
+        );
+    }
+
+    #[test]
+    fn matches_xcode_only_launcher_quartet_without_clt() {
+        let xcode_sdk = "/Applications/Xcode_16.4.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk";
+        let xcode_only_manpath = concat!(
+            "/Applications/Xcode_16.4.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/share/man:",
+            "/Applications/Xcode_16.4.app/Contents/Developer/Platforms/MacOSX.platform/usr/share/man:",
+            "/Applications/Xcode_16.4.app/Contents/Developer/usr/share/man:",
+            "/Applications/Xcode_16.4.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/share/man:"
+        );
+        let got = detect(&[
+            ("SDKROOT", xcode_sdk),
+            ("CPATH", "/usr/local/include"),
+            ("LIBRARY_PATH", "/usr/local/lib"),
+            ("MANPATH", xcode_only_manpath),
         ]);
         assert_eq!(
             got,

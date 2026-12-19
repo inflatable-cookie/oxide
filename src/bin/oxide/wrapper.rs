@@ -2318,12 +2318,10 @@ mod tests {
 
         #[cfg(target_os = "macos")]
         {
-            assert_eq!(
-                std::env::var_os("SDKROOT").as_deref(),
-                Some(OsStr::new(
-                    "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"
-                )),
-                "expected /usr/bin/python3 to inject CLT SDKROOT"
+            let sdk = std::env::var_os("SDKROOT").unwrap_or_default();
+            assert!(
+                sdk.to_string_lossy().ends_with("/SDKs/MacOSX.sdk"),
+                "expected /usr/bin/python3 to inject MacOSX.sdk SDKROOT, got {sdk:?}"
             );
             assert!(
                 crate::apple_launcher_env::inherited_sdkroot_is_leaked(),
@@ -2559,7 +2557,7 @@ mod tests {
             let mut py = Command::new(python3);
             py.args([
                 "-c",
-                "import os, subprocess, sys; assert os.environ.get('SDKROOT') == '/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk', os.environ.get('SDKROOT'); sys.exit(subprocess.call(sys.argv[1:]))",
+                "import os, subprocess, sys; sdk = os.environ.get('SDKROOT', ''); assert sdk.endswith('/SDKs/MacOSX.sdk'), sdk; sys.exit(subprocess.call(sys.argv[1:]))",
             ])
             .arg(std::env::current_exe().expect("current_exe"))
             .args([

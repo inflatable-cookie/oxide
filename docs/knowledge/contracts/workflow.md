@@ -1380,10 +1380,10 @@ When the Kache daemon drops a compiler execution response (its client reports `i
 
 On macOS, Apple's `xcode-select` stub launchers (such as `/usr/bin/python3` and `/usr/bin/git`) inject a four-variable signature into child processes whenever `SDKROOT` was unset or empty:
 
-- `SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk`
+- `SDKROOT` set to `/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk` (when Command Line Tools are installed) or `<developer_dir>/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk` (on Xcode-only hosts without Command Line Tools)
 - `CPATH=/usr/local/include` (or `<existing>:/usr/local/include`)
 - `LIBRARY_PATH=/usr/local/lib` (or `<existing>:/usr/local/lib`)
-- `MANPATH` starting with one or more blocks of `/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/share/man`, an optional `<developer_dir>/Platforms/MacOSX.platform/usr/share/man`, `<developer_dir>/usr/share/man`, and `<developer_dir>/Toolchains/XcodeDefault.xctoolchain/usr/share/man`, followed by `:` and any pre-existing `MANPATH`.
+- `MANPATH` starting with one or more blocks of `<SDKROOT>/usr/share/man`, an optional `<developer_dir>/Platforms/MacOSX.platform/usr/share/man`, `<developer_dir>/usr/share/man`, and `<developer_dir>/Toolchains/XcodeDefault.xctoolchain/usr/share/man`, followed by `:` and any pre-existing `MANPATH`.
 
 When Xcode is selected, that leaked Command Line Tools `SDKROOT` causes Kache's `xcrun --sdk $SDKROOT --show-sdk-version` lookup to spawn a failing `xcodebuild` on every linked crate and splits Kache cache keys from plain-shell builds.
 

@@ -91,7 +91,7 @@ fn strips_variables_leaked_by_apple_python3_and_restores_preexisting_values() {
     cmd.current_dir(root.join("app"))
         .args([
             "-c",
-            "import os, subprocess, sys; assert os.environ.get('SDKROOT') == '/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk', os.environ.get('SDKROOT'); sys.exit(subprocess.call(sys.argv[1:]))",
+            "import os, subprocess, sys; sdk = os.environ.get('SDKROOT', ''); assert sdk.endswith('/SDKs/MacOSX.sdk'), sdk; sys.exit(subprocess.call(sys.argv[1:]))",
         ])
         .arg(OXIDE.as_os_str())
         .arg("check");
@@ -121,7 +121,7 @@ fn strips_variables_leaked_by_apple_python3_and_restores_preexisting_values() {
         .env("MANPATH", "/opt/homebrew/share/man:")
         .args([
             "-c",
-            "import os, subprocess, sys; assert os.environ.get('SDKROOT') == '/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk'; sys.exit(subprocess.call(sys.argv[1:]))",
+            "import os, subprocess, sys; sdk = os.environ.get('SDKROOT', ''); assert sdk.endswith('/SDKs/MacOSX.sdk'), sdk; sys.exit(subprocess.call(sys.argv[1:]))",
         ])
         .arg(OXIDE.as_os_str())
         .arg("check");
