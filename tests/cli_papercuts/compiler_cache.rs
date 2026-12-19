@@ -337,7 +337,11 @@ fn cargo_forced_kache_settings_cannot_escape_the_shim() {
     }
     fs::write(root.join("app/.cargo/config.toml"), config).unwrap();
     let kache = root.join("bin/kache");
-    fs::write(&kache, "#!/bin/sh\nenv > \"$RECORD\"\nexec \"$@\"\n").unwrap();
+    fs::write(
+        &kache,
+        "#!/bin/sh\nif [ \"$1\" = daemon ] && [ \"$2\" = start ]; then exit 0; fi\nenv > \"$RECORD\"\nexec \"$@\"\n",
+    )
+    .unwrap();
     fs::set_permissions(kache, fs::Permissions::from_mode(0o755)).unwrap();
     for args in [
         &["check", "--offline"][..],
@@ -405,7 +409,11 @@ fn barge_kache_overrides_cargo_forced_settings_and_caps_the_store() {
     }
     fs::write(root.join("app/.cargo/config.toml"), config).unwrap();
     let kache = root.join("bin/kache");
-    fs::write(&kache, "#!/bin/sh\nenv > \"$RECORD\"\nexec \"$@\"\n").unwrap();
+    fs::write(
+        &kache,
+        "#!/bin/sh\nif [ \"$1\" = daemon ] && [ \"$2\" = start ]; then exit 0; fi\nenv > \"$RECORD\"\nexec \"$@\"\n",
+    )
+    .unwrap();
     fs::set_permissions(kache, fs::Permissions::from_mode(0o755)).unwrap();
     for args in [
         &["check", "--offline"][..],
@@ -479,7 +487,7 @@ fn incomplete_kache_response_prints_retry_hint_after_the_summary() {
     fs::write(root.join("app/src/lib.rs"), "pub fn probe() {}\n").unwrap();
     fs::write(
         root.join("bin/kache"),
-        "#!/bin/sh\necho 'kache: incomplete compiler execution response' >&2\nexit 1\n",
+        "#!/bin/sh\nif [ \"$1\" = daemon ] && [ \"$2\" = start ]; then exit 0; fi\necho 'kache: incomplete compiler execution response' >&2\nexit 1\n",
     )
     .unwrap();
     let rustup_home = std::env::var_os("RUSTUP_HOME").map_or_else(
@@ -532,7 +540,7 @@ fn failing_kache_without_the_daemon_message_prints_no_hint() {
     fs::write(root.join("app/src/lib.rs"), "pub fn probe() {}\n").unwrap();
     fs::write(
         root.join("bin/kache"),
-        "#!/bin/sh\necho 'some other compiler failure' >&2\nexit 1\n",
+        "#!/bin/sh\nif [ \"$1\" = daemon ] && [ \"$2\" = start ]; then exit 0; fi\necho 'some other compiler failure' >&2\nexit 1\n",
     )
     .unwrap();
     let rustup_home = std::env::var_os("RUSTUP_HOME").map_or_else(

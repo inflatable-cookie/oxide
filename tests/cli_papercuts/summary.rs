@@ -19,7 +19,11 @@ fn setup_fake_project(root: &Path) -> std::path::PathBuf {
 
     let (bin, _log) = fake_cargo(root, &manifest);
     let kache = bin.join("kache");
-    fs::write(&kache, "#!/bin/sh\nexec \"$@\"\n").unwrap();
+    fs::write(
+        &kache,
+        "#!/bin/sh\nif [ \"$1\" = daemon ] && [ \"$2\" = start ]; then exit 0; fi\nexec \"$@\"\n",
+    )
+    .unwrap();
     fs::set_permissions(&kache, fs::Permissions::from_mode(0o755)).unwrap();
     bin
 }
