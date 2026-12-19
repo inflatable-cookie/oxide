@@ -1,0 +1,1 @@
+- Start the shared Kache daemon from an empty environment with the same explicit allowlist on both start paths (under `runtime-v4` and `shim-v6`), so caller task/agent markers and project secrets no longer reach the daemon while compiler invocations keep their full environment and cache keys and restores stay unchanged (oxide#536).

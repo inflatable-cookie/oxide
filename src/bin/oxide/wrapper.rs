@@ -84,9 +84,10 @@ const BARGE_KACHE_MAX_SIZE: &str = "12GiB";
 const KACHE_SOCKET_PATH_LIMIT: usize = 100;
 /// Included in the runtime directory key so an upgrade moves off a pre-fix
 /// daemon that inherited a deleted per-command temporary directory
-/// (oxide#531) or a per-task working directory (oxide#532) without
-/// killing builds still using it. The existing store is reused.
-const RUNTIME_LAYOUT: &[u8] = b"runtime-v3";
+/// (oxide#531), a per-task working directory (oxide#532) or the caller's
+/// whole environment (oxide#536) without killing builds still using it. The
+/// existing store is reused.
+const RUNTIME_LAYOUT: &[u8] = b"runtime-v4";
 /// Bound `kache daemon start` so a hung cache helper cannot block a build.
 const DAEMON_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 /// Defence in depth: a shared daemon exits after this much idle time, so one
@@ -111,6 +112,45 @@ const MUTATORS: &[&str] = &[
     "KACHE_AUTO_RECOVER_TARGETS",
     "KACHE_SEED_NEW_TARGETS",
 ];
+
+/// Caller environment the shared Kache daemon inherits, copied only when
+/// present; everything else is cleared so agent and task identifiers,
+/// unrelated project secrets and ambient KACHE_* options cannot reach a
+/// daemon that outlives the command that started it (oxide#536). These are
+/// the non-secret values Kache 2.5.0 reads for tool lookup, user and
+/// version-manager detection, locale, SDK selection, Cargo/Rust paths and
+/// Linux XDG config/cache locations. The daemon's `KACHE_*` values and
+/// runtime-owned `TMPDIR`/`TMP`/`TEMP` are set explicitly by Oxide.
+const DAEMON_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_MESSAGES",
+    "SDKROOT",
+    "DEVELOPER_DIR",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+];
+
+/// One allowlisted caller value as the daemon should see it. The Barge in-slot
+/// command overrides `CARGO_HOME` on the Cargo child (which is what the shim
+/// sees), so the pre-Cargo start uses that same effective value and both daemon
+/// start paths agree.
+fn daemon_inherited_env(name: &str) -> Option<OsString> {
+    if name == "CARGO_HOME" && crate::runner::in_barge_slot_env() {
+        if let Some(home) = crate::runner::barge_cargo_home() {
+            return Some(home.into_os_string());
+        }
+    }
+    std::env::var_os(name)
+}
 
 /// Select a candidate without writing anything. Status uses this too.
 pub fn kache_candidate(
@@ -204,10 +244,10 @@ pub(crate) const KACHE_INCOMPLETE_RESPONSE: &str = "incomplete compiler executio
 pub(crate) const KACHE_INCOMPLETE_HINT: &str = "the compiler cache daemon dropped a response (kache: incomplete compiler execution response); retrying the command usually passes, or run once with OXIDE_COMPILER_CACHE=off to bypass kache";
 /// Bump when the shim script changes: the filename keys the verified private
 /// file, so a new script gets a new file instead of failing closed against
-/// the previous version's content (oxide#494, oxide#531, oxide#532). Old
-/// shims are left for any running previous-version build; they claim
-/// nothing new.
-const SHIM_VERSION: &str = "5";
+/// the previous version's content (oxide#494, oxide#531, oxide#532,
+/// oxide#536). Old shims are left for any running previous-version build;
+/// they claim nothing new.
+const SHIM_VERSION: &str = "6";
 
 fn candidate_for(
     program: PathBuf,
@@ -381,12 +421,38 @@ impl Kache {
         // A failed `cd` (runtime removed) still attempts the start in the
         // caller's directory, no worse than before; the compiler invocation
         // itself stays in the caller's directory either way.
+        // oxide#536: `env -i` starts `daemon start` from an empty environment
+        // with the same explicit allowlist and Oxide-owned values as
+        // `daemon_start_command`, so the shared daemon never inherits caller
+        // markers or project secrets. The conditional operands only include
+        // allowlisted variables present in the caller, matching the Rust path;
+        // all of this stays inside the subshell so the compiler keeps its full
+        // environment.
         let program = quote(&self.program)?;
         let daemon_tmp = quote(&self.daemon_tmp)?;
         let runtime = quote(&self.runtime)?;
+        let config = quote(&self.config)?;
+        let cache = quote(&self.cache)?;
+        let socket = quote(&self.socket)?;
+        let mut daemon_env = String::from("set --");
+        for name in DAEMON_ENV_ALLOWLIST {
+            let _ = write!(
+                daemon_env,
+                "\n[ \"${{{name}+x}}\" ] && set -- \"$@\" \"{name}=${{{name}}}\""
+            );
+        }
+        let mut daemon_args = format!(
+            "TMPDIR={daemon_tmp} TMP={daemon_tmp} TEMP={daemon_tmp} KACHE_CONFIG={config} KACHE_HOST_CONFIG= KACHE_CACHE_DIR={cache} KACHE_RUNTIME_DIR={runtime} KACHE_SOCKET_PATH={socket}"
+        );
+        for name in MUTATORS {
+            let _ = write!(daemon_args, " {name}=0");
+        }
+        if let Some(max_size) = self.max_size {
+            let _ = write!(daemon_args, " KACHE_MAX_SIZE={max_size}");
+        }
         let _ = writeln!(
             script,
-            "mkdir -m 700 {daemon_tmp} 2>/dev/null || true\n(cd -- {runtime} 2>/dev/null; unset KACHE_LOCAL_ONLY; TMPDIR={daemon_tmp} TMP={daemon_tmp} TEMP={daemon_tmp}; export TMPDIR TMP TEMP; {program} daemon start >/dev/null 2>&1) || true"
+            "mkdir -m 700 {daemon_tmp} 2>/dev/null || true\n(cd -- {runtime} 2>/dev/null; {daemon_env}\nexec env -i \"$@\" {daemon_args} {program} daemon start >/dev/null 2>&1) || true"
         );
         // oxide#494: when Oxide names a per-command sentinel file, tap the
         // wrapped compiler's stderr through a temp file: forward it unchanged
@@ -505,19 +571,23 @@ impl Kache {
         Ok(())
     }
 
-    /// Build the `kache daemon start` command with a runtime-owned temporary
-    /// directory so the shared daemon never inherits a per-command `TMPDIR`,
-    /// and with the runtime directory as its working directory so it never
-    /// inherits the invoking command's checkout either (oxide#532): the
-    /// daemon outlives the command, and a checkout can be deleted (trashed)
-    /// or sit on a removable volume while the daemon lives on.
+    /// Build the `kache daemon start` command with an empty environment plus
+    /// the explicit allowlist (oxide#536), a runtime-owned temporary directory
+    /// so the shared daemon never inherits a per-command `TMPDIR` (oxide#531),
+    /// and the runtime directory as its working directory so it never inherits
+    /// the invoking command's checkout either (oxide#532): the daemon outlives
+    /// the command, and a checkout can be deleted (trashed) or sit on a
+    /// removable volume while the daemon lives on.
     /// `KACHE_LOCAL_ONLY` is omitted because `local_only = true` is already in
-    /// `kache.toml` and passing it here triggers a remote-in-env warning.
+    /// `kache.toml` and passing it here triggers a remote-in-env warning. The
+    /// maintenance switches are all zero on both start paths, matching the
+    /// private config, so the shared daemon never mutates target directories.
     fn daemon_start_command(&self) -> Command {
         let mut command = Command::new(&self.program);
-        for (name, _) in std::env::vars_os() {
-            if name.to_string_lossy().starts_with("KACHE_") {
-                command.env_remove(name);
+        command.env_clear();
+        for name in DAEMON_ENV_ALLOWLIST {
+            if let Some(value) = daemon_inherited_env(name) {
+                command.env(name, value);
             }
         }
         command
@@ -531,6 +601,9 @@ impl Kache {
             .env("TMPDIR", &self.daemon_tmp)
             .env("TMP", &self.daemon_tmp)
             .env("TEMP", &self.daemon_tmp);
+        for name in MUTATORS {
+            command.env(name, "0");
+        }
         if let Some(max_size) = self.max_size {
             command.env("KACHE_MAX_SIZE", max_size);
         }
@@ -1307,9 +1380,10 @@ mod tests {
         );
         // Must differ from the pre-runtime-v2 key so upgrading leaves any
         // running daemon with a deleted per-command TMPDIR untouched
-        // (oxide#531), and from the runtime-v2 key so upgrading also leaves
-        // a daemon that inherited a per-task working directory untouched
-        // (oxide#532).
+        // (oxide#531), from the runtime-v2 key so upgrading also leaves a
+        // daemon that inherited a per-task working directory untouched
+        // (oxide#532), and from runtime-v3 so a daemon that inherited the
+        // caller's whole environment stays untouched (oxide#536).
         let mut legacy = store.as_os_str().as_bytes().to_vec();
         legacy.push(0);
         let legacy_name = format!("ok-501-{}", short_tag(&legacy));
@@ -1318,6 +1392,10 @@ mod tests {
         v2_identity.push(0);
         v2_identity.extend_from_slice(b"runtime-v2");
         assert_ne!(name, format!("ok-501-{}", short_tag(&v2_identity)));
+        let mut v3_identity = store.as_os_str().as_bytes().to_vec();
+        v3_identity.push(0);
+        v3_identity.extend_from_slice(b"runtime-v3");
+        assert_ne!(name, format!("ok-501-{}", short_tag(&v3_identity)));
     }
 
     #[test]
@@ -1536,6 +1614,109 @@ mod tests {
             std::fs::canonicalize(&caller_cwd).expect("caller cwd exists"),
             "compiler keeps the caller's working directory"
         );
+    }
+
+    #[test]
+    fn daemon_start_paths_share_minimal_environment_and_compiler_keeps_caller_env() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = Fixture::new("daemon-env");
+        let candidate = kache_fixture(root.path());
+        candidate.prepare().expect("prepare");
+        let marker_name = "OXIDE_TEST_DAEMON_MARKER";
+        let secret_name = "OXIDE_TEST_FAKE_SECRET";
+        let marker = "marker-from-caller";
+        let secret = "fake-project-secret";
+        std::env::set_var(marker_name, marker);
+        std::env::set_var(secret_name, secret);
+        let daemon_a = root.path().join("daemon-a.env");
+        let daemon_b = root.path().join("daemon-b.env");
+        let compiler = root.path().join("compiler.env");
+        let write_program = |daemon_record: &Path, compiler_record: Option<&Path>| {
+            let compiler_line = compiler_record.map_or_else(String::new, |path| {
+                format!("/usr/bin/env > '{}'\n", path.display())
+            });
+            let text = format!(
+                "#!/bin/sh\nif [ \"$1\" = daemon ] && [ \"$2\" = start ]; then\n  /usr/bin/env > '{}'\n  exit 0\nfi\n{}exit 0\n",
+                daemon_record.display(),
+                compiler_line
+            );
+            std::fs::write(&candidate.program, text).expect("fake kache");
+            std::fs::set_permissions(&candidate.program, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake kache");
+        };
+
+        // Path A: the pre-Cargo daemon start from Oxide's own environment.
+        write_program(&daemon_a, None);
+        candidate.ensure_daemon().expect("ensure_daemon succeeds");
+        let env_a = recorded_env(&daemon_a);
+
+        // Path B: the shim's per-compiler daemon start, then the compiler
+        // invocation itself from the same caller environment.
+        write_program(&daemon_b, Some(&compiler));
+        let status = Command::new(&candidate.shim)
+            .arg("rustc")
+            .env_remove(KACHE_HINT_ENV)
+            .status()
+            .expect("run shim");
+        assert!(status.success(), "shim failed: {status}");
+        let env_b = recorded_env(&daemon_b);
+        let compiler_env = recorded_env(&compiler);
+
+        for (label, env) in [("path A", &env_a), ("path B", &env_b)] {
+            for name in [marker_name, secret_name] {
+                assert!(
+                    !env.contains_key(name),
+                    "{label}: daemon inherited {name}={:?}",
+                    env.get(name)
+                );
+            }
+        }
+        for (name, want) in [(marker_name, marker), (secret_name, secret)] {
+            assert_eq!(
+                compiler_env.get(name).map(String::as_str),
+                Some(want),
+                "compiler invocation lost {name}"
+            );
+        }
+        for name in ["PATH", "HOME"] {
+            if let Some(value) = std::env::var_os(name) {
+                assert_eq!(
+                    env_a.get(name).map(String::as_str),
+                    value.to_str(),
+                    "path A daemon lost allowlisted {name}"
+                );
+            }
+        }
+        // The fake program's /bin/sh adds its own PWD, SHLVL and `_`; ignore
+        // those shell bookkeeping entries when comparing the two starts.
+        let comparable = |env: &std::collections::BTreeMap<String, String>| {
+            env.iter()
+                .filter(|(name, _)| !matches!(name.as_str(), "PWD" | "SHLVL" | "_"))
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        assert_eq!(
+            comparable(&env_a),
+            comparable(&env_b),
+            "both daemon start paths must pass the same environment"
+        );
+        for name in ["TMPDIR", "TMP", "TEMP"] {
+            assert_eq!(
+                env_b.get(name).map(String::as_str),
+                candidate.daemon_tmp.to_str(),
+                "{name}"
+            );
+        }
+        for name in MUTATORS {
+            assert_eq!(env_a.get(*name).map(String::as_str), Some("0"), "{name}");
+            assert_eq!(env_b.get(*name).map(String::as_str), Some("0"), "{name}");
+        }
+        for env in [&env_a, &env_b] {
+            assert_eq!(env.get("KACHE_HOST_CONFIG").map(String::as_str), Some(""));
+            assert!(!env.contains_key("KACHE_LOCAL_ONLY"));
+        }
+        std::env::remove_var(marker_name);
+        std::env::remove_var(secret_name);
     }
 
     #[test]
@@ -1971,6 +2152,17 @@ mod tests {
         std::fs::create_dir(path).expect("Kache test directory");
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
             .expect("Kache test directory mode");
+    }
+
+    fn recorded_env(path: &Path) -> std::collections::BTreeMap<String, String> {
+        std::fs::read_to_string(path)
+            .expect("read recorded env")
+            .lines()
+            .filter_map(|line| {
+                line.split_once('=')
+                    .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            })
+            .collect()
     }
 
     #[test]
