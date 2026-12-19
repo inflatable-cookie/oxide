@@ -9,7 +9,8 @@ Usage:
 A fragment is changelog.d/<name>.<type>.md. Name it with a task or PR
 reference plus a short slug so two branches never collide; type is one of
 added changed fixed removed security. The body is one entry of a line or two:
-wrapped lines join, a blank line inside is malformed.
+wrapped lines join, a blank line inside is malformed, and the body must not
+start with a bullet (`- `, `* `, `+ `): fold adds the bullet itself.
 
 fold inserts `## [<version>] - <date>` below `## [Unreleased]`, entries in a
 stable order (by type, then name), deletes the folded fragments and leaves
@@ -30,6 +31,7 @@ HEADINGS = {"added": "Added", "changed": "Changed", "fixed": "Fixed",
 DIR = "changelog.d"
 UNRELEASED = re.compile(r"^##\s+\[Unreleased\]\s*$")
 NAME = re.compile(r"[A-Za-z0-9][\w.-]*")
+BULLET = re.compile(r"[-*+]\s")  # fold supplies the bullet, so a body must not carry one
 
 def die(msg):
     print(f"changelog: {msg}", file=sys.stderr); sys.exit(2)
@@ -88,6 +90,8 @@ def parse_fragment(fname):
     if not body: return None, "empty entry"
     if re.search(r"\n\s*\n", body):
         return None, "one entry per fragment; remove the blank line or split the fragment"
+    if BULLET.match(body):
+        return None, "leading bullet; write the entry without '- ' (fold adds the bullet)"
     return ftype, " ".join(body.split())
 
 def fragment_problems():
