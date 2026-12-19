@@ -20,6 +20,10 @@ pub mod release_trace;
 /// Opt-in per-phase wall timing for one command.
 pub mod timing;
 
+/// Named disk syncs, so a long lock hold can say which one it waited on.
+#[doc(hidden)]
+pub mod disk_sync;
+
 /// Bounded read-only inventory of one explicitly selected target directory.
 #[cfg(unix)]
 pub mod inventory;

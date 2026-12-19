@@ -689,7 +689,9 @@ fn write_registration_with_temp_name(
     }
     // SAFETY: `fd` is a newly opened descriptor owned by this function.
     let mut file = unsafe { File::from_raw_fd(fd) };
-    let write_result = file.write_all(&bytes).and_then(|()| file.sync_all());
+    let write_result = file
+        .write_all(&bytes)
+        .and_then(|()| oxide_storage::disk_sync::file(&file, "removable registration"));
     if let Err(error) = write_result {
         drop(file);
         return Err(with_temp_cleanup(
@@ -720,7 +722,7 @@ fn write_registration_with_temp_name(
         );
         return Err(with_temp_cleanup(&directory, &temp, error));
     }
-    directory.sync_all().map_err(|error| {
+    oxide_storage::disk_sync::directory(&directory, "control directory").map_err(|error| {
         format!(
             "the registration was published, but syncing its directory failed; durability is uncertain: {error}"
         )

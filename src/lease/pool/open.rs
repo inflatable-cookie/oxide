@@ -3,7 +3,7 @@
 use super::{
     admission_cost, canonical_existing_dir, current_uid, fs, held_eviction, io_error,
     is_finder_metadata, is_tolerated_metadata_file, ledger_slot, lock_pool, lock_pool_inner,
-    occupancy, prelock, read_config, read_ledger, refuse_foreign_pool_entries,
+    occupancy, prelock, publish, read_config, read_ledger, refuse_foreign_pool_entries,
     refuse_foreign_pool_entries_before, refuse_retired_image_pool, unexpected_entry,
     AccountingCoverage, BackingPaths, Binding, LeaseError, Ledger, LockPhase, MeasuredPool,
     MetadataExt, PassiveSnapshot, Path, PathBuf, Payload, PermissionsExt, Phase, Pool, PoolConfig,
@@ -405,7 +405,9 @@ impl Pool {
     }
 
     pub(super) fn open_held_eviction(root: &Path) -> Result<Self, LeaseError> {
-        Self::open_inner(root, false, None, false, None)
+        let mut pool = Self::open_inner(root, false, None, false, None)?;
+        pool.syncs.under_lock = true;
+        Ok(pool)
     }
 
     pub(super) fn open_inner(
@@ -472,17 +474,21 @@ impl Pool {
         if full_reconcile {
             run_before_lock_hook();
         }
+        let lock_phase = if trace_release {
+            LockPhase::Release
+        } else if full_reconcile {
+            observed_phase.map_or(LockPhase::PoolOpen, LockPhase::from)
+        } else {
+            LockPhase::Eviction
+        };
         let lock = if trace_release {
             crate::release_trace::phase("pool lock", || {
-                lock_pool_inner(&root, LockPhase::Release, true, true)
+                lock_pool_inner(&root, lock_phase, true, true)
             })?
         } else if full_reconcile {
-            lock_pool(
-                &root,
-                observed_phase.map_or(LockPhase::PoolOpen, LockPhase::from),
-            )?
+            lock_pool(&root, lock_phase)?
         } else {
-            lock_pool_inner(&root, LockPhase::Eviction, false, false)?
+            lock_pool_inner(&root, lock_phase, false, false)?
         };
         let lock = PoolLock::new(lock, &root, observed_phase);
         if matches!(mode, Reconcile::Fallback) {
@@ -515,6 +521,7 @@ impl Pool {
         }
         let mut pool = Self {
             lock: Some(lock),
+            syncs: publish::Syncs::new(lock_phase),
             deferred_hold_drops: Vec::new(),
             deferred_fences: Vec::new(),
             root,
@@ -537,11 +544,12 @@ impl Pool {
                 // than allowed to refuse every lease, release and prepare. Its
                 // row keeps exactly the generation it recorded and stays
                 // unavailable; a later pass asks again.
-                if admission_cost::in_phase(Phase::Eviction, || {
+                pool.syncs.under_lock = true;
+                let recovered = admission_cost::in_phase(Phase::Eviction, || {
                     pool.recover_held_eviction(&intent, false)
-                })
-                .is_err()
-                {
+                });
+                pool.syncs.under_lock = false;
+                if recovered.is_err() {
                     eprintln!(
                         "oxide: warning: a recorded held eviction could not be resolved; its row is kept unavailable"
                     );
@@ -630,6 +638,7 @@ impl Pool {
         measurement_remaining(deadline)?;
         Ok(Self {
             lock: None,
+            syncs: publish::Syncs::new(LockPhase::PoolOpen),
             deferred_hold_drops: Vec::new(),
             deferred_fences: Vec::new(),
             deadline: Some(deadline),

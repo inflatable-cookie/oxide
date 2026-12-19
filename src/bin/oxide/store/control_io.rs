@@ -11,6 +11,7 @@ use super::{
 };
 #[cfg(test)]
 use super::{Holder, Phase, Record, Store};
+use oxide_storage::disk_sync;
 use oxide_storage::lease::managed::{init_budget_pool, snapshot};
 use oxide_storage::lease::{check_control_writer, fence_admission_writer, LeaseError};
 use oxide_storage::timing::AdmissionLock;
@@ -722,29 +723,57 @@ fn control_directory_present(control: &Path) -> Result<bool, String> {
 /// Any failure removes the temp file. The temp name carries this process's ID
 /// and a counter, so a temp left by a crashed writer never blocks a later one.
 pub(crate) fn atomic_write_private(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
-    stage_private_write(dir, name, bytes)?.publish()
+    stage_private_write(dir, name, bytes)?.publish()?.sync()
 }
 
 /// The data is durable in a private temporary file. Publishing it requires
-/// only the rename and directory sync. A stale preparation unlinks its temp.
+/// only the rename under the lock, then a directory sync once the lock is
+/// free. A stale preparation unlinks its temp.
 pub(super) struct StagedWrite {
     temp: Option<PathBuf>,
     dest: PathBuf,
     dir: File,
 }
 
+/// A published rename that is not durable yet. Sync it after releasing the
+/// admission and pool locks, and before relying on the write surviving a
+/// crash: on macOS the sync flushes the whole device and can take minutes
+/// (oxide#538).
+#[must_use = "a rename is durable only once its directory is synced"]
+pub(super) struct Published {
+    dir: File,
+    path: PathBuf,
+}
+
+impl Published {
+    pub(super) fn sync(self) -> std::io::Result<()> {
+        let _flush = oxide_storage::lease::admission_cost::front::span(
+            oxide_storage::lease::admission_cost::front::Phase::Flush,
+        );
+        disk_sync::directory(&self.dir, disk_sync::directory_name(&self.path))
+    }
+
+    /// The directory, for a later writer that syncs it before its own rename.
+    pub(super) fn into_directory(self) -> PathBuf {
+        self.path
+    }
+}
+
 impl StagedWrite {
-    pub(super) fn publish(mut self) -> std::io::Result<()> {
+    pub(super) fn publish(mut self) -> std::io::Result<Published> {
         let temp = self
             .temp
             .as_ref()
             .expect("staged write has a temporary file");
-        fs::rename(temp, &self.dest)?;
+        disk_sync::rename(temp, &self.dest, disk_sync::file_name(&self.dest))?;
         self.temp = None;
-        let _flush = oxide_storage::lease::admission_cost::front::span(
-            oxide_storage::lease::admission_cost::front::Phase::Flush,
-        );
-        self.dir.sync_all()
+        Ok(Published {
+            dir: self.dir.try_clone()?,
+            path: self
+                .dest
+                .parent()
+                .map_or_else(PathBuf::new, Path::to_path_buf),
+        })
     }
 }
 
@@ -786,7 +815,7 @@ fn stage_private_write_with_sequence(
     let _flush = oxide_storage::lease::admission_cost::front::span(
         oxide_storage::lease::admission_cost::front::Phase::Flush,
     );
-    file.sync_all()?;
+    disk_sync::file(&file, disk_sync::file_name(&staged.dest))?;
     Ok(staged)
 }
 
@@ -1074,7 +1103,10 @@ mod tests {
         let temp = staged.temp.as_ref().expect("temporary staging file");
         assert!(temp.ends_with(format!("state.{}.1.tmp", std::process::id())));
         assert_eq!(fs::read(&stale).expect("read stale file"), b"stale");
-        staged.publish().expect("publish staged file");
+        staged
+            .publish()
+            .and_then(Published::sync)
+            .expect("publish staged file");
         assert_eq!(
             fs::read(root.path().join("state")).expect("published file"),
             b"fresh"

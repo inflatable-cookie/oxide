@@ -301,8 +301,7 @@ pub(in crate::outputs) fn recreate_target_directory(checkout: &Path) -> Result<(
         ));
     }
     drop(created);
-    directory
-        .sync_all()
+    oxide_storage::disk_sync::directory(&directory, "checkout directory")
         .map_err(|error| format!("cannot sync {}: {error}", checkout.display()))?;
     Ok(())
 }

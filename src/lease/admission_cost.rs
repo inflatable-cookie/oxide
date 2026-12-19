@@ -279,9 +279,49 @@ pub(super) struct PoolLock {
     control: Option<PathBuf>,
     front: Option<front::Span>,
     _defer_front_writes: front::DeferWrites,
+    /// When the lock was given up for a disk sync.
+    paused: Option<Instant>,
 }
 
 impl PoolLock {
+    /// Release the lock for a disk sync. The hold's sample stays open, and
+    /// [`Self::resume`] leaves the time in between out of it.
+    pub(super) fn pause(mut self) -> Self {
+        if self.control.is_some() {
+            TRACE.with_borrow_mut(|trace| {
+                if let Some(trace) = trace {
+                    trace.switch(trace.phase);
+                }
+            });
+        }
+        drop(self.file.take());
+        drop(self.front.take());
+        self.paused = Some(Instant::now());
+        self
+    }
+
+    pub(super) fn resume(&mut self, file: LockedPoolFile) {
+        self.file = Some(file);
+        self.front = Some(front::span(front::Phase::PoolSection));
+        self.leave_out_pause();
+    }
+
+    fn leave_out_pause(&mut self) {
+        let Some(paused) = self.paused.take() else {
+            return;
+        };
+        if self.control.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        TRACE.with_borrow_mut(|trace| {
+            if let Some(trace) = trace {
+                trace.started += now.duration_since(paused);
+                trace.changed = now;
+            }
+        });
+    }
+
     pub(super) fn new(file: LockedPoolFile, pool: &Path, phase: Option<Phase>) -> Self {
         let started = Instant::now();
         let control = phase.map(|phase| {
@@ -299,6 +339,7 @@ impl PoolLock {
             control,
             front: Some(front::span(front::Phase::PoolSection)),
             _defer_front_writes: front::defer_writes(),
+            paused: None,
         }
     }
 }
@@ -307,6 +348,7 @@ impl Drop for PoolLock {
     fn drop(&mut self) {
         drop(self.file.take());
         drop(self.front.take());
+        self.leave_out_pause();
         let Some(control) = self.control.as_deref() else {
             return;
         };

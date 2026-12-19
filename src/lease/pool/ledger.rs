@@ -39,6 +39,8 @@ pub(super) fn write_config(pool: &Path, config: &PoolConfig) -> Result<(), Lease
     persist_private_file(&pool.join(CONFIG_NAME), &bytes)
 }
 
+/// Write a new pool's first ledger. Every later one goes through
+/// [`Pool::persist`].
 pub(super) fn write_ledger(pool: &Path, ledger: &Ledger) -> Result<(), LeaseError> {
     let _phase = admission_cost::front::span(admission_cost::front::Phase::Ledger);
     admission_cost::in_accounting_sub_phase(admission_cost::AccountingSubPhase::LedgerWrite, || {
@@ -178,10 +180,13 @@ impl Pool {
         )
     }
 
+    /// Publish the in-memory ledger. The pool lock is free while its bytes
+    /// reach disk; see [`super::publish`].
     pub(super) fn persist(&mut self) -> Result<(), LeaseError> {
         self.ledger.version = LEDGER_VERSION;
-        write_ledger(&self.root, &self.ledger)?;
-        Ok(())
+        let bytes =
+            serde_json::to_vec(&self.ledger).map_err(|error| LeaseError::Io(error.to_string()))?;
+        self.publish_ledger(&bytes)
     }
 
     /// A revised mutation: install the permanent capacity-policy fence if

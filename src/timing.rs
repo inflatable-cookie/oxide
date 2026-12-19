@@ -468,14 +468,14 @@ impl Drop for AdmissionLock {
         self.file.take();
         let released = Instant::now();
         let held = released.saturating_duration_since(self.acquired);
-        let phase = end_hold(self.hold);
+        let ended = end_hold(self.hold);
         self.sample.take();
         self.cost.take();
         if held < crate::lease::admission_cost::holder::SLOW_HOLD {
             return;
         }
         if let Some(control) = self.control.take() {
-            if let Err(error) = crate::lease::admission_cost::holder::record(&control, held, phase)
+            if let Err(error) = crate::lease::admission_cost::holder::record(&control, held, &ended)
             {
                 eprintln!("oxide: admission lock holder could not be recorded ({error})");
             }
@@ -570,13 +570,41 @@ pub(crate) fn begin_hold() -> u64 {
     OPEN.with(|stack| stack.borrow_mut().begin_hold(now))
 }
 
-/// End a hold begun on this thread and return the phase that held most of it.
+/// Offer one finished disk operation or lock wait to every hold open on this
+/// thread. Each hold keeps its slowest one (oxide#538).
+pub(crate) fn held_operation(operation: &'static str, file: &'static str, took: Duration) {
+    OPEN.with(|stack| {
+        stack.borrow_mut().operation(HeldOperation {
+            operation,
+            file,
+            took,
+        });
+    });
+}
+
+/// One timed operation made while a lock was held. Both names are fixed text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct HeldOperation {
+    pub(crate) operation: &'static str,
+    pub(crate) file: &'static str,
+    pub(crate) took: Duration,
+}
+
+/// What a finished hold spent its time on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct HoldEnd {
+    pub(crate) phase: &'static str,
+    pub(crate) slowest: Option<HeldOperation>,
+}
+
+/// End a hold begun on this thread and return the phase that held most of it,
+/// with the slowest operation made during it.
 /// Time counts for every phase that was innermost while the hold was open,
 /// including an enclosing phase that started before the hold, and for a phase
 /// that closed before the end. Lock waits never name a hold. `"none"` when no
 /// non-wait phase ran during the hold. A hold ended on another thread is not
 /// known here and reports `"none"`.
-pub(crate) fn end_hold(id: u64) -> &'static str {
+pub(crate) fn end_hold(id: u64) -> HoldEnd {
     let now = Instant::now();
     OPEN.with(|stack| stack.borrow_mut().end_hold(id, now))
 }
@@ -599,6 +627,7 @@ struct HoldTrace {
     id: u64,
     /// Innermost time per phase while this hold was open.
     totals: [Duration; COUNT],
+    slowest: Option<HeldOperation>,
 }
 
 impl OpenStack {
@@ -648,14 +677,29 @@ impl OpenStack {
         self.holds.push(HoldTrace {
             id: self.next_hold,
             totals: [Duration::ZERO; COUNT],
+            slowest: None,
         });
         self.next_hold
     }
 
-    fn end_hold(&mut self, id: u64, now: Instant) -> &'static str {
+    fn operation(&mut self, operation: HeldOperation) {
+        for hold in &mut self.holds {
+            if hold
+                .slowest
+                .is_none_or(|slowest| operation.took > slowest.took)
+            {
+                hold.slowest = Some(operation);
+            }
+        }
+    }
+
+    fn end_hold(&mut self, id: u64, now: Instant) -> HoldEnd {
         self.settle(now);
         let Some(position) = self.holds.iter().position(|hold| hold.id == id) else {
-            return NO_PHASE;
+            return HoldEnd {
+                phase: NO_PHASE,
+                slowest: None,
+            };
         };
         let hold = self.holds.remove(position);
         let longest = PHASES
@@ -663,7 +707,10 @@ impl OpenStack {
             .map(|(phase, _)| *phase)
             .filter(|phase| !LOCKS.contains(phase) && hold.totals[*phase as usize] > Duration::ZERO)
             .max_by_key(|phase| hold.totals[*phase as usize]);
-        longest.map_or(NO_PHASE, |phase| PHASES[phase as usize].1)
+        HoldEnd {
+            phase: longest.map_or(NO_PHASE, |phase| PHASES[phase as usize].1),
+            slowest: hold.slowest,
+        }
     }
 }
 
@@ -885,7 +932,7 @@ mod tests {
             }
             drop(outer);
         }
-        assert_eq!(end_hold(hold), "pool_open");
+        assert_eq!(end_hold(hold).phase, "pool_open");
     }
 
     #[test]
@@ -895,7 +942,7 @@ mod tests {
         let outer = span(Phase::Lease);
         let hold = begin_hold();
         std::thread::sleep(Duration::from_millis(30));
-        assert_eq!(end_hold(hold), "lease");
+        assert_eq!(end_hold(hold).phase, "lease");
         drop(outer);
     }
 
@@ -908,7 +955,7 @@ mod tests {
             let _brief = span(Phase::Flush);
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(end_hold(hold), "lease");
+        assert_eq!(end_hold(hold).phase, "lease");
         drop(outer);
     }
 
@@ -922,14 +969,14 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         // Prune held the 40 ms before the hold, which does not count.
-        assert_eq!(end_hold(hold), "flush");
+        assert_eq!(end_hold(hold).phase, "flush");
         drop(outer);
     }
 
     #[test]
     fn a_hold_with_no_phase_during_it_is_named_none() {
         let hold = begin_hold();
-        assert_eq!(end_hold(hold), "none");
+        assert_eq!(end_hold(hold).phase, "none");
     }
 
     #[test]
@@ -1016,7 +1063,7 @@ mod tests {
                 let _inner = span(inner);
                 std::thread::sleep(Duration::from_millis(20));
             }
-            assert_eq!(end_hold(hold), expected);
+            assert_eq!(end_hold(hold).phase, expected);
         }
     }
 }

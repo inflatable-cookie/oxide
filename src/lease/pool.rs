@@ -13,6 +13,7 @@ mod lock;
 mod open;
 mod pending;
 mod prelock;
+mod publish;
 mod recover;
 mod sizing;
 
@@ -65,7 +66,9 @@ use ledger::{
     write_ledger,
 };
 pub(super) use lock::LockedPoolFile;
-use lock::{lock_pool, lock_pool_inner, LockPhase, RELEASE_WALK_MAX_ELAPSED_MS};
+use lock::{
+    lock_pool, lock_pool_inner, pool_lock_deadline, LockPhase, RELEASE_WALK_MAX_ELAPSED_MS,
+};
 use open::{
     measure_within, measurement_remaining, open_budget_payload, pool_backing, pool_storage,
     read_consistent_pair, recorded_volume, snapshot_of,
@@ -431,6 +434,7 @@ pub(super) struct Pool {
     /// so Rust drops the pool lock first and runs `barge::Hold::drop` outside
     /// the lock.
     lock: Option<PoolLock>,
+    syncs: publish::Syncs,
     /// Unused grant holds, whose `Drop` walks the root tree.
     deferred_hold_drops: Vec<barge::Hold>,
     /// Accounting and recovery fences kept through the ledger commit.
@@ -466,7 +470,9 @@ impl Drop for Pool {
     fn drop(&mut self) {
         // Release the pool lock before dropping any deferred Barge holds, and
         // assert the lock is actually released before `barge::Hold::drop` runs.
-        drop(self.lock.take());
+        // Entry points have already finished and reported a failed sync; this
+        // covers a pool dropped by an error after it published something.
+        let _ = self.finish();
         let _phase = admission_cost::front::span(admission_cost::front::Phase::HoldDrop);
         #[cfg(test)]
         if !self.deferred_hold_drops.is_empty() || !self.deferred_fences.is_empty() {

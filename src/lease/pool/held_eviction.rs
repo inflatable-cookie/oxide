@@ -9,7 +9,7 @@ use super::{
 use crate::lease::{
     canonical_existing_dir, control::WRITER_GENERATION, current_uid, fence_admission_writer,
     io_error, persist_private_file, read_private_file_bounded, reserve_eviction_fence,
-    HeldEvictionFailure, MANAGED_NAME,
+    sync_directory, HeldEvictionFailure, MANAGED_NAME,
 };
 use crate::storage::Storage;
 use serde::{Deserialize, Serialize};
@@ -77,9 +77,7 @@ impl HeldEvictionIntent {
 
     fn clear(pool: &Path) -> Result<(), LeaseError> {
         fs::remove_file(Self::path(pool)).map_err(io_error)?;
-        File::open(pool.join(MANAGED_NAME))
-            .and_then(|control| control.sync_all())
-            .map_err(io_error)
+        sync_directory(&pool.join(MANAGED_NAME))
     }
 
     fn matches(&self, slot: &SlotRecord) -> bool {
@@ -152,6 +150,9 @@ impl Pool {
         }
         let Some(slot) = self.slot(intent.slot_id) else {
             // The ledger replacement already committed; only cleanup remains.
+            // Its writer may have stopped before syncing it.
+            self.syncs.ledger = true;
+            self.sync_ledger()?;
             return HeldEvictionIntent::clear(&self.root);
         };
         if !intent.matches(slot) {
@@ -187,7 +188,7 @@ impl Pool {
         parent: &File,
         publish_fence: bool,
     ) -> Result<(), LeaseError> {
-        parent.sync_all().map_err(io_error)?;
+        crate::disk_sync::directory(parent, "slot parent directory").map_err(io_error)?;
         #[cfg(test)]
         interrupt_at(Interruption::Fence)?;
         if publish_fence {
@@ -197,6 +198,9 @@ impl Pool {
         interrupt_at(Interruption::Ledger)?;
         self.ledger.slots.retain(|slot| slot.id != intent.slot_id);
         self.persist_revised()?;
+        // The intent is the only record of the moved root until the row's
+        // removal is durable.
+        self.sync_ledger()?;
         #[cfg(test)]
         interrupt_at(Interruption::Cleanup)?;
         HeldEvictionIntent::clear(&self.root)
@@ -364,6 +368,51 @@ mod tests {
     use crate::lease::managed;
     use crate::lease::tests::{request, Fixture};
     use std::os::unix::fs::PermissionsExt;
+
+    /// Regression (oxide#538): the ledger's directory sync was left to the drop,
+    /// which hid its failure, after the intent was already gone.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_failed_ledger_sync_keeps_the_intent_that_settles_the_eviction() {
+        use crate::disk_sync::{injection::with_hook, Operation};
+
+        for power_lost in [false, true] {
+            let fixture = Fixture::new("held-eviction-sync");
+            let pool = fixture.pool();
+            let project = fixture.dir("project");
+            let leased = managed::lease(request(&pool, &project, &project, "held")).unwrap();
+            let grant = &leased.grant;
+            let (slot, lease) = (grant.slot_id.clone(), grant.lease_id.clone());
+            let build = grant.env.cargo_build_build_dir.clone();
+            drop(leased);
+            let ledger = pool.join("ledger.json");
+            let before = fs::read(&ledger).unwrap();
+
+            let hook = |operation: Operation, name: &'static str| {
+                if operation == Operation::DirectorySync && name == "pool directory" {
+                    return Err(std::io::Error::other("injected sync failure"));
+                }
+                Ok(())
+            };
+            let failed = with_hook(hook, || managed::evict_held_slot(&pool, &slot, &lease));
+            assert!(
+                matches!(&failed, Err(HeldEvictionFailure::PostCommit(reason))
+                    if reason.contains("injected sync failure")),
+                "{failed:?}"
+            );
+            assert!(!build.exists());
+            assert!(HeldEvictionIntent::path(&pool).is_file());
+
+            if power_lost {
+                fs::write(&ledger, &before).unwrap();
+            }
+            assert_eq!(
+                managed::prepare_pool(&pool).unwrap().slots,
+                [] as [crate::lease::LedgerSlot; 0]
+            );
+            assert!(!HeldEvictionIntent::path(&pool).exists());
+        }
+    }
 
     #[test]
     fn interrupted_held_eviction_settles_only_its_recorded_root() {

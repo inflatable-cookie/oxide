@@ -226,10 +226,13 @@ impl Store {
         // Forget the records of slots that were actually retired, even when a
         // later slot failed, so no record outlives its slot.
         if !forgotten.is_empty() {
-            for id in forgotten {
-                self.forget_record(&mut state, id);
-            }
+            state
+                .records
+                .retain(|record| !forgotten.contains(&record.id));
             self.save(&state)?;
+            for id in forgotten {
+                self.remove_record_files(id);
+            }
         }
         match failure {
             Some(error) => Err(error),

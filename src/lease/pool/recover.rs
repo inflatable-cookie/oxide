@@ -468,7 +468,7 @@ impl Pool {
         if matched.is_empty() {
             // A decided idle eviction whose root is already gone finished its
             // Barge rename; its record is only bookkeeping now.
-            return pending::drop_completed(&self.root);
+            return self.drop_completed_evictions();
         }
         self.ledger.slots.retain(|slot| {
             !matched
@@ -476,14 +476,26 @@ impl Pool {
                 .any(|record| pending_names_slot(record, slot))
         });
         match self.persist_revised() {
-            Ok(()) => pending::drop_completed(&self.root),
+            Ok(()) => self.drop_completed_evictions(),
             Err(error) => {
                 // The row is still durable, so the record must not stay: a
                 // settle would otherwise evict a root the ledger still names.
-                pending::remove_settled(&self.root, &matched)?;
+                // When another writer published first, or the lock was lost,
+                // the next open rolls the record forward instead.
+                if self.is_current() {
+                    self.remove_pending(&matched)?;
+                }
                 Err(error)
             }
         }
+    }
+
+    fn drop_completed_evictions(&mut self) -> Result<(), LeaseError> {
+        let completed = pending::completed(&self.root)?;
+        if completed.is_empty() {
+            return Ok(());
+        }
+        self.remove_pending(&completed)
     }
 
     /// Commit Barge's completed evictions to workflow membership before the
@@ -529,6 +541,8 @@ impl Pool {
             return Err(LeaseError::NotFound);
         }
         if slot.state == SlotPersistState::Idle && slot.lease_id.is_none() {
+            // The releaser may have died between its rename and its sync.
+            self.syncs.ledger = true;
             return Ok(ReleaseReceipt {
                 version: LEASE_VERSION,
                 lease_id: lease_id.to_owned(),
@@ -636,7 +650,7 @@ impl Pool {
                 }
             }
         }
-        match pending::push(&self.root, &self.config.store_id, record.clone()) {
+        match self.push_pending(record.clone()) {
             Ok(()) => {
                 // The hand-off record is durable. Dropping the row now is the
                 // commit: the root is no longer in the ledger, so nothing can
@@ -658,7 +672,9 @@ impl Pool {
                         // still grant (oxide#337), exactly as
                         // `reconcile_pending_evictions` keeps that invariant.
                         self.ledger.slots.insert(index, removed);
-                        pending::remove_settled(&self.root, &[record])?;
+                        if self.is_current() {
+                            self.remove_pending(&[record])?;
+                        }
                         Err(error)
                     }
                 }
@@ -725,6 +741,12 @@ impl Pool {
                 .ok_or(LeaseError::InvalidInput(
                     "slot ID must be a positive integer",
                 ))?;
+        if self.slot(id).is_none() && id < self.ledger.next_slot {
+            // Another command retired it, or rolled this one's own record
+            // forward during a sync. That writer may not have synced it yet.
+            self.syncs.ledger = true;
+            return Ok(Vec::new());
+        }
         let kept = self.retire_idle_slot(id)?;
         Ok(kept.into_iter().collect())
     }

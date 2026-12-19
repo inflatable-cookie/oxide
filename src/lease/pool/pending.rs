@@ -14,10 +14,14 @@
 //! a recorded root that is still present is left to Barge's own checks, and one
 //! whose path is absent is only dropped because the rename already happened.
 
+use super::publish::Observed;
 use super::{
-    lock_pool, pool_backing, read_config, require_deleted, LeaseError, LockPhase, MANAGED_NAME,
+    lock_pool, pool_backing, read_config, read_ledger, require_deleted, LeaseError, LockPhase,
+    MANAGED_NAME,
 };
-use crate::lease::{check_control_writer, io_error, random_hex};
+use crate::lease::{
+    check_control_writer, io_error, random_hex, stage_private_file, sync_directory, StagedFile,
+};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -79,7 +83,7 @@ struct WorkerDiagnostics {
     messages: Vec<String>,
 }
 
-fn records_path(pool: &Path) -> PathBuf {
+pub(super) fn records_path(pool: &Path) -> PathBuf {
     pool.join(MANAGED_NAME).join(RECORDS_NAME)
 }
 
@@ -303,16 +307,19 @@ pub(super) fn read_quarantining(pool: &Path) -> Result<(Vec<PendingEviction>, bo
             fs::rename(records_path(pool), aside).map_err(io_error)?;
             // The rename is durable before any later open can read the list as
             // empty and decide from it.
-            fs::File::open(pool.join(MANAGED_NAME))
-                .and_then(|control| control.sync_all())
-                .map_err(io_error)?;
+            sync_directory(&pool.join(MANAGED_NAME))?;
             Ok((Vec::new(), true))
         }
         Err(error) => Err(error),
     }
 }
 
-fn write(pool: &Path, store_id: &str, records: &[PendingEviction]) -> Result<(), LeaseError> {
+/// Stage a replacement list. Its caller syncs and publishes it.
+fn stage(
+    pool: &Path,
+    store_id: &str,
+    records: &[PendingEviction],
+) -> Result<StagedFile, LeaseError> {
     if records.len() > RECORDS_MAX {
         return Err(LeaseError::LedgerExhausted);
     }
@@ -325,12 +332,17 @@ fn write(pool: &Path, store_id: &str, records: &[PendingEviction]) -> Result<(),
     if bytes.len() as u64 > RECORDS_MAX_BYTES {
         return Err(LeaseError::LedgerExhausted);
     }
-    crate::lease::persist_private_file(&records_path(pool), &bytes)
+    stage_private_file(&records_path(pool), &bytes)
 }
 
-/// Append one decision. The caller holds the pool lock; the record is durable
-/// before the ledger row is dropped.
-pub(super) fn push(pool: &Path, store_id: &str, record: PendingEviction) -> Result<(), LeaseError> {
+/// Stage the list with one more decision, or `None` when it is already there.
+/// The caller holds the pool lock and makes the record durable before it drops
+/// the ledger row; see [`super::Pool::push_pending`].
+pub(super) fn plan_push(
+    pool: &Path,
+    store_id: &str,
+    record: PendingEviction,
+) -> Result<Option<StagedFile>, LeaseError> {
     let mut records = read(pool)?;
     // A record from another store means this path was recreated; the old roots'
     // custody is unknown, so neither mix them nor claim them.
@@ -342,19 +354,35 @@ pub(super) fn push(pool: &Path, store_id: &str, record: PendingEviction) -> Resu
             && known.incarnation == record.incarnation
             && known.root_id == record.root_id
     }) {
-        return Ok(());
+        return Ok(None);
     }
     if records.len() >= RECORDS_MAX {
         return Err(LeaseError::LedgerExhausted);
     }
     records.push(record);
-    write(pool, store_id, &records)
+    stage(pool, store_id, &records).map(Some)
 }
 
-/// Remove the hand-off records `settled` names. The caller holds the pool
-/// lock; every removal is durable before the next command reads the list.
-pub(super) fn remove_settled(pool: &Path, settled: &[PendingEviction]) -> Result<(), LeaseError> {
+/// What removing settled records leaves to do.
+pub(super) enum Removal {
+    /// The list named none of them.
+    Nothing,
+    /// The list is now empty and its file is gone. The unlink still needs a
+    /// sync of the control directory: without it a crash could replay a removal
+    /// whose deletion already completed (oxide#337).
+    Unlinked,
+    /// A shorter list to sync, publish and sync the directory for.
+    Rewrite(StagedFile),
+}
+
+/// Take the hand-off records `settled` names off the list. The caller holds
+/// the pool lock.
+pub(super) fn plan_removal(
+    pool: &Path,
+    settled: &[PendingEviction],
+) -> Result<Removal, LeaseError> {
     let mut records = read(pool)?;
+    let before = records.len();
     let store_id = records
         .first()
         .map_or_else(String::new, |record| record.store_id.clone());
@@ -365,36 +393,53 @@ pub(super) fn remove_settled(pool: &Path, settled: &[PendingEviction]) -> Result
                 && done.root_id == known.root_id
         })
     });
-    if records.is_empty() {
-        match fs::remove_file(records_path(pool)) {
-            // The unlink is the durable end of the hand-off list: without this
-            // sync a crash could replay a removal whose deletion already
-            // completed (oxide#337).
-            Ok(()) => sync_control_dir(pool),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(io_error(error)),
-        }
-    } else {
-        write(pool, &store_id, &records)
+    if records.len() == before {
+        return Ok(Removal::Nothing);
+    }
+    if !records.is_empty() {
+        return stage(pool, &store_id, &records).map(Removal::Rewrite);
+    }
+    match fs::remove_file(records_path(pool)) {
+        Ok(()) => Ok(Removal::Unlinked),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Removal::Nothing),
+        Err(error) => Err(io_error(error)),
     }
 }
 
-fn sync_control_dir(pool: &Path) -> Result<(), LeaseError> {
-    fs::File::open(pool.join(MANAGED_NAME))
-        .and_then(|control| control.sync_all())
-        .map_err(io_error)
+/// [`plan_removal`] for a settle pass, which has no open pool. The lock is free
+/// for both syncs, and a list that changed meanwhile is planned again.
+fn remove_settled(pool: &Path, settled: &[PendingEviction]) -> Result<(), LeaseError> {
+    super::publish::until_current(|| {
+        let lock = lock_pool(pool, LockPhase::TrashSettlement)?;
+        // The first window's writer check is stale: another binary may have
+        // published a newer writer generation while the evictions ran. Refuse
+        // before removing any record rather than acting on the old decision.
+        check_control_writer(&pool.join(MANAGED_NAME))?;
+        match plan_removal(pool, settled)? {
+            Removal::Nothing => return Ok(()),
+            Removal::Unlinked => drop(lock),
+            Removal::Rewrite(staged) => {
+                let observed = Observed::read(pool)?;
+                drop(lock);
+                staged.sync()?;
+                let _lock = lock_pool(pool, LockPhase::TrashSettlement)?;
+                check_control_writer(&pool.join(MANAGED_NAME))?;
+                if !observed.still_current(pool)? {
+                    return Err(LeaseError::LedgerMoved);
+                }
+                staged.publish()?;
+            }
+        }
+        sync_directory(&pool.join(MANAGED_NAME))
+    })
 }
 
 /// Drop records whose recorded root path is gone: Barge's rename committed, and
-/// the trash entry (if any) is the sweep's work. Called under the pool lock on
+/// the trash entry (if any) is the sweep's work. Read under the pool lock on
 /// a mutating open. A still-present root stays recorded for a later pass.
-pub(super) fn drop_completed(pool: &Path) -> Result<(), LeaseError> {
-    let records = read(pool)?;
-    if records.is_empty() {
-        return Ok(());
-    }
+pub(super) fn completed(pool: &Path) -> Result<Vec<PendingEviction>, LeaseError> {
     let mut settled = Vec::new();
-    for record in &records {
+    for record in &read(pool)? {
         match fs::symlink_metadata(&record.path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 settled.push(record.clone());
@@ -403,10 +448,7 @@ pub(super) fn drop_completed(pool: &Path) -> Result<(), LeaseError> {
             _ => {}
         }
     }
-    if settled.is_empty() {
-        return Ok(());
-    }
-    remove_settled(pool, &settled)
+    Ok(settled)
 }
 
 /// Evict every recorded idle root and report what could not be deleted.
@@ -437,7 +479,23 @@ pub fn settle(pool: &Path) -> Result<Vec<String>, LeaseError> {
         {
             return Err(LeaseError::BackingMismatch);
         }
-        records
+        if records.is_empty() {
+            records
+        } else {
+            // A record is durable a moment before its ledger row is dropped,
+            // with the pool lock free in between (oxide#538). Leave such a root
+            // to that writer, or to the next open, which rolls it forward.
+            let ledger = read_ledger(pool)?;
+            records
+                .into_iter()
+                .filter(|record| {
+                    !ledger
+                        .slots
+                        .iter()
+                        .any(|slot| slot.root.as_deref() == Some(record.root_id.as_str()))
+                })
+                .collect()
+        }
     };
     #[cfg(test)]
     maybe_bump_writer(pool);
@@ -510,11 +568,6 @@ pub fn settle(pool: &Path) -> Result<Vec<String>, LeaseError> {
         }
     }
     if !settled.is_empty() {
-        let _lock = lock_pool(pool, LockPhase::TrashSettlement)?;
-        // The first window's writer check is stale: another binary may have
-        // published a newer writer generation while the evictions ran. Refuse
-        // before removing any record rather than acting on the old decision.
-        check_control_writer(&pool.join(MANAGED_NAME))?;
         remove_settled(pool, &settled)?;
     }
     Ok(messages)

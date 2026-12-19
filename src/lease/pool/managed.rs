@@ -8,6 +8,7 @@ use super::super::{
     LEASE_VERSION, LEDGER_NAME, LEDGER_VERSION, MANAGED_NAME, MAX_SLOTS, PAYLOAD_NAME, SLOTS_NAME,
     VOLUME_BACKEND_APFS_V1,
 };
+use super::publish::until_current;
 use super::LeaseRequest;
 use super::{describe_pins, Phase};
 use super::{
@@ -20,7 +21,7 @@ use crate::lease::HeldEvictionFailure;
 use crate::volume::Binding;
 use std::fmt::Write as _;
 use std::os::fd::AsFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Create an `apfs-volume-v1` pool: config, ledger and lock in `pool`
@@ -93,10 +94,16 @@ pub fn init_volume_pool(
     })
 }
 
-/// Retire one recorded idle slot by ID.
+/// Retire one recorded idle slot by ID. A slot another command has already
+/// retired is a success: IDs are never reused, so it is the same slot.
 pub fn evict_idle_slot(pool: &Path, slot_id: &str) -> Result<Vec<String>, LeaseError> {
     let _timing = crate::timing::span(crate::timing::Phase::Trash);
-    Pool::open(pool)?.evict_idle(slot_id)
+    until_current(|| {
+        let mut pool = Pool::open(pool)?;
+        let kept = pool.evict_idle(slot_id)?;
+        pool.finish()?;
+        Ok(kept)
+    })
 }
 
 /// Retire one held slot by ID and its exact lease.
@@ -106,9 +113,16 @@ pub fn evict_held_slot(
     lease_id: &str,
 ) -> Result<Vec<String>, HeldEvictionFailure> {
     let _timing = crate::timing::span(crate::timing::Phase::Trash);
-    Pool::open_held_eviction(pool)
-        .map_err(HeldEvictionFailure::PreCommit)?
-        .evict_held(slot_id, lease_id)
+    let mut pool = Pool::open_held_eviction(pool).map_err(HeldEvictionFailure::PreCommit)?;
+    let kept = pool.evict_held(slot_id, lease_id)?;
+    // Settling synced the ledger before it cleared the intent. Anything still
+    // owed to the disk is reported, never left to the drop.
+    pool.finish().map_err(|error| {
+        HeldEvictionFailure::PostCommit(format!(
+            "held eviction of slot {slot_id} requires settlement: {error}"
+        ))
+    })?;
+    Ok(kept)
 }
 
 /// Evict every idle slot whose eviction this pool decided under its lock,
@@ -147,7 +161,7 @@ pub fn take_trash_diagnostics(pool: &Path) -> Vec<String> {
 
 /// A capability issued only by exclusive creation of the scratch leaf.
 pub struct ScratchLeaf {
-    path: std::path::PathBuf,
+    path: PathBuf,
     file: std::fs::File,
 }
 
@@ -315,6 +329,10 @@ pub fn lease(request: LeaseRequest) -> Result<Leased, LeaseError> {
     reason = "Keep the owned request contract shared with lease"
 )]
 pub fn lease_measured(request: LeaseRequest) -> Result<Leased, LeaseError> {
+    until_current(|| lease_once(&request))
+}
+
+fn lease_once(request: &LeaseRequest) -> Result<Leased, LeaseError> {
     use super::prelock::{
         discard_unused_pre_lease, prepare_lease, prepare_open, LockedOutcome, PreLease,
         MAX_CONCURRENT_RETRIES,
@@ -326,7 +344,7 @@ pub fn lease_measured(request: LeaseRequest) -> Result<Leased, LeaseError> {
             .as_ref()
             .map_or_default(super::prelock::orphaned_checkouts);
         let mut pre_lease = match pre_open.as_ref() {
-            Some(pre) => prepare_lease(&request, pre, false)?,
+            Some(pre) => prepare_lease(request, pre, false)?,
             None => PreLease::None,
         };
         let outcome = {
@@ -334,7 +352,8 @@ pub fn lease_measured(request: LeaseRequest) -> Result<Leased, LeaseError> {
             {
                 Ok(LockedOutcome::Done(mut pool)) => {
                     pool.orphaned_checkouts = orphans;
-                    pool.lease_with_prelock(&request, &mut pre_lease, true)
+                    pool.lease_with_prelock(request, &mut pre_lease, true)
+                        .and_then(|outcome| pool.finish().map(|()| outcome))
                 }
                 Ok(LockedOutcome::Retry) => Ok(LockedOutcome::Retry),
                 Err(error) => Err(error),
@@ -351,7 +370,10 @@ pub fn lease_measured(request: LeaseRequest) -> Result<Leased, LeaseError> {
     // Exhausted bounded retries: all pre-acquired holds and roots have already
     // been cleaned up outside the pool lock, so the explicit fallback cannot
     // self-contend on its own hold.
-    Pool::open_observed_fallback(&request.pool, Phase::Accounting)?.lease(&request)
+    let mut pool = Pool::open_observed_fallback(&request.pool, Phase::Accounting)?;
+    let leased = pool.lease(request)?;
+    pool.finish()?;
+    Ok(leased)
 }
 
 /// The pool lock belongs to this prepared attempt. The front door can
@@ -368,14 +390,32 @@ impl PreparedGrant<'_> {
     /// A changed protection check asks the caller to roll back the control
     /// claim and prepare again. The pool releases any stale warm hold
     /// outside its lock before the caller retries within its admission budget.
-    pub fn commit(self, retries: usize) -> Result<Option<Leased>, LeaseError> {
+    ///
+    /// `claimed` are the directories the control claim was just renamed into.
+    /// They are synced before the grant is published, so no durable grant is
+    /// left without its claim. The pool lock is released on return.
+    pub fn commit(
+        self,
+        retries: usize,
+        claimed: impl IntoIterator<Item = PathBuf>,
+    ) -> Result<Option<Leased>, LeaseError> {
         let allow_retry = retries < super::prelock::MAX_CONCURRENT_RETRIES;
-        match self
+        for directory in claimed {
+            self.pool.sync_before_ledger(directory);
+        }
+        let outcome = self
             .pool
-            .lease_with_prelock(self.request, self.prepared, allow_retry)?
-        {
-            super::prelock::LockedOutcome::Done(leased) => Ok(Some(leased)),
-            super::prelock::LockedOutcome::Retry => Ok(None),
+            .lease_with_prelock(self.request, self.prepared, allow_retry);
+        match outcome {
+            Ok(super::prelock::LockedOutcome::Done(leased)) => {
+                self.pool.finish()?;
+                Ok(Some(leased))
+            }
+            Ok(super::prelock::LockedOutcome::Retry) | Err(LeaseError::LedgerMoved) => {
+                self.pool.finish()?;
+                Ok(None)
+            }
+            Err(error) => Err(error),
         }
     }
 }
@@ -431,19 +471,27 @@ pub fn with_current_lease<P, T>(
                 unreachable!()
             };
             pool.record_prepared_sizes(sizes)?;
+            pool.finish()?;
             return Ok(None);
         }
-        Ok(Some(decide(
+        let decided = decide(
             decision,
             request.map(|request| PreparedGrant {
                 pool: &mut pool,
                 request,
                 prepared: &mut prepared,
             }),
-        )))
+        );
+        pool.finish()?;
+        Ok(Some(decided))
     })();
     discard_unused_pre_lease(pool_root, cleanup_storage.as_ref(), prepared);
-    outcome
+    match outcome {
+        // Another writer published while this open reconciled or recorded
+        // sizes. The caller prepares again, as for any changed selection.
+        Err(LeaseError::LedgerMoved) => Ok(None),
+        outcome => outcome,
+    }
 }
 
 /// A closing generation sampled while an exclusive root fence is kept alive.
@@ -550,8 +598,14 @@ pub fn release_prepared(
     lease_id: &str,
     prepared: Option<&PreparedRelease<'_>>,
 ) -> Result<ReleaseReceipt, LeaseError> {
-    crate::release_trace::phase("pool open", || Pool::open_for_release(pool, Some(lease_id)))?
-        .release_or_recover(lease_id, prepared)
+    until_current(|| {
+        let mut pool = crate::release_trace::phase("pool open", || {
+            Pool::open_for_release(pool, Some(lease_id))
+        })?;
+        let receipt = pool.release_or_recover(lease_id, prepared)?;
+        pool.finish()?;
+        Ok(receipt)
+    })
 }
 
 /// Recover an exact lease. Admission-path recovery leaves the size unknown
@@ -693,15 +747,22 @@ pub fn barge_held_slots(pool: &Path) -> Result<std::collections::BTreeSet<String
 /// Prepare a pool at the front door before leasing. Only pending legacy
 /// rows enter the one-time adoption transition.
 pub fn prepare_pool(pool: &Path) -> Result<LedgerView, LeaseError> {
-    let mut pool = Pool::open_observed(pool, Phase::Adoption)?;
-    pool.adopt_legacy_roots()?;
-    Ok(pool.ledger_view())
+    until_current(|| {
+        let mut pool = Pool::open_observed(pool, Phase::Adoption)?;
+        pool.adopt_legacy_roots()?;
+        pool.finish()?;
+        Ok(pool.ledger_view())
+    })
 }
 
 /// Ledger membership without accounting walks; it takes the pool lock
 /// and reconciles recorded evictions before returning.
 pub fn ledger_view(pool: &Path) -> Result<LedgerView, LeaseError> {
-    Ok(Pool::open_observed(pool, Phase::Accounting)?.ledger_view())
+    until_current(|| {
+        let mut pool = Pool::open_observed(pool, Phase::Accounting)?;
+        pool.finish()?;
+        Ok(pool.ledger_view())
+    })
 }
 
 /// Recorded identity and ledger membership of a pool, read with no lock,

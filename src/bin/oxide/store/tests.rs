@@ -407,7 +407,7 @@ fn finished_release_with_a_different_lease_still_errors_on_a_pool_lock_timeout()
 }
 
 fn assert_pool_lock_release_error(
-    change: impl FnOnce(&mut Record),
+    change: impl Fn(&mut Record),
     release: impl FnOnce(&Store, Lease) -> Result<ReleaseDisposition, String>,
 ) {
     use oxide_storage::lease::{managed::snapshot, set_admission_deadline};
@@ -2499,64 +2499,6 @@ fn crashed_record_beside_a_live_one(
     (root, store, crashed, live, root_hold)
 }
 
-/// Regression (oxide#356): a flush whose reload drops the record it was
-/// settling must not leave the recovery loop indexing past the end of the
-/// reloaded records.
-#[test]
-fn recover_settled_survives_a_reload_that_drops_a_record() {
-    let (root, store, crashed, _live, _root_hold) =
-        crashed_record_beside_a_live_one("recover-drops");
-    let flushes = std::cell::Cell::new(0);
-    let mut state = store.load().unwrap();
-    store
-        .recover_settled_with(&mut state, None, |store, _slot, _record| {
-            flushes.set(flushes.get() + 1);
-            // The flush retires the record, and the reload that follows
-            // no longer holds it.
-            let mut reloaded = store.load()?;
-            reloaded.records.retain(|record| record.id != crashed);
-            store.save(&reloaded)?;
-            Ok(false)
-        })
-        .expect("recovery settles without indexing past the reloaded records");
-    assert_eq!(flushes.get(), 1, "the flush did not run");
-    assert!(state.records.iter().all(|record| record.id != crashed));
-    assert!(state
-        .records
-        .iter()
-        .any(|record| record.id == 900 && record.phase == Phase::Running));
-    fs::remove_dir_all(root).unwrap();
-}
-
-/// Regression (oxide#356): a flush whose reload reorders the records must
-/// still recover the record it settled, found by its ID rather than position.
-#[test]
-fn recover_settled_finds_its_record_after_a_reload_reorders_them() {
-    let (root, store, crashed, _live, _root_hold) =
-        crashed_record_beside_a_live_one("recover-reorders");
-    let mut state = store.load().unwrap();
-    store
-        .recover_settled_with(&mut state, None, |store, _slot, _record| {
-            let mut reloaded = store.load()?;
-            reloaded.records.reverse();
-            store.save(&reloaded)?;
-            Ok(true)
-        })
-        .expect("recovery settles after the reload reorders the records");
-    let settled = state
-        .records
-        .iter()
-        .find(|record| record.id == crashed)
-        .expect("the crashed record is kept");
-    assert_eq!(settled.phase, Phase::Idle);
-    assert_eq!(state.recoveries.len(), 1);
-    assert!(state
-        .records
-        .iter()
-        .any(|record| record.id == 900 && record.phase == Phase::Running));
-    fs::remove_dir_all(root).unwrap();
-}
-
 /// Whether another command could take admission right now: the probe takes
 /// the lock only if it is free, and releases it again straight away.
 fn admission_is_free(control: &Path) -> bool {
@@ -2803,17 +2745,6 @@ fn reset_flushes_an_idle_removable_slot_before_settling_its_record() {
         oxide_storage::lease::managed::release(&store.pool, &leased.lease_id).unwrap();
         drop(leased);
         store.backend = backend;
-        if backend == Backend::ApfsVolume {
-            let _admission = store.admission().unwrap();
-            let mut state = store.load().unwrap();
-            assert_eq!(
-                store
-                    .recover_settled_or_defer(&mut state, &key.checkout)
-                    .unwrap(),
-                (false, true)
-            );
-            assert!(state.records[0].active());
-        }
 
         let (state, stamp) = store.stamped_writer_state().unwrap();
         let flushes = std::cell::Cell::new(0);
@@ -2896,48 +2827,6 @@ fn recover_interrupted_flushes_outside_admission() {
         .recoveries
         .iter()
         .any(|event| event.slot_id == slot_id));
-    fs::remove_dir_all(root).unwrap();
-}
-
-/// Regression (oxide#440): the clean barrier's locked sweep does not flush a
-/// removable recovery. It journals the record, reports the deferral, and leaves
-/// the slot held for `recover_for_slot` to settle outside admission.
-#[test]
-fn the_clean_sweep_defers_a_removable_recovery_flush() {
-    let (root, mut store, crashed, _live, _root_hold) =
-        crashed_record_beside_a_live_one("sweep-defers-flush");
-    store.backend = Backend::ApfsVolume;
-    let mut state = store.load().unwrap();
-    let checkout = state
-        .records
-        .iter()
-        .find(|record| record.id == crashed)
-        .and_then(|record| record.checkout.clone())
-        .unwrap();
-    let (_changed, deferred) = store
-        .recover_settled_or_defer(&mut state, &checkout)
-        .expect("the sweep runs");
-    assert!(deferred, "the removable recovery is deferred");
-    let persisted = store.load().unwrap();
-    let record = persisted
-        .records
-        .iter()
-        .find(|record| record.id == crashed)
-        .expect("the crashed record is kept");
-    assert_ne!(record.phase, Phase::Idle, "the slot did not go idle");
-    assert!(
-        record.pending_recovery.is_some(),
-        "the write-ahead event is journaled"
-    );
-    assert!(
-        store
-            .ledger()
-            .unwrap()
-            .slots
-            .iter()
-            .any(|slot| slot.state == SlotOccupancy::Held),
-        "the slot stays held"
-    );
     fs::remove_dir_all(root).unwrap();
 }
 

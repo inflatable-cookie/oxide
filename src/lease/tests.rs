@@ -2863,6 +2863,74 @@ fn a_roll_forward_that_cannot_be_saved_removes_the_handoff_record() {
     assert!(reused.grant.reused_slot);
 }
 
+/// An eviction's hand-off record is durable a moment before its row is dropped,
+/// with the pool lock free in between (oxide#538). A settle running then leaves
+/// the root to that writer; the next open rolls the eviction forward.
+#[test]
+fn a_settle_leaves_a_root_the_ledger_still_names() {
+    let fixture = Fixture::new("settle-live-row");
+    let pool = fixture.pool();
+    let project = fixture.dir("project");
+    let leased = managed::lease(request(&pool, &project, &project, "first")).unwrap();
+    let build = leased.grant.env.cargo_build_build_dir.clone();
+    release_lease(&pool, &leased).unwrap();
+    drop(leased);
+    let records = plant_handoff_record(&pool);
+
+    managed::settle_pending_evictions(&pool).unwrap();
+    assert!(build.parent().unwrap().is_dir());
+    assert!(records.is_file());
+
+    assert_eq!(
+        managed::prepare_pool(&pool).unwrap().slots,
+        [] as [LedgerSlot; 0]
+    );
+    managed::settle_pending_evictions(&pool).unwrap();
+    assert!(!build.parent().unwrap().exists());
+}
+
+/// Regression (oxide#538): another open can retire the slot while this eviction
+/// waits for the disk. The slot is gone, so the eviction succeeded.
+#[cfg(debug_assertions)]
+#[test]
+fn an_idle_eviction_finished_by_another_command_succeeds() {
+    use crate::disk_sync::{injection::with_hook, Operation};
+
+    for (file, rolled_forward) in [("idle-evictions.json", false), ("ledger.json", true)] {
+        let fixture = Fixture::new("eviction-race");
+        let pool = fixture.pool();
+        let project = fixture.dir("project");
+        let leased = managed::lease(request(&pool, &project, &project, "first")).unwrap();
+        let slot = leased.grant.slot_id.clone();
+        release_lease(&pool, &leased).unwrap();
+        drop(leased);
+
+        let (other, other_slot) = (pool.clone(), slot.clone());
+        let raced = std::rc::Rc::new(std::cell::Cell::new(false));
+        let racing = raced.clone();
+        let hook = move |operation: Operation, name: &'static str| {
+            if operation == Operation::FileSync && name == file && !racing.replace(true) {
+                let slots = if rolled_forward {
+                    managed::prepare_pool(&other).unwrap().slots
+                } else {
+                    managed::evict_idle_slot(&other, &other_slot).unwrap();
+                    managed::snapshot(&other).unwrap().slots
+                };
+                assert_eq!(slots, [] as [LedgerSlot; 0]);
+            }
+            Ok(())
+        };
+        let evicted = with_hook(hook, || managed::evict_idle_slot(&pool, &slot));
+        assert_eq!(evicted, Ok(Vec::new()), "{file}");
+        assert!(raced.get(), "{file}");
+        assert_eq!(
+            managed::evict_idle_slot(&pool, "99"),
+            Err(LeaseError::Busy),
+            "a slot that never existed is not a retired one"
+        );
+    }
+}
+
 /// A marked Barge root no ledger row names is never left behind: the fresh root
 /// of an admission whose ledger save failed is evicted again.
 #[test]

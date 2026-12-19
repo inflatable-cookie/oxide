@@ -6,8 +6,8 @@
 //! [`Store::acquire`] polls, accounts the wait and ends the ticket.
 
 use super::{
-    control_io, fenced_state, lock_admission, snapshot, Holder, Path, Phase, Record, State, Store,
-    Ticket, MAX_RECORDS, MAX_TICKETS, WRITER_GENERATION,
+    control_io, fenced_state, lock_admission, snapshot, Gate, Holder, Path, Phase, Record, State,
+    Store, Ticket, MAX_RECORDS, MAX_TICKETS, WRITER_GENERATION,
 };
 use crate::cli::Profile;
 use crate::freshness::{Built, Prior};
@@ -603,14 +603,14 @@ struct PreparedOrigin {
     staged: Option<control_io::StagedWrite>,
 }
 
-struct SiblingSnapshot {
+pub(super) struct SiblingSnapshot {
     control: PathBuf,
-    state: State,
+    pub(super) state: State,
     stamp: Option<FileStamp>,
 }
 
 impl SiblingSnapshot {
-    fn still_current(&self) -> Result<bool, String> {
+    pub(super) fn still_current(&self) -> Result<bool, String> {
         control_io::control_still_current(&self.control, self.stamp.as_ref())
     }
 
@@ -690,7 +690,9 @@ struct GrantedAttempt {
     reason = "A successful attempt moves its grant directly into publication"
 )]
 enum DecidedAttempt {
-    Wait(Wait),
+    /// With the rename that gave up a placement permit, to sync once the pool
+    /// lock is free too.
+    Wait(Wait, Option<control_io::Published>),
     Granted(GrantedAttempt),
 }
 
@@ -1022,22 +1024,24 @@ impl ExecPermits {
                 return Err("the exec build permit marker is unexpectedly held".to_owned());
             };
             let permit = Arc::new(marker);
-            Store::publish_staged_state(granted)?;
+            let published = Store::publish_staged_state(granted)?;
             *self
                 .active
                 .lock()
                 .map_err(|_| "exec build permit state is poisoned")? = Arc::downgrade(&permit);
             drop(locks);
+            Store::sync_published(published)?;
             ticket.ticket.take();
             self.store.remove_waiter_files(id)?;
             self.store.remove_dead_waiter_files(queue.dead);
             return Ok(Some(permit));
         }
-        if let Some(waiting) = waiting {
-            Store::publish_staged_state(waiting)?;
-        }
+        let published = waiting.map(Store::publish_staged_state).transpose()?;
         let recover = queue.active >= self.store.max_active && eligible;
         drop(locks);
+        if let Some(published) = published {
+            Store::sync_published(published)?;
+        }
         self.store.remove_dead_waiter_files(queue.dead);
         if recover {
             struct RestoreDeadline(Option<std::time::Instant>);
@@ -1215,7 +1219,7 @@ impl Store {
             && self.queue_position(&queue.state, id)?.is_none()
             && !self.earlier_sibling_waiter(queue.sibling_state(), sibling_waiter_through)?
             && permit_snapshot_still_current(&queue.watch)?;
-        if eligible {
+        let published = if eligible {
             let granted = granted.ok_or("Oxide control state reached its record limit")?;
             self.check_waiter_pool()?;
             let Probe::Free(lock) = probe_lock(&self.lock_path(id), true)? else {
@@ -1225,15 +1229,19 @@ impl Store {
                 .as_mut()
                 .ok_or("missing placement ticket")?
                 .reservation = Some(lock);
-            Self::publish_staged_state(granted)?;
+            let published = Self::publish_staged_state(granted)?;
             // The slotless record now counts as the permit. The ticket keeps
             // its ID for storage but no longer queues for host capacity.
             self.set_ticket_blocked(id, true)?;
-        } else if let Some(waiting) = waiting {
-            Self::publish_staged_state(waiting)?;
-        }
+            Some(published)
+        } else {
+            waiting.map(Self::publish_staged_state).transpose()?
+        };
         drop(removable);
         drop(locks);
+        if let Some(published) = published {
+            Self::sync_published(published)?;
+        }
         self.remove_dead_waiter_files(queue.dead);
         Ok(if eligible {
             pending.take().map(HostPermit)
@@ -1273,7 +1281,7 @@ impl Store {
         Ok(local + other)
     }
 
-    fn sibling_snapshot(&self) -> Result<Option<SiblingSnapshot>, String> {
+    pub(super) fn sibling_snapshot(&self) -> Result<Option<SiblingSnapshot>, String> {
         self.sibling
             .as_ref()
             .map(|sibling| {
@@ -1364,8 +1372,9 @@ impl Store {
         if !control_io::control_still_current(&self.control, stamp.as_ref())? {
             return Ok(false);
         }
-        Self::publish_staged_state(staged)?;
+        let published = Self::publish_staged_state(staged)?;
         drop(locks);
+        Self::sync_published(published)?;
         self.remove_dead_waiter_files(dead);
         Ok(removed)
     }
@@ -1632,17 +1641,20 @@ impl Store {
     /// has already refreshed this checkout's differing files, so a retry here
     /// is safe under Cargo's own checks.
     pub fn mark_spawning(&self, lease: &Lease) -> Result<(), String> {
-        let _admission = self.admission()?;
-        let mut state = self.load()?;
-        let index = state
-            .records
-            .iter()
-            .position(|record| record.id == lease.record)
-            .ok_or("Oxide slot record disappeared")?;
-        state.records[index].phase = Phase::Spawning;
-        state.records[index].process_group = None;
-        state.touch(index)?;
-        self.save(&state)
+        self.publish_update(
+            Gate::Ordinary,
+            |state| {
+                let index = state
+                    .records
+                    .iter()
+                    .position(|record| record.id == lease.record)
+                    .ok_or("Oxide slot record disappeared")?;
+                state.records[index].phase = Phase::Spawning;
+                state.records[index].process_group = None;
+                state.touch(index)
+            },
+            |()| Ok(None),
+        )
     }
 
     pub fn mark_running(&self, lease: &Lease, group: i32) -> Result<(), String> {
@@ -1894,7 +1906,12 @@ impl Store {
             )
             .map_err(|error| lease_error("cannot lease a slot", &error))?;
             match decided.transpose()?.flatten() {
-                Some(DecidedAttempt::Wait(wait)) => return Ok(Err(wait)),
+                Some(DecidedAttempt::Wait(wait, published)) => {
+                    if let Some(published) = published {
+                        Self::sync_published(published)?;
+                    }
+                    return Ok(Err(wait));
+                }
                 Some(DecidedAttempt::Granted(granted)) => {
                     if let Some(result) =
                         self.finish_slot_attempt(ticket, attempt.permit, granted)?
@@ -2048,9 +2065,7 @@ impl Store {
             .slot_queue_position(&state, attempt.ticket, attempt.independent_limit())?
             .or_else(|| cleaning.then_some(Wait::Clean))
             .or(capacity);
-        if let Some(staged) = update {
-            Self::publish_staged_state(staged)?;
-        }
+        let published = update.map(Self::publish_staged_state).transpose()?;
         if matches!(waiting, Some(Wait::Clean)) {
             if let Some(ticket) = attempt.ticket {
                 self.set_ticket_blocked(ticket, true)?;
@@ -2061,6 +2076,9 @@ impl Store {
             }
         }
         drop(admission);
+        if let Some(published) = published {
+            Self::sync_published(published)?;
+        }
         self.remove_dead_waiter_files(dead);
         Ok(waiting.map_or(Readiness::Retry, Readiness::Wait))
     }
@@ -2109,10 +2127,10 @@ impl Store {
                     self.set_ticket_blocked(ticket, true)?;
                 }
             }
-            if let Some(staged) = released_placement {
-                Self::publish_staged_state(staged)?;
-            }
-            return Ok(Some(DecidedAttempt::Wait(wait)));
+            let published = released_placement
+                .map(Self::publish_staged_state)
+                .transpose()?;
+            return Ok(Some(DecidedAttempt::Wait(wait, published)));
         }
         let mut choice = selection?;
         if let Some(wait) = choice.wait.take() {
@@ -2122,10 +2140,10 @@ impl Store {
             if let Some(ticket) = attempt.ticket {
                 self.set_ticket_blocked(ticket, true)?;
             }
-            if let Some(staged) = released_placement {
-                Self::publish_staged_state(staged)?;
-            }
-            return Ok(Some(DecidedAttempt::Wait(wait)));
+            let published = released_placement
+                .map(Self::publish_staged_state)
+                .transpose()?;
+            return Ok(Some(DecidedAttempt::Wait(wait, published)));
         }
         let PreparedClaim {
             id,
@@ -2176,8 +2194,9 @@ impl Store {
             }
         }
         // Restamp the origin before publishing the mark that trusts it.
+        let mut claimed_in = Vec::new();
         let recorded = if let Some(origin) = origin {
-            self.publish_origin(id, origin.staged)?;
+            claimed_in.extend(self.publish_origin(id, origin.staged)?);
             Some(origin.built)
         } else {
             None
@@ -2187,11 +2206,16 @@ impl Store {
             lock,
             recorded,
         };
-        Self::publish_staged_state(staged)?;
+        claimed_in.push(Self::publish_staged_state(staged)?);
         drop(locks);
-        let outcome = grant
-            .expect("a claim has a prepared lease request")
-            .commit(attempt.lease_retries);
+        // The pool syncs the claim before it publishes the grant, with its own
+        // lock released for the wait.
+        let outcome = grant.expect("a claim has a prepared lease request").commit(
+            attempt.lease_retries,
+            claimed_in
+                .into_iter()
+                .map(control_io::Published::into_directory),
+        );
         Ok(Some(DecidedAttempt::Granted(GrantedAttempt {
             claimed,
             inherited_permit,
@@ -2268,7 +2292,8 @@ impl Store {
             .ok()
             .and_then(Option::as_ref)
             .map(|leased| &leased.grant.lease_id);
-        let victim_removed = self.update_slot_state_with(
+        let victim_removed = self.publish_update(
+            Gate::Returning(Some(crate::budget::UNBUDGETED_LOCK_BOUND)),
             |state| {
                 // The victim lock is still held. Another command may already
                 // have forgotten its record after observing the retirement.
@@ -2299,13 +2324,13 @@ impl Store {
                 }
                 Ok(removed)
             },
-            || {
+            |_| {
                 if matches!(refusal, Some(Ok(_))) {
                     if let Some(ticket) = ticket {
                         self.set_ticket_blocked(ticket, true)?;
                     }
                 }
-                Ok(())
+                Ok(None)
             },
         )?;
         if let Some((record, slot_id)) = retired {
@@ -3072,16 +3097,18 @@ impl Store {
         }))
     }
 
+    #[cfg(test)]
     pub(super) fn write_origin(
         &self,
         id: u64,
         mark: u64,
         origin: Option<&Built>,
     ) -> Result<(), String> {
-        self.publish_origin(id, self.stage_origin(id, mark, origin)?)
+        self.publish_origin(id, self.stage_origin(id, mark, origin)?)?
+            .map_or(Ok(()), Self::sync_published)
     }
 
-    fn stage_origin(
+    pub(super) fn stage_origin(
         &self,
         id: u64,
         mark: u64,
@@ -3103,14 +3130,17 @@ impl Store {
             .map_err(|error| format!("cannot write a slot origin: {error}"))
     }
 
-    fn publish_origin(
+    /// Like a staged state, an origin's rename is made durable by the caller
+    /// once its locks are free.
+    pub(super) fn publish_origin(
         &self,
         id: u64,
         staged: Option<control_io::StagedWrite>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<control_io::Published>, String> {
         if let Some(staged) = staged {
             return staged
                 .publish()
+                .map(Some)
                 .map_err(|error| format!("cannot write a slot origin: {error}"));
         }
         // Too large to record: leave the slot untrusted.
@@ -3118,7 +3148,7 @@ impl Store {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                 Err(format!("cannot clear a slot origin: {error}"))
             }
-            _ => Ok(()),
+            _ => Ok(None),
         }
     }
 
@@ -3155,8 +3185,9 @@ impl Store {
             }
             self.check_waiter_pool()?;
             let file = self.take_waiter_lock(id, already_admitted)?;
-            Self::publish_staged_state(staged)?;
+            let published = Self::publish_staged_state(staged)?;
             drop(admission);
+            Self::sync_published(published)?;
             self.remove_dead_waiter_files(dead);
             return Ok(Some((id, file)));
         }
@@ -3218,7 +3249,7 @@ impl Store {
 
     /// Liveness can only disappear for an already published ticket. Keep
     /// sidecar deletion separate so the snapshot's census runs unlocked.
-    fn prepare_dead_waiters(&self, state: &mut State) -> Result<Vec<u64>, String> {
+    pub(super) fn prepare_dead_waiters(&self, state: &mut State) -> Result<Vec<u64>, String> {
         let mut dead = Vec::new();
         let mut live = Vec::with_capacity(state.tickets.len());
         for ticket in state.tickets.drain(..) {
@@ -3241,18 +3272,11 @@ impl Store {
         Ok(dead)
     }
 
-    fn remove_dead_waiter_files(&self, dead: Vec<u64>) {
+    pub(super) fn remove_dead_waiter_files(&self, dead: Vec<u64>) {
         for id in dead {
             let _ = fs::remove_file(self.ticket_path(id));
             let _ = self.set_ticket_blocked(id, false);
         }
-    }
-
-    pub(super) fn drop_dead_tickets(&self, state: &mut State) -> Result<bool, String> {
-        let dead = self.prepare_dead_waiters(state)?;
-        let changed = !dead.is_empty();
-        self.remove_dead_waiter_files(dead);
-        Ok(changed)
     }
 }
 
