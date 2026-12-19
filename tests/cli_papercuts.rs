@@ -11,6 +11,9 @@
 #[path = "cli_papercuts/nested_sessions.rs"]
 mod nested_sessions;
 
+#[path = "cli_papercuts/apple_launcher_env.rs"]
+mod apple_launcher_env;
+
 #[path = "cli_papercuts/compiler_cache.rs"]
 mod compiler_cache;
 
