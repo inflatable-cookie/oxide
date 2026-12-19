@@ -1,0 +1,1 @@
+- Release a slot with the size Oxide already measured, so Barge no longer walks the slot a second time when a command finishes. This updates the pinned Barge revision (oxide#537).

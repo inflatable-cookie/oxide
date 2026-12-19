@@ -426,6 +426,17 @@ impl Lease {
         self.root_hold.is_some()
     }
 
+    /// End a settled lease, releasing its root hold last, as a plain drop does.
+    /// With the size this release measured, Barge records it instead of walking
+    /// the root. Without one, the drop lets Barge measure for itself.
+    pub(super) fn close(mut self, size: Option<barge::ReleaseSize>) {
+        let root_hold = self.root_hold.take();
+        drop(self);
+        if let (Some(hold), Some(size)) = (root_hold, size) {
+            hold.release(size);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn drop_hold_for_tests(&mut self) {
         self.root_hold.take();

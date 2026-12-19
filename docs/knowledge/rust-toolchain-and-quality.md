@@ -36,7 +36,7 @@ including the configuration used by [`clean --cargo-cache`](contracts/workflow.m
 
 Since oxide#314 the package depends on Barge's lean storage core through `barge`
 and platform runs through `barge-machine`. Both are pinned to
-`09c12abda27f9333f08ad06bcbd3d05ee4de970c` in [`Cargo.toml`](../../Cargo.toml).
+`5b6e193e551439e735d526a18c760918eb2141a5` in [`Cargo.toml`](../../Cargo.toml).
 The revision includes the lean core, adopted-root seam, under-lock eviction
 identity checks and read-only account opener (Barge PRs 65, 66, 68 and 67), plus
 support for the short RAM volume layout and warning-and-skip handling for

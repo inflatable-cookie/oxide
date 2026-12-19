@@ -671,6 +671,7 @@ impl RemoteStateProbe for AvailableMemory<'_> {
             }),
             run_capabilities: Vec::new(),
             run_images: Vec::new(),
+            native_refusal: None,
         }
     }
 }
@@ -980,6 +981,7 @@ impl RemoteStateProbe for ActivePresence<'_> {
             }),
             run_capabilities: Vec::new(),
             run_images: Vec::new(),
+            native_refusal: None,
         }
     }
 }
@@ -1051,6 +1053,7 @@ impl RemoteStateProbe for ChangingMemory<'_> {
             }),
             run_capabilities: Vec::new(),
             run_images: Vec::new(),
+            native_refusal: None,
         }
     }
 }
@@ -4455,6 +4458,7 @@ impl RemoteStateProbe for LabeledProbe {
             labels: self.labels.clone(),
             run_capabilities: Vec::new(),
             run_images: Vec::new(),
+            native_refusal: None,
         }
     }
 }

@@ -564,7 +564,7 @@ other threads counts only while the command waits for it.
 | `prune` | [Stale-unit pruning](#stale-unit-pruning-layout-v2). |
 | `trash` | Barge reserve pruning and non-blocking hand-off of evicted-slot trash to the detached settle worker. |
 | `flush` | The removable volume flush. |
-| `release` | Releasing the slot outside its finer ledger and control sub-phases. |
+| `release` | Releasing the slot and its Barge hold, outside the finer ledger and control sub-phases. |
 | `release_ledger` | Settling the releasing slot's ledger row, rank and prepared size under the pool lock. |
 | `release_control` | Recording a flush outcome, compile origin and idle control state under the admission lock. |
 | `closeout` | Other work after the child, such as the summary. |
@@ -1085,7 +1085,7 @@ records `platform <requested>` in the local summary and `requested_platform` in
   separate zigbuild recipe identities. Barge collects the requested files and
   their executable flags after the build. Each file is limited to 256 MiB and
   the collection to 768 MiB for up to 32 requested files. See the pinned
-  [Barge output contract](https://github.com/inflatable-cookie/barge/blob/09c12abda27f9333f08ad06bcbd3d05ee4de970c/docs/knowledge/runs.md#declared-outputs).
+  [Barge output contract](https://github.com/inflatable-cookie/barge/blob/5b6e193e551439e735d526a18c760918eb2141a5/docs/knowledge/runs.md#declared-outputs).
 - Every requested file must be collected and pass Barge's size and digest
   verification before Oxide publishes any of them. Oxide restores executable
   permissions and atomically renames each verified file into place. Publication

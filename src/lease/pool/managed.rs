@@ -450,10 +450,19 @@ pub fn with_current_lease<P, T>(
 pub struct PreparedRelease<'a> {
     config: PoolConfig,
     size: super::prelock::PreparedSize,
+    tree: barge::os::TreeSize,
     _hold: Option<&'a barge::Hold>,
 }
 
 impl PreparedRelease<'_> {
+    /// The size to release this root's Barge hold with, so Barge does not walk
+    /// the root again. It is exact only while nothing writes to the root after
+    /// the sample.
+    #[must_use]
+    pub fn release_size(&self) -> barge::ReleaseSize {
+        barge::ReleaseSize::Measured(self.tree)
+    }
+
     pub(super) fn record_if_current(
         &self,
         config: &PoolConfig,
@@ -510,7 +519,7 @@ pub fn prepare_release<'a>(
             (None, None) => None,
             _ => return None,
         };
-        let record = super::observed_size(slot, &path, deadline)?;
+        let (record, tree) = super::observed_size(slot, &path, deadline)?;
         Some(PreparedRelease {
             config: opened.config.clone(),
             size: PreparedSize {
@@ -519,6 +528,7 @@ pub fn prepare_release<'a>(
                 hold: fence,
                 record,
             },
+            tree,
             _hold: hold,
         })
     })

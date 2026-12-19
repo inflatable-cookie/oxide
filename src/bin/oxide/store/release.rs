@@ -12,7 +12,9 @@
 use super::{Lease, Phase, Record, Store};
 use crate::freshness::Built;
 use oxide_storage::lease::admission_cost::front;
-use oxide_storage::lease::managed::{evict_idle_slot, prepare_release, release_prepared};
+use oxide_storage::lease::managed::{
+    evict_idle_slot, prepare_release, release_prepared, PreparedRelease,
+};
 use oxide_storage::lease::LeaseError;
 use oxide_storage::timing;
 
@@ -142,6 +144,8 @@ impl Store {
             };
             (outcome, size)
         };
+        #[cfg(test)]
+        super::release_size_tests::after_sizing();
         let admission =
             oxide_storage::release_trace::phase("admission lock", || self.release_admission(None))?;
         if outcome.as_ref().is_some_and(Result::is_err) {
@@ -198,15 +202,16 @@ impl Store {
         if let (Some(record), Some(graph)) = (record, held.completed_graph.take()) {
             self.record_graph(&held, &record, graph);
         }
+        // Nothing writes to the slot root after the sizing walk: the writer
+        // group is closed, and the steps above touch only control files.
+        let root_size = size.as_ref().map(PreparedRelease::release_size);
+        drop(size);
+        held.close(root_size);
         Ok(ReleaseDisposition::Released)
     }
 
     /// The gate refused a slot taken from another checkout before Cargo ran:
     /// release it and give it back, origin unchanged.
-    #[allow(
-        clippy::needless_pass_by_value,
-        reason = "Unshare consumes the lease and drops its holds after settlement"
-    )]
     pub fn unshare(&self, held: Lease) -> Result<(), String> {
         let _cost = front::track();
         let _timing = timing::span(timing::Phase::Release);
@@ -219,7 +224,7 @@ impl Store {
         } else {
             None
         };
-        let _admission = self.release_admission(Some(crate::budget::UNBUDGETED_LOCK_BOUND))?;
+        let admission = self.release_admission(Some(crate::budget::UNBUDGETED_LOCK_BOUND))?;
         if outcome.as_ref().is_some_and(Result::is_err) {
             let _control = timing::span(timing::Phase::ReleaseControl);
             if !self.record_flush(&held.slot_id, held.record, outcome)? {
@@ -229,7 +234,7 @@ impl Store {
         }
         release_prepared(&self.pool, &held.lease_id, size.as_ref())
             .map_err(|error| lease_error("could not release the slot", &error))?;
-        let _control = timing::span(timing::Phase::ReleaseControl);
+        let control = timing::span(timing::Phase::ReleaseControl);
         let mut state = self.load()?;
         if let Some(outcome) = outcome {
             let _ = self.record_return_flush(&mut state, &held.slot_id, held.record, &outcome);
@@ -244,7 +249,14 @@ impl Store {
             let origin = held.prior.unchanged();
             self.write_origin(held.record, state.records[index].last_used, origin.as_ref())?;
         }
-        self.save(&state)
+        self.save(&state)?;
+        drop(control);
+        drop(admission);
+        // The refused command never started Cargo, so the walk is still exact.
+        let root_size = size.as_ref().map(PreparedRelease::release_size);
+        drop(size);
+        held.close(root_size);
+        Ok(())
     }
 
     /// Remove the command's owned child temporary directory (oxide#136)
@@ -278,7 +290,8 @@ impl Store {
     pub fn discard(&self, mut held: Lease) -> Result<(), String> {
         let _cost = front::track();
         let _timing = timing::span(timing::Phase::Release);
-        // Dropping the Barge hold can walk the root. Do that outside admission
+        // This slot was never measured, so the plain drop lets Barge walk the
+        // root rather than clear its known size. Do that outside admission
         // while the lease's record lock still fences recovery. A descriptor
         // inherited by a child still prevents Barge from evicting the root.
         drop(held.root_hold.take());

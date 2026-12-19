@@ -336,7 +336,8 @@ reports a capacity refusal.
 A size belongs to the lease generation that observed it. A new grant clears the
 old observation. Release samples only the closing root while the command still
 holds it, before taking the pool or admission lock. The locked return checks the
-store, lease generation and root identity before publishing the observation. A
+store, lease generation and root identity before publishing the observation. The same
+walk supplies the [size Barge records](barge-adoption.md#holds-pins-and-prune). A
 stale, incomplete or unfenced sample leaves the size unknown, as does automatic
 crash recovery. New-slot admission
 samples only idle rows without a current record (under one continuous exclusive
