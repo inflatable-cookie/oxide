@@ -12,7 +12,7 @@ Open for useful cross-path reuse. The mapped-root and logical-path route is reti
 
 ## Q-006 — What experience and budgets define light Rust development?
 
-Open for numeric targets. Tom's direction is confirmed. Still to choose: representative workflows, acceptable disk footprint, write volume, feedback latency, memory and operator-effort targets. Owner: [vision](vision.md).
+Open in part. Feedback-time targets are settled in [vision](vision.md). Still to choose: acceptable disk footprint, write volume, memory and operator-effort targets. Owner: [vision](vision.md).
 
 ## Q-008 — Which host/container division preserves required production parity?
 
@@ -24,7 +24,7 @@ Open research. Compare fast ahead-of-time compilation, JIT and hot reload by com
 
 ## Q-011 — How should slot waiting coordinate with host admission?
 
-Open in part. The design direction (non-reserving, cancellable waiting, advisory readiness, authoritative admission before exclusive acquire) is in [project adoption](contracts/project-adoption.md#readiness-admission-and-acquire-ordering). Consumer lifecycle mapping is Q-012; numeric waiting targets are Q-006.
+Open in part. The design direction (non-reserving, cancellable waiting, advisory readiness, authoritative admission before exclusive acquire) is in [project adoption](contracts/project-adoption.md#readiness-admission-and-acquire-ordering). Consumer lifecycle mapping is Q-012. No numeric waiting target has been chosen.
 
 ## Q-012 — How does the consumer bind task admission, storage acquire and host-run scheduling?
 
