@@ -251,6 +251,9 @@ pub struct Gate {
     /// `None`: a checkout without Git content or verified Cargo; the slot
     /// stays affine.
     before: Option<(PathBuf, Content)>,
+    /// Parsed `HEAD` gitlinks for `before.tree`, reused in `finish` only when
+    /// `HEAD^{tree}` is unchanged.
+    head_gitlinks: BTreeMap<String, String>,
     /// Paths that differed from the prior origin.
     changed: BTreeSet<String>,
     carried: BTreeSet<String>,
@@ -266,6 +269,7 @@ impl Gate {
     fn affine() -> Self {
         Self {
             before: None,
+            head_gitlinks: BTreeMap::new(),
             changed: BTreeSet::new(),
             carried: BTreeSet::new(),
             cross: false,
@@ -304,7 +308,10 @@ impl Gate {
             return Some(Built::Affine(checkout.to_path_buf()));
         };
         let mut git = Git::new();
-        let after = snapshot_with(&top, &mut git).ok()?.content;
+        let after =
+            snapshot_with_cached_head(&top, &mut git, Some((&before.tree, &self.head_gitlinks)))
+                .ok()?
+                .content;
         let mut uncertain = self.carried;
         uncertain.extend(self.changed);
         uncertain.extend(differing(&mut git, &top, &before, &after).ok()?);
@@ -349,6 +356,7 @@ pub fn prepare(
             Ok(_) => match snapshot(checkout) {
                 Ok(snapshot) => Gate {
                     before: Some((snapshot.top, snapshot.content)),
+                    head_gitlinks: snapshot.head_gitlinks,
                     ..Gate::affine()
                 },
                 Err(_) => Gate::affine(),
@@ -410,6 +418,7 @@ pub fn prepare(
             };
             Ok(Gate {
                 before: Some((current.top, current.content)),
+                head_gitlinks: current.head_gitlinks,
                 changed,
                 carried: origin.uncertain.clone(),
                 cross,
@@ -576,6 +585,63 @@ impl Git {
         }
         Ok(output.stdout)
     }
+
+    /// Run independent read-only `git` commands in parallel while charging
+    /// every call against the same invocation, byte and wall-time budgets.
+    fn run_parallel(&mut self, dir: &Path, commands: &[&[&str]]) -> Result<Vec<Vec<u8>>, String> {
+        if self.calls.saturating_add(commands.len()) > MAX_GIT_CALLS {
+            return Err(format!(
+                "the gate needs more than {MAX_GIT_CALLS} git calls"
+            ));
+        }
+        let remaining = self.total_time.saturating_sub(self.waited);
+        if remaining.is_zero() {
+            return Err("the gate's git time budget is exhausted".to_owned());
+        }
+        self.calls += commands.len();
+        let limit = self.call_time.min(remaining);
+        let settle_time = self.settle_time;
+        let started = Instant::now();
+        let results: Vec<Result<BoundedOutput, String>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = commands
+                .iter()
+                .map(|args| {
+                    let name = args.first().copied().unwrap_or("");
+                    scope.spawn(move || {
+                        run_bounded(name, git_command(dir, args), None, limit, settle_time)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| Err("git worker thread panicked".to_owned()))
+                })
+                .collect()
+        });
+        self.waited = self.waited.saturating_add(started.elapsed());
+        let mut outputs = Vec::with_capacity(results.len());
+        for (args, result) in commands.iter().zip(results) {
+            let name = args.first().copied().unwrap_or("");
+            let output = result?;
+            self.charge(output.stdout.len() as u64)?;
+            if output.failed {
+                return Err(format!(
+                    "git {name} failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+            if output.overflow {
+                return Err(format!(
+                    "git {name} printed more than {MAX_GIT_BYTES} bytes"
+                ));
+            }
+            outputs.push(output.stdout);
+        }
+        Ok(outputs)
+    }
 }
 
 /// One bounded child's settled output.
@@ -639,6 +705,7 @@ fn run_bounded(
     });
     let started = Instant::now();
     let deadline = started + limit;
+    let mut poll = Duration::from_micros(200);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
@@ -649,7 +716,10 @@ fn run_bounded(
                 crate::describe::stop_group_and_reap(&mut child);
                 break Err(format!("git {name} did not finish in time"));
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            Ok(None) => {
+                std::thread::sleep(poll);
+                poll = (poll * 2).min(Duration::from_millis(5));
+            }
             Err(error) => break Err(format!("could not wait for git: {error}")),
         }
     };
@@ -731,6 +801,9 @@ fn nul_separated(bytes: Vec<u8>) -> Result<Vec<String>, String> {
 struct Snapshot {
     top: PathBuf,
     content: Content,
+    /// Parsed `HEAD` gitlinks for `content.tree`, reused by `Gate::finish`
+    /// only when `HEAD^{tree}` is unchanged.
+    head_gitlinks: BTreeMap<String, String>,
     /// Each `Exact` gitlink's cached tracked files, prefixed with its path.
     children: BTreeMap<String, Vec<String>>,
 }
@@ -751,36 +824,49 @@ fn snapshot(path: &Path) -> Result<Snapshot, String> {
 /// Content for the checkout containing `path`, on a caller's bounded Git
 /// context so one prepare or finish shares one cumulative budget.
 fn snapshot_with(path: &Path, git: &mut Git) -> Result<Snapshot, String> {
-    let roots = roots(path, git)?;
+    snapshot_with_cached_head(path, git, None)
+}
+
+/// Like [`snapshot_with`], reusing `cached_head`'s parsed `HEAD` gitlink map
+/// when `HEAD^{tree}` still equals the cached tree hash.
+fn snapshot_with_cached_head(
+    path: &Path,
+    git: &mut Git,
+    cached_head: Option<(&str, &BTreeMap<String, String>)>,
+) -> Result<Snapshot, String> {
+    let (roots, tree) = roots_and_tree(path, git)?;
     let top = roots.top.clone();
-    let tree = utf8(git.run(&top, &["rev-parse", "--verify", "HEAD^{tree}"], None)?)?;
-    let tree = tree.trim().to_owned();
-    if tree.is_empty() {
-        return Err("git printed no tree for HEAD".to_owned());
-    }
     // Reading status never rewrites the index, and `--ignore-submodules=none`
     // reports a submodule whose content, HEAD or index state differs.
-    let status = git.run(
-        &top,
-        &[
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=all",
-            "--no-renames",
-            "--ignore-submodules=none",
-        ],
-        None,
-    )?;
+    let status_args: &[&str] = &[
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        "--no-renames",
+        "--ignore-submodules=none",
+    ];
+    let index_args: &[&str] = &["ls-files", "-z", "-v", "--stage"];
+    let tree_args: &[&str] = &["ls-tree", "-r", "-z", "HEAD"];
+    let cached_gitlinks = cached_head
+        .filter(|(cached_tree, _)| *cached_tree == tree)
+        .map(|(_, gitlinks)| gitlinks);
+    let (status, index, head_gitlinks) = if let Some(cached) = cached_gitlinks {
+        let mut outputs = git.run_parallel(&top, &[status_args, index_args])?;
+        let index = nul_separated(outputs.pop().expect("ls-files output"))?;
+        let status = outputs.pop().expect("status output");
+        (status, index, cached.clone())
+    } else {
+        let mut outputs = git.run_parallel(&top, &[status_args, index_args, tree_args])?;
+        let listing = nul_separated(outputs.pop().expect("ls-tree output"))?;
+        let index = nul_separated(outputs.pop().expect("ls-files output"))?;
+        let status = outputs.pop().expect("status output");
+        let head = parse_head_gitlinks(&listing)?;
+        (status, index, head)
+    };
     let paths = status_paths(&nul_separated(status)?)?;
-    let index = nul_separated(git.run(&top, &["ls-files", "-z", "-v", "--stage"], None)?)?;
-    let listing = nul_separated(git.run(&top, &["ls-tree", "-r", "-z", "HEAD"], None)?)?;
-    let declared = declared_gitlinks(&index, &listing)?;
-    let symlinks: BTreeSet<String> = parse_index(&index)?
-        .into_iter()
-        .filter(|entry| entry.mode == "120000")
-        .map(|entry| entry.path)
-        .collect();
+    let declared = declared_gitlinks_with_head(&index, &head_gitlinks)?;
+    let mut symlinks: Option<BTreeSet<String>> = None;
     let mut submodules = BTreeMap::new();
     let mut children = BTreeMap::new();
     let mut listed = 0usize;
@@ -809,7 +895,17 @@ fn snapshot_with(path: &Path, git: &mut Git) -> Result<Snapshot, String> {
                         "{path} is a submodule with content the gate does not cover"
                     ));
                 }
-                if symlinks.contains(&path) {
+                let tracked_symlinks = if let Some(set) = &symlinks {
+                    set
+                } else {
+                    let parsed: BTreeSet<String> = parse_index(&index)?
+                        .into_iter()
+                        .filter(|entry| entry.mode == "120000")
+                        .map(|entry| entry.path)
+                        .collect();
+                    symlinks.insert(parsed)
+                };
+                if tracked_symlinks.contains(&path) {
                     return Err(format!(
                         "{path} is tracked as a symlink but is a directory here"
                     ));
@@ -848,14 +944,16 @@ fn snapshot_with(path: &Path, git: &mut Git) -> Result<Snapshot, String> {
             submodules,
             has_submodules: true,
         },
+        head_gitlinks,
         children,
     })
 }
 
-/// The canonical top level and Git directories of the repository containing
-/// `path`. A linked worktree has a different Git directory from its common
-/// directory; the common directory owns the submodule module store.
-fn roots(path: &Path, git: &mut Git) -> Result<Roots, String> {
+/// The canonical top level, Git directories and `HEAD^{tree}` hash of the
+/// repository containing `path`, in one `git rev-parse` call. A linked
+/// worktree has a different Git directory from its common directory; the
+/// common directory owns the submodule module store.
+fn roots_and_tree(path: &Path, git: &mut Git) -> Result<(Roots, String), String> {
     let output = git.run(
         path,
         &[
@@ -864,17 +962,24 @@ fn roots(path: &Path, git: &mut Git) -> Result<Roots, String> {
             "--show-toplevel",
             "--git-dir",
             "--git-common-dir",
+            "--verify",
+            "HEAD^{tree}",
         ],
         None,
     )?;
     let text = utf8(output)?;
     let mut lines = text.lines();
-    let (Some(top), Some(git_dir), Some(common)) = (lines.next(), lines.next(), lines.next())
+    let (Some(top), Some(git_dir), Some(common), Some(tree)) =
+        (lines.next(), lines.next(), lines.next(), lines.next())
     else {
         return Err("git printed unexpected repository paths".to_owned());
     };
     if lines.next().is_some() {
         return Err("git printed unexpected repository paths".to_owned());
+    }
+    let tree = tree.trim().to_owned();
+    if tree.is_empty() {
+        return Err("git printed no tree for HEAD".to_owned());
     }
     let resolve = |name: &str| {
         fs::canonicalize(name.trim())
@@ -883,21 +988,17 @@ fn roots(path: &Path, git: &mut Git) -> Result<Roots, String> {
     let top = resolve(top)?;
     let git_dir = resolve(git_dir)?;
     let common = resolve(common)?;
-    Ok(Roots {
-        linked: git_dir != common,
-        top,
-        common,
-    })
+    Ok((
+        Roots {
+            linked: git_dir != common,
+            top,
+            common,
+        },
+        tree,
+    ))
 }
 
-/// Every gitlink the index and `HEAD` declare, by path and committed id.
-/// Each declared path must be the same regular cached entry at stage 0 in
-/// both: a differing id, an extra stage, an unmerged entry, assume-unchanged,
-/// skip-worktree or sparse exclusion refuses the whole checkout.
-fn declared_gitlinks(
-    index: &[String],
-    listing: &[String],
-) -> Result<BTreeMap<String, String>, String> {
+fn parse_head_gitlinks(listing: &[String]) -> Result<BTreeMap<String, String>, String> {
     let mut head = BTreeMap::new();
     for entry in listing {
         let (meta, path) = entry
@@ -917,6 +1018,26 @@ fn declared_gitlinks(
             return Err(format!("git listed {path} more than once"));
         }
     }
+    Ok(head)
+}
+
+/// Every gitlink the index and `HEAD` declare, by path and committed id.
+/// Each declared path must be the same regular cached entry at stage 0 in
+/// both: a differing id, an extra stage, an unmerged entry, assume-unchanged,
+/// skip-worktree or sparse exclusion refuses the whole checkout.
+#[cfg(test)]
+fn declared_gitlinks(
+    index: &[String],
+    listing: &[String],
+) -> Result<BTreeMap<String, String>, String> {
+    let head = parse_head_gitlinks(listing)?;
+    declared_gitlinks_with_head(index, &head)
+}
+
+fn declared_gitlinks_with_head(
+    index: &[String],
+    head: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, String> {
     let mut committed = BTreeMap::new();
     for entry in parse_index(index)? {
         if entry.mode != GITLINK_MODE {
@@ -944,13 +1065,13 @@ fn declared_gitlinks(
             return Err(format!("git listed {} more than once", entry.path));
         }
     }
-    if head != committed {
+    if *head != committed {
         return Err("the index and HEAD disagree about their submodules".to_owned());
     }
     if head.len() > MAX_SUBMODULES {
         return Err(format!("more than {MAX_SUBMODULES} submodules"));
     }
-    Ok(head)
+    Ok(head.clone())
 }
 
 /// One index entry from `git ls-files -z -v --stage`.
@@ -4362,5 +4483,122 @@ mod tests {
         assert_eq!(mtime_of(&vite), vite_before);
         assert!(mtime_of(&lib) > origin.anchor_ns);
         assert_eq!(run_cargo_in_slot(&second, &slot, true), "v1-rebuilt");
+    }
+
+    /// Regression (oxide#534): `Gate::finish` caches `HEAD` gitlinks keyed by
+    /// `before.tree`; when `HEAD` moves during Cargo, the cache is invalidated
+    /// and the new `HEAD` tree (and any changed files) are recorded accurately.
+    #[test]
+    fn finish_invalidates_cached_head_gitlinks_when_head_changes() {
+        let root = Fixture::new("finish-head-invalidation");
+        let repo = root.0.join("repo");
+        fs::create_dir_all(repo.join("src")).expect("create repo");
+        fs::write(repo.join("src/lib.rs"), "pub fn v() -> u32 { 1 }\n").expect("write lib");
+        git_in(&repo, &["init", "-b", "main"]);
+        git_in(&repo, &["config", "user.email", "test@example.com"]);
+        git_in(&repo, &["config", "user.name", "Test"]);
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-m", "initial"]);
+
+        let origin = record(&repo);
+        let before_tree = origin.content.tree.clone();
+        let slot = root.0.join("slot");
+        let gate = prepare(
+            &repo,
+            &slot,
+            &Prior::Known(Built::Content(origin)),
+            &Resolution::default(),
+        )
+        .expect("prepare same-checkout gate");
+
+        // Advance HEAD while Cargo would be running.
+        fs::write(repo.join("src/lib.rs"), "pub fn v() -> u32 { 2 }\n").expect("edit lib");
+        git_in(&repo, &["add", "src/lib.rs"]);
+        git_in(&repo, &["commit", "-m", "advance head"]);
+
+        let Built::Content(after) = gate.finish(&repo).expect("finish records new origin") else {
+            panic!("expected content origin");
+        };
+        assert_ne!(
+            after.content.tree, before_tree,
+            "finish must observe the new HEAD tree"
+        );
+        assert!(
+            after.uncertain.contains("src/lib.rs"),
+            "file changed while Cargo ran must enter uncertain"
+        );
+    }
+
+    /// Regression (oxide#534): after a warm same-checkout run with parallel
+    /// `prepare` and cached-head `finish`, both a back-dated same-checkout edit
+    /// and a subsequent checkout switch still refresh mtimes and rebuild.
+    #[test]
+    fn backdated_edit_and_checkout_change_after_warm_same_checkout_run() {
+        if !crate::cargo_layout::support::toolchain_installed() {
+            eprintln!("skipped: Cargo 1.100.0 is not installed");
+            return;
+        }
+        let root = Fixture::new("warm-backdated-and-switch");
+        let (first, second) = mixed_repo_checkouts(&root.0, &[]);
+        let slot = root.0.join("slot");
+
+        // Cold build + warm same-checkout no-change cycle.
+        assert_eq!(run_cargo_in_slot(&first, &slot, false), "v1");
+        let origin1 = record(&first);
+        let warm_gate = prepare(
+            &first,
+            &slot,
+            &Prior::Known(Built::Content(origin1)),
+            &Resolution::default(),
+        )
+        .expect("warm same-checkout prepare");
+        assert!(!warm_gate.cross);
+        assert_eq!(warm_gate.refreshed, 0);
+        assert_eq!(run_cargo_in_slot(&first, &slot, false), "v1");
+        let Built::Content(origin2) = warm_gate.finish(&first).expect("warm finish") else {
+            panic!("expected content origin");
+        };
+
+        // 1. Back-dated edit in the same checkout must be refreshed and rebuilt.
+        let first_lib = first.join("src/lib.rs");
+        fs::write(
+            &first_lib,
+            "pub fn val() -> &'static str { \"backdated\" }\n",
+        )
+        .expect("write backdated edit");
+        set_old_mtime(&first_lib);
+        let edit_gate = prepare(
+            &first,
+            &slot,
+            &Prior::Known(Built::Content(origin2.clone())),
+            &Resolution::default(),
+        )
+        .expect("backdated edit prepare");
+        assert!(!edit_gate.cross);
+        assert!(edit_gate.refreshed >= 1);
+        assert!(mtime_of(&first_lib) > origin2.anchor_ns);
+        assert_eq!(run_cargo_in_slot(&first, &slot, false), "backdated");
+        let Built::Content(origin3) = edit_gate.finish(&first).expect("edit finish") else {
+            panic!("expected content origin");
+        };
+
+        // 2. Switching to a second checkout with old mtimes must refresh and rebuild.
+        let second_lib = second.join("src/lib.rs");
+        fs::write(
+            &second_lib,
+            "pub fn val() -> &'static str { \"switched\" }\n",
+        )
+        .expect("write second checkout");
+        set_old_mtime(&second_lib);
+        let switch_gate = prepare(
+            &second,
+            &slot,
+            &Prior::Known(Built::Content(origin3.clone())),
+            &Resolution::default(),
+        )
+        .expect("checkout switch prepare");
+        assert!(switch_gate.cross);
+        assert!(mtime_of(&second_lib) > origin3.anchor_ns);
+        assert_eq!(run_cargo_in_slot(&second, &slot, false), "switched");
     }
 }

@@ -32,11 +32,16 @@ use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Units unused for at least seven days become eligible for pruning.
 pub(crate) const STALE_UNIT_MAX_AGE: Duration = Duration::from_hours(168);
+/// Window during which a warm check-only command (`check`/`clippy`, which
+/// cannot emit superseded executables) skips redundant pre/post prune walks
+/// when the slot's last complete activity record is fresh and no unit is near
+/// `STALE_UNIT_MAX_AGE`.
+const PRUNE_RECHECK_INTERVAL: Duration = Duration::from_hours(1);
 /// Pre-Cargo arming deadline; keeps slot preparation bounded.
 const PRE_ARM_MAX_ELAPSED: Duration = Duration::from_millis(200);
 /// Post-Cargo pruning deadline; keeps slot release bounded.
@@ -67,10 +72,13 @@ const UNIT_TEMP_MAX_AGE: Duration = Duration::from_hours(1);
 const UNIT_ORPHAN_CLEANUP_MAX: usize = 8;
 
 /// Pre-Cargo state carried through a leased build so closeout knows when the
-/// build started and which layout-v2 units had `atime < mtime` armed.
+/// build started, which layout-v2 units had `atime < mtime` armed, and each
+/// unit's pre-arm `atime` (preserving use evidence from earlier skipped passes
+/// before re-arming resets `atime` to `mtime - 1s`).
 pub(crate) struct Session {
     pub(crate) build_started: SystemTime,
     pub(crate) armed_units: BTreeSet<String>,
+    pub(crate) pre_arm_atime_ms: BTreeMap<String, u64>,
 }
 
 /// Summary of one post-build pruning pass.
@@ -121,32 +129,91 @@ impl Limits {
 /// layout-v2 unit's primary fingerprint file has `atime < mtime` without
 /// altering `mtime`. Returns `None` when the slot is fresh, unheld, on a
 /// `noatime` filesystem, or lacks an active admission window.
-pub(crate) fn prepare(lease: &Lease) -> Option<Session> {
+pub(crate) fn prepare(
+    lease: &Lease,
+    control_dir: &Path,
+    may_produce_executables: bool,
+) -> Option<Session> {
     if !lease.reused || !lease.has_exclusive_hold() {
+        return None;
+    }
+    if !may_produce_executables && can_skip_recent_check_prune(lease, control_dir) {
         return None;
     }
     let max_elapsed = crate::budget::clamp(PRE_ARM_MAX_ELAPSED);
     if max_elapsed.is_zero() {
         return None;
     }
-    prepare_with(&lease.build_dir, Limits::production(max_elapsed))
+    prepare_inner(
+        &lease.build_dir,
+        Some((lease, control_dir)),
+        Limits::production(max_elapsed),
+    )
+}
+
+/// Whether a warm check-only command can safely skip `cargo_prune`'s pre/post
+/// walks. Exact invalidation rule: the slot's v1 `units/<slot_id>.json` must
+/// match `(store_id, slot_id, incarnation)`, its sibling `<slot_id>.complete`
+/// stamp must match `(store_id, incarnation, updated_ms)`, `updated_ms` must
+/// be within `PRUNE_RECHECK_INTERVAL` (and not in the future), and no recorded
+/// unit may be at or beyond `STALE_UNIT_MAX_AGE`.
+fn can_skip_recent_check_prune(lease: &Lease, control_dir: &Path) -> bool {
+    let now_ms = system_time_ms(SystemTime::now());
+    let euid = crate::process::effective_uid();
+    let units_dir = control_dir.join(UNITS_DIR);
+    let Some(doc) = read_activity_file(&units_dir, lease, euid) else {
+        return false;
+    };
+    if !has_matching_complete_stamp(&units_dir, lease, doc.updated_ms, euid) {
+        return false;
+    }
+    let recheck_ms = u64::try_from(PRUNE_RECHECK_INTERVAL.as_millis()).unwrap_or(u64::MAX);
+    let max_age_ms = u64::try_from(STALE_UNIT_MAX_AGE.as_millis()).unwrap_or(u64::MAX);
+    if doc.updated_ms > now_ms || now_ms - doc.updated_ms >= recheck_ms {
+        return false;
+    }
+    doc.units
+        .values()
+        .all(|entry| entry.last_active_ms <= now_ms && now_ms - entry.last_active_ms < max_age_ms)
 }
 
 /// Inner pre-Cargo arming entry point, shared with regression tests.
+#[cfg(test)]
 pub(crate) fn prepare_with(build_dir: &Path, limits: Limits) -> Option<Session> {
+    prepare_inner(build_dir, None, limits)
+}
+
+struct PendingArm {
+    member_rel: String,
+    pkg_cstr: CString,
+    meta_cstr: CString,
+    unit_key: String,
+    observed_mtime_ms: u64,
+    observed_atime_ms: u64,
+    targets: Vec<(CString, SystemTime)>,
+}
+
+fn prepare_inner(
+    build_dir: &Path,
+    persist_to: Option<(&Lease, &Path)>,
+    limits: Limits,
+) -> Option<Session> {
     let slot_dir = build_dir.parent()?;
     if !supports_atime(slot_dir) {
         return None;
     }
     let build_started = SystemTime::now();
     let mut armed_units = BTreeSet::new();
+    let mut pre_arm_atime_ms = BTreeMap::new();
     let euid = crate::process::effective_uid();
     let Some((build_fd, build_dev)) = open_verified_dir(build_dir, euid) else {
         return Some(Session {
             build_started,
             armed_units,
+            pre_arm_atime_ms,
         });
     };
+    let mut pending_arms = Vec::new();
     let mut budget = WalkBudget::new(limits);
     for (member_rel, member_build_fd) in
         profile_v2_build_dirs(build_dir, &build_fd, build_dev, euid, &mut budget)
@@ -191,13 +258,92 @@ pub(crate) fn prepare_with(build_dir: &Path, limits: Limits) -> Option<Session> 
                     build_dev,
                     euid,
                     &mut budget,
-                    true,
+                    false,
                     SystemTime::UNIX_EPOCH,
                 ) else {
                     continue;
                 };
-                if inspected.all_primary_armed {
-                    armed_units.insert(format!("{member_rel}/{pkg_str}/{meta_str}"));
+                let unit_key = format!("{member_rel}/{pkg_str}/{meta_str}");
+                let observed_mtime_ms = system_time_ms(inspected.max_mtime);
+                let latest_access_ms = system_time_ms(inspected.max_atime);
+                if latest_access_ms > 0 {
+                    pre_arm_atime_ms.insert(unit_key.clone(), latest_access_ms);
+                }
+                if !inspected.all_primary_armed {
+                    continue;
+                }
+                if inspected.unarmed_targets.is_empty() {
+                    armed_units.insert(unit_key);
+                } else {
+                    pending_arms.push(PendingArm {
+                        member_rel: member_rel.clone(),
+                        pkg_cstr: pkg_cstr.clone(),
+                        meta_cstr,
+                        unit_key,
+                        observed_mtime_ms,
+                        observed_atime_ms: latest_access_ms,
+                        targets: inspected.unarmed_targets,
+                    });
+                }
+            }
+        }
+    }
+    if !pending_arms.is_empty() {
+        // Persist any newer pre-arm `atime` readings to `units/<slot_id>.json`
+        // BEFORE resetting `atime` to `mtime - 1 s`, so a failed, interrupted
+        // or budgeted build cannot destroy use evidence left by earlier skipped
+        // commands. If persisting fails, leave those fingerprints unarmed.
+        let persisted = match persist_to {
+            Some((lease, control_dir)) => {
+                persist_pre_arm_activity(lease, control_dir, &pending_arms, euid).is_ok()
+            }
+            None => true,
+        };
+        if persisted {
+            // Re-arm only the exact targets that had `atime >= mtime`, without
+            // re-inspecting unit trees, re-charging the entry budget, or
+            // letting the persist write eat into the arming time budget.
+            let arm_started = Instant::now();
+            for pending in pending_arms {
+                if arm_started.elapsed() >= limits.max_elapsed {
+                    break;
+                }
+                let Some(member_fd) = open_relative_verified_dir(
+                    &build_fd,
+                    Path::new(&pending.member_rel),
+                    build_dev,
+                    euid,
+                ) else {
+                    continue;
+                };
+                let Some(member_build_fd) =
+                    open_child_verified_dir(&member_fd, c"build", build_dev, euid)
+                else {
+                    continue;
+                };
+                let Some(pkg_fd) =
+                    open_child_verified_dir(&member_build_fd, &pending.pkg_cstr, build_dev, euid)
+                else {
+                    continue;
+                };
+                let Some(meta_fd) =
+                    open_child_verified_dir(&pkg_fd, &pending.meta_cstr, build_dev, euid)
+                else {
+                    continue;
+                };
+                let Some(fp_fd) =
+                    open_child_verified_dir(&meta_fd, c"fingerprint", build_dev, euid)
+                else {
+                    continue;
+                };
+                let mut ok = true;
+                for (name, mtime) in pending.targets {
+                    if !arm_one_file(&fp_fd, &name, mtime) {
+                        ok = false;
+                    }
+                }
+                if ok {
+                    armed_units.insert(pending.unit_key);
                 }
             }
         }
@@ -205,7 +351,74 @@ pub(crate) fn prepare_with(build_dir: &Path, limits: Limits) -> Option<Session> 
     Some(Session {
         build_started,
         armed_units,
+        pre_arm_atime_ms,
     })
+}
+
+/// Merge pre-arm `atime` observations into `units/<slot_id>.json` before
+/// re-arming fingerprints, preserving `updated_ms` and leaving the completion
+/// stamp untouched so this pre-build write never counts as a complete pass.
+fn persist_pre_arm_activity(
+    lease: &Lease,
+    control_dir: &Path,
+    pending_arms: &[PendingArm],
+    euid: u32,
+) -> io::Result<()> {
+    let units_dir = control_dir.join(UNITS_DIR);
+    let mut doc = read_activity_file(&units_dir, lease, euid).unwrap_or_else(|| UnitActivityFile {
+        version: UNIT_RECORD_VERSION,
+        store_id: lease.store_id.clone(),
+        slot_id: lease.slot_id.clone(),
+        incarnation: lease.incarnation.clone(),
+        updated_ms: 0,
+        units: BTreeMap::new(),
+    });
+    let mut changed = false;
+    for item in pending_arms {
+        if item.observed_atime_ms == 0 {
+            continue;
+        }
+        match doc.units.get_mut(&item.unit_key) {
+            Some(entry) if item.observed_mtime_ms >= entry.observed_mtime_ms => {
+                let merged = entry
+                    .last_active_ms
+                    .max(item.observed_mtime_ms)
+                    .max(item.observed_atime_ms);
+                if merged > entry.last_active_ms || item.observed_mtime_ms > entry.observed_mtime_ms
+                {
+                    entry.last_active_ms = merged;
+                    entry.observed_mtime_ms = item.observed_mtime_ms;
+                    changed = true;
+                }
+            }
+            _ if item.observed_atime_ms > item.observed_mtime_ms => {
+                doc.units.insert(
+                    item.unit_key.clone(),
+                    UnitActivityEntry {
+                        last_active_ms: item.observed_atime_ms,
+                        observed_mtime_ms: item.observed_mtime_ms,
+                    },
+                );
+                changed = true;
+            }
+            _ => {}
+        }
+    }
+    if !changed {
+        return Ok(());
+    }
+    while doc.units.len() > MAX_UNIT_RECORDS_PER_SLOT {
+        let Some(oldest_key) = doc
+            .units
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_active_ms)
+            .map(|(key, _)| key.clone())
+        else {
+            break;
+        };
+        doc.units.remove(&oldest_key);
+    }
+    write_activity_file(&units_dir, lease, &doc)
 }
 
 /// Prune stale layout-v2 units after Cargo's writer group has closed cleanly,
@@ -252,8 +465,14 @@ pub(crate) fn finish_with(
     // Warm builds require a pre-Cargo session proving `atime` works on this
     // mount. Cold builds never delete anything and only record/arm units when
     // `atime` is supported on the slot's filesystem.
-    let (build_started, armed_units, allow_delete) = match (lease.reused, session) {
-        (true, Some(session)) => (session.build_started, session.armed_units, true),
+    let (build_started, armed_units, pre_arm_atime_ms, allow_delete) = match (lease.reused, session)
+    {
+        (true, Some(session)) => (
+            session.build_started,
+            session.armed_units,
+            session.pre_arm_atime_ms,
+            true,
+        ),
         (true, None) => return PruneReport::default(),
         (false, _) => {
             let Some(slot_dir) = lease.build_dir.parent() else {
@@ -262,7 +481,7 @@ pub(crate) fn finish_with(
             if !supports_atime(slot_dir) {
                 return PruneReport::default();
             }
-            (SystemTime::now(), BTreeSet::new(), false)
+            (SystemTime::now(), BTreeSet::new(), BTreeMap::new(), false)
         }
     };
     let euid = crate::process::effective_uid();
@@ -369,7 +588,8 @@ pub(crate) fn finish_with(
 
                 let observed_mtime_ms = system_time_ms(inspected.max_mtime);
                 let latest_access_ms = system_time_ms(inspected.max_atime);
-                let disk_latest_ms = observed_mtime_ms.max(latest_access_ms);
+                let pre_arm_ms = pre_arm_atime_ms.get(&unit_key).copied().unwrap_or(0);
+                let disk_latest_ms = observed_mtime_ms.max(latest_access_ms).max(pre_arm_ms);
 
                 if !allow_delete || inspected.touched_since_cutoff {
                     if let Some((stem, candidate)) = candidate {
@@ -521,7 +741,13 @@ pub(crate) fn finish_with(
             updated_ms: now_ms,
             units: updated,
         };
-        let _ = write_activity_file(&units_dir, lease, &doc);
+        if write_activity_file(&units_dir, lease, &doc).is_ok() {
+            if report.stopped_by_bound {
+                remove_complete_stamp(&units_dir, lease);
+            } else {
+                let _ = write_complete_stamp(&units_dir, lease, now_ms);
+            }
+        }
     }
 
     report
@@ -641,6 +867,9 @@ struct UnitInspect {
     fp_fd: SafeDir,
     subdirs: Vec<CString>,
     arm_targets: Vec<(CString, SystemTime)>,
+    /// Subset of `arm_targets` whose observed `atime >= mtime` and therefore
+    /// actually require an `arm_one_file` call before Cargo starts.
+    unarmed_targets: Vec<(CString, SystemTime)>,
     all_primary_armed: bool,
     max_mtime: SystemTime,
     max_atime: SystemTime,
@@ -830,12 +1059,16 @@ fn inspect_v2_unit(
         all_primary_armed = false;
     }
     let mut arm_targets = Vec::with_capacity(targets.len());
+    let mut unarmed_targets = Vec::new();
     for (name, mtime, atime) in targets {
         if arm_now {
             if atime >= mtime && !arm_one_file(&fp_fd, &name, mtime) {
                 all_primary_armed = false;
             }
         } else {
+            if atime >= mtime {
+                unarmed_targets.push((name.clone(), mtime));
+            }
             arm_targets.push((name, mtime));
         }
     }
@@ -845,6 +1078,7 @@ fn inspect_v2_unit(
         fp_fd,
         subdirs,
         arm_targets,
+        unarmed_targets,
         all_primary_armed,
         max_mtime,
         max_atime: latest_access,
@@ -1024,6 +1258,74 @@ struct UnitActivityFile {
     incarnation: String,
     updated_ms: u64,
     units: BTreeMap<String, UnitActivityEntry>,
+}
+
+const MAX_COMPLETE_STAMP_BYTES: u64 = 512;
+
+fn complete_stamp_path(units_dir: &Path, lease: &Lease) -> PathBuf {
+    units_dir.join(format!("{}.complete", lease.slot_id))
+}
+
+fn complete_stamp_body(lease: &Lease, updated_ms: u64) -> String {
+    format!("{}\n{}\n{updated_ms}\n", lease.store_id, lease.incarnation)
+}
+
+fn has_matching_complete_stamp(
+    units_dir: &Path,
+    lease: &Lease,
+    updated_ms: u64,
+    euid: u32,
+) -> bool {
+    use std::io::Read as _;
+
+    let path = complete_stamp_path(units_dir, lease);
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)
+    else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file()
+        || meta.uid() != euid
+        || meta.mode() & 0o077 != 0
+        || meta.len() > MAX_COMPLETE_STAMP_BYTES
+    {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_COMPLETE_STAMP_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > MAX_COMPLETE_STAMP_BYTES
+    {
+        return false;
+    }
+    bytes == complete_stamp_body(lease, updated_ms).as_bytes()
+}
+
+fn write_complete_stamp(units_dir: &Path, lease: &Lease, updated_ms: u64) -> io::Result<()> {
+    let body = complete_stamp_body(lease, updated_ms);
+    let tmp_name = format!(".{}.complete.tmp.{}", lease.slot_id, std::process::id());
+    let tmp_path = units_dir.join(&tmp_name);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&tmp_path)?;
+    file.write_all(body.as_bytes())?;
+    drop(file);
+    fs::rename(&tmp_path, complete_stamp_path(units_dir, lease))
+}
+
+fn remove_complete_stamp(units_dir: &Path, lease: &Lease) {
+    let _ = fs::remove_file(complete_stamp_path(units_dir, lease));
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -1421,11 +1723,14 @@ pub(crate) mod seam {
         STATE.with(|state| state.borrow().active)
     }
 
-    /// Records the atime Oxide armed on one fingerprint file.
+    /// Records the atime Oxide armed on one fingerprint file, clearing any
+    /// earlier simulated read just as `futimens(atime = mtime - 1 s)` does on
+    /// a real filesystem.
     pub(super) fn note_armed(dev: u64, ino: u64, at: SystemTime) {
         STATE.with(|state| {
             let mut state = state.borrow_mut();
             if state.active {
+                state.reads.remove(&(dev, ino));
                 state.armed.insert((dev, ino), at);
             }
         });
@@ -1439,11 +1744,14 @@ pub(crate) mod seam {
                 return None;
             }
             let key = (dev, ino);
+            // An armed timestamp is always `mtime - 1s`; if a test later
+            // backdates `mtime` on disk, ignore the older armed entry rather
+            // than reporting a simulated atime newer than the backdated mtime.
             Some(
                 state
                     .reads
                     .get(&key)
-                    .or_else(|| state.armed.get(&key))
+                    .or_else(|| state.armed.get(&key).filter(|&&at| at < mtime))
                     .copied()
                     .unwrap_or(mtime),
             )
@@ -2189,7 +2497,7 @@ mod tests {
         );
         backdate_tree(&stale, old, old);
 
-        let session = prepare(&held);
+        let session = prepare(&held, store.control(), true);
         assert!(session.is_some());
 
         // Failed build: never prunes.
@@ -2328,6 +2636,315 @@ mod tests {
         assert_eq!(report3.pruned_units, 0);
         assert!(report3.stopped_by_bound);
         assert_eq!([&u1, &u2, &u3].iter().filter(|u| u.exists()).count(), 2);
+
+        store.release(held, None).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn check_prune_skip_invalidates_on_age_expiry_incomplete_or_build_command() {
+        let _seam = seam::scope();
+        let (root, store, key) = private_lease_fixture();
+        let held = warm_lease(&store, &key);
+        let _ = write_unit(&held.build_dir, "debug", "pkg", "0123456789abcdef", b"a");
+        let _ = finish_with(&held, store.control(), None, test_limits());
+        let units_dir = store.control().join(UNITS_DIR);
+        let euid = crate::process::effective_uid();
+        // Record a complete activity file for the warm slot.
+        let session = prepare_with(&held.build_dir, test_limits());
+        let report = finish_with(&held, store.control(), session, test_limits());
+        assert!(!report.stopped_by_bound);
+
+        // Fresh complete activity record: check-only skips, executable-producing runs.
+        assert!(
+            prepare(&held, store.control(), false).is_none(),
+            "recent complete check-only pass should skip prune"
+        );
+        assert!(
+            prepare(&held, store.control(), true).is_some(),
+            "build/test/run must still run prune for superseded executables"
+        );
+
+        let base = read_activity_file(&units_dir, &held, euid).expect("activity file");
+        assert!(has_matching_complete_stamp(
+            &units_dir,
+            &held,
+            base.updated_ms,
+            euid
+        ));
+
+        // Invalidation 1: updated_ms older than PRUNE_RECHECK_INTERVAL (even
+        // with a matching completion stamp).
+        let stale_ms = base
+            .updated_ms
+            .saturating_sub(u64::try_from(PRUNE_RECHECK_INTERVAL.as_millis()).unwrap() + 1);
+        let mut stale_update = UnitActivityFile {
+            updated_ms: stale_ms,
+            ..read_activity_file(&units_dir, &held, euid).unwrap()
+        };
+        write_activity_file(&units_dir, &held, &stale_update).unwrap();
+        write_complete_stamp(&units_dir, &held, stale_ms).unwrap();
+        assert!(
+            prepare(&held, store.control(), false).is_some(),
+            "expired recheck window must invalidate skip"
+        );
+
+        // Invalidation 2: updated_ms in the future (clock skew).
+        let future_ms = base.updated_ms.saturating_add(60_000);
+        stale_update.updated_ms = future_ms;
+        write_activity_file(&units_dir, &held, &stale_update).unwrap();
+        write_complete_stamp(&units_dir, &held, future_ms).unwrap();
+        assert!(
+            prepare(&held, store.control(), false).is_some(),
+            "future updated_ms must invalidate skip"
+        );
+
+        // Invalidation 3: a recorded unit reached STALE_UNIT_MAX_AGE.
+        let mut aged_unit = read_activity_file(&units_dir, &held, euid).unwrap();
+        aged_unit.updated_ms = base.updated_ms;
+        for entry in aged_unit.units.values_mut() {
+            entry.last_active_ms = base
+                .updated_ms
+                .saturating_sub(u64::try_from(STALE_UNIT_MAX_AGE.as_millis()).unwrap() + 1);
+        }
+        write_activity_file(&units_dir, &held, &aged_unit).unwrap();
+        write_complete_stamp(&units_dir, &held, base.updated_ms).unwrap();
+        assert!(
+            prepare(&held, store.control(), false).is_some(),
+            "unit at STALE_UNIT_MAX_AGE must invalidate skip"
+        );
+
+        // Invalidation 4: prior pass hit a bound (completion stamp absent).
+        let mut fresh_again = read_activity_file(&units_dir, &held, euid).unwrap();
+        fresh_again.updated_ms = base.updated_ms;
+        for entry in fresh_again.units.values_mut() {
+            entry.last_active_ms = base.updated_ms;
+        }
+        write_activity_file(&units_dir, &held, &fresh_again).unwrap();
+        remove_complete_stamp(&units_dir, &held);
+        assert!(
+            prepare(&held, store.control(), false).is_some(),
+            "missing completion stamp must invalidate skip"
+        );
+
+        // Invalidation 5: older binary rewrote units/<slot_id>.json with a new
+        // updated_ms that no longer matches the completion stamp.
+        write_complete_stamp(&units_dir, &held, base.updated_ms.saturating_sub(1)).unwrap();
+        assert!(
+            prepare(&held, store.control(), false).is_some(),
+            "mismatched completion stamp updated_ms must invalidate skip"
+        );
+
+        // Invalidation 6: incarnation mismatch.
+        let mut wrong_incarnation = read_activity_file(&units_dir, &held, euid).unwrap();
+        wrong_incarnation.incarnation = "other-incarnation".to_owned();
+        write_activity_file(&units_dir, &held, &wrong_incarnation).unwrap();
+        write_complete_stamp(&units_dir, &held, base.updated_ms).unwrap();
+        assert!(
+            prepare(&held, store.control(), false).is_some(),
+            "mismatched incarnation must invalidate skip"
+        );
+
+        store.release(held, None).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Regression (oxide#534 review): a unit read only by a skipped check/clippy
+    /// leaves `atime` as its only evidence of use. When a later full pass
+    /// re-arms fingerprints before Cargo runs and does not read that unit, the
+    /// pre-arm `atime` must be carried into `finish` so the unit is not pruned.
+    #[test]
+    fn unit_read_during_skipped_check_is_preserved_across_later_full_pass() {
+        let _seam = seam::scope();
+        let (root, store, key) = private_lease_fixture();
+        let held = warm_lease(&store, &key);
+        let used_by_skip = write_unit(
+            &held.build_dir,
+            "debug",
+            "clippy_only",
+            "0123456789abcdef",
+            b"u",
+        );
+        let truly_stale = write_unit(
+            &held.build_dir,
+            "debug",
+            "unused_pkg",
+            "fedcba9876543210",
+            b"s",
+        );
+
+        // Initial complete pass records both units and stamps completion.
+        let session = prepare_with(&held.build_dir, test_limits());
+        let report = finish_with(&held, store.control(), session, test_limits());
+        assert!(!report.stopped_by_bound);
+        assert!(
+            prepare(&held, store.control(), false).is_none(),
+            "warm check-only pass skips right after a complete pass"
+        );
+
+        // Age both units and their recorded activity to 8 days ago, then
+        // simulate a skipped command reading only the primary fingerprint file
+        // (`lib-clippy_only`, the file arming resets) 2 days ago.
+        let eight_days_ago = SystemTime::now() - Duration::from_hours(192);
+        let two_days_ago = SystemTime::now() - Duration::from_hours(48);
+        backdate_tree(&used_by_skip, eight_days_ago, eight_days_ago);
+        backdate_tree(&truly_stale, eight_days_ago, eight_days_ago);
+        seam::simulate_read(
+            &used_by_skip.join("fingerprint/lib-clippy_only"),
+            two_days_ago,
+        );
+        seam::simulate_read(
+            &truly_stale.join("fingerprint/lib-unused_pkg"),
+            eight_days_ago,
+        );
+
+        let units_dir = store.control().join(UNITS_DIR);
+        let euid = crate::process::effective_uid();
+        let mut aged = read_activity_file(&units_dir, &held, euid).expect("activity file");
+        let eight_days_ms = system_time_ms(eight_days_ago);
+        for entry in aged.units.values_mut() {
+            entry.last_active_ms = eight_days_ms;
+            entry.observed_mtime_ms = eight_days_ms;
+        }
+        write_activity_file(&units_dir, &held, &aged).unwrap();
+
+        // A later full pass runs without reading either unit during Cargo.
+        let full_session = prepare_with(&held.build_dir, test_limits()).expect("full session");
+        let full_report = finish_with(&held, store.control(), Some(full_session), test_limits());
+
+        assert_eq!(
+            full_report.pruned_units, 1,
+            "only the truly unused unit should be pruned"
+        );
+        assert!(
+            used_by_skip.exists(),
+            "unit read 2 days ago by a skipped command must not be pruned"
+        );
+        assert!(
+            !truly_stale.exists(),
+            "unit untouched for 8 days must still be pruned"
+        );
+        let updated = read_activity_file(&units_dir, &held, euid).expect("updated activity");
+        let kept = updated
+            .units
+            .get("debug/clippy_only/0123456789abcdef")
+            .expect("kept unit recorded");
+        assert!(
+            kept.last_active_ms >= system_time_ms(two_days_ago).saturating_sub(2_000),
+            "recorded last_active_ms must preserve the skipped command's 2-day-ago read"
+        );
+
+        store.release(held, None).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Regression (oxide#534 review 2): a unit read only by a skipped
+    /// `check`/`clippy` must survive even when the next full pass re-arms
+    /// fingerprints and then fails (`finish(.., false)`), because `prepare`
+    /// persists pre-arm `atime` evidence before resetting `atime` to `mtime - 1 s`.
+    #[test]
+    fn unit_read_during_skipped_check_survives_failed_full_pass() {
+        let _seam = seam::scope();
+        let (root, store, key) = private_lease_fixture();
+        let held = warm_lease(&store, &key);
+        let used_by_skip = write_unit(
+            &held.build_dir,
+            "debug",
+            "clippy_only",
+            "0123456789abcdef",
+            b"u",
+        );
+        let truly_stale = write_unit(
+            &held.build_dir,
+            "debug",
+            "unused_pkg",
+            "fedcba9876543210",
+            b"s",
+        );
+
+        let initial = prepare_with(&held.build_dir, test_limits());
+        let report = finish_with(&held, store.control(), initial, test_limits());
+        assert!(!report.stopped_by_bound);
+        assert!(prepare(&held, store.control(), false).is_none());
+
+        // Age both units and their recorded activity to 8 days ago, then
+        // simulate a skipped command reading only the primary fingerprint file
+        // (`lib-clippy_only`, the file arming resets) 2 days ago.
+        let eight_days_ago = SystemTime::now() - Duration::from_hours(192);
+        let two_days_ago = SystemTime::now() - Duration::from_hours(48);
+        backdate_tree(&used_by_skip, eight_days_ago, eight_days_ago);
+        backdate_tree(&truly_stale, eight_days_ago, eight_days_ago);
+        seam::simulate_read(
+            &used_by_skip.join("fingerprint/lib-clippy_only"),
+            two_days_ago,
+        );
+        seam::simulate_read(
+            &truly_stale.join("fingerprint/lib-unused_pkg"),
+            eight_days_ago,
+        );
+        let units_dir = store.control().join(UNITS_DIR);
+        let euid = crate::process::effective_uid();
+        let mut aged = read_activity_file(&units_dir, &held, euid).expect("activity file");
+        let eight_days_ms = system_time_ms(eight_days_ago);
+        for entry in aged.units.values_mut() {
+            entry.last_active_ms = eight_days_ms;
+            entry.observed_mtime_ms = eight_days_ms;
+        }
+        write_activity_file(&units_dir, &held, &aged).unwrap();
+
+        // Full pass 1: `prepare` persists pre-arm atime then arms, and the
+        // build fails (`finish(.., false)`).
+        let failed_session = prepare(&held, store.control(), true).expect("full prepare");
+        let failed_report = finish(&held, store.control(), Some(failed_session), false);
+        assert_eq!(failed_report.pruned_units, 0);
+
+        // Full pass 2: succeeds without reading either unit. `used_by_skip`
+        // must still be kept via the persisted pre-arm evidence, while
+        // `truly_stale` is pruned.
+        let next_session = prepare(&held, store.control(), true).expect("second full prepare");
+        let next_report = finish(&held, store.control(), Some(next_session), true);
+        assert_eq!(
+            next_report.pruned_units, 1,
+            "only the truly unused unit should be pruned"
+        );
+        assert!(
+            used_by_skip.exists(),
+            "unit read 2 days ago must survive a failed full pass"
+        );
+        assert!(
+            !truly_stale.exists(),
+            "unit untouched for 8 days must be pruned"
+        );
+
+        store.release(held, None).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Regression (oxide#534 review 3): `prepare` walks each unit only once so
+    /// a tight entry budget that fits one walk (but not two) still arms every
+    /// unit, even when all units require re-arming and persisting.
+    #[test]
+    fn prepare_arms_all_units_in_a_single_walk_within_tight_entry_budget() {
+        let _seam = seam::scope();
+        let (root, store, key) = private_lease_fixture();
+        let held = warm_lease(&store, &key);
+        let unit_count = 10;
+        for index in 0..unit_count {
+            let hash = format!("{index:016x}");
+            let _ = write_unit(&held.build_dir, "debug", "single_walk", &hash, b"w");
+        }
+        // Each unit inspects 1 meta dir + 2 subdirs (fingerprint, out) + 3
+        // fingerprint files = 6 entries (60 total). Cap at 65: enough for one
+        // walk, far below two walks (120).
+        let mut tight = test_limits();
+        tight.max_entries = 65;
+        let session = prepare_inner(&held.build_dir, Some((&held, store.control())), tight)
+            .expect("single-walk session");
+        assert_eq!(
+            session.armed_units.len(),
+            unit_count,
+            "every unit must be armed in one walk without double-charging the entry budget"
+        );
 
         store.release(held, None).unwrap();
         fs::remove_dir_all(root).unwrap();

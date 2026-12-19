@@ -928,20 +928,29 @@ const OUTPUT_CAP: u64 = 16 * 1024 * 1024;
 /// up to [`CLOSE_BOUND`] for reader settlement and group closure, so a stopped
 /// step can end about `GRACE + CLOSE_BOUND` after the admission deadline.
 pub fn output(command: &mut Command) -> std::io::Result<Output> {
-    run(command, None)
+    run_until(command, None, admission_deadline())
+}
+
+/// [`output`] with an explicit admission deadline, for scoped worker threads
+/// that cannot read the main thread's local budget clock.
+pub fn output_until(command: &mut Command, deadline: Option<Instant>) -> std::io::Result<Output> {
+    run_until(command, None, deadline)
 }
 
 /// [`output`] with bytes fed to the child's standard input.
 pub fn output_with_stdin(command: &mut Command, input: Vec<u8>) -> std::io::Result<Output> {
-    run(command, Some(input))
+    run_until(command, Some(input), admission_deadline())
 }
 
 /// One stream's capture: which stream (0 stdout, 1 stderr) and its bytes, or
 /// the reason it could not be read.
 type Captured = (u8, Result<Vec<u8>, String>);
 
-fn run(command: &mut Command, input: Option<Vec<u8>>) -> std::io::Result<Output> {
-    let deadline = admission_deadline();
+fn run_until(
+    command: &mut Command,
+    input: Option<Vec<u8>>,
+    deadline: Option<Instant>,
+) -> std::io::Result<Output> {
     if deadline.is_some() {
         // The child runs as its own group so a stop reaches exactly what this
         // step started.

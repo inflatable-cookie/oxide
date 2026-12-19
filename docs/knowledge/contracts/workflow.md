@@ -445,17 +445,23 @@ whether Oxide can use a slot that matches the selection.
   permit waits separately.
 - **Slot preparation:** selection, sizing, speculative Barge roots and holds,
   and the census of waiters and active records use snapshots outside admission.
-  The claim checks the control file identities, FIFO position and selected
-  record locks before publishing. Paired pools verify both control files.
-  A concurrent control or ledger change restarts preparation. The pool lock
-  protects the selection and ledger grant across the claim. If admission is
-  busy or a return has announced priority, the claim drops the pool lock before
-  retrying. See the [local lease contract](local-lease.md#admission-observations-oxide317).
+  An uncontended command with no live unblocked wait tickets attempts a direct
+  claim without writing a ticket to control state, falling back to FIFO ticket
+  registration on any live unblocked ticket, wait condition or churn; when a
+  registered ticket is granted, it is removed in the same control write that
+  publishes the lease. The claim checks the control file identities, FIFO position and
+  selected record locks before publishing. Paired pools verify both control
+  files. A concurrent control or ledger change restarts preparation. The pool
+  lock protects the selection and ledger grant across the claim. If admission
+  is busy or a return has announced priority, the claim drops the pool lock
+  before retrying. See the [local lease contract](local-lease.md#admission-observations-oxide317).
 - **Returning a slot:** after writer closure, Oxide samples the slot under
-  its own hold before taking admission. Under admission, release opens the pool
-  only to settle its own slot (without scanning or reconciling other slots'
-  holds, roots or pending evictions) and folds a successful removable flush
-  into the single control save. The return records the size only if
+  its own hold before taking admission (running the read-only release walk
+  concurrently with the removable volume flush when on a removable pool, and
+  discarding the size if the flush fails). Under admission, release opens the
+  pool only to settle its own slot (without scanning or reconciling other
+  slots' holds, roots or pending evictions) and folds a successful removable
+  flush into the single control save. The return records the size only if
   the lease generation and root identity still match. An incomplete or stale
   result leaves the size unknown. Automatic crash recovery returns the slot
   with an unknown size for later fresh-slot accounting.
@@ -1173,7 +1179,11 @@ recorded origin differs from the current checkout:
    config, index or content.
 7. Bounds per snapshot: 64 Git invocations, 60 s of waiting, 16 MiB of stdout and
    200,000 listed files. Each Git call runs with `submodule.recurse=0` and
-   `core.fsmonitor=false`. Any bound refuses the slot without a partial fingerprint.
+   `core.fsmonitor=false`. Independent read-only Git queries (`status`,
+   `ls-files` and `ls-tree`) may run in parallel under the same cumulative
+   budget, and the post-build snapshot reuses the pre-build `HEAD` gitlink
+   listing only when `HEAD^{tree}` is unchanged. Any bound refuses the slot
+   without a partial fingerprint.
    Deadline accounting cannot prevent host descheduling from delaying the actual return.
 8. Cargo's package-cache lock is `<CARGO_HOME>/.package-cache`. Every slot that
    shares a Cargo home waits on the same lock, so trying another such slot after a
@@ -1294,7 +1304,18 @@ taking the pool or admission lock for release:
   at 500 ms (both clamped to any remaining command budget), 16 profile members,
   4,096 packages per profile, 16,384 units, 50,000 walked entries, depth 32, and
   at most 256 deleted unit directories per release. Any bound reached stops the
-  pass cleanly without stalling slot release.
+  pass cleanly without stalling slot release. On warm check-only commands
+  (`check` and `clippy`, which do not produce executables), Oxide skips pre- and
+  post-build pruning walks when `<pool>/oxide-managed/units/<slot_id>.json`
+  (kept at version 1) and its matching sibling `<slot_id>.complete` stamp
+  record a complete pass for the current store, slot and incarnation within
+  one hour and no recorded unit has reached `STALE_UNIT_MAX_AGE`. When a later
+  full pass prepares to re-arm fingerprints, it persists any newer pre-arm
+  `atime` readings into `<pool>/oxide-managed/units/<slot_id>.json` (without
+  advancing `updated_ms` or writing `<slot_id>.complete`) before resetting
+  `atime` to `mtime - 1 s`, so units read only by skipped commands keep their
+  observed use time even if that full pass fails, is interrupted or stops on a
+  budget.
 
 ## Crash recovery
 

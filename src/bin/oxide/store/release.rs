@@ -109,13 +109,38 @@ impl Store {
         }) {
             return Ok(ReleaseDisposition::Deferred);
         }
-        let outcome = oxide_storage::release_trace::phase("removable flush", || {
-            self.flush_outside_admission(flush)
-        });
-        let size = if outcome.as_ref().is_none_or(Result::is_ok) {
-            prepare_release(&self.pool, &held.lease_id, held.root_hold.as_ref())
+        // On a removable pool, the read-only release sizing walk is independent
+        // of the volume flush while the slot stays exclusively fenced by its
+        // record lock and Barge hold. Run them concurrently so sizing overlaps
+        // the flush; if the flush fails, discard the size and retire as before.
+        let (outcome, size) = if self.backend == super::Backend::ApfsVolume {
+            let pool = &self.pool;
+            let lease_id = held.lease_id.as_str();
+            let root_hold = held.root_hold.as_ref();
+            std::thread::scope(|scope| {
+                let sizing = scope.spawn(|| prepare_release(pool, lease_id, root_hold));
+                let outcome = oxide_storage::release_trace::phase("removable flush", || {
+                    self.flush_outside_admission(flush)
+                });
+                let size =
+                    timing::timed(timing::Phase::SlotSizing, || sizing.join().ok().flatten());
+                let size = if outcome.as_ref().is_none_or(Result::is_ok) {
+                    size
+                } else {
+                    None
+                };
+                (outcome, size)
+            })
         } else {
-            None
+            let outcome = oxide_storage::release_trace::phase("removable flush", || {
+                self.flush_outside_admission(flush)
+            });
+            let size = if outcome.as_ref().is_none_or(Result::is_ok) {
+                prepare_release(&self.pool, &held.lease_id, held.root_hold.as_ref())
+            } else {
+                None
+            };
+            (outcome, size)
         };
         let admission =
             oxide_storage::release_trace::phase("admission lock", || self.release_admission(None))?;
