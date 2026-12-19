@@ -257,6 +257,12 @@ pub(crate) fn run_barge_slot(
                 Some(hint)
             }
             Err(reason) => {
+                if budget::admission_expired() {
+                    return Ok(stop_for_admission(budget::Lease::Released));
+                }
+                if let Some(signal) = process::received_signal() {
+                    return Ok(process::signal_exit_code(signal));
+                }
                 wrapper::apply(&mut command);
                 summary::eprint_warning(&format!("compiler cache: disabled ({reason})"));
                 None
@@ -278,6 +284,12 @@ pub(crate) fn run_barge_slot(
         zigbuild.apply(&mut command, &cache.join("oxide-cross-cache"));
     }
     apply_exec_zigbuild_cache(&invocation, &mut command);
+    if budget::admission_expired() {
+        return Ok(stop_for_admission(budget::Lease::Released));
+    }
+    if let Some(signal) = process::received_signal() {
+        return Ok(process::signal_exit_code(signal));
+    }
     let mut group = match timing::timed(Phase::Spawn, || process::start_group(&mut command)) {
         Ok(group) => group,
         Err(error) if exec => {

@@ -205,7 +205,7 @@ pub(crate) const KACHE_INCOMPLETE_HINT: &str = "the compiler cache daemon droppe
 /// file, so a new script gets a new file instead of failing closed against
 /// the previous version's content (oxide#494, oxide#531). Old shims are left
 /// for any running previous-version build; they claim nothing new.
-const SHIM_VERSION: &str = "3";
+const SHIM_VERSION: &str = "4";
 
 fn candidate_for(
     program: PathBuf,
@@ -364,16 +364,19 @@ impl Kache {
         if let Some(max_size) = self.max_size {
             let _ = writeln!(script, "KACHE_MAX_SIZE={max_size}; export KACHE_MAX_SIZE");
         }
-        // oxide#531: if the daemon exited idle during a long command (which
-        // unlinks its socket), restart it with the runtime-owned temp
-        // directory in a subshell so the compiler invocation keeps the caller's
-        // TMPDIR/TMP/TEMP and KACHE_LOCAL_ONLY=1.
+        // oxide#531: ensure the shared daemon is running with the
+        // runtime-owned temp directory before every compiler invocation.
+        // Checking only for a missing socket misses a stale socket left by a
+        // crash or SIGKILL, where Kache's own auto-start would otherwise
+        // inherit the compiler's temp directory and persist until idle exit.
+        // Running `daemon start` inside a subshell keeps the caller's
+        // TMPDIR/TMP/TEMP and KACHE_LOCAL_ONLY=1 intact for the compiler
+        // invocation; a healthy daemon responds in ~7 ms.
         let program = quote(&self.program)?;
-        let socket = quote(&self.socket)?;
         let daemon_tmp = quote(&self.daemon_tmp)?;
         let _ = writeln!(
             script,
-            "if [ ! -S {socket} ]; then\nmkdir -m 700 {daemon_tmp} 2>/dev/null || true\n(unset KACHE_LOCAL_ONLY; TMPDIR={daemon_tmp} TMP={daemon_tmp} TEMP={daemon_tmp}; export TMPDIR TMP TEMP; {program} daemon start >/dev/null 2>&1) || true\nfi"
+            "mkdir -m 700 {daemon_tmp} 2>/dev/null || true\n(unset KACHE_LOCAL_ONLY; TMPDIR={daemon_tmp} TMP={daemon_tmp} TEMP={daemon_tmp}; export TMPDIR TMP TEMP; {program} daemon start >/dev/null 2>&1) || true"
         );
         // oxide#494: when Oxide names a per-command sentinel file, tap the
         // wrapped compiler's stderr through a temp file: forward it unchanged
@@ -536,6 +539,10 @@ impl Kache {
             .map_err(|error| format!("cannot start Kache daemon: {error}"))?;
         let deadline = std::time::Instant::now() + DAEMON_START_TIMEOUT;
         loop {
+            if crate::process::received_signal().is_some() || crate::budget::admission_expired() {
+                crate::describe::stop_group_and_reap(&mut child);
+                return Err("Kache daemon start interrupted".into());
+            }
             match child.try_wait() {
                 Ok(Some(status)) if status.success() => return Ok(()),
                 Ok(Some(status)) => {
@@ -1635,10 +1642,10 @@ mod tests {
         std::fs::set_permissions(&rustc_wrapper, std::fs::Permissions::from_mode(0o755))
             .expect("chmod rustc recorder");
 
-        // First command prepares runtime, starts the daemon with daemon_tmp,
-        // and compiles with TMPDIR=tmp1.
+        // First command prepares the runtime and compiles directly through the
+        // shim with TMPDIR=tmp1 (without pre-starting the daemon), so this
+        // test fails if the shim stops isolating the daemon's temp dir.
         candidate.prepare().expect("prepare");
-        candidate.ensure_daemon().expect("ensure_daemon");
         let compile = |tmp: &Path, out: &Path| {
             let mut cmd = Command::new(&candidate.shim);
             cmd.arg(&rustc_wrapper)
@@ -1718,6 +1725,43 @@ mod tests {
         compile(&tmp2, &out3);
         assert!(candidate.daemon_tmp.is_dir(), "shim recreated daemon_tmp");
         check_stats("after idle restart and daemon_tmp cleanup", 2);
+
+        // Simulate a daemon crash / SIGKILL leaving a stale socket behind.
+        // The next compile through the shim under `tmp4` must replace the dead
+        // daemon using `daemon_tmp`, not let Kache auto-start with `tmp4`.
+        let tmp4 = root.path().join("t4");
+        let tmp5 = root.path().join("t5");
+        let out4 = root.path().join("o4");
+        let out5 = root.path().join("o5");
+        for dir in [&tmp4, &tmp5, &out4, &out5] {
+            owner_only_dir(dir, 0o700);
+        }
+        let state_bytes = std::fs::read(runtime.join("k.state.json")).expect("k.state.json");
+        let state: serde_json::Value =
+            serde_json::from_slice(&state_bytes).expect("k.state.json JSON");
+        let pid = i32::try_from(state["pid"].as_u64().expect("daemon pid"))
+            .expect("daemon pid fits in i32");
+        #[allow(
+            unsafe_code,
+            reason = "Kills test-owned Kache daemon to leave a stale socket"
+        )]
+        let killed = unsafe { libc::kill(pid, libc::SIGKILL) };
+        assert_eq!(killed, 0, "SIGKILL test daemon {pid}");
+        let wait_dead = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < wait_dead {
+            #[allow(unsafe_code, reason = "Polls test-owned Kache daemon exit")]
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            if !alive {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(socket.exists(), "SIGKILL leaves a stale socket");
+        compile(&tmp4, &out4);
+        check_stats("after stale-socket restart under tmp4", 3);
+        std::fs::remove_dir_all(&tmp4).expect("delete tmp4");
+        compile(&tmp5, &out5);
+        check_stats("after deleting tmp4 following SIGKILL restart", 4);
     }
 
     #[test]
