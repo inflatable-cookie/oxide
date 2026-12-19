@@ -1376,6 +1376,21 @@ Otherwise Oxide sets `RUSTC_WRAPPER=""`, bypassing inherited wrappers such as sc
 
 When the Kache daemon drops a compiler execution response (its client reports `incomplete compiler execution response` and the unit fails), the build fails the way the two exit-101 cases in oxide#494 did: a retry with no change usually passes. Oxide does not retry automatically. When a leased child exits non-zero and its compiler output carried that message, Oxide prints one line after the post-build summary saying the compiler cache daemon dropped a response, that retrying usually passes, and that `OXIDE_COMPILER_CACHE=off` bypasses Kache for one run.
 
+### Apple launcher SDK variables (macOS)
+
+On macOS, Apple's `xcode-select` stub launchers (such as `/usr/bin/python3` and `/usr/bin/git`) inject a four-variable signature into child processes whenever `SDKROOT` was unset or empty:
+
+- `SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk`
+- `CPATH=/usr/local/include` (or `<existing>:/usr/local/include`)
+- `LIBRARY_PATH=/usr/local/lib` (or `<existing>:/usr/local/lib`)
+- `MANPATH` starting with one or more blocks of `/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/share/man`, an optional `<developer_dir>/Platforms/MacOSX.platform/usr/share/man`, `<developer_dir>/usr/share/man`, and `<developer_dir>/Toolchains/XcodeDefault.xctoolchain/usr/share/man`, followed by `:` and any pre-existing `MANPATH`.
+
+When Xcode is selected, that leaked Command Line Tools `SDKROOT` causes Kache's `xcrun --sdk $SDKROOT --show-sdk-version` lookup to spawn a failing `xcodebuild` on every linked crate and splits Kache cache keys from plain-shell builds.
+
+On macOS, when `DEVELOPER_DIR` is unset or empty and all four inherited variables match that launcher signature (without spawning `xcrun` or `xcode-select`), Oxide removes `SDKROOT` and restores `CPATH`, `LIBRARY_PATH` and `MANPATH` (removing them when purely launcher-injected, or stripping only the launcher's appended/prepended segment when the caller had a prior value) for leased Cargo builds, `oxide exec` tools (which inherit Oxide's Cargo and Kache build environment), and the shared Kache daemon's allowlisted `SDKROOT` (oxide#541). Plain-shell builds, `oxide run`'s executed program (only its Cargo build phase is sanitized), passthrough commands, non-macOS platforms, any partly matching set, and any other `SDKROOT` value are untouched.
+
+**Keeping a deliberate `SDKROOT`:** setting `SDKROOT` explicitly in a plain shell — or before invoking `/usr/bin/python3` or `/usr/bin/git`, even to `/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk` — is preserved automatically because Apple's launcher leaves `CPATH` and `LIBRARY_PATH` alone when `SDKROOT` is already set. If all four variables are genuinely set on purpose, setting `DEVELOPER_DIR` (for example `DEVELOPER_DIR=/Library/Developer/CommandLineTools`) keeps all four untouched.
+
 ## Child temporary files
 
 Before any writer starts, a leased command decides

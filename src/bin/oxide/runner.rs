@@ -43,6 +43,7 @@ fn apply_recipe(command: &mut Command, profile: Profile) {
         };
     }
     wrapper::apply(command);
+    crate::apple_launcher_env::sanitize_command(command);
 }
 
 fn apply_exec_zigbuild_cache(invocation: &Invocation, command: &mut Command) -> bool {

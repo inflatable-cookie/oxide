@@ -149,6 +149,9 @@ fn daemon_inherited_env(name: &str) -> Option<OsString> {
             return Some(home.into_os_string());
         }
     }
+    if name == "SDKROOT" && crate::apple_launcher_env::inherited_sdkroot_is_leaked() {
+        return None;
+    }
     std::env::var_os(name)
 }
 
@@ -2299,6 +2302,329 @@ mod tests {
                 !reason.contains("restore failed"),
                 "unexpected restore failure: {reason}"
             );
+        }
+    }
+
+    #[test]
+    fn real_kache_python3_child_helper() {
+        let Some(shim) = std::env::var_os("OXIDE_TEST_PY3_KACHE_SHIM") else {
+            return;
+        };
+        let rustc = std::env::var_os("OXIDE_TEST_PY3_RUSTC").expect("rustc env");
+        let main_rs = std::env::var_os("OXIDE_TEST_PY3_MAIN_RS").expect("main.rs env");
+        let out_dir = std::env::var_os("OXIDE_TEST_PY3_OUT_DIR").expect("out dir env");
+        let cwd = std::env::var_os("OXIDE_TEST_PY3_CWD").expect("cwd env");
+        let tmp = std::env::var_os("OXIDE_TEST_PY3_TMP").expect("tmp env");
+
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                std::env::var_os("SDKROOT").as_deref(),
+                Some(OsStr::new(
+                    "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"
+                )),
+                "expected /usr/bin/python3 to inject CLT SDKROOT"
+            );
+            assert!(
+                crate::apple_launcher_env::inherited_sdkroot_is_leaked(),
+                "expected Apple launcher quartet to be detected"
+            );
+            assert!(
+                daemon_inherited_env("SDKROOT").is_none(),
+                "shared Kache daemon must not inherit leaked SDKROOT"
+            );
+        }
+
+        let mut cmd = Command::new(&shim);
+        cmd.arg(&rustc)
+            .args(["--crate-name", "demo", "--crate-type", "bin"])
+            .arg("--emit=dep-info,metadata,link")
+            .arg(&main_rs)
+            .arg("--out-dir")
+            .arg(&out_dir)
+            .current_dir(&cwd)
+            .env("TMPDIR", &tmp)
+            .env("TMP", &tmp)
+            .env("TEMP", &tmp)
+            .env_remove(KACHE_HINT_ENV);
+        crate::apple_launcher_env::sanitize_command(&mut cmd);
+        let output = cmd.output().expect("compile linked crate through shim");
+        assert!(
+            output.status.success(),
+            "python3-launched build failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains("xcodebuild"),
+            "unexpected xcodebuild output:\n{stderr}"
+        );
+    }
+
+    #[test]
+    fn real_kache_restores_plain_shell_linked_crate_from_apple_python3_without_xcodebuild() {
+        #[cfg(not(target_os = "macos"))]
+        {
+            eprintln!("skipping real Kache Apple python3 test: macOS only");
+            return;
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            struct Stop {
+                kache: PathBuf,
+                config: PathBuf,
+                cache: PathBuf,
+                runtime: PathBuf,
+                socket: PathBuf,
+            }
+
+            impl Stop {
+                fn command(&self, args: &[&str]) -> Command {
+                    let mut cmd = Command::new(&self.kache);
+                    for (name, _) in std::env::vars_os() {
+                        if name.to_string_lossy().starts_with("KACHE_") {
+                            cmd.env_remove(name);
+                        }
+                    }
+                    cmd.args(args)
+                        .env("KACHE_CONFIG", &self.config)
+                        .env("KACHE_HOST_CONFIG", "")
+                        .env("KACHE_CACHE_DIR", &self.cache)
+                        .env("KACHE_RUNTIME_DIR", &self.runtime)
+                        .env("KACHE_SOCKET_PATH", &self.socket);
+                    cmd
+                }
+
+                fn stats(&self) -> (u64, u64) {
+                    let out = self
+                        .command(&["stats", "--last-build", "--json"])
+                        .output()
+                        .expect("kache stats");
+                    assert!(
+                        out.status.success(),
+                        "{}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    let stats: serde_json::Value =
+                        serde_json::from_slice(&out.stdout).expect("stats JSON");
+                    let hits = stats["report"]["summary"]["local_hits"]
+                        .as_u64()
+                        .unwrap_or(0);
+                    let misses = stats["report"]["summary"]["misses"].as_u64().unwrap_or(0);
+                    (hits, misses)
+                }
+            }
+
+            impl Drop for Stop {
+                fn drop(&mut self) {
+                    let _ = self.command(&["daemon", "stop"]).output();
+                }
+            }
+
+            let python3 = Path::new("/usr/bin/python3");
+            if !std::fs::metadata(python3)
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            {
+                eprintln!("skipping real Kache Apple python3 test: /usr/bin/python3 absent");
+                return;
+            }
+            let Some(real_kache) =
+                std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                    .map(|dir| dir.join("kache"))
+                    .find(|path| {
+                        std::fs::metadata(path)
+                            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                    })
+            else {
+                eprintln!("skipping real Kache Apple python3 test: kache not on PATH");
+                return;
+            };
+            let Some(real_rustc) =
+                std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                    .map(|dir| dir.join("rustc"))
+                    .find(|path| {
+                        std::fs::metadata(path)
+                            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                    })
+            else {
+                eprintln!("skipping real Kache Apple python3 test: rustc not on PATH");
+                return;
+            };
+
+            let nonce = std::process::id() % 983;
+            let root_path = crate::test_fixture::task_scratch_dir().join(format!("p{nonce}"));
+            if root_path.exists() {
+                let _ = std::fs::remove_dir_all(&root_path);
+            }
+            std::fs::create_dir(&root_path).expect("short real-Kache python3 fixture");
+            let root = Fixture(root_path);
+            let runtime = root.path().join("r");
+            let socket = runtime.join("k.sock");
+            if socket.as_os_str().as_bytes().len() >= KACHE_SOCKET_PATH_LIMIT {
+                eprintln!(
+                    "skipping real Kache Apple python3 test: socket path too long ({})",
+                    socket.display()
+                );
+                return;
+            }
+
+            let candidate = Kache {
+                program: real_kache.clone(),
+                cache: root.path().join("c"),
+                runtime: runtime.clone(),
+                daemon_tmp: runtime.join("tmp"),
+                config: runtime.join("kache.toml"),
+                socket: socket.clone(),
+                shim: runtime.join(format!("shim-v{SHIM_VERSION}-py3")),
+                max_size: None,
+            };
+            let stop = Stop {
+                kache: real_kache,
+                config: candidate.config.clone(),
+                cache: candidate.cache.clone(),
+                runtime: candidate.runtime.clone(),
+                socket: candidate.socket.clone(),
+            };
+
+            let ws = root.path().join("w");
+            let tmp1 = root.path().join("t1");
+            let tmp2 = root.path().join("t2");
+            let out1 = root.path().join("o1");
+            let out2 = root.path().join("o2");
+            let bin_dir = root.path().join("b");
+            for dir in [&ws, &tmp1, &tmp2, &out1, &out2, &bin_dir] {
+                owner_only_dir(dir, 0o700);
+            }
+            let main_rs = ws.join("main.rs");
+            std::fs::write(&main_rs, "fn main() { println!(\"ok\"); }\n").expect("main.rs");
+
+            // Recording xcrun shim ahead of /usr/bin on PATH so we can prove
+            // Kache never queries the leaked CLT SDKROOT and xcrun never fails
+            // into xcodebuild.
+            let xcrun_log = root.path().join("xcrun.log");
+            let xcrun_shim = bin_dir.join("xcrun");
+            std::fs::write(
+                &xcrun_shim,
+                format!(
+                    "#!/bin/sh\n/usr/bin/xcrun \"$@\"\nstatus=$?\nprintf 'status=%s sdkroot=%s args=%s\\n' \"$status\" \"${{SDKROOT-}}\" \"$*\" >> '{}'\nexit \"$status\"\n",
+                    xcrun_log.display()
+                ),
+            )
+            .expect("xcrun shim");
+            std::fs::set_permissions(&xcrun_shim, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod xcrun shim");
+
+            let inherited_path = std::env::var_os("PATH").unwrap_or_default();
+            let mut path_entries = vec![bin_dir];
+            path_entries.extend(std::env::split_paths(&inherited_path));
+            let joined_path = std::env::join_paths(path_entries).expect("join PATH");
+
+            candidate.prepare().expect("prepare");
+
+            // 1. Plain-shell build of a linked binary crate populates the
+            // private Kache store.
+            let mut plain = Command::new(&candidate.shim);
+            plain
+                .arg(&real_rustc)
+                .args(["--crate-name", "demo", "--crate-type", "bin"])
+                .arg("--emit=dep-info,metadata,link")
+                .arg(&main_rs)
+                .arg("--out-dir")
+                .arg(&out1)
+                .current_dir(&ws)
+                .env("PATH", &joined_path)
+                .env("TMPDIR", &tmp1)
+                .env("TMP", &tmp1)
+                .env("TEMP", &tmp1)
+                .env_remove("SDKROOT")
+                .env_remove("CPATH")
+                .env_remove("LIBRARY_PATH")
+                .env_remove("MANPATH")
+                .env_remove("DEVELOPER_DIR")
+                .env_remove(KACHE_HINT_ENV);
+            let plain_out = plain.output().expect("plain-shell compile");
+            assert!(
+                plain_out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&plain_out.stderr)
+            );
+            assert!(out1.join("demo").is_file(), "plain-shell binary missing");
+
+            let (hits_before, misses_before) = stop.stats();
+            let _ = std::fs::remove_file(&xcrun_log);
+
+            // 2. Same linked binary build started from Apple's /usr/bin/python3
+            // must restore from Kache without starting xcodebuild.
+            let mut py = Command::new(python3);
+            py.args([
+                "-c",
+                "import os, subprocess, sys; assert os.environ.get('SDKROOT') == '/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk', os.environ.get('SDKROOT'); sys.exit(subprocess.call(sys.argv[1:]))",
+            ])
+            .arg(std::env::current_exe().expect("current_exe"))
+            .args([
+                "--exact",
+                "wrapper::tests::real_kache_python3_child_helper",
+                "--nocapture",
+            ])
+            .env("PATH", &joined_path)
+            .env("OXIDE_TEST_PY3_KACHE_SHIM", &candidate.shim)
+            .env("OXIDE_TEST_PY3_RUSTC", &real_rustc)
+            .env("OXIDE_TEST_PY3_MAIN_RS", &main_rs)
+            .env("OXIDE_TEST_PY3_OUT_DIR", &out2)
+            .env("OXIDE_TEST_PY3_CWD", &ws)
+            .env("OXIDE_TEST_PY3_TMP", &tmp2)
+            .env("TMPDIR", &tmp2)
+            .env("TMP", &tmp2)
+            .env("TEMP", &tmp2)
+            .env_remove("SDKROOT")
+            .env_remove("CPATH")
+            .env_remove("LIBRARY_PATH")
+            .env_remove("MANPATH")
+            .env_remove("DEVELOPER_DIR");
+            let py_out = py.output().expect("python3-launched compile");
+            assert!(
+                py_out.status.success(),
+                "python3 helper failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&py_out.stdout),
+                String::from_utf8_lossy(&py_out.stderr)
+            );
+            assert!(out2.join("demo").is_file(), "restored binary missing");
+
+            let (hits_after, misses_after) = stop.stats();
+            assert!(
+                hits_after > hits_before,
+                "expected Kache hit from /usr/bin/python3 build (before: hits={hits_before} misses={misses_before}; after: hits={hits_after} misses={misses_after})"
+            );
+            assert_eq!(
+                misses_after, misses_before,
+                "expected no new Kache miss from /usr/bin/python3 build (before: hits={hits_before} misses={misses_before}; after: hits={hits_after} misses={misses_after})"
+            );
+
+            let xcresults: Vec<_> = std::fs::read_dir(&tmp2)
+                .expect("read tmp2")
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.contains("xcresult"))
+                .collect();
+            assert!(
+                xcresults.is_empty(),
+                "xcodebuild wrote error bundles into TMPDIR: {xcresults:?}"
+            );
+
+            if let Ok(log) = std::fs::read_to_string(&xcrun_log) {
+                assert!(
+                    !log.contains("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"),
+                    "xcrun must not receive leaked CLT SDKROOT:\n{log}"
+                );
+                for line in log.lines() {
+                    assert!(
+                        line.starts_with("status=0 "),
+                        "xcrun failed (would trigger xcodebuild): {line}"
+                    );
+                }
+            }
         }
     }
 
