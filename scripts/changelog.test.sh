@@ -84,6 +84,25 @@ mk changelog.d/.9-hidden.md 'Missing name.'
 set +e; msg=$(py check --repo "$repo" 2>&1); rc=$?; set -e
 [ "$rc" = 1 ] && printf '%s\n' "$msg" | grep -q '.9-hidden.md' && printf '%s\n' "$msg" | grep -q 'missing <name>' \
   && echo "ok check reports a fragment with no name" || { echo "FAIL: $msg"; exit 1; }
+rm -f "$repo/changelog.d/.9-hidden.md"
+mk changelog.d/bullet.added.md '- Added a bulleted entry.'
+set +e; msg=$(py check --repo "$repo" 2>&1); rc=$?; set -e
+[ "$rc" = 1 ] && printf '%s\n' "$msg" | grep -q 'bullet.added.md' && printf '%s\n' "$msg" | grep -qi 'leading bullet' \
+  && echo "ok check rejects a fragment with a leading bullet" || { echo "FAIL: $msg"; exit 1; }
+rm -f "$repo/changelog.d/bullet.added.md"
+mk changelog.d/bullet.fixed.md '* Fixed a starred entry.'
+set +e; msg=$(py fold --version 0.9.2 --repo "$repo" 2>&1); rc=$?; set -e
+[ "$rc" = 1 ] && printf '%s\n' "$msg" | grep -q 'bullet.fixed.md' \
+  && [ -f "$repo/changelog.d/bullet.fixed.md" ] && ! grep -q -- '- \* ' "$repo/CHANGELOG.md" \
+  && echo "ok fold refuses a leading bullet and writes nothing" || { echo "FAIL: $msg"; exit 1; }
+rm -f "$repo/changelog.d/bullet.fixed.md"
+mk changelog.d/dash.changed.md '-webkit prefixes are no longer emitted.'
+msg=$(py check --repo "$repo" 2>&1 || true)
+if printf '%s\n' "$msg" | grep -q 'dash.changed.md'; then
+  echo "FAIL: a leading dash without a space was treated as a bullet"; exit 1
+fi
+echo "ok a leading dash without a space is not a bullet"
+rm -f "$repo/changelog.d/dash.changed.md"
 
 # ---------------------------------------------------------------- check
 rm -f "$repo"/changelog.d/*.md "$repo"/changelog.d/.*.md

@@ -65,7 +65,7 @@ for the timing limits, receipt rules and compatibility check.
 
 ## Unreleased changes
 
-Each pull request adds one short entry at `changelog.d/<task-or-PR>-<slug>.<type>.md`. The type is `added`, `changed`, `fixed`, `removed` or `security`; keep the body to one entry of a line or two. Keep the `[Unreleased]` section in `CHANGELOG.md` empty. Run `effigy changelog:check` as part of `effigy docs:check`.
+Each pull request adds one short entry at `changelog.d/<task-or-PR>-<slug>.<type>.md`. The type is `added`, `changed`, `fixed`, `removed` or `security`; keep the body to one entry of a line or two, written without a leading bullet (`- `, `* `, `+ `), because fold adds the bullet and `changelog:check` rejects a fragment that carries one. Keep the `[Unreleased]` section in `CHANGELOG.md` empty. Run `effigy changelog:check` as part of `effigy docs:check`.
 
 The repository-owned checker, `scripts/changelog.py`, originated in Northstar's
 published PR #81 merge `9f5d50a15c71f6f3ee269f65ba0222009996af9b` at
