@@ -514,6 +514,33 @@ fn a_staged_release_never_overwrites_a_newer_one() {
     }
 }
 
+/// `oxide clean --slots` reports a slot as retired, and forgets its record, when
+/// another open finishes the eviction first.
+#[test]
+fn a_slot_clean_counts_an_eviction_another_command_finished() {
+    let (root, store, key) = lease_fixture("raced-slot-clean");
+    built_once(&store, &key);
+    let (pool, raced) = (store.pool.clone(), Cell::new(false));
+    let hook = move |operation: Operation, name: &'static str| {
+        if operation == Operation::FileSync && name == "ledger.json" && !raced.replace(true) {
+            assert_eq!(
+                managed::prepare_pool(&pool).unwrap().slots,
+                [] as [LedgerSlot; 0]
+            );
+        }
+        Ok(())
+    };
+    let reach = Reach {
+        removable: false,
+        away: None,
+    };
+    let clean = with_hook(hook, || store.retire_in(&key.checkout, false, reach)).unwrap();
+    assert_eq!(clean.retired.len(), 1);
+    assert_eq!(clean.kept, []);
+    assert_eq!(store.load().unwrap().records, []);
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// Wait for a slot as a command does: keep one ticket and poll.
 fn queued_lease(store: &Store, key: &SlotKey) -> Lease {
     let (ticket, _lock) = store.register_ticket().unwrap();

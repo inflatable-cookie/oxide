@@ -472,8 +472,9 @@ impl Store {
     /// rename.
     fn try_clean(&self, checkout: &Path) -> Result<CleanAttempt, String> {
         let (mut state, stamp) = self.stamped_writer_state()?;
-        // A dead command's slot is settled first. On a removable pool that
-        // flushes the volume, so only this checkout's records call for it.
+        // Dead commands' slots are settled first. On a removable pool that
+        // flushes the volume, so only this checkout's active records start it.
+        // Once started, it checks every active record in the pool.
         let recoverable = state.records.iter().any(|record| {
             record.active()
                 && (self.backend == Backend::DirectoryBudget

@@ -230,11 +230,16 @@ impl Pool {
     /// durable. A caller reports success only after this returns `Ok`.
     pub(super) fn finish(&mut self) -> Result<(), LeaseError> {
         drop(self.lock.take());
-        let ledger = std::mem::take(&mut self.syncs.ledger);
         for directory in std::mem::take(&mut self.syncs.directories) {
             sync_directory(&directory)?;
         }
-        if ledger {
+        self.sync_ledger()
+    }
+
+    /// Make the ledger's last rename durable now, for a later write that
+    /// depends on it.
+    pub(super) fn sync_ledger(&mut self) -> Result<(), LeaseError> {
+        if std::mem::take(&mut self.syncs.ledger) {
             let _phase = admission_cost::front::span(admission_cost::front::Phase::Ledger);
             sync_directory(&self.root)?;
         }

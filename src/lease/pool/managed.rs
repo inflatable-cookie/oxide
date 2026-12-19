@@ -94,7 +94,8 @@ pub fn init_volume_pool(
     })
 }
 
-/// Retire one recorded idle slot by ID.
+/// Retire one recorded idle slot by ID. A slot another command has already
+/// retired is a success: IDs are never reused, so it is the same slot.
 pub fn evict_idle_slot(pool: &Path, slot_id: &str) -> Result<Vec<String>, LeaseError> {
     let _timing = crate::timing::span(crate::timing::Phase::Trash);
     until_current(|| {
@@ -112,9 +113,16 @@ pub fn evict_held_slot(
     lease_id: &str,
 ) -> Result<Vec<String>, HeldEvictionFailure> {
     let _timing = crate::timing::span(crate::timing::Phase::Trash);
-    Pool::open_held_eviction(pool)
-        .map_err(HeldEvictionFailure::PreCommit)?
-        .evict_held(slot_id, lease_id)
+    let mut pool = Pool::open_held_eviction(pool).map_err(HeldEvictionFailure::PreCommit)?;
+    let kept = pool.evict_held(slot_id, lease_id)?;
+    // Settling synced the ledger before it cleared the intent. Anything still
+    // owed to the disk is reported, never left to the drop.
+    pool.finish().map_err(|error| {
+        HeldEvictionFailure::PostCommit(format!(
+            "held eviction of slot {slot_id} requires settlement: {error}"
+        ))
+    })?;
+    Ok(kept)
 }
 
 /// Evict every idle slot whose eviction this pool decided under its lock,

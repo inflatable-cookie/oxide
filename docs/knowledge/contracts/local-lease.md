@@ -147,7 +147,8 @@ names the pool, slot generation, Barge root, area folder, root path and the
 recorded size (marked approximate when no observation was current), and once that record
 is durable the ledger row is dropped and saved. A settle pass that runs in
 between leaves a root the ledger still names alone. The record is the commit point: the root is out of the
-ledger, so no admission can grant or reuse it.
+ledger, so no admission can grant or reuse it. If another command finishes the same
+eviction first, both report success.
 
 Barge's eviction then runs with the pool and front-door admission locks released,
 from the command that decided it or from a later one. It reports a trash copy that
@@ -200,7 +201,8 @@ and parent identity. A normal refusal clears the intent and leaves the control
 files and ledger unchanged; a root another writer still holds or a pin still
 protects is reported busy, and a clear that fails is a pre-commit error rather
 than a settlement. When the fence must advance, the fence is published
-after the rename and before the revised ledger is saved. A settlement failure
+after the rename and before the revised ledger is saved. The intent is cleared
+only once that ledger is durable. A settlement failure, including a failed sync,
 keeps the intent for recovery. If Barge moves the root but cannot delete the trash
 entry, Oxide settles the intent and reports the deletion failure as post-commit.
 
@@ -299,8 +301,10 @@ control change. Recovery
 holds the abandoned command's record lock and publishes a write-ahead event
 under admission, then performs the volume flush outside admission, as
 [returns](#commands) do. It then publishes the settled record and recovery log.
-A clean barrier's sweep does not flush. It journals a removable recovery, drops
-admission, and settles the record through the same outside-admission path.
+A clean settles dead commands through this same recovery, flush included, before
+it takes admission to publish its mark. On a removable pool it starts recovery
+only when its own checkout has an active record, and then checks every active
+record in the pool.
 [Slots and admission](workflow.md#slots-and-admission) covers ticket and
 host-permit eligibility.
 

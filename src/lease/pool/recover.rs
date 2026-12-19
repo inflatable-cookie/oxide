@@ -741,6 +741,12 @@ impl Pool {
                 .ok_or(LeaseError::InvalidInput(
                     "slot ID must be a positive integer",
                 ))?;
+        if self.slot(id).is_none() && id < self.ledger.next_slot {
+            // Another command retired it, or rolled this one's own record
+            // forward during a sync. That writer may not have synced it yet.
+            self.syncs.ledger = true;
+            return Ok(Vec::new());
+        }
         let kept = self.retire_idle_slot(id)?;
         Ok(kept.into_iter().collect())
     }

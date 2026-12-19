@@ -336,17 +336,8 @@ impl Store {
         }
         release_prepared(&self.pool, &held.lease_id, None)
             .map_err(|error| lease_error("could not release the slot", &error))?;
-        match evict_idle_slot(&self.pool, &held.slot_id) {
-            Ok(_) => {}
-            // Once idle, another command making room can retire it first.
-            Err(LeaseError::Busy)
-                if !self
-                    .ledger()?
-                    .slots
-                    .iter()
-                    .any(|slot| slot.slot_id == held.slot_id) => {}
-            Err(error) => return Err(lease_error("cannot evict an untrusted slot", &error)),
-        }
+        evict_idle_slot(&self.pool, &held.slot_id)
+            .map_err(|error| lease_error("cannot evict an untrusted slot", &error))?;
         let _control = timing::span(timing::Phase::ReleaseControl);
         self.publish_update(
             gate,
