@@ -73,9 +73,10 @@ fn the_real_launch_keeps_the_lease_hold_until_the_child_exits() {
         .args(["-c", "read release"])
         .stdin(std::process::Stdio::piped());
     let mut group = crate::process::spawn_group(&mut command).expect("launch");
-    // The launcher drops its own copy; only the child's inherited
-    // descriptor holds the root now.
-    drop(lease);
+    // The launcher closes its own copy the way a measured closeout does; only
+    // the child's inherited descriptor holds the root now.
+    let size = barge::root::tree_bytes(lease.build_dir.parent().unwrap());
+    lease.close(Some(barge::ReleaseSize::Measured(size)));
     let backing = oxide_storage::storage::PoolBacking::budget(&pool, 8 << 20);
     let area = oxide_storage::storage::PoolStorage::open(
         &pool.join(oxide_storage::lease::MANAGED_NAME),

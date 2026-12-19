@@ -159,7 +159,15 @@ Paired 10-run alternating measurements on an isolated external scratch pool (loa
 
 - **Nucleus `engine`:** median paired Oxide own-time change `-295.5 ms` (`[-1699.4, +678.0] ms`) on no-change check and `-558.7 ms` (`[-1823.0, +2701.7] ms`) on small-edit check.
 - **Praxis `rust`** (excluding deck app, host fixture and media): median paired Oxide own-time change `-851.0 ms` (`[-1737.5, +1060.3] ms`) on no-change check and `-626.1 ms` (`[-2706.9, +9826.4] ms`) on small-edit check.
-- **Remaining gap:** `closeout` (~118–520 ms) is dominated by `barge::Hold::drop` synchronously walking the slot root tree (filed as papercut `i-a5f6c4b8dc1fc2729f0e4ef803b66306`); live removable-pool flush (~108–523 ms) was not exercised in the fixture pool and remains for post-install measurement by the planner.
+- **Remaining gap:** `closeout` (~118–520 ms) was dominated by `barge::Hold::drop` walking the slot root tree again; oxide#537 removed that walk (below). Live removable-pool flush (~108–523 ms) was not exercised in the fixture pool and remains for post-install measurement by the planner.
+
+## Slot release without a second walk (2026-12-19, oxide#537)
+
+Twelve alternating pairs per project of a warm no-change check on an isolated external scratch pool (load average 47–58; no removable-volume flush) compared the release before and after Oxide hands Barge the size it measured. The hold release moved from `closeout` into `release`, so the sum of the two is the fair comparison.
+
+- **Nucleus `engine`:** `closeout` + `release` median 47.6 ms to 17.9 ms, paired change `-33.5 ms` (`[-217.1, -2.9] ms`).
+- **Praxis `rust`** (excluding deck app, host fixture and media): 292.9 ms to 20.6 ms, paired change `-279.9 ms` (`[-486.0, +68.4] ms`).
+- Barge recorded the same size from both builds on each project. Total own time was too noisy at this load to show a difference. The live pool was not measured.
 
 ## macOS new-executable launch cost (2026-10-19)
 

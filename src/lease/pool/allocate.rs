@@ -9,27 +9,39 @@ use super::{
     UnmeasuredSlot, LEASE_VERSION, MAX_SLOTS, SLOTS_NAME,
 };
 
+/// The two sizes one slot walk produces.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct TreeTotals {
+    /// File lengths on the slot's own filesystem: Oxide's recorded size.
+    logical: u64,
+    /// What [`barge::root::tree_bytes`] counts, for Barge's own record.
+    allocated: u64,
+}
+
+/// Walk a closing slot once for Oxide's ledger record and for the size its
+/// Barge hold is released with. `None` unless the walk saw the whole tree.
 pub(super) fn observed_size(
     slot: &SlotRecord,
     path: &Path,
     deadline: Instant,
-) -> Option<serde_json::Value> {
+) -> Option<(serde_json::Value, barge::os::TreeSize)> {
     let _sizing = admission_cost::front::span(admission_cost::front::Phase::Sizing);
     let _timing = crate::timing::span(crate::timing::Phase::SlotSizing);
-    let (logical_bytes, entries) = slot_tree_bytes(path, deadline)?;
-    let at_ms = std::time::UNIX_EPOCH.elapsed().ok()?.as_millis();
-    Some(serde_json::json!({
-        "for_lease": slot.last_lease_id,
-        "logical_bytes": logical_bytes,
-        "entries": entries,
-        "at_ms": u64::try_from(at_ms).ok()?,
-    }))
+    let (totals, entries) = slot_tree_bytes(path, deadline)?;
+    let record = super::sizing::observed_record(slot, totals.logical, entries)?;
+    Some((
+        record,
+        barge::os::TreeSize {
+            bytes: totals.allocated,
+            approximate: false,
+        },
+    ))
 }
 
-/// Logical bytes below `path`, read-only, bounded by a deadline: `None` when
+/// Logical and allocated bytes below `path`, read-only, bounded by a deadline: `None` when
 /// the walk could not finish or an entry could not be read, so an unknown
 /// figure is never reported as a measured one.
-fn slot_tree_bytes(path: &Path, deadline: Instant) -> Option<(u64, u64)> {
+fn slot_tree_bytes(path: &Path, deadline: Instant) -> Option<(TreeTotals, u64)> {
     #[cfg(test)]
     crate::storage::observe_pool_walk(crate::storage::PoolWalk::Measure(path.to_path_buf()));
 
@@ -44,11 +56,15 @@ fn slot_tree_bytes(path: &Path, deadline: Instant) -> Option<(u64, u64)> {
     admission_cost::walked(1);
     let mut entries = 0_u64;
     let mut files = 0_u64;
-    let bytes = walk_slot_tree(path, root.dev(), deadline, &mut entries, &mut files);
+    let totals = walk_slot_tree(path, root.dev(), deadline, &mut entries, &mut files);
     admission_cost::counted_walk_entries(entries, files);
-    Some((bytes?, entries))
+    Some((totals?, entries))
 }
 
+/// The allocated total follows [`barge::root::tree_bytes`]: every entry that is
+/// not a folder or a symlink counts its 512-byte blocks once per name, the root
+/// marker included, and a folder on another filesystem counts nothing. The
+/// limits here are tighter than Barge's, and hitting one returns `None`.
 #[allow(
     unsafe_code,
     clippy::unnecessary_cast,
@@ -61,7 +77,7 @@ fn walk_slot_tree(
     deadline: Instant,
     entries: &mut u64,
     files: &mut u64,
-) -> Option<u64> {
+) -> Option<TreeTotals> {
     use std::ffi::{CStr, CString};
     use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
@@ -83,7 +99,7 @@ fn walk_slot_tree(
         deadline: Instant,
         entries: &mut u64,
         files: &mut u64,
-        total: &mut u64,
+        totals: &mut TreeTotals,
     ) -> Option<()> {
         if Instant::now() >= deadline {
             return None;
@@ -163,7 +179,14 @@ fn walk_slot_tree(
             // SAFETY: `fstatat` succeeded and initialized `child_st`.
             let child_st = unsafe { child_st.assume_init() };
             let kind = child_st.st_mode & libc::S_IFMT;
-            if kind == libc::S_IFLNK || (child_st.st_dev as u64) != device {
+            if kind == libc::S_IFLNK {
+                continue;
+            }
+            if kind != libc::S_IFDIR {
+                let blocks = u64::try_from(child_st.st_blocks).unwrap_or(0);
+                totals.allocated = totals.allocated.saturating_add(blocks.saturating_mul(512));
+            }
+            if (child_st.st_dev as u64) != device {
                 continue;
             }
             if kind == libc::S_IFDIR {
@@ -174,7 +197,7 @@ fn walk_slot_tree(
             } else {
                 *files = files.saturating_add(1);
                 let len = u64::try_from(child_st.st_size).unwrap_or(0);
-                *total = total.saturating_add(len);
+                totals.logical = totals.logical.saturating_add(len);
             }
         }
         let open_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
@@ -186,7 +209,15 @@ fn walk_slot_tree(
             }
             // SAFETY: `child_raw` is a newly opened owned file descriptor.
             let child_fd = unsafe { OwnedFd::from_raw_fd(child_raw) };
-            walk_dir_fd(child_fd, depth + 1, device, deadline, entries, files, total)?;
+            walk_dir_fd(
+                child_fd,
+                depth + 1,
+                device,
+                deadline,
+                entries,
+                files,
+                totals,
+            )?;
         }
         Some(())
     }
@@ -200,9 +231,9 @@ fn walk_slot_tree(
     }
     // SAFETY: `raw` is a newly opened owned file descriptor.
     let root_fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    let mut total = 0_u64;
-    walk_dir_fd(root_fd, 0, device, deadline, entries, files, &mut total)?;
-    (Instant::now() < deadline).then_some(total)
+    let mut totals = TreeTotals::default();
+    walk_dir_fd(root_fd, 0, device, deadline, entries, files, &mut totals)?;
+    (Instant::now() < deadline).then_some(totals)
 }
 
 /// Coverage for a complete logical observation, or an unknown figure.
@@ -1276,7 +1307,7 @@ impl Pool {
                     self.slot_path(slot.id)
                         .ok()
                         .and_then(|path| slot_tree_bytes(&path, deadline))
-                        .map(|(bytes, _)| bytes)
+                        .map(|(totals, _)| totals.logical)
                 })
             } else {
                 slot.recorded_size().map(|record| record.logical_bytes)
@@ -1377,12 +1408,60 @@ mod walk_tests {
         let deadline = Instant::now() + std::time::Duration::from_secs(30);
         let mut entries = 0;
         let mut files = 0;
-        let bytes = walk_slot_tree(&slot, device, deadline, &mut entries, &mut files);
-        assert_eq!(bytes, Some(15), "only regular files inside slot are summed");
+        let totals = walk_slot_tree(&slot, device, deadline, &mut entries, &mut files).unwrap();
+        assert_eq!(
+            totals.logical, 15,
+            "only regular files inside slot are summed"
+        );
         assert_eq!(files, 2, "symlinks must not count as regular files");
         assert_eq!(
             entries, 6,
             "nested dir + a.bin + file-link + dir-link + b.bin + loop-link"
+        );
+
+        fs::remove_dir_all(base).unwrap();
+    }
+    #[test]
+    fn allocated_total_matches_barge_on_every_entry_kind() {
+        use std::os::unix::fs::symlink;
+
+        let base = crate::test_fixture::temp_dir()
+            .join(format!("oxide-walk-alloc-{}", std::process::id()));
+        let slot = base.join("slot");
+        let nested = slot.join("build/debug/deps");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(
+            slot.join(".barge-root.json"),
+            b"{\"schema\":\"barge.root/1\"}",
+        )
+        .unwrap();
+        fs::write(nested.join("lib.rlib"), vec![b'x'; 10_000]).unwrap();
+        fs::hard_link(nested.join("lib.rlib"), slot.join("build/lib.rlib")).unwrap();
+        fs::write(nested.join("empty"), b"").unwrap();
+        let sparse = fs::File::create(slot.join("sparse")).unwrap();
+        sparse.set_len(64 << 20).unwrap();
+        std::os::unix::fs::FileExt::write_at(&sparse, b"end", (64 << 20) - 3).unwrap();
+        drop(sparse);
+        let outside = base.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("big"), vec![b'y'; 100_000]).unwrap();
+        symlink(&outside, slot.join("dir-link")).unwrap();
+        symlink(outside.join("big"), nested.join("file-link")).unwrap();
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        let (totals, _) = slot_tree_bytes(&slot, deadline).unwrap();
+        let barge = barge::root::tree_bytes(&slot);
+        assert!(!barge.approximate);
+        assert_eq!(totals.allocated, barge.bytes);
+        let marker = fs::metadata(slot.join(".barge-root.json")).unwrap().len();
+        assert_eq!(
+            totals.logical,
+            marker + 2 * 10_000 + (64 << 20),
+            "Oxide's own size stays the sum of file lengths"
+        );
+        assert!(
+            totals.allocated < totals.logical,
+            "the sparse file counts what it occupies"
         );
 
         fs::remove_dir_all(base).unwrap();

@@ -802,6 +802,8 @@ impl Store {
             Err(LeaseError::Busy) => return Err(format!("slot {slot_id}'s Barge root is busy")),
             Err(error) => (None, Some(Err(error))),
         };
+        // Closure here is the caller's claim, not an observation, so this sample
+        // is never handed to Barge as exact: the root hold drops plainly.
         let size = if outcome.as_ref().is_none_or(Result::is_ok) {
             prepare_release(&self.pool, &recovery.lease_id, root_hold.as_ref())
         } else {

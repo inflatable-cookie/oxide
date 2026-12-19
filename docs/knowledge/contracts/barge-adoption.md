@@ -95,6 +95,14 @@ reserve, so the floor never exceeds the prune target.
 - A slot is held with an exclusive `flock` while a command uses it. Output
   roots use shared holds. The hold descriptor is made inheritable before the real child
   launch, so the root stays held until the child that kept the descriptor exits.
+- A normal closeout, or a share the freshness gate refused, releases the slot's
+  hold with the size its own release walk measured, so Barge does not walk the
+  slot again. That walk also totals allocated blocks by the rules of
+  `barge::root::tree_bytes`, because Barge's recorded size is not Oxide's logical
+  size. It passes the total only when it saw the whole tree after the last write.
+- Every other slot hold is dropped plainly, and Barge measures the root itself: an
+  incomplete walk, a deferred or failed release, crash and explicit recovery, a
+  discarded slot, and a hold taken for an admission that did not use it.
 - Holds are cooperative. A child that closes the descriptor, or a process that
   writes into a root without holding it, is outside the guarantee.
 - A selected output root carries a durable pin independent of any running hold.

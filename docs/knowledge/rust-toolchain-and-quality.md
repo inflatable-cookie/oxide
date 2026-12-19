@@ -36,7 +36,7 @@ including the configuration used by [`clean --cargo-cache`](contracts/workflow.m
 
 Since oxide#314 the package depends on Barge's lean storage core through `barge`
 and platform runs through `barge-machine`. Both are pinned to
-`09c12abda27f9333f08ad06bcbd3d05ee4de970c` in [`Cargo.toml`](../../Cargo.toml).
+`5b6e193e551439e735d526a18c760918eb2141a5` in [`Cargo.toml`](../../Cargo.toml).
 The revision includes the lean core, adopted-root seam, under-lock eviction
 identity checks and read-only account opener (Barge PRs 65, 66, 68 and 67), plus
 support for the short RAM volume layout and warning-and-skip handling for
@@ -52,7 +52,11 @@ compatibility `idle_monitor` activity source (Barge PR #304), plus daemon reply
 authentication with pairing identities, so a remote run requires MAC-signed
 `/v1/state` and refuses an unsigned daemon at the connecting stage with that
 reason (Barge PR #295), and the container-engine `CommandFailed` status added
-to Colima's probe failures (Barge PR #306; Oxide matches neither type). A stuck
+to Colima's probe failures (Barge PR #306; Oxide matches neither type), plus
+new roots published by an atomic rename from a marked hidden sibling (barge#307),
+explicit unlock of a dropped hold that was never made inheritable, a reported
+`native_isolation` refusal before source sync, and `Hold::release` with a known
+size beside the public `tree_bytes` (Barge PR #355). A stuck
 reservation can be freed explicitly with `barge run return <id>`. `Cargo.lock` records Barge and its dependency
 closure. Offline builds use the locked Barge source in Cargo's cache, as they do
 for Longhorn.
