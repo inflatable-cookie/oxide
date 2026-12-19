@@ -83,9 +83,10 @@ const BARGE_KACHE_MAX_SIZE: &str = "12GiB";
 /// Keep Unix-domain socket paths below the supported 100-byte limit.
 const KACHE_SOCKET_PATH_LIMIT: usize = 100;
 /// Included in the runtime directory key so an upgrade moves off a pre-fix
-/// daemon that inherited a deleted per-command temporary directory without
-/// killing builds still using it (oxide#531). The existing store is reused.
-const RUNTIME_LAYOUT: &[u8] = b"runtime-v2";
+/// daemon that inherited a deleted per-command temporary directory
+/// (oxide#531) or a per-task working directory (oxide#532) without
+/// killing builds still using it. The existing store is reused.
+const RUNTIME_LAYOUT: &[u8] = b"runtime-v3";
 /// Bound `kache daemon start` so a hung cache helper cannot block a build.
 const DAEMON_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 /// Defence in depth: a shared daemon exits after this much idle time, so one
@@ -203,9 +204,10 @@ pub(crate) const KACHE_INCOMPLETE_RESPONSE: &str = "incomplete compiler executio
 pub(crate) const KACHE_INCOMPLETE_HINT: &str = "the compiler cache daemon dropped a response (kache: incomplete compiler execution response); retrying the command usually passes, or run once with OXIDE_COMPILER_CACHE=off to bypass kache";
 /// Bump when the shim script changes: the filename keys the verified private
 /// file, so a new script gets a new file instead of failing closed against
-/// the previous version's content (oxide#494, oxide#531). Old shims are left
-/// for any running previous-version build; they claim nothing new.
-const SHIM_VERSION: &str = "4";
+/// the previous version's content (oxide#494, oxide#531, oxide#532). Old
+/// shims are left for any running previous-version build; they claim
+/// nothing new.
+const SHIM_VERSION: &str = "5";
 
 fn candidate_for(
     program: PathBuf,
@@ -372,11 +374,19 @@ impl Kache {
         // Running `daemon start` inside a subshell keeps the caller's
         // TMPDIR/TMP/TEMP and KACHE_LOCAL_ONLY=1 intact for the compiler
         // invocation; a healthy daemon responds in ~7 ms.
+        // oxide#532: the subshell also `cd`s to the runtime directory, so a
+        // daemon (re)started here does not inherit the compiler's working
+        // directory — a task checkout that may be deleted (trashed) while
+        // the shared daemon lives on, or a removable volume it would pin.
+        // A failed `cd` (runtime removed) still attempts the start in the
+        // caller's directory, no worse than before; the compiler invocation
+        // itself stays in the caller's directory either way.
         let program = quote(&self.program)?;
         let daemon_tmp = quote(&self.daemon_tmp)?;
+        let runtime = quote(&self.runtime)?;
         let _ = writeln!(
             script,
-            "mkdir -m 700 {daemon_tmp} 2>/dev/null || true\n(unset KACHE_LOCAL_ONLY; TMPDIR={daemon_tmp} TMP={daemon_tmp} TEMP={daemon_tmp}; export TMPDIR TMP TEMP; {program} daemon start >/dev/null 2>&1) || true"
+            "mkdir -m 700 {daemon_tmp} 2>/dev/null || true\n(cd -- {runtime} 2>/dev/null; unset KACHE_LOCAL_ONLY; TMPDIR={daemon_tmp} TMP={daemon_tmp} TEMP={daemon_tmp}; export TMPDIR TMP TEMP; {program} daemon start >/dev/null 2>&1) || true"
         );
         // oxide#494: when Oxide names a per-command sentinel file, tap the
         // wrapped compiler's stderr through a temp file: forward it unchanged
@@ -496,7 +506,11 @@ impl Kache {
     }
 
     /// Build the `kache daemon start` command with a runtime-owned temporary
-    /// directory so the shared daemon never inherits a per-command `TMPDIR`.
+    /// directory so the shared daemon never inherits a per-command `TMPDIR`,
+    /// and with the runtime directory as its working directory so it never
+    /// inherits the invoking command's checkout either (oxide#532): the
+    /// daemon outlives the command, and a checkout can be deleted (trashed)
+    /// or sit on a removable volume while the daemon lives on.
     /// `KACHE_LOCAL_ONLY` is omitted because `local_only = true` is already in
     /// `kache.toml` and passing it here triggers a remote-in-env warning.
     fn daemon_start_command(&self) -> Command {
@@ -507,6 +521,7 @@ impl Kache {
             }
         }
         command
+            .current_dir(&self.runtime)
             .args(["daemon", "start"])
             .env("KACHE_CONFIG", &self.config)
             .env("KACHE_HOST_CONFIG", "")
@@ -1291,11 +1306,18 @@ mod tests {
             runtime_dir_name(501, store, Some(BARGE_KACHE_MAX_SIZE))
         );
         // Must differ from the pre-runtime-v2 key so upgrading leaves any
-        // running daemon with a deleted per-command TMPDIR untouched.
+        // running daemon with a deleted per-command TMPDIR untouched
+        // (oxide#531), and from the runtime-v2 key so upgrading also leaves
+        // a daemon that inherited a per-task working directory untouched
+        // (oxide#532).
         let mut legacy = store.as_os_str().as_bytes().to_vec();
         legacy.push(0);
         let legacy_name = format!("ok-501-{}", short_tag(&legacy));
         assert_ne!(name, legacy_name);
+        let mut v2_identity = store.as_os_str().as_bytes().to_vec();
+        v2_identity.push(0);
+        v2_identity.extend_from_slice(b"runtime-v2");
+        assert_ne!(name, format!("ok-501-{}", short_tag(&v2_identity)));
     }
 
     #[test]
@@ -1313,6 +1335,13 @@ mod tests {
             .map(OsStr::to_os_string)
             .collect();
         assert_eq!(args, [OsString::from("daemon"), OsString::from("start")]);
+        // oxide#532: the shared daemon must not inherit the invoking
+        // command's working directory (a checkout that may be deleted);
+        // it starts in the runtime directory instead.
+        assert_eq!(
+            candidate.daemon_start_command().get_current_dir(),
+            Some(candidate.runtime.as_path())
+        );
         for name in ["TMPDIR", "TMP", "TEMP"] {
             assert_eq!(
                 envs.get(OsStr::new(name)).and_then(Option::as_deref),
@@ -1418,14 +1447,20 @@ mod tests {
         candidate.prepare().expect("prepare");
         let daemon_env = root.path().join("daemon.env");
         let compiler_env = root.path().join("compiler.env");
+        let daemon_pwd = root.path().join("daemon.pwd");
+        let compiler_pwd = root.path().join("compiler.pwd");
         let caller_tmp = root.path().join("caller-tmp");
+        let caller_cwd = root.path().join("caller-cwd");
         owner_only_dir(&caller_tmp, 0o700);
+        owner_only_dir(&caller_cwd, 0o700);
         std::fs::write(
             &candidate.program,
             format!(
-                "#!/bin/sh\nif [ \"$1\" = daemon ] && [ \"$2\" = start ]; then\n  /usr/bin/env > '{}'\n  exit 0\nfi\n/usr/bin/env > '{}'\n",
+                "#!/bin/sh\nif [ \"$1\" = daemon ] && [ \"$2\" = start ]; then\n  /usr/bin/env > '{}'\n  pwd > '{}'\n  exit 0\nfi\n/usr/bin/env > '{}'\npwd > '{}'\n",
                 daemon_env.display(),
-                compiler_env.display()
+                daemon_pwd.display(),
+                compiler_env.display(),
+                compiler_pwd.display()
             ),
         )
         .expect("fake kache");
@@ -1437,6 +1472,7 @@ mod tests {
 
         let status = Command::new(&candidate.shim)
             .arg("rustc")
+            .current_dir(&caller_cwd)
             .env("TMPDIR", &caller_tmp)
             .env("TMP", &caller_tmp)
             .env("TEMP", &caller_tmp)
@@ -1479,6 +1515,27 @@ mod tests {
             Some("1"),
             "compiler keeps KACHE_LOCAL_ONLY=1"
         );
+        // oxide#532: the restart runs in the runtime directory, not the
+        // caller's (which may be a checkout deleted while the daemon
+        // lives on); the compiler invocation keeps the caller's cwd.
+        let recorded_pwd = |path: &Path| {
+            std::fs::canonicalize(
+                std::fs::read_to_string(path)
+                    .expect("read recorded pwd")
+                    .trim(),
+            )
+            .expect("recorded pwd exists")
+        };
+        assert_eq!(
+            recorded_pwd(&daemon_pwd),
+            std::fs::canonicalize(&candidate.runtime).expect("runtime exists"),
+            "daemon start must run in the runtime directory"
+        );
+        assert_eq!(
+            recorded_pwd(&compiler_pwd),
+            std::fs::canonicalize(&caller_cwd).expect("caller cwd exists"),
+            "compiler keeps the caller's working directory"
+        );
     }
 
     #[test]
@@ -1488,11 +1545,13 @@ mod tests {
         let candidate = kache_fixture(root.path());
         candidate.prepare().expect("prepare");
         let record = root.path().join("daemon.env");
+        let record_pwd = root.path().join("daemon.pwd");
         std::fs::write(
             &candidate.program,
             format!(
-                "#!/bin/sh\nif [ \"$1\" = daemon ] && [ \"$2\" = start ]; then\n  /usr/bin/env > '{}'\n  exit 0\nfi\nexit 9\n",
-                record.display()
+                "#!/bin/sh\nif [ \"$1\" = daemon ] && [ \"$2\" = start ]; then\n  /usr/bin/env > '{}'\n  pwd > '{}'\n  exit 0\nfi\nexit 9\n",
+                record.display(),
+                record_pwd.display()
             ),
         )
         .expect("fake kache");
@@ -1515,6 +1574,19 @@ mod tests {
                 .lines()
                 .any(|line| line.starts_with("KACHE_LOCAL_ONLY=")),
             "unexpected KACHE_LOCAL_ONLY in {recorded}"
+        );
+        // oxide#532: `ensure_daemon` spawns the daemon in the runtime
+        // directory, wherever Oxide itself was invoked from.
+        let daemon_pwd = std::fs::canonicalize(
+            std::fs::read_to_string(&record_pwd)
+                .expect("read daemon pwd")
+                .trim(),
+        )
+        .expect("daemon pwd exists");
+        assert_eq!(
+            daemon_pwd,
+            std::fs::canonicalize(&candidate.runtime).expect("runtime exists"),
+            "daemon start must run in the runtime directory"
         );
 
         std::fs::write(&candidate.program, "#!/bin/sh\nexit 7\n").expect("failing fake kache");
@@ -1621,9 +1693,14 @@ mod tests {
         let out1 = root.path().join("o1");
         let out2 = root.path().join("o2");
         let out3 = root.path().join("o3");
+        // Stand-ins for the first command's checkout (ws1) and a later
+        // command's checkout (ws2): the shared daemon must not inherit
+        // either one's working directory (oxide#532).
+        let ws1 = root.path().join("w1");
+        let ws2 = root.path().join("w2");
         let rustc_env_log = root.path().join("rustc.env");
         let lib_rs = root.path().join("lib.rs");
-        for dir in [&tmp1, &tmp2, &out1, &out2, &out3] {
+        for dir in [&tmp1, &tmp2, &out1, &out2, &out3, &ws1, &ws2] {
             owner_only_dir(dir, 0o700);
         }
         std::fs::write(&lib_rs, "pub fn answer() -> u32 { 42 }\n").expect("lib.rs");
@@ -1646,7 +1723,7 @@ mod tests {
         // shim with TMPDIR=tmp1 (without pre-starting the daemon), so this
         // test fails if the shim stops isolating the daemon's temp dir.
         candidate.prepare().expect("prepare");
-        let compile = |tmp: &Path, out: &Path| {
+        let compile = |tmp: &Path, out: &Path, cwd: &Path| {
             let mut cmd = Command::new(&candidate.shim);
             cmd.arg(&rustc_wrapper)
                 .args(["--crate-name", "demo", "--crate-type", "lib"])
@@ -1654,6 +1731,7 @@ mod tests {
                 .arg(&lib_rs)
                 .arg("--out-dir")
                 .arg(out)
+                .current_dir(cwd)
                 .env("TMPDIR", tmp)
                 .env("TMP", tmp)
                 .env("TEMP", tmp)
@@ -1665,7 +1743,51 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             );
         };
-        compile(&tmp1, &out1);
+        compile(&tmp1, &out1, &ws1);
+
+        // The daemon the shim started must work in the runtime directory,
+        // not in ws1 (oxide#532). `lsof` reads the live daemon's cwd; the
+        // fake-Kache tests cover this assertion where `lsof` is absent.
+        let daemon_pid = || {
+            let state_bytes = std::fs::read(runtime.join("k.state.json")).expect("k.state.json");
+            let state: serde_json::Value =
+                serde_json::from_slice(&state_bytes).expect("k.state.json JSON");
+            i32::try_from(state["pid"].as_u64().expect("daemon pid"))
+                .expect("daemon pid fits in i32")
+        };
+        let assert_daemon_cwd_is_runtime = |label: &str| {
+            let Some(lsof) = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                .map(|dir| dir.join("lsof"))
+                .find(|path| {
+                    std::fs::metadata(path)
+                        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                })
+            else {
+                eprintln!("skipping daemon cwd check: lsof not on PATH");
+                return;
+            };
+            let pid = daemon_pid();
+            let out = Command::new(&lsof)
+                .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
+                .output()
+                .expect("lsof daemon cwd");
+            assert!(
+                out.status.success(),
+                "{label}: lsof failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let text = String::from_utf8_lossy(&out.stdout);
+            let cwd = text
+                .lines()
+                .find_map(|line| line.strip_prefix("n"))
+                .expect("lsof reports a cwd path");
+            assert_eq!(
+                std::fs::canonicalize(cwd).expect("daemon cwd exists"),
+                std::fs::canonicalize(&runtime).expect("runtime exists"),
+                "{label}: daemon cwd must be the runtime directory, not the first command's checkout"
+            );
+        };
+        assert_daemon_cwd_is_runtime("after first compile from ws1");
 
         // The compiler child must still receive its own chosen TMPDIR (tmp1).
         let seen = std::fs::read_to_string(&rustc_env_log).expect("read rustc env");
@@ -1677,10 +1799,14 @@ mod tests {
             );
         }
 
-        // Delete the first command's TMPDIR and restore into a fresh out dir.
+        // Delete the first command's TMPDIR and checkout, then restore
+        // into a fresh out dir from a different checkout (oxide#532).
         std::fs::remove_dir_all(&tmp1).expect("delete tmp1");
         assert!(!tmp1.exists());
-        compile(&tmp2, &out2);
+        std::fs::remove_dir_all(&ws1).expect("delete ws1");
+        assert!(!ws1.exists());
+        compile(&tmp2, &out2, &ws2);
+        assert_daemon_cwd_is_runtime("after deleting ws1");
 
         let check_stats = |label: &str, min_hits: u64| {
             let stats_out = guard
@@ -1722,7 +1848,7 @@ mod tests {
         assert!(stop.status.success());
         assert!(!socket.exists(), "daemon stop unlinks socket");
         std::fs::remove_dir_all(&candidate.daemon_tmp).expect("remove daemon_tmp");
-        compile(&tmp2, &out3);
+        compile(&tmp2, &out3, &ws2);
         assert!(candidate.daemon_tmp.is_dir(), "shim recreated daemon_tmp");
         check_stats("after idle restart and daemon_tmp cleanup", 2);
 
@@ -1736,11 +1862,7 @@ mod tests {
         for dir in [&tmp4, &tmp5, &out4, &out5] {
             owner_only_dir(dir, 0o700);
         }
-        let state_bytes = std::fs::read(runtime.join("k.state.json")).expect("k.state.json");
-        let state: serde_json::Value =
-            serde_json::from_slice(&state_bytes).expect("k.state.json JSON");
-        let pid = i32::try_from(state["pid"].as_u64().expect("daemon pid"))
-            .expect("daemon pid fits in i32");
+        let pid = daemon_pid();
         #[allow(
             unsafe_code,
             reason = "Kills test-owned Kache daemon to leave a stale socket"
@@ -1757,10 +1879,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(socket.exists(), "SIGKILL leaves a stale socket");
-        compile(&tmp4, &out4);
+        compile(&tmp4, &out4, &ws2);
         check_stats("after stale-socket restart under tmp4", 3);
         std::fs::remove_dir_all(&tmp4).expect("delete tmp4");
-        compile(&tmp5, &out5);
+        compile(&tmp5, &out5, &ws2);
         check_stats("after deleting tmp4 following SIGKILL restart", 4);
     }
 
