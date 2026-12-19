@@ -4,12 +4,18 @@
 //! Every path here runs after the caller saw its own writer group close, and
 //! every one keeps the slot held when a later step cannot confirm closure.
 //!
-//! Temporary directory removal, the removable volume flush and slot sizing run
-//! while the slot is still held and fenced by its record lock, but outside the
-//! admission lock. Admission is taken only for the control writes that hand the
-//! slot back, so a slow flush never blocks other commands' admission.
+//! The caller's record lock and Barge hold fence the slot throughout. In order:
+//!
+//! 1. remove the temporary directory, flush the removable volume, size the slot;
+//! 2. return the lease in the ledger, and make that durable;
+//! 3. publish the origin and the idle record, and make those durable;
+//! 4. drop the fences.
+//!
+//! The ledger goes first so a crash never leaves an idle record beside a held
+//! slot, which nothing would recover. No lock is held across a disk sync:
+//! admission covers only the renames of step 3 (oxide#538).
 
-use super::{Lease, Phase, Record, Store};
+use super::{Gate, Lease, Phase, Record, State, Store};
 use crate::freshness::Built;
 use oxide_storage::lease::admission_cost::front;
 use oxide_storage::lease::managed::{
@@ -146,11 +152,9 @@ impl Store {
         };
         #[cfg(test)]
         super::release_size_tests::after_sizing();
-        let admission =
-            oxide_storage::release_trace::phase("admission lock", || self.release_admission(None))?;
         if outcome.as_ref().is_some_and(Result::is_err) {
             let _control = timing::span(timing::Phase::ReleaseControl);
-            if !self.record_flush(&held.slot_id, held.record, outcome)? {
+            if !self.record_flush(Gate::Returning(None), &held.slot_id, held.record, outcome)? {
                 return Ok(ReleaseDisposition::Deferred);
             }
             unreachable!("a failed flush always retires the slot");
@@ -158,7 +162,8 @@ impl Store {
         if let Err(error) = release_prepared(&self.pool, &held.lease_id, size.as_ref()) {
             let _control = timing::span(timing::Phase::ReleaseControl);
             if outcome.is_some() {
-                let _ = self.record_flush(&held.slot_id, held.record, outcome);
+                let _ =
+                    self.record_flush(Gate::Returning(None), &held.slot_id, held.record, outcome);
             }
             if kind == ReleaseKind::FinishedChild
                 && can_defer_release(&held, &error, || {
@@ -181,24 +186,14 @@ impl Store {
             return Err(lease_error("could not release the slot", &error));
         }
         let record = oxide_storage::release_trace::phase("origin and control write", || {
-            let _control = timing::span(timing::Phase::ReleaseControl);
-            let mut state = self.load()?;
-            if let Some(outcome) = outcome {
-                let _ = self.record_return_flush(&mut state, &held.slot_id, held.record, &outcome);
-            }
-            let index = state
-                .records
-                .iter()
-                .position(|record| record.id == held.record);
-            if let Some(index) = index {
-                state.settle_idle(index);
-                state.touch(index)?;
-                self.write_origin(held.record, state.records[index].last_used, origin.as_ref())?;
-            }
-            self.save(&state)?;
-            Ok::<_, String>(index.map(|index| state.records.swap_remove(index)))
+            self.publish_idle(
+                Gate::Returning(None),
+                &held,
+                outcome.as_ref(),
+                origin.as_ref(),
+                State::touch,
+            )
         })?;
-        drop(admission);
         if let (Some(record), Some(graph)) = (record, held.completed_graph.take()) {
             self.record_graph(&held, &record, graph);
         }
@@ -208,6 +203,47 @@ impl Store {
         drop(size);
         held.close(root_size);
         Ok(ReleaseDisposition::Released)
+    }
+
+    /// Mark a returned slot's record idle, with the origin its use mark now
+    /// trusts. The caller's lease keeps the slot fenced until both are durable.
+    /// Any mix of old and new files a crash leaves is safe: an origin whose
+    /// mark does not match the record is never trusted.
+    fn publish_idle(
+        &self,
+        gate: Gate,
+        held: &Lease,
+        outcome: Option<&Result<std::time::Duration, LeaseError>>,
+        origin: Option<&Built>,
+        change: impl Fn(&mut State, usize) -> Result<(), String>,
+    ) -> Result<Option<Record>, String> {
+        let _control = timing::span(timing::Phase::ReleaseControl);
+        let (record, _) = self.publish_update(
+            gate,
+            |state| {
+                if let Some(outcome) = outcome {
+                    // A failed flush never reaches here, so there is no notice.
+                    let _ = self.record_return_flush(state, &held.slot_id, held.record, outcome);
+                }
+                let Some(index) = state
+                    .records
+                    .iter()
+                    .position(|record| record.id == held.record)
+                else {
+                    return Ok((None, None));
+                };
+                state.settle_idle(index);
+                change(state, index)?;
+                let record = state.records[index].clone();
+                let staged = self.stage_origin(record.id, record.last_used, origin)?;
+                Ok((Some(record), Some(staged)))
+            },
+            |(_, staged)| match staged.take() {
+                Some(staged) => self.publish_origin(held.record, staged),
+                None => Ok(None),
+            },
+        )?;
+        Ok(record)
     }
 
     /// The gate refused a slot taken from another checkout before Cargo ran:
@@ -224,34 +260,26 @@ impl Store {
         } else {
             None
         };
-        let admission = self.release_admission(Some(crate::budget::UNBUDGETED_LOCK_BOUND))?;
+        let gate = Gate::Returning(Some(crate::budget::UNBUDGETED_LOCK_BOUND));
         if outcome.as_ref().is_some_and(Result::is_err) {
             let _control = timing::span(timing::Phase::ReleaseControl);
-            if !self.record_flush(&held.slot_id, held.record, outcome)? {
+            if !self.record_flush(gate, &held.slot_id, held.record, outcome)? {
                 return Ok(());
             }
             unreachable!("a failed flush always retires the slot");
         }
         release_prepared(&self.pool, &held.lease_id, size.as_ref())
             .map_err(|error| lease_error("could not release the slot", &error))?;
-        let control = timing::span(timing::Phase::ReleaseControl);
-        let mut state = self.load()?;
-        if let Some(outcome) = outcome {
-            let _ = self.record_return_flush(&mut state, &held.slot_id, held.record, &outcome);
-        }
-        if let Some(index) = state
-            .records
-            .iter()
-            .position(|record| record.id == held.record)
-        {
-            state.settle_idle(index);
-            state.records[index].checkout.clone_from(&held.shared_from);
-            let origin = held.prior.unchanged();
-            self.write_origin(held.record, state.records[index].last_used, origin.as_ref())?;
-        }
-        self.save(&state)?;
-        drop(control);
-        drop(admission);
+        self.publish_idle(
+            gate,
+            &held,
+            outcome.as_ref(),
+            held.prior.unchanged().as_ref(),
+            |state, index| {
+                state.records[index].checkout.clone_from(&held.shared_from);
+                Ok(())
+            },
+        )?;
         // The refused command never started Cargo, so the walk is still exact.
         let root_size = size.as_ref().map(PreparedRelease::release_size);
         drop(size);
@@ -296,27 +324,42 @@ impl Store {
         // inherited by a child still prevents Barge from evicting the root.
         drop(held.root_hold.take());
         // Even an evicted removable slot is flushed first: a failed flush
-        // retires it held instead of releasing and deleting it. The flush runs
-        // before admission; its outcome is recorded under admission.
+        // retires it held instead of releasing and deleting it.
         let outcome = self.flush_outside_admission(Self::sample_return_flush);
-        let _admission = self.release_admission(Some(crate::budget::UNBUDGETED_LOCK_BOUND))?;
+        let gate = Gate::Returning(Some(crate::budget::UNBUDGETED_LOCK_BOUND));
         if outcome.as_ref().is_some_and(Result::is_err) {
             let _control = timing::span(timing::Phase::ReleaseControl);
-            if !self.record_flush(&held.slot_id, held.record, outcome)? {
+            if !self.record_flush(gate, &held.slot_id, held.record, outcome)? {
                 return Ok(());
             }
             unreachable!("a failed flush always retires the slot");
         }
         release_prepared(&self.pool, &held.lease_id, None)
             .map_err(|error| lease_error("could not release the slot", &error))?;
-        evict_idle_slot(&self.pool, &held.slot_id)
-            .map_err(|error| lease_error("cannot evict an untrusted slot", &error))?;
-        let _control = timing::span(timing::Phase::ReleaseControl);
-        let mut state = self.load()?;
-        if let Some(outcome) = outcome {
-            let _ = self.record_return_flush(&mut state, &held.slot_id, held.record, &outcome);
+        match evict_idle_slot(&self.pool, &held.slot_id) {
+            Ok(_) => {}
+            // Once idle, another command making room can retire it first.
+            Err(LeaseError::Busy)
+                if !self
+                    .ledger()?
+                    .slots
+                    .iter()
+                    .any(|slot| slot.slot_id == held.slot_id) => {}
+            Err(error) => return Err(lease_error("cannot evict an untrusted slot", &error)),
         }
-        self.forget_record(&mut state, held.record);
-        self.save(&state)
+        let _control = timing::span(timing::Phase::ReleaseControl);
+        self.publish_update(
+            gate,
+            |state| {
+                if let Some(outcome) = &outcome {
+                    let _ = self.record_return_flush(state, &held.slot_id, held.record, outcome);
+                }
+                state.records.retain(|record| record.id != held.record);
+                Ok(())
+            },
+            |()| Ok(None),
+        )?;
+        self.remove_record_files(held.record);
+        Ok(())
     }
 }

@@ -6,7 +6,9 @@
 //! verdict is the conservative half: unknown writers are reported as unknown,
 //! never as clear.
 
-use super::{Clean, Phase, State, Store, MAX_TICKETS};
+use super::{
+    fenced_state, Backend, Clean, Gate, Phase, State, Store, MAX_TICKETS, WRITER_GENERATION,
+};
 use crate::identity;
 use crate::process;
 use oxide_storage::timing;
@@ -19,7 +21,7 @@ use super::admission::{Wait, WaitAccounting, WAIT_POLL};
 #[cfg(test)]
 use super::control_io::lock_named_admission;
 use super::control_io::{
-    ensure_private_dir, flock_shared_nonblocking, lock_admission, observe_lock,
+    ensure_private_dir, file_still_current, flock_shared_nonblocking, lock_admission, observe_lock,
     open_admission_file, open_control_directory, private_file, probe_lock,
     publish_writer_generation, read_control_state_if_present, try_admission, Probe,
 };
@@ -59,9 +61,8 @@ pub enum Cleaning {
 enum CleanAttempt {
     Acquired(CleanGuard),
     Waiting,
-    /// A removable recovery needs its flush, which runs outside admission. The
-    /// attempt released its guards; the caller settles it and retries.
-    RecoverFirst,
+    /// The control state moved, or a crashed command was just settled.
+    Again,
 }
 
 /// What a checkout's cooperative custody allows; see
@@ -141,6 +142,14 @@ pub(crate) struct PublicationGuard {
 thread_local! {
     pub(super) static HELD_PUBLICATION: std::cell::RefCell<Vec<PathBuf>> =
         const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Publish this writer's generation as [`publication_guard`] does, then let
+/// admission go. The output registry's own lock serialises registry and
+/// receipt writes, so their disk syncs need not hold up every command
+/// (oxide#538). A caller that already holds the guard keeps it.
+pub(crate) fn fence_output_writer(control: &Path) -> Result<(), String> {
+    publication_guard(control).map(drop)
 }
 
 pub(crate) fn publication_guard(control: &Path) -> Result<PublicationGuard, String> {
@@ -434,46 +443,7 @@ impl Store {
                 waits.stop(Instant::now());
                 return Ok(Cleaning::Interrupted(signal));
             }
-            let attempt = (|| {
-                // A removable store's barrier covers both pools, so it takes
-                // the internal admission lock first (the same order slot
-                // attempts and cleans use) and checks the sibling's live state
-                // under it.
-                let _admission = self.admission_gates()?;
-                self.fence_admission_state()?;
-                let mut state = self.load()?;
-                let tickets_dropped = self.drop_dead_tickets(&mut state)?;
-                let (records_changed, flush_deferred) =
-                    self.recover_settled_or_defer(&mut state, checkout)?;
-                if flush_deferred {
-                    return Ok(CleanAttempt::RecoverFirst);
-                }
-                let busy = state.cleans.iter().any(|clean| clean.checkout == checkout)
-                    || state.records.iter().any(|record| {
-                        record.checkout.as_deref() == Some(checkout) && record.active()
-                    })
-                    || self.sibling_busy(checkout)?;
-                if !busy {
-                    if state.cleans.len() >= MAX_TICKETS {
-                        return Err(format!("too many concurrent oxide cleans ({MAX_TICKETS})"));
-                    }
-                    let id = state.take_id()?;
-                    let Probe::Free(lock) = probe_lock(&self.ticket_path(id), true)? else {
-                        return Err("a new Oxide clean lock is unexpectedly held".to_owned());
-                    };
-                    state.cleans.push(Clean {
-                        id,
-                        checkout: checkout.to_path_buf(),
-                        process_group: None,
-                    });
-                    self.save(&state)?;
-                    return Ok(CleanAttempt::Acquired(CleanGuard { id, lock }));
-                }
-                if tickets_dropped || records_changed {
-                    self.save(&state)?;
-                }
-                Ok(CleanAttempt::Waiting)
-            })();
+            let attempt = self.try_clean(checkout);
             match attempt {
                 Err(error) => {
                     waits.stop(Instant::now());
@@ -484,14 +454,7 @@ impl Store {
                     waits.print_completion("clean barrier acquired");
                     return Ok(Cleaning::Guard(guard));
                 }
-                Ok(CleanAttempt::RecoverFirst) => {
-                    // Settle the recovery outside admission, then retry. Without
-                    // progress, wait one poll rather than spin.
-                    let (snapshot, stamp) = self.stamped_writer_state()?;
-                    if !self.recover_for_slot(&snapshot, stamp.as_ref())? {
-                        std::thread::sleep(WAIT_POLL);
-                    }
-                }
+                Ok(CleanAttempt::Again) => {}
                 Ok(CleanAttempt::Waiting) => {
                     waits.observe_with_reason(
                         &Wait::Clean,
@@ -504,14 +467,91 @@ impl Store {
         }
     }
 
+    /// One attempt at the clean mark. Recovery, the census and the staged
+    /// write run with admission free; the gates cover the recheck and the
+    /// rename.
+    fn try_clean(&self, checkout: &Path) -> Result<CleanAttempt, String> {
+        let (mut state, stamp) = self.stamped_writer_state()?;
+        // A dead command's slot is settled first. On a removable pool that
+        // flushes the volume, so only this checkout's records call for it.
+        let recoverable = state.records.iter().any(|record| {
+            record.active()
+                && (self.backend == Backend::DirectoryBudget
+                    || record.checkout.as_deref() == Some(checkout))
+        });
+        if recoverable && self.recover_for_slot(&state, stamp.as_ref())? {
+            return Ok(CleanAttempt::Again);
+        }
+        let dead = self.prepare_dead_waiters(&mut state)?;
+        let sibling = self.sibling_snapshot()?;
+        let works_here = |state: &State| {
+            state
+                .records
+                .iter()
+                .any(|record| record.checkout.as_deref() == Some(checkout) && record.active())
+        };
+        let busy = state.cleans.iter().any(|clean| clean.checkout == checkout)
+            || works_here(&state)
+            || sibling
+                .as_ref()
+                .is_some_and(|sibling| works_here(&sibling.state));
+        if busy && dead.is_empty() {
+            return Ok(CleanAttempt::Waiting);
+        }
+        let mark = if busy {
+            None
+        } else {
+            if state.cleans.len() >= MAX_TICKETS {
+                return Err(format!("too many concurrent oxide cleans ({MAX_TICKETS})"));
+            }
+            let id = state.take_id()?;
+            state.cleans.push(Clean {
+                id,
+                checkout: checkout.to_path_buf(),
+                process_group: None,
+            });
+            Some(id)
+        };
+        let staged = self.stage_state(&fenced_state(state, WRITER_GENERATION)?)?;
+        // A removable store's barrier covers both pools, so it takes the
+        // internal admission lock first, the same order slot attempts use.
+        let gates = self.admission_gates()?;
+        let sibling_current = sibling
+            .as_ref()
+            .map_or(Ok(true), super::admission::SiblingSnapshot::still_current)?;
+        if !sibling_current
+            || !file_still_current(stamp.as_ref(), &self.control.join("state.json"))?
+        {
+            return Ok(CleanAttempt::Again);
+        }
+        let guard = match mark {
+            Some(id) => {
+                let Probe::Free(lock) = probe_lock(&self.ticket_path(id), true)? else {
+                    return Err("a new Oxide clean lock is unexpectedly held".to_owned());
+                };
+                Some(CleanGuard { id, lock })
+            }
+            None => None,
+        };
+        let published = Self::publish_staged_state(staged)?;
+        drop(gates);
+        Self::sync_published(published)?;
+        self.remove_dead_waiter_files(dead);
+        Ok(guard.map_or(CleanAttempt::Waiting, CleanAttempt::Acquired))
+    }
+
     /// Record the `cargo clean` process group for crash checks.
     pub fn clean_running(&self, guard: &CleanGuard, group: i32) -> Result<(), String> {
-        let _admission = self.admission()?;
-        let mut state = self.load()?;
-        if let Some(clean) = state.cleans.iter_mut().find(|clean| clean.id == guard.id) {
-            clean.process_group = Some(group);
-        }
-        self.save(&state)
+        self.publish_update(
+            Gate::Ordinary,
+            |state| {
+                if let Some(clean) = state.cleans.iter_mut().find(|clean| clean.id == guard.id) {
+                    clean.process_group = Some(group);
+                }
+                Ok(())
+            },
+            |()| Ok(None),
+        )
     }
 
     /// Drop this checkout's slot affinity and end the clean. Slots stay intact.
@@ -520,19 +560,23 @@ impl Store {
         reason = "Finishing consumes the guard and releases its locks at return"
     )]
     pub fn finish_clean(&self, guard: CleanGuard, checkout: &Path) -> Result<usize, String> {
-        let _admission = self.admission()?;
-        let mut state = self.load()?;
-        let mut detached = 0;
-        for record in &mut state.records {
-            if record.checkout.as_deref() == Some(checkout)
-                && matches!(record.phase, Phase::Idle | Phase::Retired)
-            {
-                record.checkout = None;
-                detached += 1;
-            }
-        }
-        state.cleans.retain(|clean| clean.id != guard.id);
-        self.save(&state)?;
+        let detached = self.publish_update(
+            Gate::Ordinary,
+            |state| {
+                let mut detached = 0;
+                for record in &mut state.records {
+                    if record.checkout.as_deref() == Some(checkout)
+                        && matches!(record.phase, Phase::Idle | Phase::Retired)
+                    {
+                        record.checkout = None;
+                        detached += 1;
+                    }
+                }
+                state.cleans.retain(|clean| clean.id != guard.id);
+                Ok(detached)
+            },
+            |_| Ok(None),
+        )?;
         let _ = fs::remove_file(self.ticket_path(guard.id));
         Ok(detached)
     }
@@ -543,10 +587,14 @@ impl Store {
         reason = "Abandoning consumes the guard and releases its locks at return"
     )]
     pub fn abandon_clean(&self, guard: CleanGuard) -> Result<(), String> {
-        let _admission = self.admission()?;
-        let mut state = self.load()?;
-        state.cleans.retain(|clean| clean.id != guard.id);
-        self.save(&state)?;
+        self.publish_update(
+            Gate::Ordinary,
+            |state| {
+                state.cleans.retain(|clean| clean.id != guard.id);
+                Ok(())
+            },
+            |()| Ok(None),
+        )?;
         let _ = fs::remove_file(self.ticket_path(guard.id));
         Ok(())
     }

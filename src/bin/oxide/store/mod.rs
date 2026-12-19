@@ -50,6 +50,8 @@ mod release_size_tests;
 mod scratch_internal_tests;
 #[cfg(test)]
 mod slots_tests;
+#[cfg(all(test, debug_assertions))]
+mod sync_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -60,7 +62,8 @@ pub(crate) use admission::{
     PROJECT_SLOT_CAP,
 };
 pub(crate) use barrier::{
-    paired_publication_guards, publication_guard, CheckoutCustody, CleanGuard, Cleaning,
+    fence_output_writer, paired_publication_guards, publication_guard, CheckoutCustody, CleanGuard,
+    Cleaning,
 };
 #[cfg(test)]
 pub(crate) use control_io::hold_record_for_tests;
@@ -125,6 +128,16 @@ pub struct Store {
     /// registered: the host-wide limit counts both pools and a checkout's
     /// clean barrier spans both.
     sibling: Option<Sibling>,
+}
+
+/// How a control update takes the admission lock.
+#[derive(Clone, Copy)]
+enum Gate {
+    /// In turn, within the command's admission budget.
+    Ordinary,
+    /// Handing something back, whatever the budget says. `None` waits as long
+    /// as it takes and goes ahead of ordinary commands.
+    Returning(Option<std::time::Duration>),
 }
 
 /// The other pool of a registered pair.
@@ -692,6 +705,7 @@ impl Store {
     /// Whether the other pool holds an active command for `checkout`
     /// (internal clean checks the removable pool's commands). An unreadable
     /// state is an error, never "not busy".
+    #[cfg(test)]
     fn sibling_busy(&self, checkout: &Path) -> Result<bool, String> {
         Ok(self.checked_sibling_state()?.is_some_and(|state| {
             state
@@ -699,11 +713,6 @@ impl Store {
                 .iter()
                 .any(|record| record.checkout.as_deref() == Some(checkout) && record.active())
         }))
-    }
-
-    fn forget_record(&self, state: &mut State, id: u64) {
-        state.records.retain(|record| record.id != id);
-        self.remove_record_files(id);
     }
 
     fn remove_record_files(&self, id: u64) {
@@ -718,16 +727,20 @@ impl Store {
         let _ = fs::remove_file(self.origin_path(id));
     }
 
-    fn update_record(&self, id: u64, change: impl FnOnce(&mut Record)) -> Result<(), String> {
-        let _admission = self.admission()?;
-        let mut state = self.load()?;
-        let record = state
-            .records
-            .iter_mut()
-            .find(|record| record.id == id)
-            .ok_or("Oxide slot record disappeared")?;
-        change(record);
-        self.save(&state)
+    fn update_record(&self, id: u64, change: impl Fn(&mut Record)) -> Result<(), String> {
+        self.publish_update(
+            Gate::Ordinary,
+            |state| {
+                let record = state
+                    .records
+                    .iter_mut()
+                    .find(|record| record.id == id)
+                    .ok_or("Oxide slot record disappeared")?;
+                change(record);
+                Ok(())
+            },
+            |()| Ok(None),
+        )
     }
 
     fn ensure_control(&self) -> Result<(), String> {
@@ -785,15 +798,6 @@ impl Store {
         Ok(lock)
     }
 
-    fn release_admission(
-        &self,
-        bound: Option<std::time::Duration>,
-    ) -> Result<oxide_storage::timing::AdmissionLock, String> {
-        let lock = lock_release_admission(&self.control, &self.pool, bound)?;
-        self.fence_admission_state()?;
-        Ok(lock)
-    }
-
     /// Output initialization decides writer closure before publishing
     /// anything, including a generation bump.
     fn control_admission(&self) -> Result<oxide_storage::timing::AdmissionLock, String> {
@@ -844,34 +848,68 @@ impl Store {
 
     /// Prepare a control replacement from a verified snapshot. The record
     /// owner, when there is one, keeps its separate lock across these retries.
-    /// Only the file identity check and publication run under admission.
+    /// Only the file identity check and the renames run under admission.
     fn update_slot_state<T>(
         &self,
         prepare: impl Fn(&mut State) -> Result<T, String>,
     ) -> Result<T, String> {
-        self.update_slot_state_with(prepare, || Ok(()))
+        self.publish_update(
+            Gate::Returning(Some(crate::budget::UNBUDGETED_LOCK_BOUND)),
+            prepare,
+            |_| Ok(None),
+        )
     }
 
-    fn update_slot_state_with<T>(
+    /// Stage `prepare`'s change, then publish it if no other writer got there
+    /// first; otherwise prepare again from the newer state. `before_publish`
+    /// runs under admission just before the rename and may publish one more
+    /// file that the new state refers to.
+    ///
+    /// Every disk sync runs with admission free (oxide#538): the staged bytes
+    /// before the gate, the directories after it. The update is durable when
+    /// this returns `Ok`.
+    fn publish_update<T>(
         &self,
+        gate: Gate,
         prepare: impl Fn(&mut State) -> Result<T, String>,
-        before_publish: impl Fn() -> Result<(), String>,
+        before_publish: impl Fn(&mut T) -> Result<Option<control_io::Published>, String>,
     ) -> Result<T, String> {
         let path = self.control.join("state.json");
         let started = std::time::Instant::now();
+        let mut staging = std::time::Duration::ZERO;
         loop {
+            let preparing = std::time::Instant::now();
             let (mut state, stamp) = self.stamped_writer_state()?;
-            let result = prepare(&mut state)?;
+            let mut result = prepare(&mut state)?;
             let staged = self.stage_state(&fenced_state(state, WRITER_GENERATION)?)?;
-            let remaining = crate::budget::UNBUDGETED_LOCK_BOUND
-                .checked_sub(started.elapsed())
-                .ok_or("Oxide control state kept changing while publishing a slot update")?;
-            let _lock = lock_release_admission(&self.control, &self.pool, Some(remaining))?;
-            if control_io::file_still_current(stamp.as_ref(), &path)? {
-                before_publish()?;
-                Self::publish_staged_state(staged)?;
-                return Ok(result);
+            // The bound is on contention. A slow disk is not another writer.
+            staging += preparing.elapsed();
+            let lock = match gate {
+                Gate::Ordinary => lock_admission(&self.control)?,
+                Gate::Returning(bound) => {
+                    let remaining = bound
+                        .map(|bound| {
+                            bound
+                                .checked_sub(started.elapsed().saturating_sub(staging))
+                                .ok_or(
+                                "Oxide control state kept changing while publishing a slot update",
+                            )
+                        })
+                        .transpose()?;
+                    lock_release_admission(&self.control, &self.pool, remaining)?
+                }
+            };
+            if !control_io::file_still_current(stamp.as_ref(), &path)? {
+                continue;
             }
+            let first = before_publish(&mut result)?;
+            let published = Self::publish_staged_state(staged)?;
+            drop(lock);
+            if let Some(first) = first {
+                Self::sync_published(first)?;
+            }
+            Self::sync_published(published)?;
+            return Ok(result);
         }
     }
 
@@ -885,9 +923,19 @@ impl Store {
             .map_err(|error| format!("cannot stage Oxide state: {error}"))
     }
 
-    fn publish_staged_state(staged: control_io::StagedWrite) -> Result<(), String> {
+    /// Rename a staged state into place under admission. The caller releases
+    /// its locks, then passes the result to [`Self::sync_published`].
+    fn publish_staged_state(
+        staged: control_io::StagedWrite,
+    ) -> Result<control_io::Published, String> {
         staged
             .publish()
+            .map_err(|error| format!("cannot write Oxide state: {error}"))
+    }
+
+    fn sync_published(published: control_io::Published) -> Result<(), String> {
+        published
+            .sync()
             .map_err(|error| format!("cannot write Oxide state: {error}"))
     }
 

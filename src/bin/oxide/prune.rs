@@ -12,6 +12,7 @@ pub(crate) use expiry::{hidden as hidden_expiry, keep_recovery, read_recovery, E
 use crate::outputs::{self, Receipt, RootKind, Selected};
 use crate::process;
 use crate::store::{self, Store};
+use oxide_storage::disk_sync;
 use oxide_storage::storage::{AreaConfig, Storage};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -423,7 +424,7 @@ fn create_or_validate_registry(
                 .open(&path)
                 .map_err(|error| format!("cannot create {}: {error}", path.display()))?;
             file.write_all(&bytes)
-                .and_then(|()| file.sync_all())
+                .and_then(|()| disk_sync::file(&file, "output registry"))
                 .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
             sync_directory(&registry_dir(control))
         }
@@ -578,7 +579,7 @@ impl Row {
 
 fn sync_directory(path: &Path) -> Result<(), String> {
     File::open(path)
-        .and_then(|file| file.sync_all())
+        .and_then(|file| disk_sync::directory(&file, "output registry directory"))
         .map_err(|error| format!("cannot sync {}: {error}", path.display()))
 }
 
@@ -639,8 +640,18 @@ pub(crate) fn lock_registry(control: &Path) -> Result<File, String> {
     Ok(file)
 }
 
+/// Fence older writers, then take the registry lock: the one critical section
+/// for a registry change and the receipt that goes with it. Admission is free
+/// while their bytes reach disk.
+pub(crate) fn lock_registry_for_publication(control: &Path) -> Result<File, String> {
+    store::fence_output_writer(control)?;
+    let registry = lock_registry(control)?;
+    oxide_storage::lease::check_control_writer(control).map_err(|error| error.to_string())?;
+    Ok(registry)
+}
+
 /// Publish one receipt's live references into the registry. Called from
-/// `outputs::write_receipt` while the internal publication lock is held, and
+/// `outputs::write_receipt` while the registry lock is held, and
 /// strictly before the changed receipt becomes visible.
 ///
 /// One row is kept per (checkout, member, root) reference. A legacy receipt's
@@ -989,8 +1000,7 @@ pub fn validate_reservation(control: &Path, reserved: &outputs::Reservation) -> 
 /// reservation: the authority is invalidated and the revision advances.
 /// Idempotent for the exact same transaction.
 pub fn begin_cancel(control: &Path, reserved: &outputs::Reservation) -> Result<(), String> {
-    let _guard = store::publication_guard(control)?;
-    let _registry = lock_registry(control)?;
+    let _registry = lock_registry_for_publication(control)?;
     let mut registry = ready_registry(control)?;
     registry.validate()?;
     let Some(row) = registry
@@ -1012,8 +1022,7 @@ pub fn begin_cancel(control: &Path, reserved: &outputs::Reservation) -> Result<(
 /// Last cancellation step, after the receipt committed without the
 /// reservation: remove the abandoned row.
 pub fn finish_cancel(control: &Path, reserved: &outputs::Reservation) -> Result<(), String> {
-    let _guard = store::publication_guard(control)?;
-    let _registry = lock_registry(control)?;
+    let _registry = lock_registry_for_publication(control)?;
     let mut registry = ready_registry(control)?;
     registry.validate()?;
     registry
@@ -1030,8 +1039,7 @@ pub fn finish_dropped_cancels(
     checkout_id: &str,
     current: Option<&str>,
 ) -> Result<(), String> {
-    let _guard = store::publication_guard(control)?;
-    let _registry = lock_registry(control)?;
+    let _registry = lock_registry_for_publication(control)?;
     let mut registry = ready_registry(control)?;
     let before = registry.rows.len();
     registry.rows.retain(|row| {
@@ -1279,7 +1287,10 @@ fn write_registry(control: &Path, registry: &Registry) -> Result<(), String> {
             Err(error) => return Err(format!("cannot write {}: {error}", temp.display())),
         }
     };
-    if let Err(error) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+    let written = file
+        .write_all(&bytes)
+        .and_then(|()| disk_sync::file(&file, "output registry"));
+    if let Err(error) = written {
         let _ = fs::remove_file(&temp);
         return Err(format!("cannot write {}: {error}", temp.display()));
     }
@@ -2413,13 +2424,14 @@ pub(crate) fn fresh_output(control: &Path, selected: &Selected) -> Result<barge:
 }
 
 fn record_import(control: &Path, root: &Path, id: &str) -> Result<(), String> {
-    let _guard = store::publication_guard(control)?;
+    store::fence_output_writer(control)?;
     if fs::symlink_metadata(registry_path(control))
         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
     {
         return Ok(());
     }
     let _registry = lock_registry(control)?;
+    oxide_storage::lease::check_control_writer(control).map_err(|error| error.to_string())?;
     let Some(mut registry) = read_registry(control)? else {
         return Ok(());
     };

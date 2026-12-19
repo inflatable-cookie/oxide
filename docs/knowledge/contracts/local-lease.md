@@ -50,6 +50,30 @@ unavailable. Adoption creates no pin. A Barge error while resolving or adopting
 the row keeps that row out of service permanently and reports the open as
 reconciliation-blocked; it no longer refuses every later command.
 
+### Disk syncs and locks
+
+A lease, return, recovery or eviction syncs its files with the pool and
+admission locks free (oxide#538). It gives the pool lock up while the staged
+ledger reaches disk, then checks that the ledger and the pending-eviction list
+are still the ones it read. If not, nothing was published and the whole
+operation runs again from the current ledger. Each conflict means another
+command finished a write. After four attempts the usual pool-lock deadline
+applies. The renamed files' directories are synced after the last unlock, before
+the operation reports success.
+
+A few writes still sync under a lock, because what they decide must not change
+before it is durable and no ordinary warm command makes them:
+
+- the first write of a pool and of each new writer generation;
+- removable registration, mode changes and drive selection when the drive's
+  recorded state changes;
+- owned-output initialization, adoption and detachment, once per checkout;
+- `oxide clean --slots`, which holds admission for its whole run;
+- held-slot eviction and quarantine of an unreadable pending list.
+
+A long hold in one of these is recorded with its slowest
+[operation and file](workflow.md#status-and-inspection).
+
 ## Front-door control directory
 
 `oxide-managed` holds the front door's state: record locks, clean barriers,
@@ -69,8 +93,8 @@ can retain legacy `oxide-managed/seeds/` sidecars. Oxide ignores them.
 - **Return** (release, unshare and discard) removes the owned child temporary
   directory and flushes a removable volume while the slot is still held and its
   record lock fences it. Both run before admission is taken, and neither holds the
-  pool lock during the flush. Admission then records the flush outcome and hands
-  the slot back. A failed or unconfirmed flush retires the record and keeps the
+  pool lock during the flush. The ledger then returns the lease, and admission
+  publishes the flush outcome with the idle record. A failed or unconfirmed flush retires the record and keeps the
   lease held. A crash after the flush and before the release leaves the slot held,
   and the next recovery flushes again before the slot can go idle.
   After a child exits and Oxide confirms its writer group has closed, a timeout
@@ -120,8 +144,9 @@ seconds while the pool lock was held, so every other admission waited behind it.
 The decision is committed under the lock instead: a bytes-free inventory skips a
 held or pinned candidate, one bounded `oxide-managed/idle-evictions.json` record
 names the pool, slot generation, Barge root, area folder, root path and the
-recorded size (marked approximate when no observation was current), and the ledger
-row is dropped and saved. The record is the commit point: the root is out of the
+recorded size (marked approximate when no observation was current), and once that record
+is durable the ledger row is dropped and saved. A settle pass that runs in
+between leaves a root the ledger still names alone. The record is the commit point: the root is out of the
 ledger, so no admission can grant or reuse it.
 
 Barge's eviction then runs with the pool and front-door admission locks released,
@@ -250,8 +275,9 @@ depend on per-slot recorded sizes.
 
 A front-door acquisition prepares the slot and its Barge work outside admission.
 The pool lock then protects the comparison with the selected ledger view and
-the grant's accounting and ledger commit. This also keeps a second slot chooser
-from seeing the control claim without seeing its ledger outcome. With the pool
+the grant's accounting and ledger commit. It is given up only for the
+[disk syncs](#disk-syncs-and-locks); a second slot chooser that sees the claim
+then finds its record lock held, and a ledger that moved restarts the grant. With the pool
 lock held, the front door can try admission once, without waiting. Contention
 releases the pool lock and retries. Once admission verifies the control
 snapshot and publishes its claim, it drops the gate before the ledger commit

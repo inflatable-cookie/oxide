@@ -854,3 +854,37 @@ fn a_receipt_root_nonce_must_be_lowercase_hex() {
         assert!(refused.contains("unusable root nonce"), "{bad}: {refused}");
     }
 }
+
+/// Regression (oxide#538): a receipt write synced its registry and receipt
+/// while it held the admission lock every other command needs.
+#[cfg(debug_assertions)]
+#[test]
+fn a_receipt_write_leaves_admission_free_while_the_disk_is_slow() {
+    use std::{cell::Cell, rc::Rc};
+
+    let fixture = Fixture::new();
+    let mut receipt = fixture.receipt();
+    receipt.state = ReceiptState::Committed;
+    receipt.generation = 1;
+    receipt.link_mut().selected = Some(fixture.local().selected(1));
+    receipt.roots = vec![fixture.local().selected(1)];
+    // The first write also publishes the writer generation, once per pool.
+    write_receipt(&fixture.control, &receipt).unwrap();
+
+    let syncs = Rc::new(Cell::new(0));
+    let (seen, lock) = (syncs.clone(), fixture.control.join("admission.lock"));
+    let hook = move |operation, _: &'static str| {
+        if operation != oxide_storage::disk_sync::Operation::Rename {
+            seen.set(seen.get() + 1);
+            assert!(fs::File::open(&lock).unwrap().try_lock().is_ok());
+        }
+        Ok(())
+    };
+    receipt.generation = 2;
+    receipt.link_mut().selected = Some(fixture.local().selected(2));
+    receipt.roots.push(fixture.local().selected(2));
+    oxide_storage::disk_sync::injection::with_hook(hook, || {
+        write_receipt(&fixture.control, &receipt).unwrap();
+    });
+    assert!(syncs.get() >= 2, "{}", syncs.get());
+}

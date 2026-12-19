@@ -280,6 +280,7 @@ fn wait_for_pool_lock(
     loop {
         // SAFETY: the descriptor stays open through this call and owns the lock on success.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            crate::timing::held_operation("wait", "pool lock", started.elapsed());
             return Ok(());
         }
         let error = std::io::Error::last_os_error();

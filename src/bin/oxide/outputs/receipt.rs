@@ -3,6 +3,7 @@
 use super::{TargetState, MARKER, MEMBER};
 use crate::process;
 use crate::store;
+use oxide_storage::disk_sync;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -1006,8 +1007,7 @@ pub(in crate::outputs) fn write_receipt(control: &Path, receipt: &Receipt) -> Re
     receipt.validate(&receipt.checkout, &receipt.checkout_id)?;
     // One critical section for the registry and the receipt. The registry's
     // revision advances before the changed receipt becomes visible.
-    let _guard = store::publication_guard(control)?;
-    let _registry = crate::prune::lock_registry(control)?;
+    let _registry = crate::prune::lock_registry_for_publication(control)?;
     crate::prune::note_receipt(control, receipt)?;
     let directory = control.join("outputs");
     super::root::create_owned_directory(&directory)?;
@@ -1049,7 +1049,10 @@ pub(crate) fn stage_private_file(
             Err(error) => return Err(format!("cannot write {}: {error}", temp.display())),
         }
     };
-    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+    let written = file
+        .write_all(bytes)
+        .and_then(|()| disk_sync::file(&file, "owned-output file"));
+    if let Err(error) = written {
         let _ = fs::remove_file(&temp);
         return Err(format!("cannot write {}: {error}", temp.display()));
     }
@@ -1144,7 +1147,7 @@ pub(in crate::outputs) fn read_marker(root: &Path) -> Result<Marker, String> {
 
 pub(in crate::outputs) fn sync_directory(path: &Path) -> Result<(), String> {
     File::open(path)
-        .and_then(|directory| directory.sync_all())
+        .and_then(|directory| disk_sync::directory(&directory, "owned-output directory"))
         .map_err(|error| format!("cannot sync {}: {error}", path.display()))
 }
 

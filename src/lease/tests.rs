@@ -2863,6 +2863,32 @@ fn a_roll_forward_that_cannot_be_saved_removes_the_handoff_record() {
     assert!(reused.grant.reused_slot);
 }
 
+/// An eviction's hand-off record is durable a moment before its row is dropped,
+/// with the pool lock free in between (oxide#538). A settle running then leaves
+/// the root to that writer; the next open rolls the eviction forward.
+#[test]
+fn a_settle_leaves_a_root_the_ledger_still_names() {
+    let fixture = Fixture::new("settle-live-row");
+    let pool = fixture.pool();
+    let project = fixture.dir("project");
+    let leased = managed::lease(request(&pool, &project, &project, "first")).unwrap();
+    let build = leased.grant.env.cargo_build_build_dir.clone();
+    release_lease(&pool, &leased).unwrap();
+    drop(leased);
+    let records = plant_handoff_record(&pool);
+
+    managed::settle_pending_evictions(&pool).unwrap();
+    assert!(build.parent().unwrap().is_dir());
+    assert!(records.is_file());
+
+    assert_eq!(
+        managed::prepare_pool(&pool).unwrap().slots,
+        [] as [LedgerSlot; 0]
+    );
+    managed::settle_pending_evictions(&pool).unwrap();
+    assert!(!build.parent().unwrap().exists());
+}
+
 /// A marked Barge root no ledger row names is never left behind: the fresh root
 /// of an admission whose ledger save failed is evicted again.
 #[test]

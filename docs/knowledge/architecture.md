@@ -61,22 +61,38 @@ outside it. The claim verifies the observed control files and checks one
 kernel notification queue for changes to the observed permit marks. It also
 rechecks FIFO and the selected record locks. Crash recovery keeps the record lock across
 the journal, volume flush and ledger recovery. Admission is held only to
-publish the control changes. The pool lock keeps the checked ledger
-generation stable across the control claim and ledger grant. A claim that already holds
+publish the control changes. The pool lock covers the comparison of the checked
+ledger generation, the control claim and each ledger rename. A claim that already holds
 the pool lock probes admission once and releases the pool lock on contention,
-so it cannot block a return that holds admission and needs the pool lock.
+so it cannot block an announced return.
 Slot readiness, checkout custody, the removable clean barrier, output
 initialization, removable drive selection and cross-pool slot retirement
 release the internal gate when the removable gate is busy, then retry both in
 order.
 Slot return announces itself
-with a shared flock on the pool's release priority file, opens the pool only
-to settle its own slot without scanning or reconciling other slots under
-admission, and folds a successful removable flush into its single control save. New front-door
+with a shared flock on the pool's release priority file. It settles its own
+ledger row first, without scanning or reconciling other slots and without
+admission, then takes admission once to publish its origin, flush outcome and
+idle record together. New front-door
 contenders take a brief exclusive probe there across their nonblocking
 admission attempt, so an announced return can take the writer lock next.
 The kernel clears the announcement on process exit. See
 [admission waiting](contracts/workflow.md#slots-and-admission).
+
+A disk sync can take minutes on a busy device, so per-command control and ledger
+writes never sync while holding the admission or pool lock (oxide#538):
+
+1. Write and sync a temporary file with both locks free.
+2. Take the lock. If another writer has replaced the file since it was read,
+   discard the temporary file and start again from the newer one.
+3. Rename, unlock, then sync the directory.
+
+The caller reports success, and drops the record lock and Barge hold that fence
+its slot, only after the last sync. A write that depends on another waits for it
+to be durable: the claim before the ledger grant, the ledger release before the
+idle record, and the eviction record before its ledger row goes. The
+[sync contract](contracts/local-lease.md#disk-syncs-and-locks) lists the rare
+writes that still sync under a lock.
 
 Prepare only requested components lazily. No eager copying of all targets and
 no full-copy fallback. Evict idle slots only, within explicit budgets; occupied

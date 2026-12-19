@@ -458,16 +458,21 @@ whether Oxide can use a slot that matches the selection.
 - **Returning a slot:** after writer closure, Oxide samples the slot under
   its own hold before taking admission (running the read-only release walk
   concurrently with the removable volume flush when on a removable pool, and
-  discarding the size if the flush fails). Under admission, release opens the
-  pool only to settle its own slot (without scanning or reconciling other
-  slots' holds, roots or pending evictions) and folds a successful removable
-  flush into the single control save. The return records the size only if
+  discarding the size if the flush fails). It settles its own ledger row under
+  the pool lock (without scanning or reconciling other slots' holds, roots or
+  pending evictions) and makes that durable. Admission then covers only the
+  renames that publish the origin and the idle record, with a successful
+  removable flush in the same control save. The slot stays fenced until those
+  are durable too. The return records the size only if
   the lease generation and root identity still match. An incomplete or stale
   result leaves the size unknown. Automatic crash recovery returns the slot
   with an unknown size for later fresh-slot accounting.
 - **Idle polls write nothing:** a blocked poll replaces the control document
-  only when the poll changed it. Slot admission writes and syncs the replacement
-  before taking the gate. The rename and directory sync commit it under the gate.
+  only when the poll changed it.
+- **Slow disks:** a command syncs its control and ledger files with the
+  admission and pool locks free, so a stuck sync delays that command and not the
+  others. It checks under the lock that nobody else wrote first, and prepares
+  again if they did. See [disk syncs and locks](local-lease.md#disk-syncs-and-locks).
 - A command that waited prints `oxide: waited …; slot ready` after its final
   freshness check, before Cargo or the tool starts.
 
@@ -489,7 +494,8 @@ oxide exec --execution-budget 300s -- npm run tauri build
 - Returning a slot takes priority over new admission attempts and waits for
   admission without a deadline. After five seconds it reports the wait, then
   sleeps in the kernel until it can take the lock. Unsharing, discarding and
-  removing a queue entry keep a 120 s lock bound. These operations can finish
+  removing a queue entry keep a 120 s lock bound, which leaves out the time
+  their own disk syncs take. These operations can finish
   after the admission window ends, so an admission expiry can still return
   its slot and exit 124.
 - `--execution-budget` starts when the child is observed to start. It covers
@@ -565,8 +571,8 @@ other threads counts only while the command waits for it.
 | `trash` | Barge reserve pruning and non-blocking hand-off of evicted-slot trash to the detached settle worker. |
 | `flush` | The removable volume flush. |
 | `release` | Releasing the slot and its Barge hold, outside the finer ledger and control sub-phases. |
-| `release_ledger` | Settling the releasing slot's ledger row, rank and prepared size under the pool lock. |
-| `release_control` | Recording a flush outcome, compile origin and idle control state under the admission lock. |
+| `release_ledger` | Settling the releasing slot's ledger row, rank and prepared size, with its disk syncs. |
+| `release_control` | Recording a flush outcome, compile origin and idle control state, with the admission lock and disk syncs. |
 | `closeout` | Other work after the child, such as the summary. |
 | `other` | Anything outside the phases above. Normally near zero. |
 
@@ -1999,7 +2005,9 @@ input, so the expected cross-slot hit remains unverified.
   phase that held most of the hold (the non-wait phase with the most innermost
   time while it was held, counting an enclosing phase that was already open when
   the hold began and any nested phase that closed before the release), and the
-  hold's duration. Status
+  hold's duration. It also names the slowest single sync, rename or pool-lock
+  wait in the hold and the kind of file it was for, such as `directory sync of
+  control directory`. Those are fixed names, never a path (oxide#538). Status
   shows the longest. A holder still running when a waiter gives up is not yet
   named, because it records only when it releases.
 - Status also reports the config file and its source, the effective host limit,

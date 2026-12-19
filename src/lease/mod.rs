@@ -18,6 +18,7 @@ mod tests;
 pub mod control;
 mod pool;
 
+use crate::disk_sync;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -278,6 +279,10 @@ pub enum LeaseError {
     EvictionIncomplete(String),
     Unsupported(&'static str),
     PoolLockTimeout(String),
+    /// Another writer replaced the ledger while this one synced with the pool
+    /// lock released. Nothing was published. Entry points start again; it does
+    /// not leave the lease module.
+    LedgerMoved,
     Io(String),
 }
 
@@ -311,7 +316,7 @@ impl LeaseError {
             | Self::Io(_)
             | Self::PoolLockTimeout(_)
             | Self::Unsupported(_) => 1,
-            Self::Busy | Self::BargeHeld(_) | Self::HolderConflict => 2,
+            Self::LedgerMoved | Self::Busy | Self::BargeHeld(_) | Self::HolderConflict => 2,
             Self::WriterUpdated => 76,
             Self::Full
             | Self::UnknownAccounting
@@ -335,7 +340,7 @@ impl LeaseError {
     pub fn reason(&self) -> &'static str {
         match self {
             Self::InvalidInput(_) => "invalid_input",
-            Self::Busy => "busy",
+            Self::Busy | Self::LedgerMoved => "busy",
             Self::BargeHeld(_) => "barge_held",
             Self::WriterUpdated => "writer_updated",
             Self::Full | Self::CapacityCharged { .. } => "full",
@@ -366,6 +371,9 @@ impl std::fmt::Display for LeaseError {
                 formatter.write_str(message)
             }
             Self::Busy => formatter.write_str("compatible slot is held"),
+            Self::LedgerMoved => {
+                formatter.write_str("another command changed the pool ledger first; try again")
+            }
             Self::BargeHeld(slot) => write!(
                 formatter,
                 "slot {slot}'s Barge hold is still held by another process"
@@ -939,9 +947,7 @@ fn ensure_private_dir(path: &Path) -> Result<(), LeaseError> {
             builder.mode(0o700);
             builder.create(path).map_err(io_error)?;
             if let Some(parent) = path.parent() {
-                File::open(parent)
-                    .and_then(|directory| directory.sync_all())
-                    .map_err(io_error)?;
+                sync_directory(parent)?;
             }
         }
         Err(error) => return Err(io_error(error)),
@@ -955,68 +961,91 @@ fn ensure_private_dir(path: &Path) -> Result<(), LeaseError> {
     Ok(())
 }
 
-/// Where [`persist_private_atomic`] can be made to fail, so a test can model
-/// an interruption: before the rename the temp file stays behind, inert;
-/// after it the new bytes are already at their real name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PersistStage {
-    BeforeRename,
-    AfterRename,
+/// A private file's replacement, written to a sibling temp but not yet synced.
+/// Split so a lock holder can release its lock for the syncs: [`Self::sync`],
+/// then [`Self::publish`] under the lock, then a sync of the directory. An
+/// unpublished temp is removed on drop; a crash leaves it behind, inert.
+struct StagedFile {
+    file: File,
+    temp: Option<PathBuf>,
+    path: PathBuf,
 }
 
-/// The fault hook for production writes, which never fails.
-fn no_persist_fault(_stage: PersistStage) -> Option<LeaseError> {
-    None
+impl StagedFile {
+    fn write(path: &Path, bytes: &[u8], temp_prefix: &str, limit: u64) -> Result<Self, LeaseError> {
+        if bytes.len() as u64 > limit {
+            return Err(LeaseError::LedgerExhausted);
+        }
+        let parent = path
+            .parent()
+            .ok_or(LeaseError::InvalidInput("file has no parent"))?;
+        let temp = parent.join(format!("{temp_prefix}{}", random_hex(8)?));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true).mode(0o600);
+        let mut staged = Self {
+            file: options.open(&temp).map_err(io_error)?,
+            temp: Some(temp),
+            path: path.to_path_buf(),
+        };
+        staged.file.write_all(bytes).map_err(io_error)?;
+        Ok(staged)
+    }
+
+    fn sync(&self) -> Result<(), LeaseError> {
+        disk_sync::file(&self.file, disk_sync::file_name(&self.path)).map_err(io_error)
+    }
+
+    fn publish(mut self) -> Result<(), LeaseError> {
+        if let Some(temp) = &self.temp {
+            disk_sync::rename(temp, &self.path, disk_sync::file_name(&self.path))
+                .map_err(io_error)?;
+        }
+        self.temp = None;
+        Ok(())
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if let Some(temp) = &self.temp {
+            let _ = fs::remove_file(temp);
+        }
+    }
+}
+
+/// Make the renames and removals in `directory` durable.
+fn sync_directory(directory: &Path) -> Result<(), LeaseError> {
+    File::open(directory)
+        .and_then(|opened| disk_sync::directory(&opened, disk_sync::directory_name(directory)))
+        .map_err(io_error)
 }
 
 /// Atomic owner-only replacement of a private file: write a sibling temp
 /// named `temp_prefix` plus random hex, fsync it, rename it over `path`, then
-/// fsync the directory. A crash leaves at most that inert temp behind.
+/// fsync the directory.
 fn persist_private_atomic(
     path: &Path,
     bytes: &[u8],
     temp_prefix: &str,
     limit: u64,
-    fault: fn(PersistStage) -> Option<LeaseError>,
 ) -> Result<(), LeaseError> {
-    if bytes.len() as u64 > limit {
-        return Err(LeaseError::LedgerExhausted);
-    }
+    let staged = StagedFile::write(path, bytes, temp_prefix, limit)?;
+    staged.sync()?;
+    staged.publish()?;
     let parent = path
         .parent()
         .ok_or(LeaseError::InvalidInput("file has no parent"))?;
-    let temp_path = parent.join(format!("{temp_prefix}{}", random_hex(8)?));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true).mode(0o600);
-    let mut file = options.open(&temp_path).map_err(io_error)?;
-    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(io_error(error));
-    }
-    drop(file);
-    if let Some(error) = fault(PersistStage::BeforeRename) {
-        return Err(error);
-    }
-    if let Err(error) = fs::rename(&temp_path, path) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(io_error(error));
-    }
-    if let Some(error) = fault(PersistStage::AfterRename) {
-        return Err(error);
-    }
-    File::open(parent)
-        .and_then(|directory| directory.sync_all())
-        .map_err(io_error)
+    sync_directory(parent)
+}
+
+const PRIVATE_TEMP_PREFIX: &str = "ledger.tmp-";
+
+fn stage_private_file(path: &Path, bytes: &[u8]) -> Result<StagedFile, LeaseError> {
+    StagedFile::write(path, bytes, PRIVATE_TEMP_PREFIX, MAX_LEDGER_BYTES)
 }
 
 fn persist_private_file(path: &Path, bytes: &[u8]) -> Result<(), LeaseError> {
-    persist_private_atomic(
-        path,
-        bytes,
-        "ledger.tmp-",
-        MAX_LEDGER_BYTES,
-        no_persist_fault,
-    )
+    persist_private_atomic(path, bytes, PRIVATE_TEMP_PREFIX, MAX_LEDGER_BYTES)
 }
 
 fn read_private_file(path: &Path) -> Result<Vec<u8>, LeaseError> {
@@ -1195,7 +1224,6 @@ pub fn fence_admission_writer(control: &Path) -> Result<(), LeaseError> {
         &bytes,
         "state.tmp-",
         control::MAX_STATE_BYTES,
-        no_persist_fault,
     )
 }
 

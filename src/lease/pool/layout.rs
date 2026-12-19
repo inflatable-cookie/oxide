@@ -47,9 +47,7 @@ pub(super) fn prepare_new_pool(pool: &Path) -> Result<PathBuf, LeaseError> {
             let mut builder = fs::DirBuilder::new();
             builder.mode(0o700);
             builder.create(&created).map_err(io_error)?;
-            File::open(parent)
-                .and_then(|directory| directory.sync_all())
-                .map_err(io_error)?;
+            crate::lease::sync_directory(&parent)?;
             return canonical_existing_dir(&created, true);
         }
         Err(error) => return Err(io_error(error)),

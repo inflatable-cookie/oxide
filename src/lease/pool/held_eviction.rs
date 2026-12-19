@@ -9,7 +9,7 @@ use super::{
 use crate::lease::{
     canonical_existing_dir, control::WRITER_GENERATION, current_uid, fence_admission_writer,
     io_error, persist_private_file, read_private_file_bounded, reserve_eviction_fence,
-    HeldEvictionFailure, MANAGED_NAME,
+    sync_directory, HeldEvictionFailure, MANAGED_NAME,
 };
 use crate::storage::Storage;
 use serde::{Deserialize, Serialize};
@@ -77,9 +77,7 @@ impl HeldEvictionIntent {
 
     fn clear(pool: &Path) -> Result<(), LeaseError> {
         fs::remove_file(Self::path(pool)).map_err(io_error)?;
-        File::open(pool.join(MANAGED_NAME))
-            .and_then(|control| control.sync_all())
-            .map_err(io_error)
+        sync_directory(&pool.join(MANAGED_NAME))
     }
 
     fn matches(&self, slot: &SlotRecord) -> bool {
@@ -187,7 +185,7 @@ impl Pool {
         parent: &File,
         publish_fence: bool,
     ) -> Result<(), LeaseError> {
-        parent.sync_all().map_err(io_error)?;
+        crate::disk_sync::directory(parent, "slot parent directory").map_err(io_error)?;
         #[cfg(test)]
         interrupt_at(Interruption::Fence)?;
         if publish_fence {

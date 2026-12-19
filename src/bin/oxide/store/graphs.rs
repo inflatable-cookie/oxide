@@ -118,7 +118,8 @@ impl Store {
         while let Ok(bytes) = serde_json::to_vec(&history) {
             if bytes.len() as u64 <= MAX_HISTORY_BYTES {
                 let _ = control_io::stage_private_write(&dir, FILE_NAME, &bytes)
-                    .and_then(control_io::StagedWrite::publish);
+                    .and_then(control_io::StagedWrite::publish)
+                    .and_then(control_io::Published::sync);
                 break;
             }
             if history.graphs.len() == 1 {

@@ -4,6 +4,7 @@
 //! instead of leaving the waiter to guess. `oxide status` reads the record.
 
 use super::{read_history, record_history, MANAGED_NAME, SLOW_HOLD_MICROS};
+use crate::timing::HoldEnd;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -26,19 +27,41 @@ pub struct LongHold {
     pub phase: String,
     pub micros: u64,
     pub ended_unix_ms: u64,
+    /// The slowest single disk operation or lock wait made during the hold.
+    /// Absent when none was, and in records an older Oxide wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slowest: Option<SlowOperation>,
+}
+
+/// One operation and the file it was on, both fixed names, never a path.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SlowOperation {
+    pub operation: String,
+    pub file: String,
+    pub micros: u64,
 }
 
 /// Record that this process held the admission lock for `held`, and that
-/// `phase` held most of it. The caller has already released the lock.
-pub(crate) fn record(control: &Path, held: Duration, phase: &str) -> Result<(), String> {
+/// what `ended` says it spent the time on. The caller has already released the
+/// lock.
+pub(crate) fn record(control: &Path, held: Duration, ended: &HoldEnd) -> Result<(), String> {
     let entry = LongHold {
         pid: std::process::id(),
         command: command_name(),
-        phase: bounded(phase, PHASE_LEN),
-        micros: u64::try_from(held.as_micros()).unwrap_or(u64::MAX),
+        phase: bounded(ended.phase, PHASE_LEN),
+        micros: micros(held),
         ended_unix_ms: unix_ms(),
+        slowest: ended.slowest.map(|slowest| SlowOperation {
+            operation: slowest.operation.to_owned(),
+            file: slowest.file.to_owned(),
+            micros: micros(slowest.took),
+        }),
     };
     record_history(control, HISTORY, entry)
+}
+
+fn micros(duration: Duration) -> u64 {
+    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
 }
 
 /// The subcommand: the first argument that is not an option.
@@ -82,8 +105,19 @@ pub fn recorded(pool: &Path) -> Result<Option<String>, String> {
     let Some(longest) = history.iter().max_by_key(|hold| hold.micros) else {
         return Ok(None);
     };
+    let slowest = longest
+        .slowest
+        .as_ref()
+        .map_or_else(String::new, |slowest| {
+            format!(
+                "; slowest step {:.1} s in {} of {}",
+                slowest.micros as f64 / 1_000_000.0,
+                slowest.operation,
+                slowest.file
+            )
+        });
     Ok(Some(format!(
-        "recent admission-lock holds over {} s ({}): longest {:.1} s by pid {} ({} at phase {})",
+        "recent admission-lock holds over {} s ({}): longest {:.1} s by pid {} ({} at phase {}{slowest})",
         SLOW_HOLD.as_secs(),
         history.len(),
         longest.micros as f64 / 1_000_000.0,
@@ -108,14 +142,52 @@ mod tests {
         (fixture, pool)
     }
 
+    fn ended(phase: &'static str) -> HoldEnd {
+        HoldEnd {
+            phase,
+            slowest: None,
+        }
+    }
+
+    #[test]
+    fn a_long_hold_names_its_slowest_operation_and_file() {
+        let (_fixture, pool) = fixture("long-hold-operation");
+        let control = pool.join(MANAGED_NAME);
+        let hold = HoldEnd {
+            phase: "release_control",
+            slowest: Some(crate::timing::HeldOperation {
+                operation: "directory sync",
+                file: "control directory",
+                took: Duration::from_millis(105_200),
+            }),
+        };
+        record(&control, Duration::from_millis(105_800), &hold).unwrap();
+        let line = recorded(&pool).unwrap().unwrap();
+        assert!(
+            line.ends_with(
+                "at phase release_control; slowest step 105.2 s in directory sync of control directory)"
+            ),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn a_record_from_an_older_oxide_still_reads() {
+        let old =
+            r#"{"pid":1,"command":"test","phase":"lease","micros":3000000,"ended_unix_ms":1}"#;
+        let hold: LongHold = serde_json::from_str(old).unwrap();
+        assert_eq!(hold.slowest, None);
+        assert_eq!(serde_json::to_string(&hold).unwrap(), old);
+    }
+
     #[test]
     fn the_longest_recorded_hold_names_its_holder() {
         let (_fixture, pool) = fixture("long-hold-names");
         let control = pool.join(MANAGED_NAME);
         assert_eq!(recorded(&pool).unwrap(), None);
 
-        record(&control, Duration::from_millis(2_500), "prune").unwrap();
-        record(&control, Duration::from_millis(10_915), "lease").unwrap();
+        record(&control, Duration::from_millis(2_500), &ended("prune")).unwrap();
+        record(&control, Duration::from_millis(10_915), &ended("lease")).unwrap();
         let line = recorded(&pool).unwrap().unwrap();
         assert!(
             line.starts_with("recent admission-lock holds over 2 s (2):"),
@@ -134,7 +206,7 @@ mod tests {
         let (_fixture, pool) = fixture("long-hold-bounded");
         let control = pool.join(MANAGED_NAME);
         for _ in 0..40 {
-            record(&control, Duration::from_secs(3), "flush").unwrap();
+            record(&control, Duration::from_secs(3), &ended("flush")).unwrap();
         }
         let history: Vec<LongHold> = read_history(&control, HISTORY).unwrap();
         assert_eq!(history.len(), 32);
