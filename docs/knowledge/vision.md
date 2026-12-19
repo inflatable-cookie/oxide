@@ -55,6 +55,21 @@ measured rather than assumed.
   established tools.
 - **Waiting under load is acceptable.** Fewer simultaneous builds beat an
   overloaded machine.
+- **Feedback-time targets:** goals for the default `quick` profile on Tom's
+  Mac, not guarantees or test gates.
+
+  | Wall time | Nucleus engine | Praxis Rust workspace |
+  | --- | --- | --- |
+  | Check, nothing changed | 0.8 s | 1.5 s |
+  | Check after a small edit | 1.5 s | 2.5 s |
+  | One focused test after a small edit | 3 s | 5 s |
+  | Check in a fresh worktree | 15 s | 20 s |
+  | Test build in a fresh worktree | 30 s | 45 s |
+
+  A small edit is a one-line private change in a leaf crate. A fresh worktree
+  is a new worktree of a project this machine's compiler cache has already
+  built at the same commit. Praxis targets exclude its deck app, host fixture
+  and media crates.
 
 ## Relationship with Cargo
 
