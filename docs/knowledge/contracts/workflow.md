@@ -445,11 +445,11 @@ whether Oxide can use a slot that matches the selection.
   permit waits separately.
 - **Slot preparation:** selection, sizing, speculative Barge roots and holds,
   and the census of waiters and active records use snapshots outside admission.
-  An uncontended command with no live wait tickets attempts a direct claim
-  without writing a ticket to control state, falling back to FIFO ticket
-  registration on any live ticket, wait condition or churn; when a registered
-  ticket is granted, it is removed in the same control write that publishes the
-  lease. The claim checks the control file identities, FIFO position and
+  An uncontended command with no live unblocked wait tickets attempts a direct
+  claim without writing a ticket to control state, falling back to FIFO ticket
+  registration on any live unblocked ticket, wait condition or churn; when a
+  registered ticket is granted, it is removed in the same control write that
+  publishes the lease. The claim checks the control file identities, FIFO position and
   selected record locks before publishing. Paired pools verify both control
   files. A concurrent control or ledger change restarts preparation. The pool
   lock protects the selection and ledger grant across the claim. If admission
@@ -1307,8 +1307,12 @@ taking the pool or admission lock for release:
   pass cleanly without stalling slot release. On warm check-only commands
   (`check` and `clippy`, which do not produce executables), Oxide skips pre- and
   post-build pruning walks when `<pool>/oxide-managed/units/<slot_id>.json`
-  records a complete pass for the current store, slot and incarnation within
-  one hour and no recorded unit has reached `STALE_UNIT_MAX_AGE`.
+  (kept at version 1) and its matching sibling `<slot_id>.complete` stamp
+  record a complete pass for the current store, slot and incarnation within
+  one hour and no recorded unit has reached `STALE_UNIT_MAX_AGE`. When a later
+  full pass re-arms fingerprints, it carries each unit's pre-arm `atime` into
+  post-build activity accounting so units read only by skipped commands keep
+  their observed use time.
 
 ## Crash recovery
 

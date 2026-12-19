@@ -32,7 +32,7 @@ use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Units unused for at least seven days become eligible for pruning.
@@ -72,10 +72,13 @@ const UNIT_TEMP_MAX_AGE: Duration = Duration::from_hours(1);
 const UNIT_ORPHAN_CLEANUP_MAX: usize = 8;
 
 /// Pre-Cargo state carried through a leased build so closeout knows when the
-/// build started and which layout-v2 units had `atime < mtime` armed.
+/// build started, which layout-v2 units had `atime < mtime` armed, and each
+/// unit's pre-arm `atime` (preserving use evidence from earlier skipped passes
+/// before re-arming resets `atime` to `mtime - 1s`).
 pub(crate) struct Session {
     pub(crate) build_started: SystemTime,
     pub(crate) armed_units: BTreeSet<String>,
+    pub(crate) pre_arm_atime_ms: BTreeMap<String, u64>,
 }
 
 /// Summary of one post-build pruning pass.
@@ -145,10 +148,11 @@ pub(crate) fn prepare(
 }
 
 /// Whether a warm check-only command can safely skip `cargo_prune`'s pre/post
-/// walks. Exact invalidation rule: the slot's `units/<slot_id>.json` must
-/// match `(store_id, slot_id, incarnation)`, record a complete prior pass,
-/// have `updated_ms` within `PRUNE_RECHECK_INTERVAL` (and not in the future),
-/// and have no recorded unit at or beyond `STALE_UNIT_MAX_AGE`.
+/// walks. Exact invalidation rule: the slot's v1 `units/<slot_id>.json` must
+/// match `(store_id, slot_id, incarnation)`, its sibling `<slot_id>.complete`
+/// stamp must match `(store_id, incarnation, updated_ms)`, `updated_ms` must
+/// be within `PRUNE_RECHECK_INTERVAL` (and not in the future), and no recorded
+/// unit may be at or beyond `STALE_UNIT_MAX_AGE`.
 fn can_skip_recent_check_prune(lease: &Lease, control_dir: &Path) -> bool {
     let now_ms = system_time_ms(SystemTime::now());
     let euid = crate::process::effective_uid();
@@ -156,7 +160,7 @@ fn can_skip_recent_check_prune(lease: &Lease, control_dir: &Path) -> bool {
     let Some(doc) = read_activity_file(&units_dir, lease, euid) else {
         return false;
     };
-    if !doc.complete {
+    if !has_matching_complete_stamp(&units_dir, lease, doc.updated_ms, euid) {
         return false;
     }
     let recheck_ms = u64::try_from(PRUNE_RECHECK_INTERVAL.as_millis()).unwrap_or(u64::MAX);
@@ -177,11 +181,13 @@ pub(crate) fn prepare_with(build_dir: &Path, limits: Limits) -> Option<Session> 
     }
     let build_started = SystemTime::now();
     let mut armed_units = BTreeSet::new();
+    let mut pre_arm_atime_ms = BTreeMap::new();
     let euid = crate::process::effective_uid();
     let Some((build_fd, build_dev)) = open_verified_dir(build_dir, euid) else {
         return Some(Session {
             build_started,
             armed_units,
+            pre_arm_atime_ms,
         });
     };
     let mut budget = WalkBudget::new(limits);
@@ -233,8 +239,13 @@ pub(crate) fn prepare_with(build_dir: &Path, limits: Limits) -> Option<Session> 
                 ) else {
                     continue;
                 };
+                let unit_key = format!("{member_rel}/{pkg_str}/{meta_str}");
+                let observed_atime_ms = system_time_ms(inspected.max_atime);
+                if observed_atime_ms > 0 {
+                    pre_arm_atime_ms.insert(unit_key.clone(), observed_atime_ms);
+                }
                 if inspected.all_primary_armed {
-                    armed_units.insert(format!("{member_rel}/{pkg_str}/{meta_str}"));
+                    armed_units.insert(unit_key);
                 }
             }
         }
@@ -242,6 +253,7 @@ pub(crate) fn prepare_with(build_dir: &Path, limits: Limits) -> Option<Session> 
     Some(Session {
         build_started,
         armed_units,
+        pre_arm_atime_ms,
     })
 }
 
@@ -289,8 +301,14 @@ pub(crate) fn finish_with(
     // Warm builds require a pre-Cargo session proving `atime` works on this
     // mount. Cold builds never delete anything and only record/arm units when
     // `atime` is supported on the slot's filesystem.
-    let (build_started, armed_units, allow_delete) = match (lease.reused, session) {
-        (true, Some(session)) => (session.build_started, session.armed_units, true),
+    let (build_started, armed_units, pre_arm_atime_ms, allow_delete) = match (lease.reused, session)
+    {
+        (true, Some(session)) => (
+            session.build_started,
+            session.armed_units,
+            session.pre_arm_atime_ms,
+            true,
+        ),
         (true, None) => return PruneReport::default(),
         (false, _) => {
             let Some(slot_dir) = lease.build_dir.parent() else {
@@ -299,7 +317,7 @@ pub(crate) fn finish_with(
             if !supports_atime(slot_dir) {
                 return PruneReport::default();
             }
-            (SystemTime::now(), BTreeSet::new(), false)
+            (SystemTime::now(), BTreeSet::new(), BTreeMap::new(), false)
         }
     };
     let euid = crate::process::effective_uid();
@@ -406,7 +424,8 @@ pub(crate) fn finish_with(
 
                 let observed_mtime_ms = system_time_ms(inspected.max_mtime);
                 let latest_access_ms = system_time_ms(inspected.max_atime);
-                let disk_latest_ms = observed_mtime_ms.max(latest_access_ms);
+                let pre_arm_ms = pre_arm_atime_ms.get(&unit_key).copied().unwrap_or(0);
+                let disk_latest_ms = observed_mtime_ms.max(latest_access_ms).max(pre_arm_ms);
 
                 if !allow_delete || inspected.touched_since_cutoff {
                     if let Some((stem, candidate)) = candidate {
@@ -556,10 +575,15 @@ pub(crate) fn finish_with(
             slot_id: lease.slot_id.clone(),
             incarnation: lease.incarnation.clone(),
             updated_ms: now_ms,
-            complete: !report.stopped_by_bound,
             units: updated,
         };
-        let _ = write_activity_file(&units_dir, lease, &doc);
+        if write_activity_file(&units_dir, lease, &doc).is_ok() {
+            if report.stopped_by_bound {
+                remove_complete_stamp(&units_dir, lease);
+            } else {
+                let _ = write_complete_stamp(&units_dir, lease, now_ms);
+            }
+        }
     }
 
     report
@@ -1061,12 +1085,75 @@ struct UnitActivityFile {
     slot_id: String,
     incarnation: String,
     updated_ms: u64,
-    /// Whether the pass that wrote this file finished without hitting a walk
-    /// or deletion bound. Older files without the field deserialize as `false`
-    /// so the next warm build runs a full pass once.
-    #[serde(default)]
-    complete: bool,
     units: BTreeMap<String, UnitActivityEntry>,
+}
+
+const MAX_COMPLETE_STAMP_BYTES: u64 = 512;
+
+fn complete_stamp_path(units_dir: &Path, lease: &Lease) -> PathBuf {
+    units_dir.join(format!("{}.complete", lease.slot_id))
+}
+
+fn complete_stamp_body(lease: &Lease, updated_ms: u64) -> String {
+    format!("{}\n{}\n{updated_ms}\n", lease.store_id, lease.incarnation)
+}
+
+fn has_matching_complete_stamp(
+    units_dir: &Path,
+    lease: &Lease,
+    updated_ms: u64,
+    euid: u32,
+) -> bool {
+    use std::io::Read as _;
+
+    let path = complete_stamp_path(units_dir, lease);
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)
+    else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file()
+        || meta.uid() != euid
+        || meta.mode() & 0o077 != 0
+        || meta.len() > MAX_COMPLETE_STAMP_BYTES
+    {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_COMPLETE_STAMP_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > MAX_COMPLETE_STAMP_BYTES
+    {
+        return false;
+    }
+    bytes == complete_stamp_body(lease, updated_ms).as_bytes()
+}
+
+fn write_complete_stamp(units_dir: &Path, lease: &Lease, updated_ms: u64) -> io::Result<()> {
+    let body = complete_stamp_body(lease, updated_ms);
+    let tmp_name = format!(".{}.complete.tmp.{}", lease.slot_id, std::process::id());
+    let tmp_path = units_dir.join(&tmp_name);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&tmp_path)?;
+    file.write_all(body.as_bytes())?;
+    drop(file);
+    fs::rename(&tmp_path, complete_stamp_path(units_dir, lease))
+}
+
+fn remove_complete_stamp(units_dir: &Path, lease: &Lease) {
+    let _ = fs::remove_file(complete_stamp_path(units_dir, lease));
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -1482,11 +1569,14 @@ pub(crate) mod seam {
                 return None;
             }
             let key = (dev, ino);
+            // An armed timestamp is always `mtime - 1s`; if a test later
+            // backdates `mtime` on disk, ignore the older armed entry rather
+            // than reporting a simulated atime newer than the backdated mtime.
             Some(
                 state
                     .reads
                     .get(&key)
-                    .or_else(|| state.armed.get(&key))
+                    .or_else(|| state.armed.get(&key).filter(|&&at| at < mtime))
                     .copied()
                     .unwrap_or(mtime),
             )
@@ -2401,24 +2491,34 @@ mod tests {
         );
 
         let base = read_activity_file(&units_dir, &held, euid).expect("activity file");
-        assert!(base.complete);
+        assert!(has_matching_complete_stamp(
+            &units_dir,
+            &held,
+            base.updated_ms,
+            euid
+        ));
 
-        // Invalidation 1: updated_ms older than PRUNE_RECHECK_INTERVAL.
+        // Invalidation 1: updated_ms older than PRUNE_RECHECK_INTERVAL (even
+        // with a matching completion stamp).
+        let stale_ms = base
+            .updated_ms
+            .saturating_sub(u64::try_from(PRUNE_RECHECK_INTERVAL.as_millis()).unwrap() + 1);
         let mut stale_update = UnitActivityFile {
-            updated_ms: base
-                .updated_ms
-                .saturating_sub(u64::try_from(PRUNE_RECHECK_INTERVAL.as_millis()).unwrap() + 1),
+            updated_ms: stale_ms,
             ..read_activity_file(&units_dir, &held, euid).unwrap()
         };
         write_activity_file(&units_dir, &held, &stale_update).unwrap();
+        write_complete_stamp(&units_dir, &held, stale_ms).unwrap();
         assert!(
             prepare(&held, store.control(), false).is_some(),
             "expired recheck window must invalidate skip"
         );
 
         // Invalidation 2: updated_ms in the future (clock skew).
-        stale_update.updated_ms = base.updated_ms.saturating_add(60_000);
+        let future_ms = base.updated_ms.saturating_add(60_000);
+        stale_update.updated_ms = future_ms;
         write_activity_file(&units_dir, &held, &stale_update).unwrap();
+        write_complete_stamp(&units_dir, &held, future_ms).unwrap();
         assert!(
             prepare(&held, store.control(), false).is_some(),
             "future updated_ms must invalidate skip"
@@ -2433,32 +2533,127 @@ mod tests {
                 .saturating_sub(u64::try_from(STALE_UNIT_MAX_AGE.as_millis()).unwrap() + 1);
         }
         write_activity_file(&units_dir, &held, &aged_unit).unwrap();
+        write_complete_stamp(&units_dir, &held, base.updated_ms).unwrap();
         assert!(
             prepare(&held, store.control(), false).is_some(),
             "unit at STALE_UNIT_MAX_AGE must invalidate skip"
         );
 
-        // Invalidation 4: prior pass hit a bound (`complete = false`).
-        let mut incomplete = read_activity_file(&units_dir, &held, euid).unwrap();
-        incomplete.updated_ms = base.updated_ms;
-        incomplete.complete = false;
-        for entry in incomplete.units.values_mut() {
+        // Invalidation 4: prior pass hit a bound (completion stamp absent).
+        let mut fresh_again = read_activity_file(&units_dir, &held, euid).unwrap();
+        fresh_again.updated_ms = base.updated_ms;
+        for entry in fresh_again.units.values_mut() {
             entry.last_active_ms = base.updated_ms;
         }
-        write_activity_file(&units_dir, &held, &incomplete).unwrap();
+        write_activity_file(&units_dir, &held, &fresh_again).unwrap();
+        remove_complete_stamp(&units_dir, &held);
         assert!(
             prepare(&held, store.control(), false).is_some(),
-            "incomplete prior pass must invalidate skip"
+            "missing completion stamp must invalidate skip"
         );
 
-        // Invalidation 5: incarnation mismatch.
+        // Invalidation 5: older binary rewrote units/<slot_id>.json with a new
+        // updated_ms that no longer matches the completion stamp.
+        write_complete_stamp(&units_dir, &held, base.updated_ms.saturating_sub(1)).unwrap();
+        assert!(
+            prepare(&held, store.control(), false).is_some(),
+            "mismatched completion stamp updated_ms must invalidate skip"
+        );
+
+        // Invalidation 6: incarnation mismatch.
         let mut wrong_incarnation = read_activity_file(&units_dir, &held, euid).unwrap();
-        wrong_incarnation.complete = true;
         wrong_incarnation.incarnation = "other-incarnation".to_owned();
         write_activity_file(&units_dir, &held, &wrong_incarnation).unwrap();
+        write_complete_stamp(&units_dir, &held, base.updated_ms).unwrap();
         assert!(
             prepare(&held, store.control(), false).is_some(),
             "mismatched incarnation must invalidate skip"
+        );
+
+        store.release(held, None).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Regression (oxide#534 review): a unit read only by a skipped check/clippy
+    /// leaves `atime` as its only evidence of use. When a later full pass
+    /// re-arms fingerprints before Cargo runs and does not read that unit, the
+    /// pre-arm `atime` must be carried into `finish` so the unit is not pruned.
+    #[test]
+    fn unit_read_during_skipped_check_is_preserved_across_later_full_pass() {
+        let _seam = seam::scope();
+        let (root, store, key) = private_lease_fixture();
+        let held = warm_lease(&store, &key);
+        let used_by_skip = write_unit(
+            &held.build_dir,
+            "debug",
+            "clippy_only",
+            "0123456789abcdef",
+            b"u",
+        );
+        let truly_stale = write_unit(
+            &held.build_dir,
+            "debug",
+            "unused_pkg",
+            "fedcba9876543210",
+            b"s",
+        );
+
+        // Initial complete pass records both units and stamps completion.
+        let session = prepare_with(&held.build_dir, test_limits());
+        let report = finish_with(&held, store.control(), session, test_limits());
+        assert!(!report.stopped_by_bound);
+        assert!(
+            prepare(&held, store.control(), false).is_none(),
+            "warm check-only pass skips right after a complete pass"
+        );
+
+        // Age both units and their recorded activity to 8 days ago, then
+        // simulate a skipped command reading `used_by_skip` 2 days ago.
+        let eight_days_ago = SystemTime::now() - Duration::from_hours(192);
+        let two_days_ago = SystemTime::now() - Duration::from_hours(48);
+        backdate_tree(&used_by_skip, eight_days_ago, eight_days_ago);
+        backdate_tree(&truly_stale, eight_days_ago, eight_days_ago);
+        for entry in fs::read_dir(used_by_skip.join("fingerprint")).unwrap() {
+            seam::simulate_read(&entry.unwrap().path(), two_days_ago);
+        }
+        for entry in fs::read_dir(truly_stale.join("fingerprint")).unwrap() {
+            seam::simulate_read(&entry.unwrap().path(), eight_days_ago);
+        }
+
+        let units_dir = store.control().join(UNITS_DIR);
+        let euid = crate::process::effective_uid();
+        let mut aged = read_activity_file(&units_dir, &held, euid).expect("activity file");
+        let eight_days_ms = system_time_ms(eight_days_ago);
+        for entry in aged.units.values_mut() {
+            entry.last_active_ms = eight_days_ms;
+            entry.observed_mtime_ms = eight_days_ms;
+        }
+        write_activity_file(&units_dir, &held, &aged).unwrap();
+
+        // A later full pass runs without reading either unit during Cargo.
+        let full_session = prepare_with(&held.build_dir, test_limits()).expect("full session");
+        let full_report = finish_with(&held, store.control(), Some(full_session), test_limits());
+
+        assert_eq!(
+            full_report.pruned_units, 1,
+            "only the truly unused unit should be pruned"
+        );
+        assert!(
+            used_by_skip.exists(),
+            "unit read 2 days ago by a skipped command must not be pruned"
+        );
+        assert!(
+            !truly_stale.exists(),
+            "unit untouched for 8 days must still be pruned"
+        );
+        let updated = read_activity_file(&units_dir, &held, euid).expect("updated activity");
+        let kept = updated
+            .units
+            .get("debug/clippy_only/0123456789abcdef")
+            .expect("kept unit recorded");
+        assert!(
+            kept.last_active_ms >= system_time_ms(two_days_ago).saturating_sub(2_000),
+            "recorded last_active_ms must preserve the skipped command's 2-day-ago read"
         );
 
         store.release(held, None).unwrap();

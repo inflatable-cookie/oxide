@@ -1810,10 +1810,11 @@ impl Store {
                         } else {
                             Vec::new()
                         };
-                        let holder = match ticket {
-                            Some(id) => format!("oxide-{}-{id}", std::process::id()),
-                            None => format!("oxide-{}-direct", std::process::id()),
+                        let holder_id = match ticket {
+                            Some(id) => id,
+                            None => state.take_id()?,
                         };
+                        let holder = format!("oxide-{}-{holder_id}", std::process::id());
                         let claim =
                             self.prepare_claim(&mut state, &attempt, choice.existing, &holder)?;
                         let request = self.lease_request(

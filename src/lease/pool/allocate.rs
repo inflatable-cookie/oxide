@@ -1351,4 +1351,40 @@ mod walk_tests {
         assert_eq!(slot_tree_bytes(&root, deadline), None);
         fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn walk_slot_tree_counts_regular_files_and_skips_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let base =
+            crate::test_fixture::temp_dir().join(format!("oxide-walk-sym-{}", std::process::id()));
+        let slot = base.join("slot");
+        let nested = slot.join("nested");
+        let outside = base.join("outside");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        fs::write(slot.join("a.bin"), b"12345").unwrap();
+        fs::write(nested.join("b.bin"), b"1234567890").unwrap();
+        fs::write(outside.join("secret.bin"), vec![b'z'; 4096]).unwrap();
+
+        // Both file and directory symlinks must be skipped without following.
+        symlink(outside.join("secret.bin"), slot.join("file-link")).unwrap();
+        symlink(&outside, slot.join("dir-link")).unwrap();
+        symlink(&slot, nested.join("loop-link")).unwrap();
+
+        let device = fs::metadata(&slot).unwrap().dev();
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        let mut entries = 0;
+        let mut files = 0;
+        let bytes = walk_slot_tree(&slot, device, deadline, &mut entries, &mut files);
+        assert_eq!(bytes, Some(15), "only regular files inside slot are summed");
+        assert_eq!(files, 2, "symlinks must not count as regular files");
+        assert_eq!(
+            entries, 6,
+            "nested dir + a.bin + file-link + dir-link + b.bin + loop-link"
+        );
+
+        fs::remove_dir_all(base).unwrap();
+    }
 }
