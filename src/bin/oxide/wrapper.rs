@@ -2366,7 +2366,6 @@ mod tests {
         #[cfg(not(target_os = "macos"))]
         {
             eprintln!("skipping real Kache Apple python3 test: macOS only");
-            return;
         }
 
         #[cfg(target_os = "macos")]
