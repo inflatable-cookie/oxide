@@ -77,6 +77,8 @@ pub(super) fn prepare_new_pool(pool: &Path) -> Result<PathBuf, LeaseError> {
                 match builder.create(&created) {
                     Ok(()) => {
                         crate::lease::sync_directory(&parent)?;
+                        #[cfg(debug_assertions)]
+                        test_pause("after-directory");
                         return canonical_existing_dir(&created, true);
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -89,6 +91,24 @@ pub(super) fn prepare_new_pool(pool: &Path) -> Result<PathBuf, LeaseError> {
     Err(LeaseError::Io(
         "pool creation did not settle after concurrent changes".to_owned(),
     ))
+}
+
+/// Debug-only test handshake: pause a creator after its new pool directory
+/// exists and before preparation returns it to the init lock.
+#[cfg(debug_assertions)]
+fn test_pause(phase: &str) {
+    let Some(directory) = std::env::var_os("OXIDE_TEST_POOL_DIRECTORY_GATE").map(PathBuf::from)
+    else {
+        return;
+    };
+    if std::fs::write(directory.join(format!("{phase}.entered")), b"").is_err() {
+        return;
+    }
+    let release = directory.join(format!("{phase}.release"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while !release.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 /// Classify an existing pool directory before preparation writes anything.

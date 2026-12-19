@@ -1112,6 +1112,10 @@ pub(crate) fn judge_pool_path(path: &Path) -> Result<(), PathRefusal> {
     if internal_fixture() {
         return judge_git_work_tree(path, &canonical);
     }
+    #[cfg(debug_assertions)]
+    if std::env::var_os("OXIDE_TEST_POOL_PATH_AS_INTERNAL").is_some() {
+        return judge_git_work_tree(path, &canonical);
+    }
     let scratch_root_is_set = std::env::var_os("OXIDE_SCRATCH_ROOT").is_some();
     let task_scratch_root = std::env::var_os("OXIDE_TASK_SCRATCH_ROOT").map(PathBuf::from);
     refuse_external_prefix(

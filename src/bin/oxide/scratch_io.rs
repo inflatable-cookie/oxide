@@ -1,7 +1,6 @@
 //! Read-only scratch admission facts and routing.
 use crate::config::{self, PathRefusal, Settings};
 use crate::scratch_admission::{self as admission, Decision, Document, Record, Refusal};
-use oxide_storage::lease::LeaseError;
 use oxide_storage::volume::Binding;
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
@@ -9,15 +8,8 @@ use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
+#[cfg(debug_assertions)]
 use std::time::{Duration, Instant};
-
-const CONCURRENT_CREATE_BOUND: Duration = Duration::from_secs(120);
-const CONCURRENT_CREATE_POLL: Duration = Duration::from_millis(10);
-
-enum ConcurrentCreation {
-    Ready,
-    Vanished,
-}
 
 enum ReadDocument {
     Missing,
@@ -221,6 +213,12 @@ pub(crate) fn evaluate(settings: &Settings, status: bool) -> Result<Option<Strin
     }
 }
 
+/// Whether a scratch refusal may describe a creator that has not finished
+/// publishing its binding or pool config yet.
+pub(crate) fn may_be_concurrent_creation(error: &str) -> bool {
+    error.contains("scratch-binding-missing") || error.contains("scratch-incomplete")
+}
+
 /// Derive row 20 from the real leaf and pool configuration on every open.
 fn incomplete_pool(pool: &Path, exists: bool) -> bool {
     exists && !pool.join("config.json").is_file()
@@ -346,19 +344,8 @@ pub(crate) fn create(settings: &Settings, uuid: &str, budget: u64) -> Result<(),
         uuid,
         "oxide.scratch-pool-record/1",
     )?;
-    let deadline = concurrent_creation_deadline();
-    let leaf = loop {
-        match oxide_storage::lease::managed::create_scratch_leaf(&pool) {
-            Ok(leaf) => break leaf,
-            Err(LeaseError::InvalidInput("scratch leaf already exists")) => {
-                match wait_for_concurrent_creation(&pool, deadline)? {
-                    ConcurrentCreation::Ready => return Ok(()),
-                    ConcurrentCreation::Vanished => {}
-                }
-            }
-            Err(error) => return Err(error.to_string()),
-        }
-    };
+    let leaf =
+        oxide_storage::lease::managed::create_scratch_leaf(&pool).map_err(|e| e.to_string())?;
     #[cfg(debug_assertions)]
     test_pause("after-leaf");
     mark_leaf(&pool, &binding)?;
@@ -373,43 +360,6 @@ pub(crate) fn create(settings: &Settings, uuid: &str, budget: u64) -> Result<(),
     { oxide_storage::lease::managed::init_scratch_pool(&leaf, &binding, budget) }
         .map_err(|e| e.to_string())?;
     Ok(())
-}
-
-fn concurrent_creation_deadline() -> Instant {
-    let bound = Instant::now() + CONCURRENT_CREATE_BOUND;
-    match crate::budget::admission_deadline() {
-        Some(expires) if expires < bound => expires,
-        _ => bound,
-    }
-}
-
-/// A concurrent invocation won creation of the scratch leaf. Wait, bounded,
-/// for its complete initialization to become readable; report a vanished
-/// leaf so the caller can attempt creation again.
-fn wait_for_concurrent_creation(
-    pool: &Path,
-    deadline: Instant,
-) -> Result<ConcurrentCreation, String> {
-    loop {
-        let observed = fs::canonicalize(pool).unwrap_or_else(|_| pool.to_path_buf());
-        let Err(error) = oxide_storage::lease::managed::snapshot(&observed) else {
-            return Ok(ConcurrentCreation::Ready);
-        };
-        match fs::symlink_metadata(pool) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(ConcurrentCreation::Vanished)
-            }
-            _ => {}
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(format!(
-                "gave up waiting for concurrent scratch pool creation at {}: {error}",
-                config::bounded(&pool.display().to_string())
-            ));
-        }
-        std::thread::sleep(CONCURRENT_CREATE_POLL.min(deadline.saturating_duration_since(now)));
-    }
 }
 
 /// Debug-only test handshake: pause this creator at a named phase until the
@@ -610,47 +560,9 @@ mod tests {
         };
         assert_eq!(
             error,
-            LeaseError::InvalidInput("scratch leaf already exists")
+            oxide_storage::lease::LeaseError::InvalidInput("scratch leaf already exists")
         );
         drop(first);
-        fs::remove_dir_all(root).expect("remove own fixture");
-    }
-
-    #[test]
-    fn concurrent_creation_waits_for_the_winning_initializer() {
-        use std::os::unix::fs::DirBuilderExt;
-
-        let root = fixture();
-        let pool = root.join("pool");
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&pool)
-            .expect("leaf placeholder");
-        let starter_pool = pool.clone();
-        let starter = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(30));
-            oxide_storage::lease::managed::init_budget_pool(&starter_pool, 8 << 20)
-        });
-        let deadline = Instant::now() + Duration::from_secs(5);
-        assert!(matches!(
-            wait_for_concurrent_creation(&pool, deadline).expect("wait for creator"),
-            ConcurrentCreation::Ready
-        ));
-        starter.join().expect("creator thread").expect("pool init");
-        let snapshot = oxide_storage::lease::managed::snapshot(&pool).expect("pool");
-        assert_eq!(snapshot.cap_bytes, 8 << 20);
-        fs::remove_dir_all(root).expect("remove own fixture");
-    }
-
-    #[test]
-    fn concurrent_creation_reports_a_vanished_leaf_for_retry() {
-        let root = fixture();
-        let pool = root.join("vanished");
-        let deadline = Instant::now() + Duration::from_secs(1);
-        assert!(matches!(
-            wait_for_concurrent_creation(&pool, deadline).expect("observe absence"),
-            ConcurrentCreation::Vanished
-        ));
         fs::remove_dir_all(root).expect("remove own fixture");
     }
 

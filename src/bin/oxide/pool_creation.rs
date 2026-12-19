@@ -29,17 +29,46 @@ pub(crate) fn needed(pool: &Path) -> bool {
     }
 }
 
+fn lock_path(pool: &Path) -> Result<PathBuf, String> {
+    let normalized = normalized_pool_path(pool);
+    let hash = Sha256::digest(normalized.as_os_str().as_bytes());
+    Ok(crate::config::Facts::from_env()
+        .state_dir()?
+        .join(LOCK_DIRECTORY)
+        .join(format!("{}.lock", oxide_storage::lower_hex(&hash))))
+}
+
+/// Resolve the deepest existing ancestor so spellings through a symlinked
+/// parent coordinate on one lock key even before the pool path exists.
+fn normalized_pool_path(pool: &Path) -> PathBuf {
+    let mut existing = pool.to_path_buf();
+    let mut tail = Vec::new();
+    loop {
+        if let Ok(mut canonical) = fs::canonicalize(&existing) {
+            for part in tail.iter().rev() {
+                canonical.push(part);
+            }
+            return canonical;
+        }
+        let Some(name) = existing.file_name().map(std::ffi::OsStr::to_os_string) else {
+            break;
+        };
+        tail.push(name);
+        if !existing.pop() {
+            break;
+        }
+    }
+    pool.components().collect()
+}
+
 /// Take the exclusive creation lock for `pool`, bounded by the admission
 /// window or the standard 120-second lock bound.
-#[allow(unsafe_code, reason = "Calls libc getuid")]
 pub(crate) fn lock(pool: &Path) -> Result<CreationLock, String> {
-    let normalized: PathBuf = pool.components().collect();
-    let hash = Sha256::digest(normalized.as_os_str().as_bytes());
-    let directory = crate::config::Facts::from_env()
-        .state_dir()?
-        .join(LOCK_DIRECTORY);
-    ensure_private_directory(&directory)?;
-    let path = directory.join(format!("{}.lock", oxide_storage::lower_hex(&hash)));
+    let path = lock_path(pool)?;
+    let directory = path
+        .parent()
+        .ok_or_else(|| "pool creation lock has no parent directory".to_owned())?;
+    ensure_private_directory(directory)?;
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -54,8 +83,7 @@ pub(crate) fn lock(pool: &Path) -> Result<CreationLock, String> {
             path.display()
         )
     })?;
-    // SAFETY: getuid has no preconditions.
-    let uid = unsafe { libc::getuid() };
+    let uid = current_uid();
     if !metadata.is_file()
         || metadata.uid() != uid
         || metadata.mode() & 0o077 != 0
@@ -70,7 +98,47 @@ pub(crate) fn lock(pool: &Path) -> Result<CreationLock, String> {
     Ok(CreationLock { _file: file })
 }
 
+/// Wait for an already-present creation lock held by another opener without
+/// creating state. Returns whether a held lock was waited for. Missing or
+/// unreadable state is treated as no active creator so an ordinary refusal is
+/// never replaced by a coordination error.
+pub(crate) fn wait_if_active(pool: &Path) -> Result<bool, String> {
+    let Ok(path) = lock_path(pool) else {
+        return Ok(false);
+    };
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(&path)
+    else {
+        return Ok(false);
+    };
+    let Ok(metadata) = file.metadata() else {
+        return Ok(false);
+    };
+    let uid = current_uid();
+    if !metadata.is_file()
+        || metadata.uid() != uid
+        || metadata.mode() & 0o077 != 0
+        || metadata.nlink() != 1
+    {
+        return Ok(false);
+    }
+    match crate::store::flock_nonblocking(&file) {
+        Ok(false) => {}
+        Ok(true) | Err(_) => return Ok(false),
+    }
+    crate::budget::lock(&file, "pool creation")?;
+    Ok(true)
+}
+
 #[allow(unsafe_code, reason = "Calls libc getuid")]
+fn current_uid() -> u32 {
+    // SAFETY: getuid has no preconditions.
+    unsafe { libc::getuid() }
+}
+
 fn ensure_private_directory(directory: &Path) -> Result<(), String> {
     DirBuilder::new()
         .recursive(true)
@@ -88,8 +156,7 @@ fn ensure_private_directory(directory: &Path) -> Result<(), String> {
             directory.display()
         )
     })?;
-    // SAFETY: getuid has no preconditions.
-    let uid = unsafe { libc::getuid() };
+    let uid = current_uid();
     if !metadata.file_type().is_dir()
         || metadata.file_type().is_symlink()
         || metadata.uid() != uid

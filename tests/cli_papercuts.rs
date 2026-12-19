@@ -49,7 +49,7 @@ mod trash_wait;
 #[path = "cli_papercuts/git_root_workspace.rs"]
 mod git_root_workspace;
 
-#[cfg(all(target_os = "macos", debug_assertions))]
+#[cfg(debug_assertions)]
 #[path = "cli_papercuts/scratch_concurrent.rs"]
 mod scratch_concurrent;
 
@@ -750,6 +750,17 @@ fn an_explicit_pool_outside_the_task_scratch_root_refuses() {
     );
     assert!(!pool.exists(), "the refusal created the pool");
     assert!(!log.exists(), "Cargo ran before the refusal");
+    let state = if cfg!(target_os = "macos") {
+        scratch
+            .path()
+            .join("home/Library/Application Support/oxide/state")
+    } else {
+        scratch.path().join("home/.local/state/oxide")
+    };
+    assert!(
+        !state.join("pool-creation").exists(),
+        "a refused creation wrote pool-creation state"
+    );
 
     // The pasted `oxide status` annotation is not part of a path.
     let pasted = scratch.path().join("pasted-pool (from OXIDE_POOL)");
