@@ -266,6 +266,48 @@ pub(super) fn request(pool: &Path, project: &Path, workspace: &Path, holder: &st
     }
 }
 
+/// Two commands creating the same new pool at once must settle through the
+/// init lock instead of reporting a raw mkdir or occupancy refusal.
+#[test]
+fn concurrent_first_pool_creation_completes_once() {
+    use std::sync::{Arc, Barrier};
+
+    for iteration in 0..8 {
+        let fixture = Fixture::new(&format!("concurrent-init-{iteration}"));
+        let pool = fixture.path.join("pool");
+        let barrier = Arc::new(Barrier::new(2));
+        let mut threads = Vec::new();
+        for _ in 0..2 {
+            let pool = pool.clone();
+            let barrier = Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                managed::init_budget_pool(&pool, 8 << 20)
+            }));
+        }
+        let results: Vec<_> = threads
+            .into_iter()
+            .map(|thread| thread.join().expect("init thread"))
+            .collect();
+        assert_eq!(
+            results.iter().filter(|result| result.is_ok()).count(),
+            1,
+            "exactly one invocation initializes the pool: {results:?}"
+        );
+        for result in results {
+            if let Err(error) = result {
+                assert_eq!(
+                    error,
+                    LeaseError::InvalidInput("pool already initialized"),
+                    "the concurrent creator sees only the fixed refusal"
+                );
+            }
+        }
+        let snapshot = managed::snapshot(&pool).expect("initialized pool");
+        assert_eq!(snapshot.cap_bytes, 8 << 20);
+    }
+}
+
 /// Regression (oxide#440): the lock-free return flush refuses any pool that is
 /// not an `apfs-volume-v1` pool, and any directory without a pool config,
 /// before it touches a volume.

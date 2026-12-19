@@ -97,8 +97,11 @@ at the same mount point is warm reuse.
   no internal fallback, shadow directory or recreated mount point.
 - **Incomplete.** A leaf with a valid binding but no pool config is a prepared,
   uninitialised pool. The creating invocation completes it; a later invocation
-  refuses. A pool directory at a scratch path with no binding is never adopted,
-  initialised or chmodded.
+  refuses. A concurrent first invocation that loses exclusive leaf creation
+  waits, bounded, for the creator's complete pool and then opens it; if the
+  creator compensated and removed the leaf, it retries creation. A pool
+  directory at a scratch path with no binding is never adopted, initialised or
+  chmodded.
 - **Removable volumes.** A registered removable volume passes these checks
   unchanged. The checks read no registration document and need no internal pool.
 

@@ -1,58 +1,172 @@
 //! Pool directory layout: preparing a new pool and refusing foreign or retired entries.
 
+use super::lock::{pool_lock_held, wait_existing_pool_lock};
 use super::{
     canonical_existing_dir, current_uid, fs, io_error, is_finder_metadata,
-    is_tolerated_metadata_file, measurement_remaining, open_directory_at, read_config,
+    is_tolerated_metadata_file, measurement_remaining, open_directory_at, read_config, read_ledger,
     unexpected_entry, AsFd, AsRawFd, BackingPaths, DirBuilderExt, File, LeaseError, MetadataExt,
     OpenOptions, OpenOptionsExt, OsStrExt, Path, PathBuf, PermissionsExt,
-    BUDGET_BACKEND_DIRECTORY_V1, CONFIG_NAME, LOCK_NAME, MAX_PATH_BYTES, POOL_PLACE,
+    BUDGET_BACKEND_DIRECTORY_V1, CONFIG_NAME, LOCK_NAME, MAX_PATH_BYTES, PAYLOAD_NAME, POOL_PLACE,
     VOLUME_BACKEND_APFS_V1,
 };
+
+const PREPARE_ATTEMPTS: usize = 8;
+
+#[derive(Debug, Eq, PartialEq)]
+enum InitDirectoryState {
+    EmptyOrLock,
+    Initialized,
+    InProgress,
+    Occupied,
+}
 
 pub(super) fn prepare_new_pool(pool: &Path) -> Result<PathBuf, LeaseError> {
     super::require_absolute(pool)?;
     if pool.as_os_str().as_bytes().len() > MAX_PATH_BYTES {
         return Err(LeaseError::InvalidInput("path is too long"));
     }
-    match fs::symlink_metadata(pool) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() {
-                return Err(LeaseError::UnsafePath("symlinks are refused"));
+    for _ in 0..PREPARE_ATTEMPTS {
+        match fs::symlink_metadata(pool) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    return Err(LeaseError::UnsafePath("symlinks are refused"));
+                }
+                if !metadata.file_type().is_dir() {
+                    return Err(LeaseError::InvalidInput("pool must be a directory"));
+                }
+                if metadata.uid() != current_uid() {
+                    return Err(LeaseError::UnsafePath(
+                        "pool must be an owner-only directory",
+                    ));
+                }
+                match inspect_init_directory(pool)? {
+                    InitDirectoryState::EmptyOrLock => {
+                        if metadata.permissions().mode() & 0o077 != 0 {
+                            fs::set_permissions(pool, fs::Permissions::from_mode(0o700))
+                                .map_err(io_error)?;
+                        }
+                        return canonical_existing_dir(pool, true);
+                    }
+                    InitDirectoryState::Initialized => {
+                        return canonical_existing_dir(pool, true);
+                    }
+                    InitDirectoryState::InProgress => {
+                        wait_existing_pool_lock(pool)?;
+                    }
+                    InitDirectoryState::Occupied => {
+                        return Err(LeaseError::InvalidInput(
+                            "init requires an empty pool directory",
+                        ));
+                    }
+                }
             }
-            if !metadata.file_type().is_dir() {
-                return Err(LeaseError::InvalidInput("pool must be a directory"));
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let name = pool
+                    .file_name()
+                    .ok_or(LeaseError::InvalidInput("pool has no name"))?;
+                let parent = pool
+                    .parent()
+                    .ok_or(LeaseError::InvalidInput("pool has no parent"))?;
+                let parent = canonical_existing_dir(parent, false)?;
+                let created = parent.join(name);
+                // The mode is set at creation, never after it: a `create_dir`
+                // followed by `set_permissions` leaves the umask-controlled mode
+                // readable to others until the second call (oxide#337).
+                let mut builder = fs::DirBuilder::new();
+                builder.mode(0o700);
+                match builder.create(&created) {
+                    Ok(()) => {
+                        crate::lease::sync_directory(&parent)?;
+                        return canonical_existing_dir(&created, true);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(io_error(error)),
+                }
             }
-            if metadata.uid() != current_uid() {
-                return Err(LeaseError::UnsafePath(
-                    "pool must be an owner-only directory",
-                ));
-            }
-            refuse_occupied_init_directory(pool)?;
-            if metadata.permissions().mode() & 0o077 != 0 {
-                fs::set_permissions(pool, fs::Permissions::from_mode(0o700)).map_err(io_error)?;
-            }
+            Err(error) => return Err(io_error(error)),
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let name = pool
-                .file_name()
-                .ok_or(LeaseError::InvalidInput("pool has no name"))?;
-            let parent = pool
-                .parent()
-                .ok_or(LeaseError::InvalidInput("pool has no parent"))?;
-            let parent = canonical_existing_dir(parent, false)?;
-            let created = parent.join(name);
-            // The mode is set at creation, never after it: a `create_dir`
-            // followed by `set_permissions` leaves the umask-controlled mode
-            // readable to others until the second call (oxide#337).
-            let mut builder = fs::DirBuilder::new();
-            builder.mode(0o700);
-            builder.create(&created).map_err(io_error)?;
-            crate::lease::sync_directory(&parent)?;
-            return canonical_existing_dir(&created, true);
-        }
-        Err(error) => return Err(io_error(error)),
     }
-    canonical_existing_dir(pool, true)
+    Err(LeaseError::Io(
+        "pool creation did not settle after concurrent changes".to_owned(),
+    ))
+}
+
+/// Classify an existing pool directory before preparation writes anything.
+/// Empty, lock-only, initialized and a concurrent initializer's allowed
+/// transient entries are distinct from an occupied foreign directory.
+fn inspect_init_directory(pool: &Path) -> Result<InitDirectoryState, LeaseError> {
+    for _ in 0..PREPARE_ATTEMPTS {
+        let mut has_lock = false;
+        let mut has_config = false;
+        let mut progress = Vec::new();
+        let mut vanished = false;
+        for entry in fs::read_dir(pool).map_err(io_error)? {
+            let entry = entry.map_err(io_error)?;
+            let name = entry.file_name();
+            if name == LOCK_NAME {
+                let metadata = match fs::symlink_metadata(entry.path()) {
+                    Ok(metadata) => metadata,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        vanished = true;
+                        break;
+                    }
+                    Err(error) => return Err(io_error(error)),
+                };
+                if metadata.file_type().is_symlink() {
+                    return Err(LeaseError::UnsafePath("symlinks are refused"));
+                }
+                if !metadata.file_type().is_file() || metadata.uid() != current_uid() {
+                    return Err(LeaseError::InvalidInput(
+                        "init requires an empty pool directory",
+                    ));
+                }
+                has_lock = true;
+            } else if name == CONFIG_NAME {
+                has_config = true;
+            } else {
+                progress.push(name);
+            }
+        }
+        if vanished {
+            continue;
+        }
+        if has_config {
+            if !has_lock {
+                return Ok(InitDirectoryState::Occupied);
+            }
+            match fs::symlink_metadata(pool.join(CONFIG_NAME)) {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(io_error(error)),
+            }
+            if read_config(pool).is_err() {
+                return Ok(InitDirectoryState::Occupied);
+            }
+            if read_ledger(pool).is_ok() {
+                return Ok(InitDirectoryState::Initialized);
+            }
+            return Ok(if pool_lock_held(pool)? {
+                InitDirectoryState::InProgress
+            } else {
+                InitDirectoryState::Occupied
+            });
+        }
+        if progress.is_empty() {
+            return Ok(InitDirectoryState::EmptyOrLock);
+        }
+        let in_progress_shape = has_lock
+            && progress.iter().all(|name| {
+                name == PAYLOAD_NAME
+                    || name
+                        .to_str()
+                        .is_some_and(|name| name.starts_with("ledger.tmp-"))
+            });
+        if in_progress_shape && pool_lock_held(pool)? {
+            return Ok(InitDirectoryState::InProgress);
+        }
+        return Ok(InitDirectoryState::Occupied);
+    }
+    Ok(InitDirectoryState::Occupied)
 }
 
 /// Check the creator's held leaf and the complete prepared shape under the init lock.
@@ -125,7 +239,7 @@ pub(super) fn verify_scratch_initializer(
 }
 
 /// Empty, or only the CLI's leftover `lock` from a failed init.
-fn refuse_occupied_init_directory(pool: &Path) -> Result<(), LeaseError> {
+pub(super) fn refuse_occupied_init_directory(pool: &Path) -> Result<(), LeaseError> {
     let mut leftover_lock = false;
     for entry in fs::read_dir(pool).map_err(io_error)? {
         let entry = entry.map_err(io_error)?;
@@ -232,4 +346,37 @@ pub(super) fn refuse_foreign_pool_entries_before(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_fixture::TempDir;
+
+    #[test]
+    fn an_active_initializer_is_in_progress_while_an_idle_one_is_occupied() {
+        use std::os::unix::fs::DirBuilderExt;
+
+        let root = TempDir::new("layout-init-state").expect("temp fixture");
+        let pool = root.path().join("pool");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&pool)
+            .expect("pool dir");
+        let guard = super::super::lock::lock_pool(&pool, super::super::lock::LockPhase::Initialize)
+            .expect("hold init lock");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(pool.join(PAYLOAD_NAME))
+            .expect("payload dir");
+        assert_eq!(
+            inspect_init_directory(&pool).expect("inspect"),
+            InitDirectoryState::InProgress
+        );
+        drop(guard);
+        assert_eq!(
+            inspect_init_directory(&pool).expect("inspect"),
+            InitDirectoryState::Occupied
+        );
+    }
 }

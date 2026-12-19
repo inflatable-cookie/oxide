@@ -1,0 +1,1 @@
+- Tolerate two commands creating the same new directory-budget pool at once: a concurrent scratch or internal creator waits for the winner's initialization, retries if the leaf vanished, and reports only the fixed already-initialized refusal instead of `File exists` (oxide#539).

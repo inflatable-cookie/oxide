@@ -59,7 +59,7 @@ use std::time::{Duration, Instant};
 use allocate::{describe_pins, observed_size, occupancy};
 use layout::{
     prepare_new_pool, refuse_foreign_pool_entries, refuse_foreign_pool_entries_before,
-    refuse_retired_image_pool, verify_scratch_initializer,
+    refuse_occupied_init_directory, refuse_retired_image_pool, verify_scratch_initializer,
 };
 use ledger::{
     ledger_slot, read_config, read_ledger, require_holder, validate_lease_id, write_config,

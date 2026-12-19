@@ -42,7 +42,11 @@ the record before unlocking. Wait notices and timeouts read this bounded,
 advisory record. A vanished PID makes the record stale and the current holder
 unknown. Empty, unreadable or malformed records also leave the holder unknown.
 Older binaries can keep using the same lock. The record needs no disk flush
-and carries no admission or recovery authority.
+and carries no admission or recovery authority. Two callers creating the same
+new pool tolerate each other: directory-creation contention retries into the
+empty/lock-only preparation, an active initializer is waited for without
+writing, one caller initializes config and ledger under the init lock, and the
+concurrent caller then receives only the fixed already-initialized refusal.
 
 Pool preparation adopts an idle legacy row only when the kernel confirms its
 recorded Oxide holder PID is absent. A live or unverifiable holder keeps the row
