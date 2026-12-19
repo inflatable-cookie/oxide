@@ -190,6 +190,7 @@ struct PendingArm {
     unit_key: String,
     observed_mtime_ms: u64,
     observed_atime_ms: u64,
+    targets: Vec<(CString, SystemTime)>,
 }
 
 fn prepare_inner(
@@ -212,7 +213,6 @@ fn prepare_inner(
             pre_arm_atime_ms,
         });
     };
-    let arm_inline = persist_to.is_none();
     let mut pending_arms = Vec::new();
     let mut budget = WalkBudget::new(limits);
     for (member_rel, member_build_fd) in
@@ -258,7 +258,7 @@ fn prepare_inner(
                     build_dev,
                     euid,
                     &mut budget,
-                    arm_inline,
+                    false,
                     SystemTime::UNIX_EPOCH,
                 ) else {
                     continue;
@@ -269,10 +269,11 @@ fn prepare_inner(
                 if latest_access_ms > 0 {
                     pre_arm_atime_ms.insert(unit_key.clone(), latest_access_ms);
                 }
-                if arm_inline || inspected.arm_targets.is_empty() {
-                    if inspected.all_primary_armed {
-                        armed_units.insert(unit_key);
-                    }
+                if !inspected.all_primary_armed {
+                    continue;
+                }
+                if inspected.unarmed_targets.is_empty() {
+                    armed_units.insert(unit_key);
                 } else {
                     pending_arms.push(PendingArm {
                         member_rel: member_rel.clone(),
@@ -281,57 +282,68 @@ fn prepare_inner(
                         unit_key,
                         observed_mtime_ms,
                         observed_atime_ms: latest_access_ms,
+                        targets: inspected.unarmed_targets,
                     });
                 }
             }
         }
     }
-    if let Some((lease, control_dir)) = persist_to {
-        if !pending_arms.is_empty() {
-            // Persist any newer pre-arm `atime` readings to `units/<slot_id>.json`
-            // BEFORE resetting `atime` to `mtime - 1 s`, so a failed, interrupted
-            // or budgeted build cannot destroy use evidence left by earlier skipped
-            // commands. If persisting fails, leave fingerprints unarmed.
-            if persist_pre_arm_activity(lease, control_dir, &pending_arms, euid).is_ok() {
-                for pending in pending_arms {
-                    if budget.exhausted() {
-                        break;
+    if !pending_arms.is_empty() {
+        // Persist any newer pre-arm `atime` readings to `units/<slot_id>.json`
+        // BEFORE resetting `atime` to `mtime - 1 s`, so a failed, interrupted
+        // or budgeted build cannot destroy use evidence left by earlier skipped
+        // commands. If persisting fails, leave those fingerprints unarmed.
+        let persisted = match persist_to {
+            Some((lease, control_dir)) => {
+                persist_pre_arm_activity(lease, control_dir, &pending_arms, euid).is_ok()
+            }
+            None => true,
+        };
+        if persisted {
+            // Re-arm only the exact targets that had `atime >= mtime`, without
+            // re-inspecting unit trees, re-charging the entry budget, or
+            // letting the persist write eat into the arming time budget.
+            let arm_started = Instant::now();
+            for pending in pending_arms {
+                if arm_started.elapsed() >= limits.max_elapsed {
+                    break;
+                }
+                let Some(member_fd) = open_relative_verified_dir(
+                    &build_fd,
+                    Path::new(&pending.member_rel),
+                    build_dev,
+                    euid,
+                ) else {
+                    continue;
+                };
+                let Some(member_build_fd) =
+                    open_child_verified_dir(&member_fd, c"build", build_dev, euid)
+                else {
+                    continue;
+                };
+                let Some(pkg_fd) =
+                    open_child_verified_dir(&member_build_fd, &pending.pkg_cstr, build_dev, euid)
+                else {
+                    continue;
+                };
+                let Some(meta_fd) =
+                    open_child_verified_dir(&pkg_fd, &pending.meta_cstr, build_dev, euid)
+                else {
+                    continue;
+                };
+                let Some(fp_fd) =
+                    open_child_verified_dir(&meta_fd, c"fingerprint", build_dev, euid)
+                else {
+                    continue;
+                };
+                let mut ok = true;
+                for (name, mtime) in pending.targets {
+                    if !arm_one_file(&fp_fd, &name, mtime) {
+                        ok = false;
                     }
-                    let Some(member_fd) = open_relative_verified_dir(
-                        &build_fd,
-                        Path::new(&pending.member_rel),
-                        build_dev,
-                        euid,
-                    ) else {
-                        continue;
-                    };
-                    let Some(member_build_fd) =
-                        open_child_verified_dir(&member_fd, c"build", build_dev, euid)
-                    else {
-                        continue;
-                    };
-                    let Some(pkg_fd) = open_child_verified_dir(
-                        &member_build_fd,
-                        &pending.pkg_cstr,
-                        build_dev,
-                        euid,
-                    ) else {
-                        continue;
-                    };
-                    let Some(inspected) = inspect_v2_unit(
-                        &pkg_fd,
-                        &pending.meta_cstr,
-                        build_dev,
-                        euid,
-                        &mut budget,
-                        true,
-                        SystemTime::UNIX_EPOCH,
-                    ) else {
-                        continue;
-                    };
-                    if inspected.all_primary_armed {
-                        armed_units.insert(pending.unit_key);
-                    }
+                }
+                if ok {
+                    armed_units.insert(pending.unit_key);
                 }
             }
         }
@@ -855,6 +867,9 @@ struct UnitInspect {
     fp_fd: SafeDir,
     subdirs: Vec<CString>,
     arm_targets: Vec<(CString, SystemTime)>,
+    /// Subset of `arm_targets` whose observed `atime >= mtime` and therefore
+    /// actually require an `arm_one_file` call before Cargo starts.
+    unarmed_targets: Vec<(CString, SystemTime)>,
     all_primary_armed: bool,
     max_mtime: SystemTime,
     max_atime: SystemTime,
@@ -1044,12 +1059,16 @@ fn inspect_v2_unit(
         all_primary_armed = false;
     }
     let mut arm_targets = Vec::with_capacity(targets.len());
+    let mut unarmed_targets = Vec::new();
     for (name, mtime, atime) in targets {
         if arm_now {
             if atime >= mtime && !arm_one_file(&fp_fd, &name, mtime) {
                 all_primary_armed = false;
             }
         } else {
+            if atime >= mtime {
+                unarmed_targets.push((name.clone(), mtime));
+            }
             arm_targets.push((name, mtime));
         }
     }
@@ -1059,6 +1078,7 @@ fn inspect_v2_unit(
         fp_fd,
         subdirs,
         arm_targets,
+        unarmed_targets,
         all_primary_armed,
         max_mtime,
         max_atime: latest_access,
@@ -2763,17 +2783,20 @@ mod tests {
         );
 
         // Age both units and their recorded activity to 8 days ago, then
-        // simulate a skipped command reading `used_by_skip` 2 days ago.
+        // simulate a skipped command reading only the primary fingerprint file
+        // (`lib-clippy_only`, the file arming resets) 2 days ago.
         let eight_days_ago = SystemTime::now() - Duration::from_hours(192);
         let two_days_ago = SystemTime::now() - Duration::from_hours(48);
         backdate_tree(&used_by_skip, eight_days_ago, eight_days_ago);
         backdate_tree(&truly_stale, eight_days_ago, eight_days_ago);
-        for entry in fs::read_dir(used_by_skip.join("fingerprint")).unwrap() {
-            seam::simulate_read(&entry.unwrap().path(), two_days_ago);
-        }
-        for entry in fs::read_dir(truly_stale.join("fingerprint")).unwrap() {
-            seam::simulate_read(&entry.unwrap().path(), eight_days_ago);
-        }
+        seam::simulate_read(
+            &used_by_skip.join("fingerprint/lib-clippy_only"),
+            two_days_ago,
+        );
+        seam::simulate_read(
+            &truly_stale.join("fingerprint/lib-unused_pkg"),
+            eight_days_ago,
+        );
 
         let units_dir = store.control().join(UNITS_DIR);
         let euid = crate::process::effective_uid();
@@ -2845,17 +2868,20 @@ mod tests {
         assert!(prepare(&held, store.control(), false).is_none());
 
         // Age both units and their recorded activity to 8 days ago, then
-        // simulate a skipped command reading `used_by_skip` 2 days ago.
+        // simulate a skipped command reading only the primary fingerprint file
+        // (`lib-clippy_only`, the file arming resets) 2 days ago.
         let eight_days_ago = SystemTime::now() - Duration::from_hours(192);
         let two_days_ago = SystemTime::now() - Duration::from_hours(48);
         backdate_tree(&used_by_skip, eight_days_ago, eight_days_ago);
         backdate_tree(&truly_stale, eight_days_ago, eight_days_ago);
-        for entry in fs::read_dir(used_by_skip.join("fingerprint")).unwrap() {
-            seam::simulate_read(&entry.unwrap().path(), two_days_ago);
-        }
-        for entry in fs::read_dir(truly_stale.join("fingerprint")).unwrap() {
-            seam::simulate_read(&entry.unwrap().path(), eight_days_ago);
-        }
+        seam::simulate_read(
+            &used_by_skip.join("fingerprint/lib-clippy_only"),
+            two_days_ago,
+        );
+        seam::simulate_read(
+            &truly_stale.join("fingerprint/lib-unused_pkg"),
+            eight_days_ago,
+        );
         let units_dir = store.control().join(UNITS_DIR);
         let euid = crate::process::effective_uid();
         let mut aged = read_activity_file(&units_dir, &held, euid).expect("activity file");
@@ -2888,6 +2914,36 @@ mod tests {
         assert!(
             !truly_stale.exists(),
             "unit untouched for 8 days must be pruned"
+        );
+
+        store.release(held, None).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Regression (oxide#534 review 3): `prepare` walks each unit only once so
+    /// a tight entry budget that fits one walk (but not two) still arms every
+    /// unit, even when all units require re-arming and persisting.
+    #[test]
+    fn prepare_arms_all_units_in_a_single_walk_within_tight_entry_budget() {
+        let _seam = seam::scope();
+        let (root, store, key) = private_lease_fixture();
+        let held = warm_lease(&store, &key);
+        let unit_count = 10;
+        for index in 0..unit_count {
+            let hash = format!("{index:016x}");
+            let _ = write_unit(&held.build_dir, "debug", "single_walk", &hash, b"w");
+        }
+        // Each unit inspects 1 meta dir + 2 subdirs (fingerprint, out) + 3
+        // fingerprint files = 6 entries (60 total). Cap at 65: enough for one
+        // walk, far below two walks (120).
+        let mut tight = test_limits();
+        tight.max_entries = 65;
+        let session = prepare_inner(&held.build_dir, Some((&held, store.control())), tight)
+            .expect("single-walk session");
+        assert_eq!(
+            session.armed_units.len(),
+            unit_count,
+            "every unit must be armed in one walk without double-charging the entry budget"
         );
 
         store.release(held, None).unwrap();
