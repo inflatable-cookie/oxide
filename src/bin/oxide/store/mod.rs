@@ -253,35 +253,66 @@ impl Store {
         // ordinary directory both get the hint instead of the generic open
         // error (oxide#182).
         config::pool_annotation_refused(&path, source)?;
-        let scratch = crate::scratch_io::evaluate(&settings, false).map_err(|error| {
-            if matches!(source, config::Source::Environment("OXIDE_POOL")) {
-                format!("OXIDE_POOL names {}: {error}", path.display())
-            } else {
-                error
-            }
-        })?;
-        match config::inspect(&path) {
-            Found::Absent => {
-                config::pool_creation_allowed(
-                    &path,
-                    source,
-                    std::env::var_os("OXIDE_POOL_CREATE").as_deref(),
-                    std::env::var_os("OXIDE_TASK_SCRATCH_ROOT").as_deref(),
-                )?;
-                if let Some(uuid) = &scratch {
-                    let parent = path.parent().ok_or("the pool path has no parent")?;
-                    let available = free_bytes_for_creation(parent)
-                        .ok_or("cannot sample host free space for pool creation")?;
-                    if available < HOST_RESERVE_BYTES {
-                        return Err("refusing to create the pool: host free space is below the 20 GiB reserve".into());
+        let mut creation: Option<crate::pool_creation::CreationLock> = None;
+        let scratch;
+        loop {
+            let scratch_value = match crate::scratch_io::evaluate(&settings, false) {
+                Ok(value) => value,
+                Err(error) => {
+                    let error = if matches!(source, config::Source::Environment("OXIDE_POOL")) {
+                        format!("OXIDE_POOL names {}: {error}", path.display())
+                    } else {
+                        error
+                    };
+                    if creation.is_none()
+                        && crate::scratch_io::may_be_concurrent_creation(&error)
+                        && crate::pool_creation::wait_if_active(&path)?
+                    {
+                        continue;
                     }
-                    crate::scratch_io::create(&settings, uuid, admission_budget(&settings))?;
-                } else {
-                    create_pool(&path, admission_budget(&settings))?;
+                    return Err(error);
+                }
+            };
+            match config::inspect(&path) {
+                Found::Absent => {
+                    config::pool_creation_allowed(
+                        &path,
+                        source,
+                        std::env::var_os("OXIDE_POOL_CREATE").as_deref(),
+                        std::env::var_os("OXIDE_TASK_SCRATCH_ROOT").as_deref(),
+                    )?;
+                    if scratch_value.is_some() {
+                        let parent = path.parent().ok_or("the pool path has no parent")?;
+                        let available = free_bytes_for_creation(parent)
+                            .ok_or("cannot sample host free space for pool creation")?;
+                        if available < HOST_RESERVE_BYTES {
+                            return Err("refusing to create the pool: host free space is below the 20 GiB reserve".into());
+                        }
+                    }
+                    if creation.is_none() {
+                        creation = Some(crate::pool_creation::lock(&path)?);
+                        continue;
+                    }
+                    if let Some(uuid) = &scratch_value {
+                        crate::scratch_io::create(&settings, uuid, admission_budget(&settings))?;
+                    } else {
+                        create_pool(&path, admission_budget(&settings))?;
+                    }
+                    scratch = scratch_value;
+                    break;
+                }
+                Found::LegacyImage => return Err(legacy_refusal()),
+                Found::Directory | Found::Unknown => {
+                    if creation.is_none()
+                        && crate::pool_creation::needed(&path)
+                        && crate::pool_creation::wait_if_active(&path)?
+                    {
+                        continue;
+                    }
+                    scratch = scratch_value;
+                    break;
                 }
             }
-            Found::LegacyImage => return Err(legacy_refusal()),
-            Found::Directory | Found::Unknown => {}
         }
         if let Some(uuid) = &scratch {
             crate::scratch_io::repair(&settings, uuid)?;
@@ -387,28 +418,60 @@ impl Store {
     }
 
     fn open_existing_mode(settings: &Settings, repair: bool) -> Result<Option<Self>, String> {
-        // A declared scratch root is judged before the pool is inspected, so
-        // its refusal holds even for an absent pool. That judgement is reused
-        // for the repair below instead of being evaluated a second time.
-        let declared = if std::env::var_os("OXIDE_SCRATCH_ROOT").is_some() {
-            Some(crate::scratch_io::evaluate(settings, false)?)
-        } else {
-            None
-        };
-        match config::inspect(&settings.pool) {
-            Found::Absent => Ok(None),
-            Found::LegacyImage => Err(legacy_refusal()),
-            Found::Directory | Found::Unknown => {
-                let scratch = match declared {
-                    Some(scratch) => scratch,
-                    None => crate::scratch_io::evaluate(settings, false)?,
-                };
-                if let Some(uuid) = scratch {
-                    if repair {
-                        crate::scratch_io::repair(settings, &uuid)?;
+        loop {
+            // A declared scratch root is judged before the pool is inspected, so
+            // its refusal holds even for an absent pool. That judgement is reused
+            // for the repair below instead of being evaluated a second time.
+            let declared = if std::env::var_os("OXIDE_SCRATCH_ROOT").is_some() {
+                match crate::scratch_io::evaluate(settings, false) {
+                    Ok(scratch) => Some(scratch),
+                    Err(error) => {
+                        if crate::scratch_io::may_be_concurrent_creation(&error)
+                            && crate::pool_creation::wait_if_active(&settings.pool)?
+                        {
+                            continue;
+                        }
+                        return Err(error);
                     }
                 }
-                Self::open_at(&settings.pool, settings).map(Some)
+            } else {
+                None
+            };
+            match config::inspect(&settings.pool) {
+                Found::Absent => {
+                    if crate::pool_creation::wait_if_active(&settings.pool)? {
+                        continue;
+                    }
+                    return Ok(None);
+                }
+                Found::LegacyImage => return Err(legacy_refusal()),
+                Found::Directory | Found::Unknown => {
+                    let scratch = match declared {
+                        Some(scratch) => scratch,
+                        None => match crate::scratch_io::evaluate(settings, false) {
+                            Ok(scratch) => scratch,
+                            Err(error) => {
+                                if crate::scratch_io::may_be_concurrent_creation(&error)
+                                    && crate::pool_creation::wait_if_active(&settings.pool)?
+                                {
+                                    continue;
+                                }
+                                return Err(error);
+                            }
+                        },
+                    };
+                    if crate::pool_creation::needed(&settings.pool)
+                        && crate::pool_creation::wait_if_active(&settings.pool)?
+                    {
+                        continue;
+                    }
+                    if let Some(uuid) = scratch {
+                        if repair {
+                            crate::scratch_io::repair(settings, &uuid)?;
+                        }
+                    }
+                    return Self::open_at(&settings.pool, settings).map(Some);
+                }
             }
         }
     }

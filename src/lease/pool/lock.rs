@@ -182,6 +182,28 @@ pub(super) fn lock_pool_until(
     bound: &'static str,
 ) -> Result<LockedPoolFile, LeaseError> {
     let _phase = admission_cost::front::span(admission_cost::front::Phase::PoolWait);
+    let (file, diagnostic) = open_pool_lock_file(pool, create)?;
+    wait_for_pool_lock(
+        &file,
+        notice.then_some(POOL_LOCK_NOTICE),
+        deadline,
+        bound,
+        || {
+            diagnostic
+                .then(|| Holder::read(&file))
+                .flatten()
+                .map_or_else(|| "holder unknown".to_owned(), |holder| holder.describe())
+        },
+    )?;
+    if diagnostic {
+        Holder::record(&file, phase);
+    }
+    Ok(LockedPoolFile { file, diagnostic })
+}
+
+/// Open the pool lock without creating it when `create` is false, validating
+/// the same private inode `lock_pool_until` accepts.
+fn open_pool_lock_file(pool: &Path, create: bool) -> Result<(File, bool), LeaseError> {
     let path = pool.join(LOCK_NAME);
     let existing = match fs::symlink_metadata(&path) {
         Ok(metadata) => {
@@ -215,22 +237,47 @@ pub(super) fn lock_pool_until(
     // The flock remains usable on an existing hard-linked inode; only a
     // private, single-link lock file is suitable for diagnostic writes.
     let diagnostic = metadata.nlink() == 1;
-    wait_for_pool_lock(
-        &file,
-        notice.then_some(POOL_LOCK_NOTICE),
-        deadline,
-        bound,
-        || {
-            diagnostic
-                .then(|| Holder::read(&file))
-                .flatten()
-                .map_or_else(|| "holder unknown".to_owned(), |holder| holder.describe())
-        },
-    )?;
-    if diagnostic {
-        Holder::record(&file, phase);
+    Ok((file, diagnostic))
+}
+
+/// Whether another process currently holds the pool lock. A missing lock file
+/// is reported as not held; an unsafe lock file still refuses.
+#[allow(unsafe_code, reason = "Calls libc flock")]
+pub(super) fn pool_lock_held(pool: &Path) -> Result<bool, LeaseError> {
+    let path = pool.join(LOCK_NAME);
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(io_error(error)),
+        Ok(_) => {}
     }
-    Ok(LockedPoolFile { file, diagnostic })
+    let (file, _) = open_pool_lock_file(pool, false)?;
+    loop {
+        // SAFETY: the descriptor stays open through probe and unlock.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            // SAFETY: this process took the lock above and releases it here.
+            let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+            return Ok(false);
+        }
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EWOULDBLOCK) => return Ok(true),
+            Some(libc::EINTR) => {}
+            _ => {
+                return Err(LeaseError::Io(format!(
+                    "exclusive pool lock probe failed: {error}"
+                )))
+            }
+        }
+    }
+}
+
+/// Wait for an already-present pool lock held by a concurrent initializer,
+/// without recording a holder or creating a lock file.
+pub(super) fn wait_existing_pool_lock(pool: &Path) -> Result<(), LeaseError> {
+    let _phase = admission_cost::front::span(admission_cost::front::Phase::PoolWait);
+    let (deadline, bound) = pool_lock_deadline(Instant::now());
+    let (file, _) = open_pool_lock_file(pool, false)?;
+    wait_for_pool_lock(&file, None, deadline, bound, || "holder unknown".to_owned())
 }
 
 /// The longest a pool-lock wait may notice a holder before it gives up, after

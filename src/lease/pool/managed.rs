@@ -14,8 +14,9 @@ use super::{describe_pins, Phase};
 use super::{
     lock_pool, measure_within as measure_walks, open_budget_payload, prepare_new_pool, random_hex,
     read_config, read_consistent_pair, read_ledger, recorded_volume, refuse_foreign_pool_entries,
-    refuse_retired_image_pool, snapshot_of, verify_scratch_initializer, write_config, write_ledger,
-    Ledger, LockPhase, Pool, PoolConfig, SlotPersistState, VolumeConfig,
+    refuse_occupied_init_directory, refuse_retired_image_pool, snapshot_of,
+    verify_scratch_initializer, write_config, write_ledger, Ledger, LockPhase, Pool, PoolConfig,
+    SlotPersistState, VolumeConfig,
 };
 use crate::lease::HeldEvictionFailure;
 use crate::volume::Binding;
@@ -42,6 +43,7 @@ pub fn init_volume_pool(
     if pool.join(CONFIG_NAME).symlink_metadata().is_ok() {
         return Err(LeaseError::InvalidInput("pool already initialized"));
     }
+    refuse_occupied_init_directory(&pool)?;
     let payload = binding
         .dir_path_at(payload_dir, true)
         .map_err(LeaseError::Io)?;
@@ -171,7 +173,13 @@ pub fn create_scratch_leaf(pool: &Path) -> Result<ScratchLeaf, LeaseError> {
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(pool)
-        .map_err(io_error)?;
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                LeaseError::InvalidInput("scratch leaf already exists")
+            } else {
+                io_error(error)
+            }
+        })?;
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -276,6 +284,10 @@ pub fn init_budget_pool(pool: &Path, budget_bytes: u64) -> Result<PoolInfo, Leas
     }
     let pool = prepare_new_pool(pool)?;
     let _lock = lock_pool(&pool, LockPhase::Initialize)?;
+    if pool.join(CONFIG_NAME).symlink_metadata().is_ok() {
+        return Err(LeaseError::InvalidInput("pool already initialized"));
+    }
+    refuse_occupied_init_directory(&pool)?;
     init_budget_pool_locked(&pool, budget_bytes)
 }
 

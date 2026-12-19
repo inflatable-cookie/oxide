@@ -8,6 +8,8 @@ use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
+#[cfg(debug_assertions)]
+use std::time::{Duration, Instant};
 
 enum ReadDocument {
     Missing,
@@ -211,6 +213,12 @@ pub(crate) fn evaluate(settings: &Settings, status: bool) -> Result<Option<Strin
     }
 }
 
+/// Whether a scratch refusal may describe a creator that has not finished
+/// publishing its binding or pool config yet.
+pub(crate) fn may_be_concurrent_creation(error: &str) -> bool {
+    error.contains("scratch-binding-missing") || error.contains("scratch-incomplete")
+}
+
 /// Derive row 20 from the real leaf and pool configuration on every open.
 fn incomplete_pool(pool: &Path, exists: bool) -> bool {
     exists && !pool.join("config.json").is_file()
@@ -338,7 +346,11 @@ pub(crate) fn create(settings: &Settings, uuid: &str, budget: u64) -> Result<(),
     )?;
     let leaf =
         oxide_storage::lease::managed::create_scratch_leaf(&pool).map_err(|e| e.to_string())?;
+    #[cfg(debug_assertions)]
+    test_pause("after-leaf");
     mark_leaf(&pool, &binding)?;
+    #[cfg(debug_assertions)]
+    test_pause("after-binding");
     publish_record_or_compensate(&leaf, &binding, record_path(&pool), &record)?;
     volume.verify().map_err(|_| "scratch-binding-mismatch")?;
     eprintln!(
@@ -348,6 +360,24 @@ pub(crate) fn create(settings: &Settings, uuid: &str, budget: u64) -> Result<(),
     { oxide_storage::lease::managed::init_scratch_pool(&leaf, &binding, budget) }
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Debug-only test handshake: pause this creator at a named phase until the
+/// test writes `<phase>.release` inside the configured gate directory.
+#[cfg(debug_assertions)]
+fn test_pause(phase: &str) {
+    let Some(directory) = std::env::var_os("OXIDE_TEST_SCRATCH_CREATE_GATE").map(PathBuf::from)
+    else {
+        return;
+    };
+    if fs::write(directory.join(format!("{phase}.entered")), b"").is_err() {
+        return;
+    }
+    let release = directory.join(format!("{phase}.release"));
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !release.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// Write the binding marker into the leaf this invocation has just created
@@ -518,6 +548,22 @@ mod tests {
             b"foreign"
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_second_scratch_leaf_creation_reports_the_existing_leaf() {
+        let root = fixture();
+        let pool = root.join("pool");
+        let first = oxide_storage::lease::managed::create_scratch_leaf(&pool).unwrap();
+        let Err(error) = oxide_storage::lease::managed::create_scratch_leaf(&pool) else {
+            panic!("a second scratch leaf creation must fail")
+        };
+        assert_eq!(
+            error,
+            oxide_storage::lease::LeaseError::InvalidInput("scratch leaf already exists")
+        );
+        drop(first);
+        fs::remove_dir_all(root).expect("remove own fixture");
     }
 
     #[test]
