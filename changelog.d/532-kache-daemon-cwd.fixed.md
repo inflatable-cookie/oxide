@@ -1,1 +1,0 @@
-- Start the shared Kache daemon with the runtime directory as its working directory (under a versioned runtime key, `runtime-v3`, and `shim-v5`) so it no longer inherits the first command's checkout — which may be deleted while the daemon lives on, or pin a removable volume — while compilers keep their invoked working directory (oxide#532).

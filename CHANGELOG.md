@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+## [0.9.11] - 2026-12-19
+
+### Added
+- Record feedback-time targets for the Nucleus engine and Praxis Rust workspace in the vision document (oxide#533).
+
+### Changed
+- Reduce Oxide's own warm-command overhead across workspace resolution, freshness snapshots, uncontended slot admission, check-only stale-unit pruning, release sizing/flush overlap, and lock-watch shutdown (oxide#534).
+- Release a slot with the size Oxide already measured, so Barge no longer walks the slot a second time when a command finishes. This updates the pinned Barge revision (oxide#537).
+
+### Fixed
+- Start the shared Kache daemon with a private, runtime-owned temporary directory (`<runtime>/tmp`) under a versioned runtime key (`runtime-v2`) and `shim-v4` pre-invocation guard (covering missing and stale sockets) so deleting a command's `TMPDIR` no longer breaks library restores for other builds, while compilers, build scripts and tests keep their chosen temporary directory (oxide#531).
+- Start the shared Kache daemon with the runtime directory as its working directory (under a versioned runtime key, `runtime-v3`, and `shim-v5`) so it no longer inherits the first command's checkout — which may be deleted while the daemon lives on, or pin a removable volume — while compilers keep their invoked working directory (oxide#532).
+- Start the shared Kache daemon from an empty environment with the same explicit allowlist on Oxide's two daemon start paths (under `runtime-v4` and `shim-v6`), so those paths stop passing caller task/agent markers and project secrets to the daemon while compiler invocations keep their full environment and cache keys and restores stay unchanged; Kache's own auto-start gap can still inherit a compiler invocation's environment (oxide#536).
+- A slow disk sync no longer makes other commands wait: control and ledger files are synced with the admission and pool locks free, and a recorded long hold now names the slowest operation and the kind of file it was for (oxide#538).
+- Tolerate two commands opening or creating the same new directory-budget or scratch pool at once: a per-pool-path lock in account state serializes first creation across the leaf/binding/host-record/pool-init sequence, concurrent openers wait and then open the completed pool, and `mkdir` or leaf collisions no longer surface as `File exists` (oxide#539).
+- On macOS, strip the four-variable SDK and search-path signature (`SDKROOT`, `CPATH`, `LIBRARY_PATH`, `MANPATH`) injected by Apple's developer-tool launchers (`/usr/bin/python3`, `/usr/bin/git`) from leased Cargo builds, `oxide exec` tools and the shared Kache daemon's `SDKROOT`, restoring any pre-existing caller search paths while preserving deliberate `SDKROOT` and `DEVELOPER_DIR` settings so launcher-started builds share Kache keys with plain-shell builds without triggering failing `xcodebuild` lookups (oxide#541).
+
 ## [0.9.10] - 2026-12-18
 
 ### Fixed

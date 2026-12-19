@@ -1,1 +1,0 @@
-- Tolerate two commands opening or creating the same new directory-budget or scratch pool at once: a per-pool-path lock in account state serializes first creation across the leaf/binding/host-record/pool-init sequence, concurrent openers wait and then open the completed pool, and `mkdir` or leaf collisions no longer surface as `File exists` (oxide#539).

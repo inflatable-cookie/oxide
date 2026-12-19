@@ -1,1 +1,0 @@
-- A slow disk sync no longer makes other commands wait: control and ledger files are synced with the admission and pool locks free, and a recorded long hold now names the slowest operation and the kind of file it was for (oxide#538).

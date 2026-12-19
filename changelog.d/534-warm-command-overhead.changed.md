@@ -1,1 +1,0 @@
-- Reduce Oxide's own warm-command overhead across workspace resolution, freshness snapshots, uncontended slot admission, check-only stale-unit pruning, release sizing/flush overlap, and lock-watch shutdown (oxide#534).
