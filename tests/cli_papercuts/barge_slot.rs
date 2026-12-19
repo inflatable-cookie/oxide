@@ -111,7 +111,11 @@ fn in_slot_kache_is_shared_capped_and_used_by_cargo_and_exec() {
     fs::write(&cargo, "#!/bin/sh\n/usr/bin/env > \"$RECORD\"\n").unwrap();
     fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
     let kache = bin.join("kache");
-    fs::write(&kache, "#!/bin/sh\nexec \"$@\"\n").unwrap();
+    fs::write(
+        &kache,
+        "#!/bin/sh\nif [ \"$1\" = daemon ] && [ \"$2\" = start ]; then exit 0; fi\nexec \"$@\"\n",
+    )
+    .unwrap();
     fs::set_permissions(&kache, fs::Permissions::from_mode(0o755)).unwrap();
 
     for (args, record) in [
@@ -221,7 +225,11 @@ fn in_slot_kache_uses_short_socket_path_without_host_pool_notice() {
     fs::write(&cargo, "#!/bin/sh\n/usr/bin/env > \"$RECORD\"\n").unwrap();
     fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
     let kache = bin.join("kache");
-    fs::write(&kache, "#!/bin/sh\nexec \"$@\"\n").unwrap();
+    fs::write(
+        &kache,
+        "#!/bin/sh\nif [ \"$1\" = daemon ] && [ \"$2\" = start ]; then exit 0; fi\nexec \"$@\"\n",
+    )
+    .unwrap();
     fs::set_permissions(&kache, fs::Permissions::from_mode(0o755)).unwrap();
 
     let output = private_env(&task_root, &bin, &pool)

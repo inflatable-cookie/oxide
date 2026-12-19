@@ -21,7 +21,11 @@ fn setup_fake_project(root: &Path) -> PathBuf {
 
     let (bin, _log) = fake_cargo(root, &manifest);
     let kache = bin.join("kache");
-    fs::write(&kache, "#!/bin/sh\nexec \"$@\"\n").unwrap();
+    fs::write(
+        &kache,
+        "#!/bin/sh\nif [ \"$1\" = daemon ] && [ \"$2\" = start ]; then exit 0; fi\nexec \"$@\"\n",
+    )
+    .unwrap();
     fs::set_permissions(&kache, fs::Permissions::from_mode(0o755)).unwrap();
     bin
 }
@@ -106,7 +110,11 @@ fn clean_slots_with_a_nested_manifest_retires_the_slot_that_build_left() {
     fs::write(app.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
     let (bin, _log) = fake_cargo(root, &manifest);
     let kache = bin.join("kache");
-    fs::write(&kache, "#!/bin/sh\nexec \"$@\"\n").unwrap();
+    fs::write(
+        &kache,
+        "#!/bin/sh\nif [ \"$1\" = daemon ] && [ \"$2\" = start ]; then exit 0; fi\nexec \"$@\"\n",
+    )
+    .unwrap();
     fs::set_permissions(&kache, fs::Permissions::from_mode(0o755)).unwrap();
 
     // Every command names the nested manifest from the checkout root.
@@ -192,7 +200,11 @@ fn clean_slots_retires_the_slot_an_implicit_workspace_build_left() {
     .unwrap();
     let (bin, log) = locate_project_fake_cargo(root);
     let kache = bin.join("kache");
-    fs::write(&kache, "#!/bin/sh\nexec \"$@\"\n").unwrap();
+    fs::write(
+        &kache,
+        "#!/bin/sh\nif [ \"$1\" = daemon ] && [ \"$2\" = start ]; then exit 0; fi\nexec \"$@\"\n",
+    )
+    .unwrap();
     fs::set_permissions(&kache, fs::Permissions::from_mode(0o755)).unwrap();
     let repo = fs::canonicalize(&repo).unwrap();
     let manifest = fs::canonicalize(&manifest).unwrap();

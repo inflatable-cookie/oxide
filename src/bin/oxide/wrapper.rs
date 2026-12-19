@@ -72,6 +72,7 @@ pub struct Kache {
     pub program: PathBuf,
     pub cache: PathBuf,
     runtime: PathBuf,
+    daemon_tmp: PathBuf,
     config: PathBuf,
     socket: PathBuf,
     shim: PathBuf,
@@ -81,6 +82,12 @@ pub struct Kache {
 const BARGE_KACHE_MAX_SIZE: &str = "12GiB";
 /// Keep Unix-domain socket paths below the supported 100-byte limit.
 const KACHE_SOCKET_PATH_LIMIT: usize = 100;
+/// Included in the runtime directory key so an upgrade moves off a pre-fix
+/// daemon that inherited a deleted per-command temporary directory without
+/// killing builds still using it (oxide#531). The existing store is reused.
+const RUNTIME_LAYOUT: &[u8] = b"runtime-v2";
+/// Bound `kache daemon start` so a hung cache helper cannot block a build.
+const DAEMON_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 /// Defence in depth: a shared daemon exits after this much idle time, so one
 /// left behind by a host that stops building does not live forever. Kache
 /// documents the setting (`[cache] daemon_idle_timeout_secs`, environment
@@ -196,9 +203,9 @@ pub(crate) const KACHE_INCOMPLETE_RESPONSE: &str = "incomplete compiler executio
 pub(crate) const KACHE_INCOMPLETE_HINT: &str = "the compiler cache daemon dropped a response (kache: incomplete compiler execution response); retrying the command usually passes, or run once with OXIDE_COMPILER_CACHE=off to bypass kache";
 /// Bump when the shim script changes: the filename keys the verified private
 /// file, so a new script gets a new file instead of failing closed against
-/// the previous version's content (oxide#494). Old shims are left for any
-/// running previous-version build; they claim nothing new.
-const SHIM_VERSION: &str = "2";
+/// the previous version's content (oxide#494, oxide#531). Old shims are left
+/// for any running previous-version build; they claim nothing new.
+const SHIM_VERSION: &str = "3";
 
 fn candidate_for(
     program: PathBuf,
@@ -212,6 +219,7 @@ fn candidate_for(
         &cache,
         max_size,
     ));
+    let daemon_tmp = runtime.join("tmp");
     let config = runtime.join("kache.toml");
     let socket = runtime.join("k.sock");
     let shim = runtime.join(format!(
@@ -227,6 +235,7 @@ fn candidate_for(
         program,
         cache,
         runtime,
+        daemon_tmp,
         config,
         socket,
         shim,
@@ -243,11 +252,14 @@ fn short_tag(bytes: &[u8]) -> String {
 /// The name of the one runtime directory a store and effective uid own.
 fn runtime_dir_name(uid: u32, cache: &Path, max_size: Option<&str>) -> String {
     use std::os::unix::ffi::OsStrExt;
-    // The store is the sharing key. A different size cap is different private
-    // config, so it needs its own runtime rather than a conflicting one.
+    // The store is the sharing key. A different size cap or runtime layout is
+    // different private state, so it needs its own runtime rather than a
+    // conflicting one.
     let mut identity = cache.as_os_str().as_bytes().to_vec();
     identity.push(0);
     identity.extend_from_slice(max_size.unwrap_or_default().as_bytes());
+    identity.push(0);
+    identity.extend_from_slice(RUNTIME_LAYOUT);
     format!("ok-{uid}-{}", short_tag(&identity))
 }
 
@@ -352,6 +364,17 @@ impl Kache {
         if let Some(max_size) = self.max_size {
             let _ = writeln!(script, "KACHE_MAX_SIZE={max_size}; export KACHE_MAX_SIZE");
         }
+        // oxide#531: if the daemon exited idle during a long command (which
+        // unlinks its socket), restart it with the runtime-owned temp
+        // directory in a subshell so the compiler invocation keeps the caller's
+        // TMPDIR/TMP/TEMP and KACHE_LOCAL_ONLY=1.
+        let program = quote(&self.program)?;
+        let socket = quote(&self.socket)?;
+        let daemon_tmp = quote(&self.daemon_tmp)?;
+        let _ = writeln!(
+            script,
+            "if [ ! -S {socket} ]; then\nmkdir -m 700 {daemon_tmp} 2>/dev/null || true\n(unset KACHE_LOCAL_ONLY; TMPDIR={daemon_tmp} TMP={daemon_tmp} TEMP={daemon_tmp}; export TMPDIR TMP TEMP; {program} daemon start >/dev/null 2>&1) || true\nfi"
+        );
         // oxide#494: when Oxide names a per-command sentinel file, tap the
         // wrapped compiler's stderr through a temp file: forward it unchanged
         // so Cargo's own output and TTY detection keep working, and create
@@ -360,7 +383,6 @@ impl Kache {
         // exits (rustc prints diagnostics at the end anyway) instead of
         // changing what Cargo inherits. Any tap failure falls back to a
         // direct exec so the build never depends on the hint.
-        let program = quote(&self.program)?;
         let tap_template = quote(&self.runtime.join(".oxide-shim-err-XXXXXX"))?;
         let _ = writeln!(
             script,
@@ -372,7 +394,7 @@ impl Kache {
     /// Check existing state without creating it; missing state is prepared on a build.
     pub fn inspect(&self) -> Result<(), String> {
         use std::os::unix::fs::MetadataExt;
-        for path in [&self.cache, &self.runtime] {
+        for path in [&self.cache, &self.runtime, &self.daemon_tmp] {
             match std::fs::symlink_metadata(path) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Ok(m)
@@ -421,6 +443,7 @@ impl Kache {
         let runtime = PathBuf::from(std::env::var_os("KACHE_RUNTIME_DIR").ok_or_else(fail)?);
         let mut previous = self.clone();
         previous.runtime.clone_from(&runtime);
+        previous.daemon_tmp = runtime.join("tmp");
         previous.config = runtime.join("kache.toml");
         previous.socket = runtime.join("k.sock");
         previous.shim = runtime.join(self.shim.file_name().ok_or_else(fail)?);
@@ -463,9 +486,77 @@ impl Kache {
     pub fn prepare(&self) -> Result<(), String> {
         private_cache_dir(&self.cache)?;
         private_runtime_dir(&self.runtime)?;
+        private_dir(&self.daemon_tmp)?;
         write_private_file(&self.config, self.config_text()?.as_bytes(), 0o600)?;
         write_private_file(&self.shim, self.shim_text()?.as_bytes(), 0o700)?;
         Ok(())
+    }
+
+    /// Build the `kache daemon start` command with a runtime-owned temporary
+    /// directory so the shared daemon never inherits a per-command `TMPDIR`.
+    /// `KACHE_LOCAL_ONLY` is omitted because `local_only = true` is already in
+    /// `kache.toml` and passing it here triggers a remote-in-env warning.
+    fn daemon_start_command(&self) -> Command {
+        let mut command = Command::new(&self.program);
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("KACHE_") {
+                command.env_remove(name);
+            }
+        }
+        command
+            .args(["daemon", "start"])
+            .env("KACHE_CONFIG", &self.config)
+            .env("KACHE_HOST_CONFIG", "")
+            .env("KACHE_CACHE_DIR", &self.cache)
+            .env("KACHE_RUNTIME_DIR", &self.runtime)
+            .env("KACHE_SOCKET_PATH", &self.socket)
+            .env("TMPDIR", &self.daemon_tmp)
+            .env("TMP", &self.daemon_tmp)
+            .env("TEMP", &self.daemon_tmp);
+        if let Some(max_size) = self.max_size {
+            command.env("KACHE_MAX_SIZE", max_size);
+        }
+        command
+    }
+
+    /// Ensure the shared Kache daemon is running with the runtime-owned
+    /// temporary directory, recreating that directory if `/tmp` cleanup removed
+    /// it. Bounded so a hung helper cannot stall the build.
+    pub fn ensure_daemon(&self) -> Result<(), String> {
+        use std::os::unix::process::CommandExt;
+        use std::process::Stdio;
+        private_dir(&self.daemon_tmp)?;
+        let mut child = self
+            .daemon_start_command()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .map_err(|error| format!("cannot start Kache daemon: {error}"))?;
+        let deadline = std::time::Instant::now() + DAEMON_START_TIMEOUT;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => return Ok(()),
+                Ok(Some(status)) => {
+                    return Err(format!("Kache daemon failed to start ({status})"));
+                }
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Ok(None) => {
+                    crate::describe::stop_group_and_reap(&mut child);
+                    return Err(format!(
+                        "Kache daemon did not start within {} s",
+                        DAEMON_START_TIMEOUT.as_secs()
+                    ));
+                }
+                Err(error) => {
+                    crate::describe::stop_group_and_reap(&mut child);
+                    return Err(format!("cannot wait for Kache daemon: {error}"));
+                }
+            }
+        }
     }
 
     pub fn apply(&self, command: &mut Command) {
@@ -1028,6 +1119,7 @@ mod tests {
             program: root.join("kache"),
             cache: root.join("cache"),
             runtime: root.join("runtime"),
+            daemon_tmp: root.join("runtime/tmp"),
             config: root.join("runtime/kache.toml"),
             socket: root.join("runtime/k.sock"),
             shim: root.join("runtime/shim-test"),
@@ -1069,6 +1161,7 @@ mod tests {
             program: program.clone(),
             cache: root.path().join("cache"),
             runtime: runtime.clone(),
+            daemon_tmp: runtime.join("tmp"),
             config: runtime.join("kache.toml"),
             socket: runtime.join("k.sock"),
             shim: runtime.join("shim-hint-test"),
@@ -1190,6 +1283,441 @@ mod tests {
             name,
             runtime_dir_name(501, store, Some(BARGE_KACHE_MAX_SIZE))
         );
+        // Must differ from the pre-runtime-v2 key so upgrading leaves any
+        // running daemon with a deleted per-command TMPDIR untouched.
+        let mut legacy = store.as_os_str().as_bytes().to_vec();
+        legacy.push(0);
+        let legacy_name = format!("ok-501-{}", short_tag(&legacy));
+        assert_ne!(name, legacy_name);
+    }
+
+    #[test]
+    fn daemon_start_command_uses_runtime_temp_and_clears_ambient_kache_env() {
+        let root = Fixture::new("daemon-cmd");
+        let candidate = kache_fixture(root.path());
+        let envs: std::collections::BTreeMap<OsString, Option<OsString>> = candidate
+            .daemon_start_command()
+            .get_envs()
+            .map(|(key, value)| (key.to_os_string(), value.map(OsStr::to_os_string)))
+            .collect();
+        let args: Vec<OsString> = candidate
+            .daemon_start_command()
+            .get_args()
+            .map(OsStr::to_os_string)
+            .collect();
+        assert_eq!(args, [OsString::from("daemon"), OsString::from("start")]);
+        for name in ["TMPDIR", "TMP", "TEMP"] {
+            assert_eq!(
+                envs.get(OsStr::new(name)).and_then(Option::as_deref),
+                Some(candidate.daemon_tmp.as_os_str()),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            envs.get(OsStr::new("KACHE_CONFIG"))
+                .and_then(Option::as_deref),
+            Some(candidate.config.as_os_str())
+        );
+        assert_eq!(
+            envs.get(OsStr::new("KACHE_HOST_CONFIG"))
+                .and_then(Option::as_deref),
+            Some(OsStr::new(""))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("KACHE_CACHE_DIR"))
+                .and_then(Option::as_deref),
+            Some(candidate.cache.as_os_str())
+        );
+        assert_eq!(
+            envs.get(OsStr::new("KACHE_RUNTIME_DIR"))
+                .and_then(Option::as_deref),
+            Some(candidate.runtime.as_os_str())
+        );
+        assert_eq!(
+            envs.get(OsStr::new("KACHE_SOCKET_PATH"))
+                .and_then(Option::as_deref),
+            Some(candidate.socket.as_os_str())
+        );
+        assert_eq!(
+            envs.get(OsStr::new("KACHE_LOCAL_ONLY"))
+                .and_then(Option::as_deref),
+            None,
+            "daemon start must rely on local_only in kache.toml, not env"
+        );
+
+        let mut capped = candidate;
+        capped.max_size = Some(BARGE_KACHE_MAX_SIZE);
+        let capped_envs: std::collections::BTreeMap<OsString, Option<OsString>> = capped
+            .daemon_start_command()
+            .get_envs()
+            .map(|(key, value)| (key.to_os_string(), value.map(OsStr::to_os_string)))
+            .collect();
+        assert_eq!(
+            capped_envs
+                .get(OsStr::new("KACHE_MAX_SIZE"))
+                .and_then(Option::as_deref),
+            Some(OsStr::new(BARGE_KACHE_MAX_SIZE))
+        );
+    }
+
+    #[test]
+    fn prepare_recreates_removed_daemon_tmp_and_refuses_unsafe_entries() {
+        let root = Fixture::new("daemon-tmp-recover");
+        let candidate = kache_fixture(root.path());
+        candidate.prepare().expect("initial prepare");
+        assert!(candidate.daemon_tmp.is_dir());
+
+        // Simulate macOS cleaning /private/tmp/ok-.../tmp.
+        std::fs::remove_dir_all(&candidate.daemon_tmp).expect("remove daemon tmp");
+        candidate.inspect().expect("absent daemon tmp inspects ok");
+        candidate.prepare().expect("prepare recreates daemon tmp");
+        assert!(candidate.daemon_tmp.is_dir());
+        candidate
+            .inspect()
+            .expect("recreated daemon tmp inspects ok");
+
+        // Wrong mode refuses.
+        std::fs::remove_dir_all(&candidate.daemon_tmp).expect("remove daemon tmp");
+        owner_only_dir(&candidate.daemon_tmp, 0o755);
+        assert!(candidate
+            .inspect()
+            .unwrap_err()
+            .contains("owner-only directory"));
+        assert!(candidate
+            .prepare()
+            .unwrap_err()
+            .contains("owner-only directory"));
+
+        // Symlink refuses without touching target.
+        std::fs::remove_dir_all(&candidate.daemon_tmp).expect("remove daemon tmp");
+        let target = root.path().join("tmp-target");
+        owner_only_dir(&target, 0o700);
+        symlink(&target, &candidate.daemon_tmp).expect("symlink daemon tmp");
+        assert!(candidate
+            .inspect()
+            .unwrap_err()
+            .contains("owner-only directory"));
+        assert!(candidate
+            .prepare()
+            .unwrap_err()
+            .contains("owner-only directory"));
+    }
+
+    #[test]
+    fn shim_restarts_missing_daemon_with_runtime_temp_and_keeps_caller_temp() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = Fixture::new("shim-daemon-tmp");
+        let candidate = kache_fixture(root.path());
+        candidate.prepare().expect("prepare");
+        let daemon_env = root.path().join("daemon.env");
+        let compiler_env = root.path().join("compiler.env");
+        let caller_tmp = root.path().join("caller-tmp");
+        owner_only_dir(&caller_tmp, 0o700);
+        std::fs::write(
+            &candidate.program,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = daemon ] && [ \"$2\" = start ]; then\n  /usr/bin/env > '{}'\n  exit 0\nfi\n/usr/bin/env > '{}'\n",
+                daemon_env.display(),
+                compiler_env.display()
+            ),
+        )
+        .expect("fake kache");
+        std::fs::set_permissions(&candidate.program, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake kache");
+        // Remove daemon_tmp to verify the shim recreates it on a mid-command
+        // idle-exit restart.
+        std::fs::remove_dir_all(&candidate.daemon_tmp).expect("remove daemon tmp");
+
+        let status = Command::new(&candidate.shim)
+            .arg("rustc")
+            .env("TMPDIR", &caller_tmp)
+            .env("TMP", &caller_tmp)
+            .env("TEMP", &caller_tmp)
+            .env_remove(KACHE_HINT_ENV)
+            .status()
+            .expect("run shim");
+        assert!(status.success());
+        assert!(candidate.daemon_tmp.is_dir(), "shim recreated daemon tmp");
+
+        let read_env = |path: &Path| -> std::collections::BTreeMap<String, String> {
+            std::fs::read_to_string(path)
+                .expect("read recorded env")
+                .lines()
+                .filter_map(|line| {
+                    line.split_once('=')
+                        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                })
+                .collect()
+        };
+        let d_env = read_env(&daemon_env);
+        let c_env = read_env(&compiler_env);
+        for name in ["TMPDIR", "TMP", "TEMP"] {
+            assert_eq!(
+                d_env.get(name).map(String::as_str),
+                candidate.daemon_tmp.to_str(),
+                "daemon {name}"
+            );
+            assert_eq!(
+                c_env.get(name).map(String::as_str),
+                caller_tmp.to_str(),
+                "compiler {name}"
+            );
+        }
+        assert!(
+            !d_env.contains_key("KACHE_LOCAL_ONLY"),
+            "daemon start omits KACHE_LOCAL_ONLY"
+        );
+        assert_eq!(
+            c_env.get("KACHE_LOCAL_ONLY").map(String::as_str),
+            Some("1"),
+            "compiler keeps KACHE_LOCAL_ONLY=1"
+        );
+    }
+
+    #[test]
+    fn ensure_daemon_recreates_daemon_tmp_and_fails_closed_on_error() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = Fixture::new("ensure-daemon");
+        let candidate = kache_fixture(root.path());
+        candidate.prepare().expect("prepare");
+        let record = root.path().join("daemon.env");
+        std::fs::write(
+            &candidate.program,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = daemon ] && [ \"$2\" = start ]; then\n  /usr/bin/env > '{}'\n  exit 0\nfi\nexit 9\n",
+                record.display()
+            ),
+        )
+        .expect("fake kache");
+        std::fs::set_permissions(&candidate.program, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake kache");
+        std::fs::remove_dir_all(&candidate.daemon_tmp).expect("remove daemon tmp");
+
+        candidate.ensure_daemon().expect("daemon start succeeds");
+        assert!(candidate.daemon_tmp.is_dir());
+        let recorded = std::fs::read_to_string(&record).expect("read daemon env");
+        for name in ["TMPDIR", "TMP", "TEMP"] {
+            let want = format!("{name}={}", candidate.daemon_tmp.display());
+            assert!(
+                recorded.lines().any(|line| line == want),
+                "missing {want} in {recorded}"
+            );
+        }
+        assert!(
+            !recorded
+                .lines()
+                .any(|line| line.starts_with("KACHE_LOCAL_ONLY=")),
+            "unexpected KACHE_LOCAL_ONLY in {recorded}"
+        );
+
+        std::fs::write(&candidate.program, "#!/bin/sh\nexit 7\n").expect("failing fake kache");
+        std::fs::set_permissions(&candidate.program, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod failing fake kache");
+        let error = candidate
+            .ensure_daemon()
+            .expect_err("failing daemon start disables kache");
+        assert!(error.contains("failed to start"), "{error}");
+    }
+
+    #[test]
+    fn real_kache_restores_after_first_commands_tmpdir_is_deleted() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        struct DaemonGuard {
+            kache: PathBuf,
+            config: PathBuf,
+            cache: PathBuf,
+            runtime: PathBuf,
+            socket: PathBuf,
+        }
+
+        impl DaemonGuard {
+            fn command(&self, args: &[&str]) -> Command {
+                let mut cmd = Command::new(&self.kache);
+                for (name, _) in std::env::vars_os() {
+                    if name.to_string_lossy().starts_with("KACHE_") {
+                        cmd.env_remove(name);
+                    }
+                }
+                cmd.args(args)
+                    .env("KACHE_CONFIG", &self.config)
+                    .env("KACHE_HOST_CONFIG", "")
+                    .env("KACHE_CACHE_DIR", &self.cache)
+                    .env("KACHE_RUNTIME_DIR", &self.runtime)
+                    .env("KACHE_SOCKET_PATH", &self.socket);
+                cmd
+            }
+        }
+
+        impl Drop for DaemonGuard {
+            fn drop(&mut self) {
+                let _ = self.command(&["daemon", "stop"]).output();
+            }
+        }
+
+        let Some(real_kache) = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|dir| dir.join("kache"))
+            .find(|path| {
+                std::fs::metadata(path)
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            })
+        else {
+            eprintln!("skipping real Kache test: kache not on PATH");
+            return;
+        };
+        let real_rustc = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|dir| dir.join("rustc"))
+            .find(|path| {
+                std::fs::metadata(path)
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            })
+            .expect("rustc on PATH");
+
+        // Keep the fixture directory name very short so the absolute Unix
+        // domain socket path stays under KACHE_SOCKET_PATH_LIMIT inside TMPDIR.
+        let nonce = std::process::id() % 997;
+        let root_path = crate::test_fixture::task_scratch_dir().join(format!("k{nonce}"));
+        if root_path.exists() {
+            let _ = std::fs::remove_dir_all(&root_path);
+        }
+        std::fs::create_dir(&root_path).expect("short real-Kache fixture dir");
+        let root = Fixture(root_path);
+        let runtime = root.path().join("r");
+        let socket = runtime.join("k.sock");
+        if socket.as_os_str().as_bytes().len() >= KACHE_SOCKET_PATH_LIMIT {
+            eprintln!(
+                "skipping real Kache test: socket path too long ({})",
+                socket.display()
+            );
+            return;
+        }
+        let candidate = Kache {
+            program: real_kache.clone(),
+            cache: root.path().join("c"),
+            daemon_tmp: runtime.join("tmp"),
+            config: runtime.join("kache.toml"),
+            socket: socket.clone(),
+            shim: runtime.join(format!("shim-v{SHIM_VERSION}-test")),
+            runtime: runtime.clone(),
+            max_size: None,
+        };
+        let guard = DaemonGuard {
+            kache: real_kache,
+            config: candidate.config.clone(),
+            cache: candidate.cache.clone(),
+            runtime: candidate.runtime.clone(),
+            socket: candidate.socket.clone(),
+        };
+
+        let tmp1 = root.path().join("t1");
+        let tmp2 = root.path().join("t2");
+        let out1 = root.path().join("o1");
+        let out2 = root.path().join("o2");
+        let out3 = root.path().join("o3");
+        let rustc_env_log = root.path().join("rustc.env");
+        let lib_rs = root.path().join("lib.rs");
+        for dir in [&tmp1, &tmp2, &out1, &out2, &out3] {
+            owner_only_dir(dir, 0o700);
+        }
+        std::fs::write(&lib_rs, "pub fn answer() -> u32 { 42 }\n").expect("lib.rs");
+
+        // Wrap real rustc to record the TMPDIR/TMP/TEMP it receives on a miss.
+        let rustc_wrapper = root.path().join("rustc");
+        std::fs::write(
+            &rustc_wrapper,
+            format!(
+                "#!/bin/sh\n/usr/bin/env > '{}'\nexec '{}' \"$@\"\n",
+                rustc_env_log.display(),
+                real_rustc.display()
+            ),
+        )
+        .expect("rustc recorder");
+        std::fs::set_permissions(&rustc_wrapper, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod rustc recorder");
+
+        // First command prepares runtime, starts the daemon with daemon_tmp,
+        // and compiles with TMPDIR=tmp1.
+        candidate.prepare().expect("prepare");
+        candidate.ensure_daemon().expect("ensure_daemon");
+        let compile = |tmp: &Path, out: &Path| {
+            let mut cmd = Command::new(&candidate.shim);
+            cmd.arg(&rustc_wrapper)
+                .args(["--crate-name", "demo", "--crate-type", "lib"])
+                .arg("--emit=dep-info,metadata,link")
+                .arg(&lib_rs)
+                .arg("--out-dir")
+                .arg(out)
+                .env("TMPDIR", tmp)
+                .env("TMP", tmp)
+                .env("TEMP", tmp)
+                .env_remove(KACHE_HINT_ENV);
+            let output = cmd.output().expect("compile through shim");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        compile(&tmp1, &out1);
+
+        // The compiler child must still receive its own chosen TMPDIR (tmp1).
+        let seen = std::fs::read_to_string(&rustc_env_log).expect("read rustc env");
+        for name in ["TMPDIR", "TMP", "TEMP"] {
+            let want = format!("{name}={}", tmp1.display());
+            assert!(
+                seen.lines().any(|line| line == want),
+                "compiler did not keep {want}: {seen}"
+            );
+        }
+
+        // Delete the first command's TMPDIR and restore into a fresh out dir.
+        std::fs::remove_dir_all(&tmp1).expect("delete tmp1");
+        assert!(!tmp1.exists());
+        compile(&tmp2, &out2);
+
+        let check_stats = |label: &str, min_hits: u64| {
+            let stats_out = guard
+                .command(&["stats", "--last-build", "--json"])
+                .output()
+                .expect("kache stats");
+            assert!(
+                stats_out.status.success(),
+                "{label}: {}",
+                String::from_utf8_lossy(&stats_out.stderr)
+            );
+            let stats: serde_json::Value =
+                serde_json::from_slice(&stats_out.stdout).expect("stats JSON");
+            let hits = stats["report"]["summary"]["local_hits"]
+                .as_u64()
+                .unwrap_or(0);
+            assert!(
+                hits >= min_hits,
+                "{label}: expected >= {min_hits} hits: {stats}"
+            );
+            for entry in stats["report"]["bypass"]["reasons"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                let reason = entry["reason"].as_str().unwrap_or("");
+                assert!(
+                    !reason.contains("restore failed"),
+                    "{label}: unexpected restore failure: {reason}"
+                );
+            }
+        };
+        check_stats("after deleting tmp1", 1);
+
+        // Simulate idle exit (socket unlinked) plus macOS cleaning daemon_tmp,
+        // then verify the shim recreates daemon_tmp and restarts the daemon
+        // cleanly without inheriting tmp2.
+        let stop = guard.command(&["daemon", "stop"]).output().expect("stop");
+        assert!(stop.status.success());
+        assert!(!socket.exists(), "daemon stop unlinks socket");
+        std::fs::remove_dir_all(&candidate.daemon_tmp).expect("remove daemon_tmp");
+        compile(&tmp2, &out3);
+        assert!(candidate.daemon_tmp.is_dir(), "shim recreated daemon_tmp");
+        check_stats("after idle restart and daemon_tmp cleanup", 2);
     }
 
     #[test]
@@ -1263,6 +1791,7 @@ mod tests {
         Kache {
             program: root.join("kache"),
             cache: root.join("cache"),
+            daemon_tmp: runtime.join("tmp"),
             config: runtime.join("kache.toml"),
             socket: runtime.join("k.sock"),
             shim: runtime.join("shim-test"),

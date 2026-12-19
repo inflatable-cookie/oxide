@@ -1,0 +1,1 @@
+- Start the shared Kache daemon with a private, runtime-owned temporary directory (`<runtime>/tmp`) under a versioned runtime key (`runtime-v2`) and `shim-v3` mid-command idle-restart guard so deleting a command's `TMPDIR` no longer breaks library restores for other builds, while compilers, build scripts and tests keep their chosen temporary directory (oxide#531).

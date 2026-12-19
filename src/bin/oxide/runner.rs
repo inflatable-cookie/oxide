@@ -240,7 +240,7 @@ pub(crate) fn run_barge_slot(
     // oxide#494: only Oxide's own shim reports the incomplete-response
     // message, so only it gets a sentinel path.
     let kache_hint = match kache_candidate {
-        Ok(kache) => match kache.prepare() {
+        Ok(kache) => match kache.prepare().and_then(|()| kache.ensure_daemon()) {
             Ok(()) => {
                 if summary::is_verbose() {
                     summary::eprint_note(&format!(
@@ -257,11 +257,13 @@ pub(crate) fn run_barge_slot(
                 Some(hint)
             }
             Err(reason) => {
+                wrapper::apply(&mut command);
                 summary::eprint_warning(&format!("compiler cache: disabled ({reason})"));
                 None
             }
         },
         Err(reason) => {
+            wrapper::apply(&mut command);
             if reason == "disabled (config/env)" || reason == "not installed" {
                 if summary::is_verbose() {
                     summary::eprint_note(&format!("compiler cache: {reason}"));
@@ -505,6 +507,11 @@ struct PreparedPrimary {
     /// `OXIDE_KACHE_HINT_FILE` on the child only when Oxide's own Kache shim
     /// wraps this command's compilers. Checked after the group closes.
     kache_hint: Option<PathBuf>,
+    /// Whether Oxide's managed Kache wrapper was actually activated after
+    /// ensuring the shared daemon started with its runtime-owned temp dir.
+    kache_active: bool,
+    /// Disable reason when `kache.ensure_daemon()` fails after lease setup.
+    kache_disabled: Option<String>,
 }
 
 struct PrimaryExecution<'session> {
@@ -802,7 +809,7 @@ fn run_invocation_inner(
         started,
         waits: &waits,
         cache,
-        kache_active: prepared.kache.is_some(),
+        kache_active: primary.kache_active,
         outputs,
         freshness_note,
         zigbuild_glibc: prepared.zigbuild.as_ref().map(cross::Zigbuild::glibc),
@@ -1203,11 +1210,6 @@ fn prepare_primary_command(
         &[]
     };
     let wrapper_policy = wrapper::Policy::from_env();
-    let inherited_wrapper = if prepared.kache.is_none() {
-        wrapper::inherited(config_args)
-    } else {
-        wrapper::Inherited::None
-    };
     let mut cargo = match invocation.tool.split_first() {
         Some((program, args)) => {
             let mut tool = Command::new(program);
@@ -1231,13 +1233,28 @@ fn prepare_primary_command(
             held.build_dir.with_file_name("test-target"),
         );
     }
-    if let Some(kache) = &prepared.kache {
-        kache.apply(&mut cargo);
-    }
+    let (kache_active, kache_disabled) = match &prepared.kache {
+        Some(kache) => match kache.ensure_daemon() {
+            Ok(()) => {
+                kache.apply(&mut cargo);
+                (true, None)
+            }
+            Err(reason) => {
+                wrapper::apply(&mut cargo);
+                (false, Some(format!("disabled ({reason})")))
+            }
+        },
+        None => (false, None),
+    };
+    let inherited_wrapper = if kache_active {
+        wrapper::Inherited::None
+    } else {
+        wrapper::inherited(config_args)
+    };
     // oxide#494: only Oxide's own shim reports the incomplete-response
     // message, so only it gets a sentinel path. An inherited wrapper keeps
     // its environment untouched.
-    let kache_hint = prepared.kache.as_ref().map(|_| {
+    let kache_hint = kache_active.then(|| {
         let hint = kache_hint_path();
         cargo.env(wrapper::KACHE_HINT_ENV, &hint);
         hint
@@ -1331,6 +1348,8 @@ fn prepare_primary_command(
             test_temp,
             prune_session,
             kache_hint,
+            kache_active,
+            kache_disabled,
         },
     )))
 }
@@ -1646,11 +1665,20 @@ fn build_cache_summary(
             wrapper_note,
         };
     }
-    if let Some(kache) = &prepared.kache {
-        return OwnedCacheSummary::Kache {
-            program: kache.program.clone(),
-            store: kache.cache.clone(),
+    if let Some(reason) = &primary.kache_disabled {
+        let wrapper_note = wrapper::summary(primary.wrapper_policy, &primary.inherited_wrapper);
+        return OwnedCacheSummary::Disabled {
+            reason: reason.clone(),
+            wrapper_note,
         };
+    }
+    if primary.kache_active {
+        if let Some(kache) = &prepared.kache {
+            return OwnedCacheSummary::Kache {
+                program: kache.program.clone(),
+                store: kache.cache.clone(),
+            };
+        }
     }
     let wrapper_note = wrapper::summary(primary.wrapper_policy, &primary.inherited_wrapper);
     match &prepared.kache_outcome {
