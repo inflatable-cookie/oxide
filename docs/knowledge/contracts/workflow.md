@@ -1310,9 +1310,12 @@ taking the pool or admission lock for release:
   (kept at version 1) and its matching sibling `<slot_id>.complete` stamp
   record a complete pass for the current store, slot and incarnation within
   one hour and no recorded unit has reached `STALE_UNIT_MAX_AGE`. When a later
-  full pass re-arms fingerprints, it carries each unit's pre-arm `atime` into
-  post-build activity accounting so units read only by skipped commands keep
-  their observed use time.
+  full pass prepares to re-arm fingerprints, it persists any newer pre-arm
+  `atime` readings into `<pool>/oxide-managed/units/<slot_id>.json` (without
+  advancing `updated_ms` or writing `<slot_id>.complete`) before resetting
+  `atime` to `mtime - 1 s`, so units read only by skipped commands keep their
+  observed use time even if that full pass fails, is interrupted or stops on a
+  budget.
 
 ## Crash recovery
 
