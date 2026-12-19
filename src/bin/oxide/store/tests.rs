@@ -5926,3 +5926,59 @@ pub(crate) fn record_running_checkout(store: &Store, checkout: &Path) {
         )]))
         .unwrap();
 }
+
+/// Regression (oxide#534): the direct uncontended fast-path leaves no ticket
+/// behind when uncontended, and never bypasses an already-queued live waiter.
+#[test]
+fn direct_uncontended_acquire_respects_fifo_when_waiter_is_queued() {
+    let (root, store, key_a) = private_lease_fixture();
+    let checkout_b = root.join("checkout-b");
+    fs::create_dir_all(&checkout_b).unwrap();
+    let key_b = SlotKey {
+        graph: None,
+        checkout_artifacts: None,
+        checkout: checkout_b,
+        identity: key_a.identity.clone(),
+        compatibility: key_a.compatibility.clone(),
+    };
+
+    // Uncontended acquire succeeds directly with zero tickets left in state.
+    let mut waits = WaitAccounting::default();
+    let Acquired::Lease(lease) = store
+        .acquire_excluding(
+            &key_a,
+            Profile::Quick,
+            false,
+            &std::collections::BTreeSet::new(),
+            None,
+            &mut waits,
+            Admission::Independent,
+        )
+        .expect("uncontended acquire")
+    else {
+        panic!("expected direct lease");
+    };
+    assert!(
+        store.load().unwrap().tickets.is_empty(),
+        "direct acquire must leave no ticket behind"
+    );
+    store.release(lease, None).unwrap();
+
+    // Register a live unblocked waiter ticket, then attempt a direct acquire
+    // for another checkout: it must queue behind the live waiter, not bypass it.
+    let (queued_id, _queued_lock) = store.register_ticket().unwrap();
+    let state = store.load().unwrap();
+    assert_eq!(state.tickets.len(), 1);
+    assert_eq!(state.tickets[0].id, queued_id);
+
+    let direct = store
+        .attempt_direct(&key_b, Profile::Quick, Some(store.max_active))
+        .expect("direct attempt");
+    assert!(
+        matches!(direct, Err(Wait::Queue(_))),
+        "direct attempt must queue behind live waiter"
+    );
+
+    store.remove_ticket(queued_id).unwrap();
+    fs::remove_dir_all(root).unwrap();
+}

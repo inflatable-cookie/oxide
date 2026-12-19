@@ -153,6 +153,14 @@ A like-for-like test of Oxide's added time on a normal no-op against plain Cargo
 
 A paired retry with round 2's reductions failed the author's own check gate, with a median paired difference of 143 ms against a 100 ms ceiling. The run gate passed at 82 ms. The brief stopped at the first measured failure, so no independent product review ran. Nothing from this branch is merged or installed.
 
+## Oxide warm-command overhead reduction (2026-12-19, oxide#534)
+
+Paired 10-run alternating measurements on an isolated external scratch pool (load average 25–61; directory-budget pool without a removable-volume flush) compared `origin/main` against six warm-path reductions that preserve all freshness, flush, FIFO, sizing and crash-recovery guarantees: overlapping `rustc -vV` and combining/parallelising `Identity::infer` Git calls; combining `rev-parse` and parallelising read-only freshness Git queries with `HEAD^{tree}`-keyed `ls-tree` reuse in `finish` and adaptive child polling; skipping `slot_folders` Git lookups on warm reuse, folding ticket removal into the lease-grant write, and adding an uncontended direct-claim fast path; skipping redundant `cargo_prune` walks on warm check-only commands within a 1-hour complete-pass window; descriptor-relative `fstatat` release sizing overlapped with removable flush; and immediate `Condvar` wakeup for `cargo_lock::Watch`.
+
+- **Nucleus `engine`:** median paired Oxide own-time change `-295.5 ms` (`[-1699.4, +678.0] ms`) on no-change check and `-558.7 ms` (`[-1823.0, +2701.7] ms`) on small-edit check.
+- **Praxis `rust`** (excluding deck app, host fixture and media): median paired Oxide own-time change `-851.0 ms` (`[-1737.5, +1060.3] ms`) on no-change check and `-626.1 ms` (`[-2706.9, +9826.4] ms`) on small-edit check.
+- **Remaining gap:** `closeout` (~118–520 ms) is dominated by `barge::Hold::drop` synchronously walking the slot root tree (filed as papercut `i-a5f6c4b8dc1fc2729f0e4ef803b66306`); live removable-pool flush (~108–523 ms) was not exercised in the fixture pool and remains for post-install measurement by the planner.
+
 ## macOS new-executable launch cost (2026-10-19)
 
 A newly written executable pays about 100 ms on its first launch, even with identical content and even as an APFS clone. Re-running the same file costs about 2 ms. This matches macOS first-execution assessment (XProtect or Gatekeeper). The documented host setting, adding the launching app under Privacy & Security → Developer Tools, is reported as incomplete by some users. Do not disable Gatekeeper globally. For a rebuilt binary the penalty is likely a lower bound.

@@ -892,6 +892,16 @@ fn run_invocation_inner(
     finish_released_invocation(custody, &summary, execution, record, snapshot, &mut trash)
 }
 
+struct PendingRustc(Option<std::thread::JoinHandle<Result<String, String>>>);
+
+impl Drop for PendingRustc {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 fn prepare_invocation(
     invocation: &mut Invocation,
     selected: Option<removable::Selected>,
@@ -926,6 +936,13 @@ fn prepare_invocation(
     if budget::admission_expired() {
         return Ok(Step::Exit(stop_for_admission(budget::Lease::Released)));
     }
+    // `rustc -vV` runs in the inherited working directory and environment,
+    // independent of the workspace, pool and outputs steps below. Run it on a
+    // worker thread so its spawn latency overlaps those reads.
+    let rustc_deadline = budget::admission_deadline();
+    let mut pending_rustc = PendingRustc(Some(std::thread::spawn(move || {
+        identity::rustc_version_until(None, rustc_deadline)
+    })));
     let internal = if selected.is_none() {
         Some(prep!(timing::timed(
             Phase::StoreOpen,
@@ -1071,12 +1088,20 @@ fn prepare_invocation(
         Some(zigbuild) => format!("{}:{}", invocation.recipe_key(), zigbuild.identity()),
         None => invocation.recipe_key().to_owned(),
     };
-    let mut key = prep!(SlotKey::resolve_in(
+    let rustc = prep!(pending_rustc
+        .0
+        .take()
+        .expect("rustc thread spawned")
+        .join()
+        .map_err(|_| "rustc version query panicked".to_owned())
+        .and_then(|result| result));
+    let mut key = prep!(SlotKey::resolve_in_with_rustc(
         &checkout,
         &recipe,
         invocation.target.as_deref(),
         &destination,
         &incremental_key,
+        &rustc,
     ));
     key.graph = crate::graph::Graph::resolve(invocation, &checkout, &recipe);
     key.checkout_artifacts = cargo_lock::CheckoutArtifacts::resolve(invocation, key.graph.as_ref());
@@ -1348,7 +1373,10 @@ fn prepare_primary_command(
             Err(reason) => Err(reason),
         };
     }
-    let prune_session = timing::timed(Phase::Prune, || cargo_prune::prepare(&held));
+    let may_produce_executables = !matches!(invocation.command.as_str(), "check" | "clippy");
+    let prune_session = timing::timed(Phase::Prune, || {
+        cargo_prune::prepare(&held, prepared.store.control(), may_produce_executables)
+    });
     Ok(Step::Continue((
         held,
         PreparedPrimary {

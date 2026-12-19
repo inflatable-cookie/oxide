@@ -30,6 +30,7 @@ impl SlotKey {
     /// generation) from [`crate::outputs::destination_facts`]; it enters the
     /// key only when it is non-empty, so an ephemeral or detached checkout
     /// keeps exactly the slot keys it had.
+    #[cfg(test)]
     pub fn resolve_in(
         checkout: &Path,
         recipe: &str,
@@ -37,12 +38,22 @@ impl SlotKey {
         destination: &str,
         incremental: &str,
     ) -> Result<Self, String> {
+        let rustc = rustc_version(None)?;
+        Self::resolve_in_with_rustc(checkout, recipe, target, destination, incremental, &rustc)
+    }
+
+    /// [`Self::resolve_in`] with `rustc -vV` already collected in the caller's
+    /// working directory and environment.
+    pub fn resolve_in_with_rustc(
+        checkout: &Path,
+        recipe: &str,
+        target: Option<&str>,
+        destination: &str,
+        incremental: &str,
+        rustc: &str,
+    ) -> Result<Self, String> {
         let checkout = checkout.to_path_buf();
         let identity = digest(&Identity::infer(&checkout).key());
-        // The guarded Cargo inherits this process's working directory and
-        // environment, so rustup selects its toolchain there, not at the
-        // workspace root. `--manifest-path` moves neither.
-        let rustc = rustc_version(None)?;
         let target = match target {
             Some(target) => target.to_owned(),
             None => std::env::var("CARGO_BUILD_TARGET")
@@ -61,14 +72,8 @@ impl SlotKey {
         } else {
             format!("\n{destination}")
         };
-        let compatibility = compatibility_key(
-            &identity,
-            recipe,
-            &rustc,
-            &target,
-            &destination,
-            incremental,
-        );
+        let compatibility =
+            compatibility_key(&identity, recipe, rustc, &target, &destination, incremental);
         if std::env::var_os("OXIDE_SLOT_KEY_DEBUG").is_some_and(|value| value == "1") {
             eprintln!(
                 "oxide: slot key {}",
@@ -228,11 +233,20 @@ fn select_run(metadata: &serde_json::Value, package: Option<&str>) -> RunPick {
 /// included); readiness names a directory instead. Oxide never selects or
 /// pins the toolchain.
 pub fn rustc_version(directory: Option<&Path>) -> Result<String, String> {
+    rustc_version_until(directory, crate::budget::admission_deadline())
+}
+
+/// [`rustc_version`] with an explicit admission deadline for scoped worker
+/// threads.
+pub fn rustc_version_until(
+    directory: Option<&Path>,
+    deadline: Option<std::time::Instant>,
+) -> Result<String, String> {
     let rustc = std::env::var_os("RUSTC")
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| OsString::from("rustc"));
     let mut command = rustc_command(rustc, directory);
-    let output = crate::budget::output(&mut command)
+    let output = crate::budget::output_until(&mut command, deadline)
         .map_err(|error| format!("could not start rustc: {error}"))?;
     if !output.status.success() {
         return Err(format!(
@@ -264,20 +278,46 @@ pub enum Identity {
 impl Identity {
     pub fn infer(workspace: &Path) -> Self {
         let path_identity = || Self::Path(workspace.to_path_buf());
-        let shallow = git(workspace, &["rev-parse", "--is-shallow-repository"])
-            .is_some_and(|value| value == "true");
+        let deadline = crate::budget::admission_deadline();
+        // Combine the shallow-repository check and workspace prefix into one
+        // `git rev-parse`, and run the root-commit lookup alongside it.
+        let (rev_parse, roots) = std::thread::scope(|scope| {
+            let roots = scope.spawn(|| {
+                git_until(
+                    workspace,
+                    &["rev-list", "--max-parents=0", "HEAD"],
+                    deadline,
+                )
+            });
+            let rev_parse = git_until(
+                workspace,
+                &["rev-parse", "--is-shallow-repository", "--show-prefix"],
+                deadline,
+            );
+            (rev_parse, roots.join().ok().flatten())
+        });
+        let (shallow, prefix) = match rev_parse {
+            Some(output) => {
+                let mut lines = output.lines();
+                let shallow = lines.next().is_some_and(|value| value.trim() == "true");
+                let prefix = lines.next().map_or_else(String::new, str::to_owned);
+                (shallow, prefix)
+            }
+            None => (false, String::new()),
+        };
         if shallow {
-            return git(workspace, &["config", "--get", "remote.origin.url"])
-                .map_or_else(path_identity, |origin| {
-                    Self::Origin(normalize_origin(&origin))
-                });
+            return git_until(
+                workspace,
+                &["config", "--get", "remote.origin.url"],
+                deadline,
+            )
+            .map_or_else(path_identity, |origin| {
+                Self::Origin(normalize_origin(&origin))
+            });
         }
-        let Some(roots) = git(workspace, &["rev-list", "--max-parents=0", "HEAD"])
-            .filter(|roots| !roots.is_empty())
-        else {
+        let Some(roots) = roots.filter(|roots| !roots.is_empty()) else {
             return path_identity();
         };
-        let prefix = git(workspace, &["rev-parse", "--show-prefix"]).unwrap_or_default();
         let mut roots: Vec<String> = roots.lines().map(|root| root.trim().to_owned()).collect();
         roots.sort_unstable();
         Self::Git { roots, prefix }
@@ -386,6 +426,14 @@ pub fn slot_folders(label: &str, identity: &str) -> Vec<String> {
 }
 
 fn git(workspace: &Path, args: &[&str]) -> Option<String> {
+    git_until(workspace, args, crate::budget::admission_deadline())
+}
+
+fn git_until(
+    workspace: &Path,
+    args: &[&str],
+    deadline: Option<std::time::Instant>,
+) -> Option<String> {
     let mut command = Command::new("git");
     command.args(args).current_dir(workspace);
     // An inherited GIT_DIR, GIT_WORK_TREE or GIT_INDEX_FILE would steer the
@@ -395,7 +443,7 @@ fn git(workspace: &Path, args: &[&str]) -> Option<String> {
     command
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0");
-    let output = crate::budget::output(&mut command).ok()?;
+    let output = crate::budget::output_until(&mut command, deadline).ok()?;
     output
         .status
         .success()

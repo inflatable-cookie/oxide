@@ -37,6 +37,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Units unused for at least seven days become eligible for pruning.
 pub(crate) const STALE_UNIT_MAX_AGE: Duration = Duration::from_hours(168);
+/// Window during which a warm check-only command (`check`/`clippy`, which
+/// cannot emit superseded executables) skips redundant pre/post prune walks
+/// when the slot's last complete activity record is fresh and no unit is near
+/// `STALE_UNIT_MAX_AGE`.
+const PRUNE_RECHECK_INTERVAL: Duration = Duration::from_hours(1);
 /// Pre-Cargo arming deadline; keeps slot preparation bounded.
 const PRE_ARM_MAX_ELAPSED: Duration = Duration::from_millis(200);
 /// Post-Cargo pruning deadline; keeps slot release bounded.
@@ -121,8 +126,15 @@ impl Limits {
 /// layout-v2 unit's primary fingerprint file has `atime < mtime` without
 /// altering `mtime`. Returns `None` when the slot is fresh, unheld, on a
 /// `noatime` filesystem, or lacks an active admission window.
-pub(crate) fn prepare(lease: &Lease) -> Option<Session> {
+pub(crate) fn prepare(
+    lease: &Lease,
+    control_dir: &Path,
+    may_produce_executables: bool,
+) -> Option<Session> {
     if !lease.reused || !lease.has_exclusive_hold() {
+        return None;
+    }
+    if !may_produce_executables && can_skip_recent_check_prune(lease, control_dir) {
         return None;
     }
     let max_elapsed = crate::budget::clamp(PRE_ARM_MAX_ELAPSED);
@@ -130,6 +142,31 @@ pub(crate) fn prepare(lease: &Lease) -> Option<Session> {
         return None;
     }
     prepare_with(&lease.build_dir, Limits::production(max_elapsed))
+}
+
+/// Whether a warm check-only command can safely skip `cargo_prune`'s pre/post
+/// walks. Exact invalidation rule: the slot's `units/<slot_id>.json` must
+/// match `(store_id, slot_id, incarnation)`, record a complete prior pass,
+/// have `updated_ms` within `PRUNE_RECHECK_INTERVAL` (and not in the future),
+/// and have no recorded unit at or beyond `STALE_UNIT_MAX_AGE`.
+fn can_skip_recent_check_prune(lease: &Lease, control_dir: &Path) -> bool {
+    let now_ms = system_time_ms(SystemTime::now());
+    let euid = crate::process::effective_uid();
+    let units_dir = control_dir.join(UNITS_DIR);
+    let Some(doc) = read_activity_file(&units_dir, lease, euid) else {
+        return false;
+    };
+    if !doc.complete {
+        return false;
+    }
+    let recheck_ms = u64::try_from(PRUNE_RECHECK_INTERVAL.as_millis()).unwrap_or(u64::MAX);
+    let max_age_ms = u64::try_from(STALE_UNIT_MAX_AGE.as_millis()).unwrap_or(u64::MAX);
+    if doc.updated_ms > now_ms || now_ms - doc.updated_ms >= recheck_ms {
+        return false;
+    }
+    doc.units
+        .values()
+        .all(|entry| entry.last_active_ms <= now_ms && now_ms - entry.last_active_ms < max_age_ms)
 }
 
 /// Inner pre-Cargo arming entry point, shared with regression tests.
@@ -519,6 +556,7 @@ pub(crate) fn finish_with(
             slot_id: lease.slot_id.clone(),
             incarnation: lease.incarnation.clone(),
             updated_ms: now_ms,
+            complete: !report.stopped_by_bound,
             units: updated,
         };
         let _ = write_activity_file(&units_dir, lease, &doc);
@@ -1023,6 +1061,11 @@ struct UnitActivityFile {
     slot_id: String,
     incarnation: String,
     updated_ms: u64,
+    /// Whether the pass that wrote this file finished without hitting a walk
+    /// or deletion bound. Older files without the field deserialize as `false`
+    /// so the next warm build runs a full pass once.
+    #[serde(default)]
+    complete: bool,
     units: BTreeMap<String, UnitActivityEntry>,
 }
 
@@ -2189,7 +2232,7 @@ mod tests {
         );
         backdate_tree(&stale, old, old);
 
-        let session = prepare(&held);
+        let session = prepare(&held, store.control(), true);
         assert!(session.is_some());
 
         // Failed build: never prunes.
@@ -2328,6 +2371,95 @@ mod tests {
         assert_eq!(report3.pruned_units, 0);
         assert!(report3.stopped_by_bound);
         assert_eq!([&u1, &u2, &u3].iter().filter(|u| u.exists()).count(), 2);
+
+        store.release(held, None).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn check_prune_skip_invalidates_on_age_expiry_incomplete_or_build_command() {
+        let _seam = seam::scope();
+        let (root, store, key) = private_lease_fixture();
+        let held = warm_lease(&store, &key);
+        let _ = write_unit(&held.build_dir, "debug", "pkg", "0123456789abcdef", b"a");
+        let _ = finish_with(&held, store.control(), None, test_limits());
+        let units_dir = store.control().join(UNITS_DIR);
+        let euid = crate::process::effective_uid();
+        // Record a complete activity file for the warm slot.
+        let session = prepare_with(&held.build_dir, test_limits());
+        let report = finish_with(&held, store.control(), session, test_limits());
+        assert!(!report.stopped_by_bound);
+
+        // Fresh complete activity record: check-only skips, executable-producing runs.
+        assert!(
+            prepare(&held, store.control(), false).is_none(),
+            "recent complete check-only pass should skip prune"
+        );
+        assert!(
+            prepare(&held, store.control(), true).is_some(),
+            "build/test/run must still run prune for superseded executables"
+        );
+
+        let base = read_activity_file(&units_dir, &held, euid).expect("activity file");
+        assert!(base.complete);
+
+        // Invalidation 1: updated_ms older than PRUNE_RECHECK_INTERVAL.
+        let mut stale_update = UnitActivityFile {
+            updated_ms: base
+                .updated_ms
+                .saturating_sub(u64::try_from(PRUNE_RECHECK_INTERVAL.as_millis()).unwrap() + 1),
+            ..read_activity_file(&units_dir, &held, euid).unwrap()
+        };
+        write_activity_file(&units_dir, &held, &stale_update).unwrap();
+        assert!(
+            prepare(&held, store.control(), false).is_some(),
+            "expired recheck window must invalidate skip"
+        );
+
+        // Invalidation 2: updated_ms in the future (clock skew).
+        stale_update.updated_ms = base.updated_ms.saturating_add(60_000);
+        write_activity_file(&units_dir, &held, &stale_update).unwrap();
+        assert!(
+            prepare(&held, store.control(), false).is_some(),
+            "future updated_ms must invalidate skip"
+        );
+
+        // Invalidation 3: a recorded unit reached STALE_UNIT_MAX_AGE.
+        let mut aged_unit = read_activity_file(&units_dir, &held, euid).unwrap();
+        aged_unit.updated_ms = base.updated_ms;
+        for entry in aged_unit.units.values_mut() {
+            entry.last_active_ms = base
+                .updated_ms
+                .saturating_sub(u64::try_from(STALE_UNIT_MAX_AGE.as_millis()).unwrap() + 1);
+        }
+        write_activity_file(&units_dir, &held, &aged_unit).unwrap();
+        assert!(
+            prepare(&held, store.control(), false).is_some(),
+            "unit at STALE_UNIT_MAX_AGE must invalidate skip"
+        );
+
+        // Invalidation 4: prior pass hit a bound (`complete = false`).
+        let mut incomplete = read_activity_file(&units_dir, &held, euid).unwrap();
+        incomplete.updated_ms = base.updated_ms;
+        incomplete.complete = false;
+        for entry in incomplete.units.values_mut() {
+            entry.last_active_ms = base.updated_ms;
+        }
+        write_activity_file(&units_dir, &held, &incomplete).unwrap();
+        assert!(
+            prepare(&held, store.control(), false).is_some(),
+            "incomplete prior pass must invalidate skip"
+        );
+
+        // Invalidation 5: incarnation mismatch.
+        let mut wrong_incarnation = read_activity_file(&units_dir, &held, euid).unwrap();
+        wrong_incarnation.complete = true;
+        wrong_incarnation.incarnation = "other-incarnation".to_owned();
+        write_activity_file(&units_dir, &held, &wrong_incarnation).unwrap();
+        assert!(
+            prepare(&held, store.control(), false).is_some(),
+            "mismatched incarnation must invalidate skip"
+        );
 
         store.release(held, None).unwrap();
         fs::remove_dir_all(root).unwrap();

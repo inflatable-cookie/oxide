@@ -15,8 +15,7 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -371,7 +370,7 @@ pub(crate) fn status_line(home: &Path) -> String {
 /// exclusively, it names that process and the time the command has waited.
 /// Dropping the watch stops it.
 pub(crate) struct Watch {
-    stop: Arc<AtomicBool>,
+    state: Arc<(Mutex<bool>, Condvar)>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -388,28 +387,36 @@ impl Watch {
     }
 
     fn poll(mut sample: impl FnMut(Instant) + Send + 'static) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&stop);
+        let state = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_state = Arc::clone(&state);
         let thread = std::thread::Builder::new()
             .name("oxide-cargo-lock-watch".to_owned())
             .spawn(move || {
-                while !flag.load(Ordering::Relaxed) {
+                let (lock, condvar) = &*worker_state;
+                loop {
+                    if *lock.lock().expect("watch lock poisoned") {
+                        break;
+                    }
                     sample(Instant::now());
-                    // A dropped watch returns promptly.
-                    let until = Instant::now() + INTERVAL;
-                    while Instant::now() < until && !flag.load(Ordering::Relaxed) {
-                        std::thread::sleep(Duration::from_millis(50));
+                    let guard = lock.lock().expect("watch lock poisoned");
+                    let (guard, _) = condvar
+                        .wait_timeout_while(guard, INTERVAL, |stopped| !*stopped)
+                        .expect("watch lock poisoned");
+                    if *guard {
+                        break;
                     }
                 }
             })
             .ok();
-        Self { stop, thread }
+        Self { state, thread }
     }
 }
 
 impl Drop for Watch {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        let (lock, condvar) = &*self.state;
+        *lock.lock().expect("watch lock poisoned") = true;
+        condvar.notify_all();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }

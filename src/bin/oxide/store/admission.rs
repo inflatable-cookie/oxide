@@ -524,7 +524,10 @@ thread_local! {
 }
 
 struct SlotAttempt<'a> {
-    ticket: u64,
+    /// `None` for the direct uncontended fast-path (no ticket registered in
+    /// `state.tickets`); `Some(id)` for a registered wait ticket or reserved
+    /// placement permit.
+    ticket: Option<u64>,
     key: &'a SlotKey,
     profile: Profile,
     permit: Permit,
@@ -1378,6 +1381,80 @@ impl Store {
         let _cost = front::track();
         let _timing = timing::span(timing::Phase::Lease);
         let max_active = self.max_active;
+        // Uncontended fast-path: try claiming directly without registering a
+        // wait ticket in `state.json` (saving two `state.json` saves and
+        // ticket-file I/O). Any live waiter, wait condition or churn falls
+        // straight through to `register_waiter` and the ordinary FIFO loop.
+        let try_direct = match &admission {
+            Admission::Independent | Admission::Joined(_) => {
+                #[cfg(test)]
+                let forced_registration = REGISTRATION_CHURN_TEST.get() > 0;
+                #[cfg(not(test))]
+                let forced_registration = false;
+                !forced_registration
+            }
+            Admission::Reserved(_) => false,
+        };
+        if try_direct {
+            if crate::budget::admission_expired() {
+                return Ok(Acquired::AdmissionExpired);
+            }
+            if let Some(signal) = process::received_signal() {
+                return Ok(Acquired::Interrupted(signal));
+            }
+            let (direct_permit, direct_joined) = match admission {
+                Admission::Independent => (Permit::Independent(max_active), None),
+                Admission::Joined(joined) => (Permit::Inherited, Some(joined)),
+                Admission::Reserved(_) => unreachable!(),
+            };
+            let attempting = timing::span(timing::Phase::Lease);
+            let attempt_started = Instant::now();
+            let direct = direct_joined
+                .map_or(Ok(()), JoinedSession::check_live)
+                .and_then(|()| {
+                    self.attempt_with_permit(SlotAttempt {
+                        ticket: None,
+                        key,
+                        profile,
+                        permit: direct_permit,
+                        label,
+                        share,
+                        excluded_shared,
+                        artifact_wait: None,
+                        lease_retries: 0,
+                    })
+                });
+            match direct {
+                Ok(Ok(mut lease)) => {
+                    timing::attempt(false, attempt_started.elapsed());
+                    drop(attempting);
+                    if let (Some(artifacts), Some(graph)) = (&key.checkout_artifacts, &key.graph) {
+                        lease.artifact_writer = self.note_artifact_writer(&lease, artifacts, graph);
+                    }
+                    if crate::budget::admission_expired() {
+                        let origin = lease.prior.unchanged();
+                        self.release(lease, origin)?;
+                        return Ok(Acquired::AdmissionExpired);
+                    }
+                    return Ok(Acquired::Lease(lease));
+                }
+                Ok(Err(_)) => {
+                    // Contended, blocked, or saw churn: register a FIFO ticket
+                    // and enter the ordinary wait loop below.
+                    drop(attempting);
+                }
+                Err(error) => {
+                    drop(attempting);
+                    if crate::budget::admission_expired() {
+                        return Ok(Acquired::AdmissionExpired);
+                    }
+                    if let Some(signal) = process::received_signal() {
+                        return Ok(Acquired::Interrupted(signal));
+                    }
+                    return Err(error);
+                }
+            }
+        }
         let mut churn_requeues = 0;
         let ordinary;
         let register = |already_admitted,
@@ -1456,7 +1533,7 @@ impl Store {
                 .map_or(Ok(()), JoinedSession::check_live)
                 .and_then(|()| {
                     self.poll_slot(SlotAttempt {
-                        ticket,
+                        ticket: Some(ticket),
                         key,
                         profile,
                         permit,
@@ -1491,7 +1568,10 @@ impl Store {
                     if let (Some(artifacts), Some(graph)) = (&key.checkout_artifacts, &key.graph) {
                         lease.artifact_writer = self.note_artifact_writer(&lease, artifacts, graph);
                     }
-                    self.remove_ticket(ticket)?;
+                    // `finish_slot_attempt` already removed `ticket` from
+                    // `state.tickets` in the same `state.json` save that
+                    // published the lease; only the sidecar files remain.
+                    self.remove_waiter_files(ticket)?;
                     if crate::budget::admission_expired() {
                         // The window closed while this attempt ran: the lease
                         // goes straight back and no child starts.
@@ -1603,13 +1683,36 @@ impl Store {
         let _cost = front::track();
         let permit = independent_limit.map_or(Permit::Inherited, Permit::Independent);
         self.attempt_with_permit(SlotAttempt {
-            ticket,
+            ticket: Some(ticket),
             key,
             profile,
             permit,
             label,
             share,
             excluded_shared,
+            artifact_wait: None,
+            lease_retries: 0,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn attempt_direct(
+        &self,
+        key: &SlotKey,
+        profile: Profile,
+        independent_limit: Option<usize>,
+    ) -> Result<Result<Lease, Wait>, String> {
+        let _cost = front::track();
+        let excluded = BTreeSet::new();
+        let permit = independent_limit.map_or(Permit::Inherited, Permit::Independent);
+        self.attempt_with_permit(SlotAttempt {
+            ticket: None,
+            key,
+            profile,
+            permit,
+            label: None,
+            share: false,
+            excluded_shared: &excluded,
             artifact_wait: None,
             lease_retries: 0,
         })
@@ -1623,7 +1726,7 @@ impl Store {
     ) -> Result<Result<Lease, Wait>, String> {
         let excluded = BTreeSet::new();
         self.poll_slot(SlotAttempt {
-            ticket,
+            ticket: Some(ticket),
             key,
             profile: Profile::Quick,
             permit: Permit::Independent(self.max_active),
@@ -1637,8 +1740,10 @@ impl Store {
 
     fn poll_slot(&self, attempt: SlotAttempt<'_>) -> Result<Result<Lease, Wait>, String> {
         if attempt.independent_limit().is_some() {
-            if let Some(wait) = self.queued_behind_live_ticket(attempt.ticket)? {
-                return Ok(Err(wait));
+            if let Some(ticket) = attempt.ticket {
+                if let Some(wait) = self.queued_behind_live_ticket(ticket)? {
+                    return Ok(Err(wait));
+                }
             }
         }
         self.attempt_with_permit(attempt)
@@ -1663,12 +1768,17 @@ impl Store {
                 Readiness::Wait(wait) => return Ok(Err(wait)),
                 Readiness::Ready(state, readiness) => (state, readiness),
                 Readiness::Retry => {
+                    if ticket.is_none() {
+                        return Ok(Err(Wait::Churn));
+                    }
                     if Self::slot_retry_wait(started)? {
                         return Ok(Err(Wait::Churn));
                     }
                     if attempt.independent_limit().is_some() {
-                        if let Some(wait) = self.queued_behind_live_ticket(ticket)? {
-                            return Ok(Err(wait));
+                        if let Some(ticket) = ticket {
+                            if let Some(wait) = self.queued_behind_live_ticket(ticket)? {
+                                return Ok(Err(wait));
+                            }
                         }
                     }
                     continue;
@@ -1692,8 +1802,18 @@ impl Store {
                     .ok()
                     .filter(|choice| choice.wait.is_none())
                     .map(|choice| {
-                        let folders = self.slot_folders(&state, key, &view);
-                        let holder = format!("oxide-{}-{ticket}", std::process::id());
+                        let needs_new_slot = !choice.existing.is_some_and(|index| {
+                            self.record_has_slot(&state.records[index], &view)
+                        });
+                        let folders = if needs_new_slot {
+                            self.slot_folders(&state, key, &view)
+                        } else {
+                            Vec::new()
+                        };
+                        let holder = match ticket {
+                            Some(id) => format!("oxide-{}-{id}", std::process::id()),
+                            None => format!("oxide-{}-direct", std::process::id()),
+                        };
                         let claim =
                             self.prepare_claim(&mut state, &attempt, choice.existing, &holder)?;
                         let request = self.lease_request(
@@ -1776,12 +1896,17 @@ impl Store {
                 }
                 None => {}
             }
+            if ticket.is_none() {
+                return Ok(Err(Wait::Churn));
+            }
             if Self::slot_retry_wait(started)? {
                 return Ok(Err(Wait::Churn));
             }
             if attempt.independent_limit().is_some() {
-                if let Some(wait) = self.queued_behind_live_ticket(ticket)? {
-                    return Ok(Err(wait));
+                if let Some(ticket) = ticket {
+                    if let Some(wait) = self.queued_behind_live_ticket(ticket)? {
+                        return Ok(Err(wait));
+                    }
                 }
             }
         }
@@ -1818,6 +1943,11 @@ impl Store {
         state_path: &Path,
     ) -> Result<Readiness, String> {
         let (mut state, stamp) = self.stamped_writer_state()?;
+        // A brand-new pool without an initialized writer-generation fence falls
+        // back to `register_waiter` once to stamp `WRITER_GENERATION`.
+        if attempt.ticket.is_none() && state.minimum_writer_generation != Some(WRITER_GENERATION) {
+            return Ok(Readiness::Wait(Wait::Churn));
+        }
         let dead = self.prepare_dead_waiters(&mut state)?;
         let mut cleaning = state
             .cleans
@@ -1864,9 +1994,22 @@ impl Store {
             && queue.is_none()
             && !cleaning
             && capacity.is_none()
-            && self.is_ticket_blocked(attempt.ticket)?;
+            && attempt
+                .ticket
+                .map(|ticket| self.is_ticket_blocked(ticket))
+                .transpose()?
+                .unwrap_or(false);
         if queue.is_none() && !cleaning && capacity.is_none() && dead.is_empty() && !unblocking {
             return Ok(Readiness::Ready(state, readiness));
+        }
+        // A direct uncontended attempt never mutates `state.json` on a block or
+        // dead-waiter cleanup: fall back to `register_waiter` cleanly.
+        if attempt.ticket.is_none() {
+            let wait = queue
+                .or_else(|| cleaning.then_some(Wait::Clean))
+                .or(capacity)
+                .unwrap_or(Wait::Churn);
+            return Ok(Readiness::Wait(wait));
         }
 
         let release_placement = matches!(attempt.permit, Permit::Reserved) && cleaning;
@@ -1897,9 +2040,13 @@ impl Store {
             Self::publish_staged_state(staged)?;
         }
         if matches!(waiting, Some(Wait::Clean)) {
-            self.set_ticket_blocked(attempt.ticket, true)?;
+            if let Some(ticket) = attempt.ticket {
+                self.set_ticket_blocked(ticket, true)?;
+            }
         } else if waiting.is_none() && unblocking {
-            self.set_ticket_blocked(attempt.ticket, false)?;
+            if let Some(ticket) = attempt.ticket {
+                self.set_ticket_blocked(ticket, false)?;
+            }
         }
         drop(admission);
         self.remove_dead_waiter_files(dead);
@@ -1946,7 +2093,9 @@ impl Store {
             .or_else(|| readiness.capacity_wait(attempt.independent_limit()));
         if let Some(wait) = waiting {
             if matches!(wait, Wait::Clean) {
-                self.set_ticket_blocked(attempt.ticket, true)?;
+                if let Some(ticket) = attempt.ticket {
+                    self.set_ticket_blocked(ticket, true)?;
+                }
             }
             if let Some(staged) = released_placement {
                 Self::publish_staged_state(staged)?;
@@ -1958,7 +2107,9 @@ impl Store {
             if matches!(wait, Wait::ArtifactWriter { .. }) && attempt.artifact_wait_expired() {
                 return Ok(None);
             }
-            self.set_ticket_blocked(attempt.ticket, true)?;
+            if let Some(ticket) = attempt.ticket {
+                self.set_ticket_blocked(ticket, true)?;
+            }
             if let Some(staged) = released_placement {
                 Self::publish_staged_state(staged)?;
             }
@@ -2008,7 +2159,9 @@ impl Store {
             return Ok(None);
         }
         if attempt.artifact_wait.is_some() {
-            self.set_ticket_blocked(attempt.ticket, false)?;
+            if let Some(ticket) = attempt.ticket {
+                self.set_ticket_blocked(ticket, false)?;
+            }
         }
         // Restamp the origin before publishing the mark that trusts it.
         let recorded = if let Some(origin) = origin {
@@ -2041,10 +2194,13 @@ impl Store {
         attempt: &SlotAttempt<'_>,
     ) -> Result<(), String> {
         if matches!(attempt.permit, Permit::Reserved) {
+            let ticket = attempt
+                .ticket
+                .ok_or("the platform host permit record was lost")?;
             let index = state
                 .records
                 .iter()
-                .position(|record| record.id == attempt.ticket && is_placement_permit(record))
+                .position(|record| record.id == ticket && is_placement_permit(record))
                 .ok_or("the platform host permit record was lost")?;
             state.records.remove(index);
         }
@@ -2053,7 +2209,7 @@ impl Store {
 
     fn finish_slot_attempt(
         &self,
-        ticket: u64,
+        ticket: Option<u64>,
         permit: Permit,
         attempt: GrantedAttempt,
     ) -> Result<Option<Result<Lease, Wait>>, String> {
@@ -2065,7 +2221,9 @@ impl Store {
             _victim,
         } = attempt;
         if matches!(permit, Permit::Reserved) {
-            let _ = fs::remove_file(self.lock_path(ticket));
+            if let Some(ticket) = ticket {
+                let _ = fs::remove_file(self.lock_path(ticket));
+            }
         }
         for id in choice.forgotten.drain(..) {
             self.remove_record_files(id);
@@ -2116,6 +2274,9 @@ impl Store {
                     .ok_or("Oxide slot record disappeared")?;
                 if let Some(id) = lease_id {
                     state.records[index].lease_id = Some(id.clone());
+                    if let Some(ticket) = ticket {
+                        state.tickets.retain(|entry| entry.id != ticket);
+                    }
                 } else {
                     // Keep the live ticket and restore its affinity on refusal
                     // or when the pool asks us to prepare again.
@@ -2128,7 +2289,9 @@ impl Store {
             },
             || {
                 if matches!(refusal, Some(Ok(_))) {
-                    self.set_ticket_blocked(ticket, true)?;
+                    if let Some(ticket) = ticket {
+                        self.set_ticket_blocked(ticket, true)?;
+                    }
                 }
                 Ok(())
             },
@@ -2208,9 +2371,21 @@ impl Store {
     fn slot_queue_position(
         &self,
         state: &State,
-        ticket: u64,
+        ticket: Option<u64>,
         independent_limit: Option<usize>,
     ) -> Result<Option<Wait>, String> {
+        let Some(ticket) = ticket else {
+            if independent_limit.is_some() {
+                let mut unblocked_ahead = 0;
+                for entry in &state.tickets {
+                    if !self.is_ticket_blocked(entry.id)? {
+                        unblocked_ahead += 1;
+                    }
+                }
+                return Ok((unblocked_ahead > 0).then_some(Wait::Queue(unblocked_ahead + 1)));
+            }
+            return Ok(None);
+        };
         if independent_limit.is_some() {
             return self.queue_position(state, ticket);
         }

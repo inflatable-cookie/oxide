@@ -49,6 +49,12 @@ fn slot_tree_bytes(path: &Path, deadline: Instant) -> Option<(u64, u64)> {
     Some((bytes?, entries))
 }
 
+#[allow(
+    unsafe_code,
+    clippy::unnecessary_cast,
+    clippy::cast_sign_loss,
+    reason = "Descriptor-relative directory walk avoids per-entry PathBuf allocations and full-path lstat traversals"
+)]
 fn walk_slot_tree(
     path: &Path,
     device: u64,
@@ -56,40 +62,146 @@ fn walk_slot_tree(
     entries: &mut u64,
     files: &mut u64,
 ) -> Option<u64> {
-    let mut directories = vec![(path.to_path_buf(), 0_usize)];
-    let mut total = 0_u64;
-    while let Some((directory, depth)) = directories.pop() {
+    use std::ffi::{CStr, CString};
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    struct DirStream(*mut libc::DIR);
+    impl Drop for DirStream {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a valid non-null `DIR*` returned by `fdopendir`.
+            unsafe {
+                libc::closedir(self.0);
+            }
+        }
+    }
+
+    fn walk_dir_fd(
+        fd: OwnedFd,
+        depth: usize,
+        device: u64,
+        deadline: Instant,
+        entries: &mut u64,
+        files: &mut u64,
+        total: &mut u64,
+    ) -> Option<()> {
         if Instant::now() >= deadline {
             return None;
         }
-        let metadata = fs::symlink_metadata(&directory).ok()?;
-        if !metadata.is_dir() || metadata.dev() != device {
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `fd` is an open directory descriptor and `st` is writable.
+        if unsafe { libc::fstat(fd.as_raw_fd(), st.as_mut_ptr()) } != 0 {
             return None;
         }
-        for entry in fs::read_dir(directory).ok()? {
-            if Instant::now() >= deadline {
+        // SAFETY: `fstat` succeeded and initialized `st`.
+        let st = unsafe { st.assume_init() };
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR || (st.st_dev as u64) != device {
+            return None;
+        }
+        let raw = fd.into_raw_fd();
+        // SAFETY: `raw` is an owned directory fd; on failure we close it ourselves.
+        let dir_ptr = unsafe { libc::fdopendir(raw) };
+        if dir_ptr.is_null() {
+            // SAFETY: `fdopendir` failed and did not take ownership of `raw`.
+            unsafe {
+                libc::close(raw);
+            }
+            return None;
+        }
+        let stream = DirStream(dir_ptr);
+        // SAFETY: `stream.0` is a valid open `DIR*`.
+        let dir_fd = unsafe { libc::dirfd(stream.0) };
+        if dir_fd < 0 {
+            return None;
+        }
+        let mut subdirs: Vec<CString> = Vec::new();
+        loop {
+            // Reset errno before `readdir` to distinguish EOF from error.
+            #[cfg(target_os = "macos")]
+            // SAFETY: `__error()` returns a valid thread-local errno pointer on macOS.
+            unsafe {
+                *libc::__error() = 0;
+            }
+            #[cfg(target_os = "linux")]
+            // SAFETY: `__errno_location()` returns a valid thread-local errno pointer on Linux.
+            unsafe {
+                *libc::__errno_location() = 0;
+            }
+            // SAFETY: `stream.0` is a valid open `DIR*`.
+            let entry = unsafe { libc::readdir(stream.0) };
+            if entry.is_null() {
+                if std::io::Error::last_os_error().raw_os_error() != Some(0) {
+                    return None;
+                }
+                break;
+            }
+            // SAFETY: `d_name` is a NUL-terminated C string within the dirent.
+            let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+            if name == c"." || name == c".." {
+                continue;
+            }
+            if (*entries).trailing_zeros() >= 8 && Instant::now() >= deadline {
                 return None;
             }
             if *entries >= crate::inventory::DEFAULT_MAX_ENTRIES {
                 return None;
             }
             *entries += 1;
-            let child = entry.ok()?.path();
-            let metadata = fs::symlink_metadata(&child).ok()?;
-            if metadata.is_symlink() || metadata.dev() != device {
+            let mut child_st = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: `dir_fd` is valid, `name` is NUL-terminated, `child_st` is writable.
+            if unsafe {
+                libc::fstatat(
+                    dir_fd,
+                    name.as_ptr(),
+                    child_st.as_mut_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } != 0
+            {
+                return None;
+            }
+            // SAFETY: `fstatat` succeeded and initialized `child_st`.
+            let child_st = unsafe { child_st.assume_init() };
+            let kind = child_st.st_mode & libc::S_IFMT;
+            if kind == libc::S_IFLNK || (child_st.st_dev as u64) != device {
                 continue;
             }
-            if metadata.is_dir() {
+            if kind == libc::S_IFDIR {
                 if depth >= crate::inventory::DEFAULT_MAX_DEPTH {
                     return None;
                 }
-                directories.push((child, depth + 1));
+                subdirs.push(name.to_owned());
             } else {
                 *files = files.saturating_add(1);
-                total = total.saturating_add(metadata.len());
+                let len = u64::try_from(child_st.st_size).unwrap_or(0);
+                *total = total.saturating_add(len);
             }
         }
+        let open_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        for name in subdirs {
+            // SAFETY: `dir_fd` is valid and `name` is NUL-terminated.
+            let child_raw = unsafe { libc::openat(dir_fd, name.as_ptr(), open_flags) };
+            if child_raw < 0 {
+                return None;
+            }
+            // SAFETY: `child_raw` is a newly opened owned file descriptor.
+            let child_fd = unsafe { OwnedFd::from_raw_fd(child_raw) };
+            walk_dir_fd(child_fd, depth + 1, device, deadline, entries, files, total)?;
+        }
+        Some(())
     }
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let open_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `c_path` is a valid NUL-terminated path and `open_flags` are valid flags.
+    let raw = unsafe { libc::open(c_path.as_ptr(), open_flags) };
+    if raw < 0 {
+        return None;
+    }
+    // SAFETY: `raw` is a newly opened owned file descriptor.
+    let root_fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let mut total = 0_u64;
+    walk_dir_fd(root_fd, 0, device, deadline, entries, files, &mut total)?;
     (Instant::now() < deadline).then_some(total)
 }
 
