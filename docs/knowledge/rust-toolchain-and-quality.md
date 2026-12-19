@@ -52,7 +52,11 @@ compatibility `idle_monitor` activity source (Barge PR #304), plus daemon reply
 authentication with pairing identities, so a remote run requires MAC-signed
 `/v1/state` and refuses an unsigned daemon at the connecting stage with that
 reason (Barge PR #295), and the container-engine `CommandFailed` status added
-to Colima's probe failures (Barge PR #306; Oxide matches neither type). A stuck
+to Colima's probe failures (Barge PR #306; Oxide matches neither type), plus
+new roots published by an atomic rename from a marked hidden sibling (barge#307),
+explicit unlock of a dropped hold that was never made inheritable, a reported
+`native_isolation` refusal before source sync, and `Hold::release` with a known
+size beside the public `tree_bytes` (Barge PR #355). A stuck
 reservation can be freed explicitly with `barge run return <id>`. `Cargo.lock` records Barge and its dependency
 closure. Offline builds use the locked Barge source in Cargo's cache, as they do
 for Longhorn.
