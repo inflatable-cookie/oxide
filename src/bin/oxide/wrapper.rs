@@ -1620,7 +1620,8 @@ mod tests {
     fn daemon_start_paths_share_minimal_environment_and_compiler_keeps_caller_env() {
         use std::os::unix::fs::PermissionsExt as _;
         let root = Fixture::new("daemon-env");
-        let candidate = kache_fixture(root.path());
+        let mut candidate = kache_fixture(root.path());
+        candidate.max_size = Some(BARGE_KACHE_MAX_SIZE);
         candidate.prepare().expect("prepare");
         let marker_name = "OXIDE_TEST_DAEMON_MARKER";
         let secret_name = "OXIDE_TEST_FAKE_SECRET";
@@ -1689,15 +1690,9 @@ mod tests {
         }
         // The fake program's /bin/sh adds its own PWD, SHLVL and `_`; ignore
         // those shell bookkeeping entries when comparing the two starts.
-        let comparable = |env: &std::collections::BTreeMap<String, String>| {
-            env.iter()
-                .filter(|(name, _)| !matches!(name.as_str(), "PWD" | "SHLVL" | "_"))
-                .map(|(name, value)| (name.clone(), value.clone()))
-                .collect::<std::collections::BTreeMap<_, _>>()
-        };
         assert_eq!(
-            comparable(&env_a),
-            comparable(&env_b),
+            comparable_recorded_env(&env_a),
+            comparable_recorded_env(&env_b),
             "both daemon start paths must pass the same environment"
         );
         for name in ["TMPDIR", "TMP", "TEMP"] {
@@ -1714,9 +1709,98 @@ mod tests {
         for env in [&env_a, &env_b] {
             assert_eq!(env.get("KACHE_HOST_CONFIG").map(String::as_str), Some(""));
             assert!(!env.contains_key("KACHE_LOCAL_ONLY"));
+            assert_eq!(
+                env.get("KACHE_MAX_SIZE").map(String::as_str),
+                Some(BARGE_KACHE_MAX_SIZE),
+                "the shim and command paths must both pass the size cap"
+            );
         }
         std::env::remove_var(marker_name);
         std::env::remove_var(secret_name);
+    }
+
+    #[test]
+    fn barge_daemon_start_paths_share_the_shared_cargo_home_and_size_cap() {
+        use std::os::unix::fs::PermissionsExt as _;
+        const CHILD: &str = "OXIDE_TEST_DAEMON_BARGE_CHILD";
+        const ROOT: &str = "OXIDE_TEST_DAEMON_BARGE_ROOT";
+        if std::env::var_os(CHILD).is_some() {
+            let root = PathBuf::from(std::env::var_os(ROOT).expect("child root"));
+            let mut candidate = kache_fixture(&root);
+            candidate.max_size = Some(BARGE_KACHE_MAX_SIZE);
+            candidate.prepare().expect("prepare");
+            let shared = PathBuf::from(
+                std::env::var_os("BARGE_SHARED_CACHE_DIR").expect("shared cache dir"),
+            );
+            let expected_cargo_home = shared.join("cargo");
+            let daemon_a = root.join("barge-a.env");
+            let daemon_b = root.join("barge-b.env");
+            let write_program = |record: &Path| {
+                std::fs::write(
+                    &candidate.program,
+                    format!(
+                        "#!/bin/sh\nif [ \"$1\" = daemon ] && [ \"$2\" = start ]; then\n  /usr/bin/env > '{}'\n  exit 0\nfi\nexit 0\n",
+                        record.display()
+                    ),
+                )
+                .expect("fake kache");
+                std::fs::set_permissions(
+                    &candidate.program,
+                    std::fs::Permissions::from_mode(0o755),
+                )
+                .expect("chmod fake kache");
+            };
+            write_program(&daemon_a);
+            candidate.ensure_daemon().expect("ensure_daemon succeeds");
+            let env_a = recorded_env(&daemon_a);
+            write_program(&daemon_b);
+            let status = Command::new(&candidate.shim)
+                .arg("rustc")
+                .env("CARGO_HOME", &expected_cargo_home)
+                .env_remove(KACHE_HINT_ENV)
+                .status()
+                .expect("run shim");
+            assert!(status.success(), "shim failed: {status}");
+            let env_b = recorded_env(&daemon_b);
+            for env in [&env_a, &env_b] {
+                assert_eq!(
+                    env.get("CARGO_HOME").map(String::as_str),
+                    expected_cargo_home.to_str(),
+                    "Barge daemon start must use the shared cargo home"
+                );
+                assert_eq!(
+                    env.get("KACHE_MAX_SIZE").map(String::as_str),
+                    Some(BARGE_KACHE_MAX_SIZE)
+                );
+            }
+            assert_eq!(
+                comparable_recorded_env(&env_a),
+                comparable_recorded_env(&env_b),
+                "both Barge daemon start paths must pass the same environment"
+            );
+            return;
+        }
+
+        let root = Fixture::new("daemon-env-barge");
+        let shared = root.path().join("shared");
+        let mut child = Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "wrapper::tests::barge_daemon_start_paths_share_the_shared_cargo_home_and_size_cap",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env(ROOT, root.path())
+            .env("BARGE_WORK_DIR", root.path().join("work"))
+            .env("BARGE_CACHE_DIR", root.path().join("cache"))
+            .env("BARGE_SHARED_CACHE_DIR", &shared)
+            .env("CARGO_HOME", root.path().join("caller-cargo-home"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn Barge daemon-env child");
+        let status = wait_child_with_timeout(&mut child, Duration::from_secs(5));
+        assert!(status.success(), "Barge daemon-env child failed: {status}");
     }
 
     #[test]
@@ -2068,6 +2152,157 @@ mod tests {
     }
 
     #[test]
+    fn real_kache_restores_a_crate_built_in_another_checkout() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        struct Stop {
+            kache: PathBuf,
+            config: PathBuf,
+            cache: PathBuf,
+            runtime: PathBuf,
+            socket: PathBuf,
+        }
+
+        impl Stop {
+            fn command(&self, args: &[&str]) -> Command {
+                let mut cmd = Command::new(&self.kache);
+                for (name, _) in std::env::vars_os() {
+                    if name.to_string_lossy().starts_with("KACHE_") {
+                        cmd.env_remove(name);
+                    }
+                }
+                cmd.args(args)
+                    .env("KACHE_CONFIG", &self.config)
+                    .env("KACHE_HOST_CONFIG", "")
+                    .env("KACHE_CACHE_DIR", &self.cache)
+                    .env("KACHE_RUNTIME_DIR", &self.runtime)
+                    .env("KACHE_SOCKET_PATH", &self.socket);
+                cmd
+            }
+        }
+
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                let _ = self.command(&["daemon", "stop"]).output();
+            }
+        }
+
+        let Some(real_kache) = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|dir| dir.join("kache"))
+            .find(|path| {
+                std::fs::metadata(path)
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            })
+        else {
+            eprintln!("skipping real Kache test: kache not on PATH");
+            return;
+        };
+        let real_rustc = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|dir| dir.join("rustc"))
+            .find(|path| {
+                std::fs::metadata(path)
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            })
+            .expect("rustc on PATH");
+        let nonce = std::process::id() % 991;
+        let root_path = crate::test_fixture::task_scratch_dir().join(format!("m{nonce}"));
+        if root_path.exists() {
+            let _ = std::fs::remove_dir_all(&root_path);
+        }
+        std::fs::create_dir(&root_path).expect("short real-Kache checkout fixture");
+        let root = Fixture(root_path);
+        let runtime = root.path().join("r");
+        let socket = runtime.join("k.sock");
+        if socket.as_os_str().as_bytes().len() >= KACHE_SOCKET_PATH_LIMIT {
+            eprintln!(
+                "skipping real Kache test: socket path too long ({})",
+                socket.display()
+            );
+            return;
+        }
+        let candidate = Kache {
+            program: real_kache.clone(),
+            cache: root.path().join("c"),
+            runtime: runtime.clone(),
+            daemon_tmp: runtime.join("tmp"),
+            config: runtime.join("kache.toml"),
+            socket: socket.clone(),
+            shim: runtime.join(format!("shim-v{SHIM_VERSION}-test")),
+            max_size: None,
+        };
+        let stop = Stop {
+            kache: real_kache,
+            config: candidate.config.clone(),
+            cache: candidate.cache.clone(),
+            runtime: candidate.runtime.clone(),
+            socket: candidate.socket.clone(),
+        };
+        let ws1 = root.path().join("a");
+        let ws2 = root.path().join("b");
+        let tmp = root.path().join("t");
+        let out1 = root.path().join("o1");
+        let out2 = root.path().join("o2");
+        for dir in [&ws1, &ws2, &tmp, &out1, &out2] {
+            owner_only_dir(dir, 0o700);
+        }
+        for ws in [&ws1, &ws2] {
+            std::fs::write(ws.join("lib.rs"), "pub fn answer() -> u32 { 42 }\n")
+                .expect("checkout lib.rs");
+        }
+        candidate.prepare().expect("prepare");
+        let compile = |cwd: &Path, out: &Path| {
+            let mut cmd = Command::new(&candidate.shim);
+            cmd.arg(&real_rustc)
+                .args(["--crate-name", "demo", "--crate-type", "lib"])
+                .arg("--emit=dep-info,metadata,link")
+                .arg(cwd.join("lib.rs"))
+                .arg("--out-dir")
+                .arg(out)
+                .current_dir(cwd)
+                .env("TMPDIR", &tmp)
+                .env("TMP", &tmp)
+                .env("TEMP", &tmp)
+                .env_remove(KACHE_HINT_ENV);
+            let output = cmd.output().expect("compile through shim");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        compile(&ws1, &out1);
+        compile(&ws2, &out2);
+        let stats = stop
+            .command(&["stats", "--last-build", "--json"])
+            .output()
+            .expect("kache stats");
+        assert!(
+            stats.status.success(),
+            "{}",
+            String::from_utf8_lossy(&stats.stderr)
+        );
+        let stats: serde_json::Value = serde_json::from_slice(&stats.stdout).expect("stats JSON");
+        assert!(
+            stats["report"]["summary"]["local_hits"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 1,
+            "second checkout did not restore: {stats}"
+        );
+        for entry in stats["report"]["bypass"]["reasons"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let reason = entry["reason"].as_str().unwrap_or("");
+            assert!(
+                !reason.contains("restore failed"),
+                "unexpected restore failure: {reason}"
+            );
+        }
+    }
+
+    #[test]
     fn kache_setup_lock_refuses_a_symlink_without_touching_its_target() {
         let root = Fixture::new("lock-symlink");
         let cache = root.path().join("cache");
@@ -2162,6 +2397,15 @@ mod tests {
                 line.split_once('=')
                     .map(|(name, value)| (name.to_owned(), value.to_owned()))
             })
+            .collect()
+    }
+
+    fn comparable_recorded_env(
+        env: &std::collections::BTreeMap<String, String>,
+    ) -> std::collections::BTreeMap<String, String> {
+        env.iter()
+            .filter(|(name, _)| !matches!(name.as_str(), "PWD" | "SHLVL" | "_"))
+            .map(|(name, value)| (name.clone(), value.clone()))
             .collect()
     }
 
