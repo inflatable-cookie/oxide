@@ -476,6 +476,54 @@ fn barge_kache_overrides_cargo_forced_settings_and_caps_the_store() {
 }
 
 #[test]
+fn barge_runs_share_the_store_and_only_isolated_runs_keep_their_own_runtime() {
+    let scratch = Scratch::new("cli-papercuts");
+    let root = scratch.path();
+    fixture(root);
+    let shared = root.join("shared");
+    fs::create_dir_all(&shared).unwrap();
+    let record = |run: &str| {
+        // Short names: on Linux the socket lives in the run's scratch.
+        let run_scratch = root.join(run);
+        let cache = root.join(format!("cache-{run}"));
+        fs::create_dir_all(&run_scratch).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        let record = root.join(format!("record-{run}"));
+        run_in_slot(root, &shared, &cache, &run_scratch, &record);
+        super::environment_file(&record)
+    };
+    let first = record("1");
+    let second = record("2");
+    let store = shared.join("kache");
+    for log in [&first, &second] {
+        assert_ne!(log["RUSTC_WRAPPER"], "");
+        assert_eq!(log["KACHE_CACHE_DIR"], store.to_str().unwrap());
+        assert_eq!(log["KACHE_MAX_SIZE"], "12GiB");
+    }
+    let runtime = |log: &std::collections::HashMap<String, String>| {
+        logged_path(root, &log["KACHE_RUNTIME_DIR"])
+    };
+    let fits = root.join("1/kache/k.sock").as_os_str().len() < 100;
+    if cfg!(target_os = "linux") && fits {
+        assert_eq!(runtime(&first), root.join("1/kache"));
+        assert_eq!(runtime(&second), root.join("2/kache"));
+    } else {
+        assert_eq!(runtime(&first), runtime(&second));
+        assert!(!root.join("1/kache").exists());
+    }
+}
+
+fn run_in_slot(root: &Path, shared: &Path, cache: &Path, scratch: &Path, record: &Path) {
+    run(command(root)
+        .arg("check")
+        .env("BARGE_WORK_DIR", root.join("work"))
+        .env("BARGE_CACHE_DIR", cache)
+        .env("BARGE_SHARED_CACHE_DIR", shared)
+        .env("BARGE_SCRATCH_DIR", scratch)
+        .env("RECORD", record));
+}
+
+#[test]
 fn incomplete_kache_response_prints_retry_hint_after_the_summary() {
     let scratch = Scratch::new("cli-papercuts");
     let root = scratch.path();
