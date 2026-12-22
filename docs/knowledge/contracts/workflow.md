@@ -1165,6 +1165,15 @@ recorded origin differs from the current checkout:
    - whole-package file lists only for packages whose build script recorded
      `Precalculated` (Cargo's default when no `rerun-if-changed` was declared).
 
+   A command can reuse a successful metadata response when another slot
+   reaches the probe. Before probing, Oxide observes the workspace manifests
+   and path dependencies, lockfile, effective Cargo config, toolchain,
+   arguments, environment, and target discovery paths, including ignored
+   targets. Before reusing the response it checks those inputs again. A
+   changed, unreadable, or unsupported input takes the usual Cargo probe path.
+   Each slot still gets its own freshness comparison. The response lives
+   only in memory for that command.
+
    Oxide intersects today's candidate set (Git-listed non-foreign files,
    differing paths, origin uncertain paths and changed submodule files) with
    that Cargo input set. Files outside Cargo's input set — such as non-Rust

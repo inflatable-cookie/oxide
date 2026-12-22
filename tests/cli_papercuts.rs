@@ -59,6 +59,9 @@ mod scratch_concurrent;
 #[path = "cli_papercuts/cargo_cache_lock.rs"]
 mod cargo_cache_lock;
 
+#[path = "cli_papercuts/freshness_metadata.rs"]
+mod freshness_metadata;
+
 #[path = "cli_papercuts/recreated_checkout.rs"]
 mod recreated_checkout;
 
