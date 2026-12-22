@@ -40,6 +40,8 @@ mod release;
 mod slots;
 mod status;
 
+const FRESHNESS_NOTICE: &str = "freshness-notice-v1.json";
+
 #[cfg(test)]
 mod launch_hold_tests;
 #[cfg(test)]
@@ -789,6 +791,7 @@ impl Store {
         let affinity = self.affinity_dir(id);
         let _ = fs::remove_file(affinity.join(graphs::FILE_NAME));
         let _ = fs::remove_file(affinity.join(artifact_writer::FILE_NAME));
+        let _ = fs::remove_file(affinity.join(FRESHNESS_NOTICE));
         let _ = fs::remove_dir(affinity);
         let _ = fs::remove_file(self.lock_path(id));
         let _ = fs::remove_file(admission::permit_path(&self.control, id));
@@ -822,6 +825,22 @@ impl Store {
 
     fn affinity_dir(&self, id: u64) -> PathBuf {
         self.control.join("affinity").join(id.to_string())
+    }
+
+    /// Remember a warning under the held record lock. This is advisory and
+    /// independent of the trusted origin format. A missing or unreadable
+    /// notice only means the warning can appear again.
+    pub(crate) fn warn_without_freshness(&self, lease: &Lease, checkout: &Path, notice: &str) {
+        let dir = self.affinity_dir(lease.record_id());
+        let directory = crate::outputs::CheckoutDirectory::observe(checkout);
+        let marker = serde_json::to_vec(&(&lease.incarnation, directory))
+            .expect("slot incarnation and directory identity serialize");
+        let seen = control_io::bounded_read(&dir.join(FRESHNESS_NOTICE), 4096)
+            .is_ok_and(|bytes| bytes.as_deref() == Some(&marker));
+        if !seen {
+            crate::summary::eprint_warning(notice);
+            let _ = control_io::atomic_write_private(&dir, FRESHNESS_NOTICE, &marker);
+        }
     }
 
     fn origin_path(&self, id: u64) -> PathBuf {

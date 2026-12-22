@@ -171,14 +171,14 @@ impl LayoutKind {
 /// created within the same clock tick.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(in crate::outputs) struct CheckoutDirectory {
+pub(crate) struct CheckoutDirectory {
     inode: u64,
     created_seconds: u64,
     created_nanos: u32,
 }
 
 impl CheckoutDirectory {
-    pub(in crate::outputs) fn observe(path: &Path) -> Option<Self> {
+    pub(crate) fn observe(path: &Path) -> Option<Self> {
         let metadata = fs::symlink_metadata(path).ok()?;
         let created = metadata.created().ok()?.duration_since(UNIX_EPOCH).ok()?;
         if !metadata.is_dir() || metadata.ino() == 0 || created.is_zero() {

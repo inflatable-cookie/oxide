@@ -2544,6 +2544,11 @@ fn lease_with_gate(
                         };
                     }
                 }
+                if let Some(note) = gate.disabled_notice() {
+                    request
+                        .store
+                        .warn_without_freshness(&held, &request.key.checkout, note);
+                }
                 return Ok(Ok((held, gate)));
             }
             Err(Refusal::Unvouched(reason)) => reason,

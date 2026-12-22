@@ -206,8 +206,8 @@ pub struct Origin {
 pub enum Built {
     /// Git content the gate can reconcile with another checkout.
     Content(Origin),
-    /// Every build since the slot was created came from this checkout, which
-    /// has no Git content to record. Only this checkout reuses it, under
+    /// Every build since the slot was created came from this checkout, without
+    /// a trusted Git content record. Only this checkout reuses it, under
     /// Cargo's own checks; it is never shared.
     Affine(PathBuf),
 }
@@ -261,8 +261,8 @@ pub struct Gate {
     pub cross: bool,
     pub refreshed: usize,
     pub packages: usize,
-    /// Why a new slot stays with this checkout, when Cargo is unverified.
-    note: Option<String>,
+    /// Why Cargo will run without the freshness gate and how to enable it.
+    disabled: Option<String>,
 }
 
 impl Gate {
@@ -275,17 +275,27 @@ impl Gate {
             cross: false,
             refreshed: 0,
             packages: 0,
-            note: None,
+            disabled: None,
         }
     }
 
-    /// Text for the summary line when the gate did visible work.
+    pub fn disabled_notice(&self) -> Option<&str> {
+        self.disabled.as_deref()
+    }
+
+    fn without_gate(reason: &str, fix: &str) -> Self {
+        let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+        Self {
+            disabled: Some(format!(
+                "freshness gate off: {reason}. This unshared slot relies on Cargo's timestamps. {fix}"
+            )),
+            ..Self::affine()
+        }
+    }
+
+    /// Text for the summary line when the gate refreshed inputs.
     pub fn describe(&self) -> Option<String> {
-        if let Some(note) = &self.note {
-            Some(format!(
-                "freshness gate off: {note}; the slot stays with this checkout"
-            ))
-        } else if self.cross {
+        if self.cross {
             Some(format!(
                 "freshness gate refreshed {} file(s) from another checkout's build ({} package(s) for the path change); {LIMIT_NOTE}",
                 self.refreshed, self.packages
@@ -342,24 +352,30 @@ pub fn prepare(
         Prior::Unknown => Err(Refusal::Unvouched(
             "the slot has no trusted build record".to_owned(),
         )),
-        Prior::Known(Built::Affine(owner)) if owner == checkout => Ok(Gate::affine()),
+        Prior::Known(Built::Affine(owner)) if owner == checkout => Ok(Gate::without_gate(
+            "this slot was built without the gate",
+            "Use a verified Cargo and a committed Git checkout with generated files such as `/target` ignored, then run `oxide clean --slots` to enable the gate.",
+        )),
         Prior::Known(Built::Affine(_)) => Err(Refusal::Unvouched(
             "the slot holds another checkout's unshared build".to_owned(),
         )),
         // Nothing compiled yet: a checkout without Git content, or whose
         // Cargo is unverified, stays affine.
         Prior::Fresh => Ok(match verified_cargo() {
-            Err(reason) => Gate {
-                note: Some(reason),
-                ..Gate::affine()
-            },
+            Err(reason) => Gate::without_gate(
+                &reason,
+                "Switch to a verified Cargo release, then run `oxide clean --slots` to enable the gate.",
+            ),
             Ok(_) => match snapshot(checkout) {
                 Ok(snapshot) => Gate {
                     before: Some((snapshot.top, snapshot.content)),
                     head_gitlinks: snapshot.head_gitlinks,
                     ..Gate::affine()
                 },
-                Err(_) => Gate::affine(),
+                Err(reason) => Gate::without_gate(
+                    &reason,
+                    "Use a committed Git checkout and fix the snapshot error (for generated files, ignore paths such as `/target`), then run `oxide clean --slots` to enable the gate.",
+                ),
             },
         }),
         Prior::Known(Built::Content(origin)) => {
@@ -424,7 +440,7 @@ pub fn prepare(
                 cross,
                 refreshed,
                 packages,
-                note: None,
+                disabled: None,
             })
         }
     }
@@ -2714,6 +2730,9 @@ mod tests {
         let own = prepare(Path::new("/a"), unused, &affine, &Resolution::default())
             .expect("own affine slot");
         assert!(!own.cross && own.describe().is_none());
+        assert!(own
+            .disabled_notice()
+            .is_some_and(|line| line.contains("this slot was built without the gate")));
         assert!(
             matches!(own.finish(Path::new("/a")), Some(Built::Affine(path)) if path == Path::new("/a"))
         );
@@ -2752,15 +2771,12 @@ mod tests {
         ] {
             assert!(!is_verified(version), "{version}");
         }
-        let fresh = Gate {
-            note: Some(
-                "cargo 1.94.1 (29ea6fb6a 2026-03-24) is not a Cargo release Oxide verified"
-                    .to_owned(),
-            ),
-            ..Gate::affine()
-        };
+        let fresh = Gate::without_gate(
+            "cargo 1.94.1 (29ea6fb6a 2026-03-24) is not a Cargo release Oxide verified",
+            "Switch to a verified Cargo release.",
+        );
         assert!(fresh
-            .describe()
+            .disabled_notice()
             .is_some_and(|line| line.starts_with("freshness gate off: cargo 1.94.1")));
         assert!(fresh
             .finish(Path::new("/checkout"))

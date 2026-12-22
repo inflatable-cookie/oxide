@@ -422,11 +422,7 @@ pub(crate) fn render_local(summary: &LocalSummary<'_>, verbose: bool, color: boo
     }
 
     if let Some(note) = summary.freshness_note {
-        if note.starts_with("freshness gate off:") {
-            lines.push(format_warning(note, color));
-        } else {
-            lines.push(format_note(note, color));
-        }
+        lines.push(format_note(note, color));
     }
 
     if let Some(warning) = summary.temp_warning {
