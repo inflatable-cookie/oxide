@@ -26,6 +26,7 @@ macro_rules! println {
 mod adopt;
 mod apple_launcher_env;
 mod budget;
+mod cache_wait;
 mod capacity;
 mod cargo_home;
 mod cargo_layout;

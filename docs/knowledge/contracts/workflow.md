@@ -331,14 +331,15 @@ If it is, the command waits without holding a slot or admission lock (a
 `--platform`-placed local fallback retains its reserved host permit until it
 finishes or gives up), printing a line naming the lock, its holders, the wait
 age and short recovery guidance (kept separate from Oxide's slot-queue wording
-so Cargo's lock is clearly distinguished), repeating when the holders change or
-every 30 s. The wait is bounded by the command's admission deadline (or the
-120 s bound for unbudgeted lock waits) and interrupted by signals. If an
+so Cargo's lock is clearly distinguished), repeating when the processes change
+(at most every 5 s) or every 30 s. An admission deadline bounds the wait; without
+one it ends after 120 s behind the same holder or 10 minutes in all (see
+[Limits and progress](#limits-and-progress)). Signals interrupt it. If an
 admission budget expires while the lock remains exclusively held, Oxide prints
 the holder report, emits the `admission_deadline` budget outcome and exits 124
 without leasing a slot; an unbudgeted expiry fails with exit 1 and the holder
-report. An in-slot `Watch` still covers the race where Cargo acquires the lock
-after the pre-lease check (see
+report. The freshness probe and an in-slot `Watch` cover the race where Cargo
+acquires the lock after the pre-lease check (see
 [Cargo's package-cache lock](#cargos-package-cache-lock)).
 
 When ticket registration or slot preparation keeps racing pool or queue changes
@@ -377,8 +378,10 @@ both paths.
    back both the control record's checkout and the pool ledger's recorded
    workspace, so a refused try never hides a deleted worktree's slot from the
    orphan-first eviction order. A freshness
-   probe whose package-cache lock wait ends at its lock deadline is the
-   exception: it ends the command with the lock report (see [Cargo's package-cache lock](#cargos-package-cache-lock)).
+   probe that waits on the package-cache lock is the exception: behind a long
+   holder it gives the slot back unrefused and waits before leasing again, and at
+   the wait's limit it ends the command with the lock report (see
+   [Cargo's package-cache lock](#cargos-package-cache-lock)).
 3. For a local `build` or the build phase of `run` publishing the same
    checkout artifact directories (profile and target), wait for a compatible
    slot in this checkout whose current writer publishes there with the same
@@ -1210,13 +1213,12 @@ recorded origin differs from the current checkout:
 8. Cargo's package-cache lock is `<CARGO_HOME>/.package-cache`. Every slot that
    shares a Cargo home waits on the same lock, so trying another such slot after a
    stall cannot help. This rule is the one place a freshness refusal does not move
-   on to the next slot. The probe separates the lock wait from its own work: while
-   `cargo metadata` waits on the lock, the wait runs under the command's admission
-   deadline (an inherited outer deadline included), with the wait line naming the
-   holders; without a budget it runs under the 120 s bound for unbudgeted lock
-   waits. A signal still interrupts it. The 60 s probe allowance starts at the
-   first look that finds Cargo clear of the lock, each observed wait pauses it,
-   and it never runs past that deadline. If the deadline ends the wait while
+   on to the next slot. The probe separates the lock wait from its own work: time
+   that `cargo metadata` waits on the lock counts towards the command's one lock
+   wait and its [limits](#limits-and-progress), with the wait line naming the
+   holders. A signal still interrupts it. The 60 s probe allowance starts at the
+   first look that finds Cargo clear of the lock, each observed wait pauses it, and
+   it never runs past the admission deadline. If a limit ends the wait while
    another process still holds the lock, the command ends with the lock report
    naming the holder and the measured wait, as in [Cargo's package-cache lock](#cargos-package-cache-lock).
 
@@ -2004,30 +2006,30 @@ things:
   is, Oxide waits without holding a slot (a `--platform`-placed local fallback
   retains its reserved host permit) and prints one line naming the lock, its
   holders, the wait age and recovery guidance, kept separate from Oxide's
-  slot-queue wording and repeated when holders change or every 30 s. When the
-  lock frees, a line says so. The wait is bounded by the command's admission
-  deadline (or the 120 s bound for unbudgeted lock waits) and interrupted by
-  signals; a budgeted expiry prints the holder report, emits the
-  `admission_deadline` outcome and exits 124 without leasing, while an
-  unbudgeted expiry fails with exit 1 and the holder report.
+  slot-queue wording and repeated when the processes change (at most every 5 s)
+  or every 30 s. When the lock frees, a line says so. The wait is bounded by the
+  [limits below](#limits-and-progress) and interrupted by signals; a budgeted
+  expiry prints the holder report, emits the `admission_deadline` outcome and
+  exits 124 without leasing, while an unbudgeted expiry fails with exit 1 and the
+  holder report.
 - While a leased command's or freshness probe's process group has the lock file
   open and another process has it open too, Oxide prints one wait line naming
   the holders (and the mode they hold it in): each process's pid, its command
   (cut to 100 characters) and how long it has run, plus how long the waiter has
   waited, followed by short recovery guidance. The line repeats when the
-  holders change and every 30 s after that. When the wait ends, a line says so.
-- A freshness probe separates lock waiting from probe work. While its
-  `cargo metadata` waits on the lock, the wait runs under the command's admission
-  deadline (an inherited outer deadline included), not the probe's 60 s allowance;
-  without a budget it runs under the 120 s bound for unbudgeted lock waits. A
-  signal still interrupts it. The 60 s allowance starts at the first look that
-  finds Cargo clear of the lock, each observed wait pauses it, and it never runs
-  past that deadline. If the wait still ends at that deadline while another
-  process holds the lock, the probe ends the command: the message says plainly
-  that Cargo's package-cache lock blocked the freshness check, names the lock,
-  the holding mode and its holders, reports the measured wait, and says no other
-  slot was tried, because every slot sharing the Cargo home waits on the same lock.
-  Other timeouts keep the ordinary refusal and try the next slot.
+  processes change (at most every 5 s) and every 30 s after that. When the wait
+  ends, a line says so.
+- A freshness probe separates lock waiting from probe work. Waiting counts
+  towards the command's one lock wait, not the probe's 60 s allowance. That
+  allowance starts at the first look that finds Cargo clear of the lock, each
+  observed wait pauses it, and it never runs past the admission deadline. A signal
+  still interrupts the wait. If it reaches a limit while another process holds the
+  lock, the probe ends the command, with exit 124 for an admission deadline and 1
+  otherwise. The message says plainly that Cargo's package-cache lock blocked the
+  freshness check, names the lock, the holding mode and its holders, reports the
+  whole measured wait and the limit it reached, and says no other slot was tried,
+  because every slot sharing the Cargo home waits on the same lock. Other timeouts
+  keep the ordinary refusal and try the next slot.
 - Lock modes, checked on Cargo 1.100.0 (`3acc79c0c`) with fixture holders:
   `cargo metadata --offline --locked` takes `.package-cache` exclusively for its
   registry phase (a shared or exclusive holder blocks it) and never takes
@@ -2038,11 +2040,63 @@ things:
   took 0.03 s. `cargo fetch` holds `.package-cache-mutate` exclusively while
   downloading, as the automatic cache cleanup does while it runs. A long probe
   wait therefore means a holder still in its registry or download phase, or
-  starvation under a continuous stream of brief exclusive acquisitions, not a
+  a long queue of brief exclusive acquisitions, not a
   check that is merely compiling.
 - `oxide status` prints the lock state under the Cargo home: `free`, or `held
   exclusively` with each process that has the file open, its command, its run
   time and the recovery guidance.
+
+### Limits and progress
+
+The wait before leasing and the wait inside the freshness probe are one wait.
+Time between them, while the command leases a slot, does not count. An admission
+deadline is the only limit when one is given. Without one, the wait ends when
+either limit is reached:
+
+- **120 s without progress.** The same process held the lock at every look.
+- **10 minutes in all**, however often the lock changed hands.
+
+Progress means that the lock was seen free, that this command's turn came, or that
+no process holding it now is one that held it at every look since the last
+progress. A process that merely has the lock file open proves nothing: waiters have
+it open too. Oxide finds the holder at its ordinary samples (once a second before
+leasing, every 200 ms in the probe):
+
+- On macOS, among the processes `lsof` lists, by the flag the kernel sets on an
+  open file when a `flock` is granted (`FWASLOCKED`, read with `proc_pidfdinfo`). A
+  blocked waiter does not have it. The flag is undocumented and stays set until the
+  file is closed; Cargo closes the file when it releases the lock.
+- On Linux, by the write lock `lsof` reports.
+
+When the holder cannot be identified (another user's process, a shared holder on
+Linux, no `lsof`, or a changed kernel flag), that look is no evidence of progress.
+The wait then gives up after 120 s without other progress, and the message says
+that Oxide could not see who holds the lock. The same applies in the probe when the
+lock is held but `lsof` cannot list anyone using it: Oxide cannot tell whether the
+probe is waiting, so it counts the time as waiting, not as the probe's 60 s of work.
+
+Before leasing, Oxide also queues for the lock as Cargo does: a thread blocks in
+`flock` for a shared lock and drops it at once. Checking alone is not enough: a
+waiting Cargo takes a released lock almost at once, so a check sees it free only when
+nobody is queued. Oxide never holds a slot or the admission lock during this
+wait.
+
+If the probe has to wait, its slot depends on the holder:
+
+- **The same holder for 5 s:** the probe stops, the slot goes back with its record
+  unchanged, and the command waits before leasing again. Nothing in the slot has
+  changed at this point, because the gate refreshes files only after the metadata
+  call. The slot is not refused, so the command can lease it again and runs the
+  whole gate again. A reserved host permit is used up by the first lease, as after
+  any refused slot. This happens at most three times per command.
+- **The lock keeps moving, or the wait is shorter than 5 s:** the probe keeps the
+  slot. Its Cargo is already in the kernel's queue, and stopping it would lose that
+  place and make the command queue again before and after the next lease. An
+  ordinary metadata call takes less than 5 s.
+- **Nobody can be listed:** the probe keeps the slot, because its own Cargo may be
+  the one holding the lock.
+- **A shared holder:** the probe keeps the slot, because the wait before leasing
+  only waits for exclusive holders.
 
 Wait, timeout and `oxide status` holder lines advise how to recover without
 corrupting Cargo's cache: stop the named holder if it is your own stuck process,
@@ -2057,10 +2111,11 @@ lock when it succeeds). A process neither can name is reported as an
 unknown holder, never guessed. Cargo acquires the cache exclusively, so a shared
 holder stalls a waiter just as an exclusive one does, and the freshness probe
 counts either mode as blocking; `oxide status` still reports only exclusive
-holding. Oxide never creates the lock file. A holder's run time is the process's age, not the
-time the lock was taken. When the command itself holds the lock exclusively while
-another Cargo waits on it, the line can name that waiter, since `lsof` cannot tell
-an owner from a waiter.
+holding. Oxide never creates the lock file. A holder's run time is the process's
+age, not the time the lock was taken. An identified holder is listed first and
+marked `holds it`; the others are waiting. If the holder cannot be identified and
+the command itself holds the lock while another Cargo waits, the line can name that
+waiter.
 
 ## Cargo home hygiene
 

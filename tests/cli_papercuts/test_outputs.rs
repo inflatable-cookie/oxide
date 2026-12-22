@@ -113,7 +113,7 @@ fn keeps_its_own_binary() {
 
 /// A package whose integration test needs its own binary and one dependency
 /// unit that a `build` and a `test` can share.
-fn warm_reuse_app(root: &std::path::Path) -> PathBuf {
+pub(super) fn warm_reuse_app(root: &std::path::Path) -> PathBuf {
     let app = root.join("app");
     for dir in ["src", "tests", "dependency/src"] {
         fs::create_dir_all(app.join(dir)).unwrap();
@@ -164,7 +164,7 @@ fn runs_the_binary_in_the_private_test_target() {
     app
 }
 
-fn oxide_command(root: &Path, app: &Path) -> Command {
+pub(super) fn oxide_command(root: &Path, app: &Path) -> Command {
     let rustup_home = std::env::var_os("RUSTUP_HOME").map_or_else(
         || PathBuf::from(std::env::var_os("HOME").expect("invoking HOME")).join(".rustup"),
         PathBuf::from,
@@ -181,7 +181,7 @@ fn oxide_command(root: &Path, app: &Path) -> Command {
     command
 }
 
-fn oxide_in(root: &Path, app: &Path, args: &[&str]) -> (String, String) {
+pub(super) fn oxide_in(root: &Path, app: &Path, args: &[&str]) -> (String, String) {
     let result = oxide_command(root, app)
         .args(args)
         .args(["--offline"])
@@ -194,7 +194,7 @@ fn oxide_in(root: &Path, app: &Path, args: &[&str]) -> (String, String) {
 }
 
 /// The slot number in the closing summary line, such as `slot 3 warm`.
-fn summary_slot(stderr: &str) -> &str {
+pub(super) fn summary_slot(stderr: &str) -> &str {
     let line = stderr
         .lines()
         .find(|line| line.starts_with("oxide: ") && line.contains(" · slot "))
