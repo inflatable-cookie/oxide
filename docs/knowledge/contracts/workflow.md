@@ -1631,9 +1631,10 @@ slot scratch. An inherited temp directory continues to be used as-is.
   Volumes). To capture evidence while it is available, run
   `log show --info --last 5m --predicate 'process == "tccd"'`.
   `EACCES` carries the OS error without the macOS hint. Other failures keep
-  their reason. Free space below the reserve starts Barge's reserve pruning
-  and never refuses selection. The floor refuses admission only when that
-  space cannot be recovered. A running command never switches volumes.
+  their reason, including a failed UUID query on an open descriptor. Free
+  space below the reserve starts Barge's reserve pruning and never refuses
+  selection. The floor refuses admission only when that space cannot be
+  recovered. A running command never switches volumes.
 - **Registration failure:** paths whose creation by the failed attempt cannot be
   established are retained and reported for inspection before another attempt.
 - **Modes:** both modes use the same checks. `ephemeral` keeps final outputs local.
