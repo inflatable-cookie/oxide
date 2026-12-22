@@ -1306,6 +1306,30 @@ checksum = "0000000000000000000000000000000000000000000000000000000000000000"
     }
 
     #[test]
+    fn a_unit_of_a_package_the_lockfile_sources_is_external_even_when_inactive() {
+        let dir = crate::cargo_layout::support::Fixture::new("lockfile-units");
+        let lockfile = dir.0.join("Cargo.lock");
+        fs::write(&lockfile, LOCKFILE).expect("lock file");
+        let (_slot_dir, build) =
+            slot_with_units("lockfile-units-slot", &["tokio-stream", "gitdep"]);
+
+        // Metadata for this command's features lists neither package.
+        let packages = packages_with(&[], &lockfile).expect("lock map");
+        assert_eq!(collect(&build, &packages), Ok(BTreeSet::new()));
+
+        // Without the lock's sources the same slot is outside the metadata.
+        let metadata_only = PackageMap {
+            known_external: BTreeSet::new(),
+            ..packages
+        };
+        let refused = collect(&build, &metadata_only).expect_err("unmapped");
+        assert!(
+            refused.contains("is outside this checkout's Cargo metadata"),
+            "{refused}"
+        );
+    }
+
+    #[test]
     fn an_unsourced_or_unlisted_package_still_refuses_and_a_clashing_name_is_ambiguous() {
         let dir = crate::cargo_layout::support::Fixture::new("lockfile-refusals");
         let lockfile = dir.0.join("Cargo.lock");
