@@ -321,6 +321,25 @@ pub(in crate::outputs) enum RootSpec {
 }
 
 impl RootSpec {
+    pub(in crate::outputs) fn for_receipt(self, receipt: Option<&Receipt>) -> Self {
+        let Some(suffix) = receipt.and_then(|receipt| receipt.root_suffix.as_deref()) else {
+            return self;
+        };
+        match self {
+            Self::External { root, uuid, leaf } => {
+                let leaf = format!("{leaf}-{suffix}");
+                Self::External {
+                    root: root.with_file_name(&leaf),
+                    uuid,
+                    leaf,
+                }
+            }
+            Self::Local { root } => Self::Local {
+                root: root.with_file_name(format!("{LOCAL_ROOT}-{suffix}")),
+            },
+        }
+    }
+
     pub(in crate::outputs) fn root(&self) -> &Path {
         match self {
             Self::External { root, .. } | Self::Local { root } => root,
@@ -900,7 +919,7 @@ pub(in crate::outputs) fn ensure_root_with(
                     // Ownership is about to be established here, whether the
                     // empty directory was just created or already existed.
                     if matches!(spec, RootSpec::Local { .. }) {
-                        refuse_tracked_local_root(context)?;
+                        refuse_tracked_local_root(context, root)?;
                     }
                     create_marker(context, spec, generation, binding.as_ref(), nonce)?
                 }
@@ -987,7 +1006,7 @@ fn create_root(
             "the registered volume is not usable; refusing to create an external root".to_owned(),
         ),
         (RootSpec::Local { root }, _) => {
-            refuse_tracked_local_root(context)?;
+            refuse_tracked_local_root(context, root)?;
             create_owned_directory(&context.workspace.join(LOCAL_DIR))?;
             create_owned_directory(root)
         }
@@ -998,16 +1017,20 @@ fn create_root(
 /// would track. Checked whenever ownership is about to be established, so an
 /// empty `.oxide-outputs/local` that already exists (and is not ignored) is
 /// refused and left unchanged.
-fn refuse_tracked_local_root(context: &Context) -> Result<(), String> {
+fn refuse_tracked_local_root(context: &Context, root: &Path) -> Result<(), String> {
     let checkout = &context.workspace;
     // Ask about a path *inside* the fallback root: Git only matches a
     // trailing-slash directory pattern when the path is a directory, which
     // `.oxide-outputs` may not be yet.
-    let probe = format!("{LOCAL_DIR}/{LOCAL_ROOT}");
-    if git_would_track(checkout, &probe)? {
+    let probe = root
+        .strip_prefix(checkout)
+        .ok()
+        .and_then(Path::to_str)
+        .ok_or("the checkout-local root has no usable Git path")?;
+    if git_would_track(checkout, probe)? {
         return Err(format!(
             "outputs: refusing to create the checkout-local root {} because Git would track it; add `{GITIGNORE_LINE}` to {} (oxide init does this) and re-run",
-            checkout.join(LOCAL_DIR).join(LOCAL_ROOT).display(),
+            root.display(),
             checkout.join(".gitignore").display()
         ));
     }

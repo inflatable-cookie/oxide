@@ -103,11 +103,10 @@ pub(in crate::outputs) fn plan_report(context: &Context) -> Result<PlanReport, S
     };
     let usable = external_choice_read_only(context)?;
     let next = next_generation;
-    let external = usable
-        .as_ref()
-        .ok()
-        .map(|registration| external_spec(registration, &context.workspace));
-    let local = local_spec(&context.workspace);
+    let external = usable.as_ref().ok().map(|registration| {
+        external_spec(registration, &context.workspace).for_receipt(receipt.as_ref())
+    });
+    let local = local_spec(&context.workspace).for_receipt(receipt.as_ref());
     let proposed = external
         .as_ref()
         .map(|spec| spec.selected(destination_generation(spec.root(), next)));
@@ -253,12 +252,7 @@ pub(in crate::outputs) fn plan_report(context: &Context) -> Result<PlanReport, S
     };
     if receipt.layout() == LayoutKind::Profile {
         if matches!(target, TargetState::RealEmpty | TargetState::RealNonEmpty) {
-            let wanted = match &usable {
-                Ok(registration) => {
-                    external_spec(registration, &context.workspace).selected(next_generation)
-                }
-                Err(_) => local.selected(next_generation),
-            };
+            let wanted = proposed.as_ref().unwrap_or(&fallback);
             let mut members = vec!["debug".to_owned(), "release".to_owned()];
             for placement in receipt.links() {
                 members.push(placement.member().to_owned());
@@ -284,7 +278,7 @@ pub(in crate::outputs) fn plan_report(context: &Context) -> Result<PlanReport, S
                         if root == member_destination(&wanted.root, member)
                             && receipt
                                 .selected_for(member)
-                                .is_some_and(|bound| bound.same_place(&wanted)) => {}
+                                .is_some_and(|bound| bound.same_place(wanted)) => {}
                     TargetState::RealEmpty
                     | TargetState::Missing
                     | TargetState::OwnedLink(_)
@@ -394,20 +388,21 @@ pub(in crate::outputs) fn output_status_lines(context: &Context) -> Result<Vec<S
             ));
         }
     }
-    let local = local_spec(&context.workspace);
+    let local = local_spec(&context.workspace).for_receipt(receipt.as_ref());
     let selected_local = receipt
         .as_ref()
         .and_then(Receipt::selected)
-        .is_some_and(|selected| selected.kind == RootKind::Local);
+        .filter(|selected| selected.kind == RootKind::Local);
+    let local_root = selected_local.map_or_else(|| local.root(), Selected::root);
     lines.push(format!(
         "outputs: local fallback root {} ({}{})",
-        local.root().display(),
-        if is_real_dir_path(local.root()) {
+        local_root.display(),
+        if is_real_dir_path(local_root) {
             "present"
         } else {
             "absent"
         },
-        if selected_local {
+        if selected_local.is_some() {
             ", selected"
         } else {
             ", not selected"

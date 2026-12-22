@@ -42,6 +42,7 @@ pub(in crate::outputs) fn desired_selection(
             Ok(registration) => external_spec(&registration, &context.workspace),
             Err(_) => local_spec(&context.workspace),
         }
+        .for_receipt(Some(receipt))
     } else {
         match receipt.selected() {
             Some(selected) => spec_for(selected),
@@ -392,6 +393,7 @@ pub(in crate::outputs) fn finish_commit(
         .at(marker.generation)
         .with_nonce(marker.nonce.clone());
     let mut committed = receipt.clone();
+    committed.record_checkout_directory();
     committed.state = ReceiptState::Committed;
     committed.generation = prepared.generation;
     let placement = committed

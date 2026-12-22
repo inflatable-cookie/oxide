@@ -7,15 +7,17 @@ use oxide_storage::disk_sync;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::UNIX_EPOCH;
 
 pub(in crate::outputs) const RECEIPT_VERSION: &str = "oxide.outputs.transition/2";
-/// The bound successor receipt (oxide#133): `target` stays a real directory
-/// and each positively identified profile member is an owned link. A legacy
-/// receipt is never written in this form without an explicit migration.
-pub(in crate::outputs) const PROFILE_RECEIPT_VERSION: &str = "oxide.outputs.transition/3";
+/// Profile member links without checkout directory evidence (oxide#133).
+pub(in crate::outputs) const PREVIOUS_PROFILE_RECEIPT_VERSION: &str = "oxide.outputs.transition/3";
+/// Profile member links with optional checkout directory evidence and root
+/// namespace. Whole-target receipts continue to use their own format.
+pub(in crate::outputs) const PROFILE_RECEIPT_VERSION: &str = "oxide.outputs.transition/4";
 /// The whole-target receipt oxide#117 published. Prune reads a valid one as
 /// its current in-memory whole-target form (oxide#152) so a legacy root is
 /// not globally unprunable; every other reader still refuses it, and reading
@@ -164,12 +166,41 @@ impl LayoutKind {
     }
 }
 
+/// Filesystem evidence for the workspace directory itself. Birth time
+/// distinguishes a reused inode, and the inode distinguishes directories
+/// created within the same clock tick.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::outputs) struct CheckoutDirectory {
+    inode: u64,
+    created_seconds: u64,
+    created_nanos: u32,
+}
+
+impl CheckoutDirectory {
+    pub(in crate::outputs) fn observe(path: &Path) -> Option<Self> {
+        let metadata = fs::symlink_metadata(path).ok()?;
+        let created = metadata.created().ok()?.duration_since(UNIX_EPOCH).ok()?;
+        if !metadata.is_dir() || metadata.ino() == 0 || created.is_zero() {
+            return None;
+        }
+        Some(Self {
+            inode: metadata.ino(),
+            created_seconds: created.as_secs(),
+            created_nanos: created.subsec_nanos(),
+        })
+    }
+}
+
 /// The checkout's owned-output receipt, keyed by canonical checkout.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Receipt {
     pub(in crate::outputs) version: String,
     pub(in crate::outputs) checkout: PathBuf,
     pub(in crate::outputs) checkout_id: String,
+    pub(in crate::outputs) checkout_directory: Option<CheckoutDirectory>,
+    /// A fresh root namespace after this path is reused by another directory.
+    pub(in crate::outputs) root_suffix: Option<String>,
     /// Last committed generation; zero before the first conversion.
     pub(in crate::outputs) generation: u64,
     pub(in crate::outputs) state: ReceiptState,
@@ -264,6 +295,10 @@ impl Receipt {
             version: layout.receipt_version().to_owned(),
             checkout: checkout.to_path_buf(),
             checkout_id: checkout_id.to_owned(),
+            checkout_directory: (layout == LayoutKind::Profile)
+                .then(|| CheckoutDirectory::observe(checkout))
+                .flatten(),
+            root_suffix: None,
             generation: 0,
             state: ReceiptState::Detached,
             layout,
@@ -272,6 +307,32 @@ impl Receipt {
             roots: Vec::new(),
             updated_ms: process::now_ms(),
         }
+    }
+
+    /// Upgrade a profile receipt when a link commits and the directory can be
+    /// observed. Ordinary reads and whole-target transitions preserve their
+    /// existing format.
+    pub(in crate::outputs) fn record_checkout_directory(&mut self) {
+        if self.layout != LayoutKind::Profile || self.checkout_directory.is_some() {
+            return;
+        }
+        if let Some(directory) = CheckoutDirectory::observe(&self.checkout) {
+            self.checkout_directory = Some(directory);
+            PROFILE_RECEIPT_VERSION.clone_into(&mut self.version);
+        }
+    }
+
+    pub(in crate::outputs) fn recreated_at(&self, checkout: &Path) -> bool {
+        self.checkout_directory.is_some_and(|previous| {
+            CheckoutDirectory::observe(checkout).is_some_and(|current| previous != current)
+        })
+    }
+
+    pub(in crate::outputs) fn check_checkout(&self, checkout: &Path) -> Result<(), String> {
+        if self.recreated_at(checkout) {
+            return Err("outputs: the checkout directory was replaced while this command waited; nothing was built. Run the command again".to_owned());
+        }
+        Ok(())
     }
 
     /// The first placement's mutable handle. Every production writer addresses
@@ -402,13 +463,23 @@ impl Receipt {
         let format_ok = matches!(
             (self.version.as_str(), self.layout),
             (RECEIPT_VERSION, LayoutKind::WholeTarget)
-                | (PROFILE_RECEIPT_VERSION, LayoutKind::Profile)
+                | (
+                    PREVIOUS_PROFILE_RECEIPT_VERSION | PROFILE_RECEIPT_VERSION,
+                    LayoutKind::Profile
+                )
         );
         if !format_ok {
             return Err(format!(
                 "the owned-output receipt has an unsupported version {:?}",
                 self.version
             ));
+        }
+        if self.version != PROFILE_RECEIPT_VERSION
+            && (self.checkout_directory.is_some() || self.root_suffix.is_some())
+        {
+            return Err(
+                "checkout directory evidence requires a version-4 output receipt".to_owned(),
+            );
         }
         if self.checkout != checkout || self.checkout_id != checkout_id {
             return Err(format!(
@@ -418,6 +489,13 @@ impl Receipt {
         }
         if self.roots.len() > MAX_ROOTS {
             return Err("the owned-output receipt holds too many roots".to_owned());
+        }
+        if self
+            .root_suffix
+            .as_deref()
+            .is_some_and(|suffix| !crate::prune::is_nonce(suffix))
+        {
+            return Err("the owned-output receipt has an unusable root suffix".to_owned());
         }
         match self.layout {
             LayoutKind::WholeTarget => {
@@ -625,6 +703,10 @@ impl Serialize for Receipt {
             version: &'a str,
             checkout: &'a Path,
             checkout_id: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            checkout_directory: Option<CheckoutDirectory>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            root_suffix: Option<&'a str>,
             pub(in crate::outputs) generation: u64,
             pub(in crate::outputs) state: ReceiptState,
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -663,6 +745,12 @@ impl Serialize for Receipt {
             version: &self.version,
             checkout: &self.checkout,
             checkout_id: &self.checkout_id,
+            checkout_directory: (self.version == PROFILE_RECEIPT_VERSION)
+                .then_some(self.checkout_directory)
+                .flatten(),
+            root_suffix: (self.version == PROFILE_RECEIPT_VERSION)
+                .then_some(self.root_suffix.as_deref())
+                .flatten(),
             generation: self.generation,
             state: self.state,
             layout: (!legacy).then_some(self.layout),
@@ -697,6 +785,10 @@ impl<'de> Deserialize<'de> for Receipt {
             version: String,
             checkout: PathBuf,
             pub(in crate::outputs) checkout_id: String,
+            #[serde(default)]
+            checkout_directory: Option<CheckoutDirectory>,
+            #[serde(default)]
+            root_suffix: Option<String>,
             pub(in crate::outputs) generation: u64,
             pub(in crate::outputs) state: ReceiptState,
             #[serde(default)]
@@ -716,6 +808,13 @@ impl<'de> Deserialize<'de> for Receipt {
             pub(in crate::outputs) updated_ms: u64,
         }
         let doc = Doc::deserialize(deserializer)?;
+        if doc.version != PROFILE_RECEIPT_VERSION
+            && (doc.checkout_directory.is_some() || doc.root_suffix.is_some())
+        {
+            return Err(serde::de::Error::custom(
+                "checkout directory evidence requires a version-4 output receipt",
+            ));
+        }
         let legacy_reservations: Vec<Reservation> = doc
             .links
             .iter()
@@ -781,17 +880,17 @@ impl<'de> Deserialize<'de> for Receipt {
                     }],
                 )
             }
-            PROFILE_RECEIPT_VERSION => {
+            PREVIOUS_PROFILE_RECEIPT_VERSION | PROFILE_RECEIPT_VERSION => {
                 if doc.selected.is_some() || doc.prepared.is_some() {
                     return Err(serde::de::Error::custom(
-                        "a version-3 receipt carries placements, not top-level references",
+                        "a profile receipt carries placements, not top-level references",
                     ));
                 }
                 let layout = match doc.layout {
                     Some(LayoutKind::Profile) => LayoutKind::Profile,
                     _ => {
                         return Err(serde::de::Error::custom(
-                            "a version-3 receipt must declare its layout",
+                            "a profile receipt must declare its layout",
                         ))
                     }
                 };
@@ -801,7 +900,7 @@ impl<'de> Deserialize<'de> for Receipt {
                     .any(|placement| placement.reserved.is_some())
                 {
                     return Err(serde::de::Error::custom(
-                        "a version-3 reservation is root-level, not per placement",
+                        "a profile reservation is root-level, not per placement",
                     ));
                 }
                 let links = doc
@@ -813,7 +912,7 @@ impl<'de> Deserialize<'de> for Receipt {
                         prepared: placement.prepared,
                     })
                     .collect();
-                (PROFILE_RECEIPT_VERSION.to_owned(), layout, links)
+                (doc.version.clone(), layout, links)
             }
             other => {
                 return Err(serde::de::Error::custom(format!(
@@ -837,6 +936,8 @@ impl<'de> Deserialize<'de> for Receipt {
             version,
             checkout: doc.checkout,
             checkout_id: doc.checkout_id,
+            checkout_directory: doc.checkout_directory,
+            root_suffix: doc.root_suffix,
             generation: doc.generation,
             state: doc.state,
             layout,
@@ -1004,11 +1105,22 @@ pub(in crate::outputs) fn receipt_path(control: &Path, checkout_id: &str) -> Pat
 }
 
 pub(in crate::outputs) fn write_receipt(control: &Path, receipt: &Receipt) -> Result<(), String> {
+    write_receipt_replacing(control, receipt, None)
+}
+
+/// The replacement path has already checked writer custody and verified that
+/// no old member link is live. Its old reservation can be retired as history
+/// even if the interrupted build had already created the reserved root.
+pub(in crate::outputs) fn write_receipt_replacing(
+    control: &Path,
+    receipt: &Receipt,
+    old_reservation: Option<&Reservation>,
+) -> Result<(), String> {
     receipt.validate(&receipt.checkout, &receipt.checkout_id)?;
     // One critical section for the registry and the receipt. The registry's
     // revision advances before the changed receipt becomes visible.
     let _registry = crate::prune::lock_registry_for_publication(control)?;
-    crate::prune::note_receipt(control, receipt)?;
+    crate::prune::note_receipt(control, receipt, old_reservation)?;
     let directory = control.join("outputs");
     super::root::create_owned_directory(&directory)?;
     let bytes = serde_json::to_vec_pretty(receipt)

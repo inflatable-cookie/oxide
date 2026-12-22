@@ -1,10 +1,13 @@
 //! Explicit `adopt`, `detach`, and automatic first-conversion logic.
 
 use super::bind::cancel_reservation;
-use super::git::{first_link_git_answer, refuse_link_git_exposure_at, LinkGitVerdict};
+use super::git::{
+    first_link_git_answer, git_would_track, refuse_link_git_exposure_at, LinkGitVerdict,
+};
 use super::receipt::{
     link_path, member_destination, read_receipt_for_prune, remember_root, sync_directory,
-    write_receipt, LayoutKind, Receipt, ReceiptState, Selected, PROFILE_RECEIPT_VERSION,
+    write_receipt, write_receipt_replacing, LayoutKind, Receipt, ReceiptState, RootKind, Selected,
+    PROFILE_RECEIPT_VERSION,
 };
 use super::root::{
     current_or_successor_spec, ensure_member_directory, ensure_root, external_choice,
@@ -48,8 +51,9 @@ pub(in crate::outputs) fn adoption_publishes_a_transition(
     if let Some(receipt) =
         read_receipt_for_prune(control, &context.workspace, &context.checkout_id)?
     {
-        return Ok(!(receipt.layout() == LayoutKind::WholeTarget
-            && receipt.state == ReceiptState::Committed));
+        return Ok(receipt.recreated_at(&context.workspace)
+            || !(receipt.layout() == LayoutKind::WholeTarget
+                && receipt.state == ReceiptState::Committed));
     }
     match context.target()? {
         TargetState::Missing | TargetState::RealEmpty => Ok(true),
@@ -137,6 +141,9 @@ pub(in crate::outputs) fn adopt_at(
                 &context.checkout_id,
                 LayoutKind::Profile,
             ),
+            Some(receipt) if receipt.recreated_at(&context.workspace) => {
+                replace_receipt(context, &receipt)?
+            }
             Some(receipt) => replay(context, receipt)?,
         };
         if receipt.layout() == LayoutKind::WholeTarget {
@@ -350,7 +357,7 @@ pub(in crate::outputs) fn adopt_profile_from(
         Start::Any | Start::Adopt => desired_selection(context, &receipt)?,
     };
     let spec = match (start, captured) {
-        (Start::MissingOnly, Some(spec)) => spec.clone(),
+        (Start::MissingOnly, Some(spec)) => spec.clone().for_receipt(Some(&receipt)),
         (Start::MissingOnly, None) => {
             return Err(
                 "outputs: auto-adopt has no captured root selection; nothing was changed"
@@ -366,7 +373,8 @@ pub(in crate::outputs) fn adopt_profile_from(
                     Ok(registration) => external_spec(registration, &context.workspace),
                     Err(_) => local_spec(&context.workspace),
                 };
-                spec.selected(receipt.generation.saturating_add(1))
+                spec.for_receipt(Some(&receipt))
+                    .selected(receipt.generation.saturating_add(1))
             };
             spec_for(&desired)
         }
@@ -541,6 +549,17 @@ pub fn auto_adopt(
     checkout: &Path,
     selection: &removable::Selected,
 ) -> Result<(), String> {
+    let context = Context::new(
+        Some(store.owner_control().to_path_buf()),
+        checkout.to_path_buf(),
+    );
+    let receipt = context.receipt()?;
+    if receipt
+        .as_ref()
+        .is_some_and(|receipt| receipt.recreated_at(checkout))
+    {
+        return replace_recreated_checkout(store, &context, selection);
+    }
     let selected_permanent = selection.removable && selection.mode == Some(DriveMode::Permanent);
     let Some(captured_registration) = selection
         .registration
@@ -550,10 +569,6 @@ pub fn auto_adopt(
         return Ok(());
     };
     let captured = external_spec(captured_registration, checkout).selected(0);
-    let context = Context::new(
-        Some(store.owner_control().to_path_buf()),
-        checkout.to_path_buf(),
-    );
     let current = external_choice(&context)?;
     let facts = AutoFacts {
         selected_permanent,
@@ -566,7 +581,7 @@ pub fn auto_adopt(
         external_usable: current.is_ok(),
         permanent: context.mode()? == Some(DriveMode::Permanent),
         checkout_on_drive: same_volume(checkout, &captured_registration.mount_point),
-        receipt_absent: context.receipt()?.is_none(),
+        receipt_absent: receipt.is_none(),
         target_absent: context.target()? == TargetState::Missing,
     };
     if !auto_adopts(&facts) {
@@ -576,6 +591,148 @@ pub fn auto_adopt(
         Ok(external_choice(&context)?
             .ok()
             .map(|registration| external_spec(&registration, checkout)))
+    })
+}
+
+/// Retire the old selection before planning the new checkout's slot. The
+/// barrier and binding lock cover both retirement and any new links.
+fn replace_recreated_checkout(
+    store: &Store,
+    context: &Context,
+    selection: &removable::Selected,
+) -> Result<(), String> {
+    let checkout = &context.workspace;
+    let mut waits = WaitAccounting::default();
+    let guard = barrier(store, checkout, &mut waits)?;
+    let outcome = (|| {
+        let _binding = store.lock_binding(checkout)?;
+        let Some(old) = context
+            .receipt()?
+            .filter(|receipt| receipt.recreated_at(checkout))
+        else {
+            return Ok(());
+        };
+        refuse_unknown_custody(
+            store,
+            checkout,
+            "replace the recreated checkout's output receipt for",
+        )?;
+        crate::prune::ensure_ready(store, checkout)?;
+        let _admission = store::publication_guard(store.owner_control())?;
+        let target_missing = context.target()? == TargetState::Missing;
+        let receipt = replace_receipt(context, &old)?;
+        if target_missing && eligible_for_auto_links(context) {
+            let Some(spec) = replacement_auto_spec(context, selection, &old, &receipt)? else {
+                return Ok(());
+            };
+            let (_, selected, _) =
+                adopt_profile_from(context, receipt, Start::MissingOnly, Some(&spec))?;
+            eprintln!(
+                "oxide: recreated checkout uses a fresh output root {}",
+                selected.root.display()
+            );
+        }
+        Ok(())
+    })();
+    release_barrier(store, guard, outcome)
+}
+
+fn replacement_auto_spec(
+    context: &Context,
+    selection: &removable::Selected,
+    old: &Receipt,
+    fresh: &Receipt,
+) -> Result<Option<RootSpec>, String> {
+    if selection.mode != Some(DriveMode::Permanent) || context.mode()? != selection.mode {
+        return Ok(None);
+    }
+    let checkout = &context.workspace;
+    if let Some(registration) = &selection.registration {
+        if old.current().is_none() && same_volume(checkout, &registration.mount_point) == Some(true)
+        {
+            return Ok(None);
+        }
+        let captured = external_spec(registration, checkout).selected(0);
+        return Ok(external_choice(context)?
+            .ok()
+            .map(|current| external_spec(&current, checkout))
+            .filter(|current| selection_matches(&captured, &current.selected(0))));
+    }
+    // A checkout that already used the local fallback can start a new local
+    // root when the new work tree also ignores it.
+    if old
+        .current()
+        .is_some_and(|root| root.kind == RootKind::Local)
+    {
+        let local = local_spec(checkout);
+        let destination = local.clone().for_receipt(Some(fresh));
+        let ignored = destination
+            .root()
+            .strip_prefix(checkout)
+            .ok()
+            .and_then(Path::to_str)
+            .is_some_and(|relative| git_would_track(checkout, relative) == Ok(false));
+        if ignored {
+            return Ok(Some(local));
+        }
+    }
+    Ok(None)
+}
+
+/// Start the replacement as detached so an interruption before publication
+/// cannot cause the next command to reattach the former checkout's output.
+fn replace_receipt(context: &Context, old: &Receipt) -> Result<Receipt, String> {
+    let checkout = &context.workspace;
+    let target = context.target()?;
+    if !matches!(
+        target,
+        TargetState::Missing | TargetState::RealEmpty | TargetState::RealNonEmpty
+    ) {
+        return Err(recreated_link_refusal(&context.link()));
+    }
+    let mut fresh = Receipt::first_with(checkout, &context.checkout_id, LayoutKind::Profile);
+    if fresh.checkout_directory.is_none() || fresh.checkout_directory == old.checkout_directory {
+        return Err(
+            "outputs: the checkout changed while replacing its receipt; run the command again"
+                .to_owned(),
+        );
+    }
+    fresh.generation = old.generation;
+    fresh.root_suffix = Some(crate::prune::fresh_nonce()?);
+    for member in AUTO_ADOPT_MEMBERS {
+        fresh.place_member(member);
+    }
+    for placement in old
+        .links()
+        .iter()
+        .filter(|placement| placement.member() != MEMBER)
+    {
+        let member = placement.member();
+        let link = link_path(checkout, member);
+        if !matches!(
+            link_state(&link, checkout, &context.checkout_id)?,
+            TargetState::Missing | TargetState::RealEmpty | TargetState::RealNonEmpty
+        ) {
+            return Err(recreated_link_refusal(&link));
+        }
+    }
+    let control = context
+        .control()
+        .ok_or("the output control directory is missing")?;
+    write_receipt_replacing(control, &fresh, old.reserved())?;
+    Ok(fresh)
+}
+
+fn recreated_link_refusal(link: &Path) -> String {
+    format!(
+        "outputs: a recreated checkout has a restored or foreign entry at {}; remove it before retrying. Nothing was changed",
+        link.display()
+    )
+}
+
+fn eligible_for_auto_links(context: &Context) -> bool {
+    AUTO_ADOPT_MEMBERS.iter().all(|member| {
+        first_link_git_answer(context, Some(member)).verdict == LinkGitVerdict::Eligible
     })
 }
 
@@ -595,10 +752,8 @@ pub(in crate::outputs) fn auto_adopt_fresh(
     // It asks every member link the profile-layout first conversion would
     // publish (oxide#160), the same set `adopt_profile_from` checks before it
     // creates the real target directory.
-    for member in AUTO_ADOPT_MEMBERS {
-        if first_link_git_answer(context, Some(member)).verdict != LinkGitVerdict::Eligible {
-            return Ok(());
-        }
+    if !eligible_for_auto_links(context) {
+        return Ok(());
     }
     let checkout = &context.workspace;
     let mut waits = WaitAccounting::default();

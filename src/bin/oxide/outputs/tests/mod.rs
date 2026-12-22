@@ -109,6 +109,7 @@ impl Fixture {
 fn whole_target_plan(selected: Option<Selected>) -> Plan {
     Plan {
         whole_target: true,
+        root_suffix: None,
         members: vec![PlannedMember {
             member: MEMBER.to_owned(),
             selected,

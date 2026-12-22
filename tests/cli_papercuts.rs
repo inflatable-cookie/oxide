@@ -59,6 +59,9 @@ mod scratch_concurrent;
 #[path = "cli_papercuts/cargo_cache_lock.rs"]
 mod cargo_cache_lock;
 
+#[path = "cli_papercuts/recreated_checkout.rs"]
+mod recreated_checkout;
+
 use serde_json::{json, Value};
 use sha2::Digest;
 use std::fs;
@@ -936,12 +939,16 @@ fn checkout_id(checkout: &Path) -> String {
 }
 
 fn registration_at(control: &Path, mount: &Path) {
+    registration_at_with_uuid(control, mount, "11111111-2222-3333-4444-555555555555");
+}
+
+fn registration_at_with_uuid(control: &Path, mount: &Path, volume_uuid: &str) {
     write_private(
         &control.join("removable.json"),
         serde_json::to_vec(&json!({
             "version": 2,
             "mount_point": mount,
-            "volume_uuid": "11111111-2222-3333-4444-555555555555",
+            "volume_uuid": volume_uuid,
             "container_uuid": "66666666-7777-8888-9999-000000000000",
             "reserve_bytes": 1,
             "cap_bytes": 1_073_741_824u64,
@@ -1169,7 +1176,7 @@ fn outputs_plan_status_and_detach_handle_legacy_whole_target_receipts() {
         String::from_utf8_lossy(&adopt.stderr)
     );
     let final_receipt: Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
-    assert_eq!(final_receipt["version"], "oxide.outputs.transition/3");
+    assert_eq!(final_receipt["version"], "oxide.outputs.transition/4");
     assert_eq!(final_receipt["layout"], "profile");
 }
 
