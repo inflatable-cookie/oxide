@@ -242,12 +242,15 @@ pub(crate) fn run_barge_slot(
     // message, so only it gets a sentinel path.
     let kache_hint = match kache_candidate {
         Ok(kache) => match kache.prepare().and_then(|()| kache.ensure_daemon()) {
-            Ok(()) => {
+            Ok(start) => {
                 if summary::is_verbose() {
                     summary::eprint_note(&format!(
-                        "cache: kache ({}, store {})",
-                        kache.program.display(),
-                        kache.cache.display()
+                        "cache: {}",
+                        summary::format_kache_detail(
+                            &kache.program,
+                            &kache.cache,
+                            start.retried_after.as_deref(),
+                        )
                     ));
                 } else {
                     summary::eprint_note("cache: kache");
@@ -524,6 +527,8 @@ struct PreparedPrimary {
     /// Whether Oxide's managed Kache wrapper was actually activated after
     /// ensuring the shared daemon started with its runtime-owned temp dir.
     kache_active: bool,
+    /// First failed start summary when `ensure_daemon()` succeeded on retry.
+    kache_retried_after: Option<String>,
     /// Disable reason when `kache.ensure_daemon()` fails after lease setup.
     kache_disabled: Option<String>,
 }
@@ -622,6 +627,7 @@ enum OwnedCacheSummary {
     Kache {
         program: PathBuf,
         store: PathBuf,
+        retried_after: Option<String>,
     },
     Off {
         reason: String,
@@ -643,7 +649,15 @@ enum OwnedCacheSummary {
 impl OwnedCacheSummary {
     fn as_summary(&self) -> summary::CacheSummary<'_> {
         match self {
-            Self::Kache { program, store } => summary::CacheSummary::Kache { program, store },
+            Self::Kache {
+                program,
+                store,
+                retried_after,
+            } => summary::CacheSummary::Kache {
+                program,
+                store,
+                retried_after: retried_after.as_deref(),
+            },
             Self::Off {
                 reason,
                 wrapper_note,
@@ -1278,18 +1292,18 @@ fn prepare_primary_command(
             held.build_dir.with_file_name("test-target"),
         );
     }
-    let (kache_active, kache_disabled) = match &prepared.kache {
+    let (kache_active, kache_retried_after, kache_disabled) = match &prepared.kache {
         Some(kache) => match kache.ensure_daemon() {
-            Ok(()) => {
+            Ok(start) => {
                 kache.apply(&mut cargo);
-                (true, None)
+                (true, start.retried_after, None)
             }
             Err(reason) => {
                 wrapper::apply(&mut cargo);
-                (false, Some(format!("disabled ({reason})")))
+                (false, None, Some(format!("disabled ({reason})")))
             }
         },
-        None => (false, None),
+        None => (false, None, None),
     };
     let inherited_wrapper = if kache_active {
         wrapper::Inherited::None
@@ -1405,6 +1419,7 @@ fn prepare_primary_command(
             kache_build,
             kache_hint,
             kache_active,
+            kache_retried_after,
             kache_disabled,
         },
     )))
@@ -1733,6 +1748,7 @@ fn build_cache_summary(
             return OwnedCacheSummary::Kache {
                 program: kache.program.clone(),
                 store: kache.cache.clone(),
+                retried_after: primary.kache_retried_after.clone(),
             };
         }
     }

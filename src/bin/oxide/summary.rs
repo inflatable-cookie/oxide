@@ -136,6 +136,21 @@ pub(crate) fn format_warning(message: &str, color: bool) -> String {
     }
 }
 
+pub(crate) fn format_kache_detail(
+    program: &Path,
+    store: &Path,
+    retried_after: Option<&str>,
+) -> String {
+    let retry = retried_after.map_or_else(String::new, |reason| {
+        format!("; daemon start retried after {reason}")
+    });
+    format!(
+        "kache ({}, store {}{retry})",
+        program.display(),
+        store.display()
+    )
+}
+
 /// Format an `oxide:` error line, preserving any existing `error:` prefix.
 pub(crate) fn format_error(message: &str, color: bool) -> String {
     let message = message.strip_prefix("oxide: ").unwrap_or(message);
@@ -177,7 +192,11 @@ pub(crate) fn write_error(writer: &mut impl Write, message: &str) {
 /// Compiler cache outcome for the post-build summary.
 pub(crate) enum CacheSummary<'a> {
     /// Isolated Kache wrapper is active.
-    Kache { program: &'a Path, store: &'a Path },
+    Kache {
+        program: &'a Path,
+        store: &'a Path,
+        retried_after: Option<&'a str>,
+    },
     /// Disabled intentionally by configuration or environment.
     Off {
         reason: &'a str,
@@ -437,9 +456,11 @@ pub(crate) fn render_local(summary: &LocalSummary<'_>, verbose: bool, color: boo
         ));
 
         let cache_detail = match &summary.cache {
-            CacheSummary::Kache { program, store } => {
-                format!("kache ({}, store {})", program.display(), store.display())
-            }
+            CacheSummary::Kache {
+                program,
+                store,
+                retried_after,
+            } => format_kache_detail(program, store, *retried_after),
             CacheSummary::Off {
                 reason,
                 wrapper_note,
@@ -708,6 +729,7 @@ mod tests {
             CacheSummary::Kache {
                 program: &program,
                 store: &store,
+                retried_after: None,
             },
             Some(FlushSummary::Flushed { micros: 68_500 }),
             None,
@@ -730,6 +752,7 @@ mod tests {
             CacheSummary::Kache {
                 program: &program,
                 store: &store,
+                retried_after: None,
             },
             Some(FlushSummary::Flushed { micros: 68_500 }),
             None,
@@ -777,6 +800,7 @@ mod tests {
             CacheSummary::Kache {
                 program: &program,
                 store: &store,
+                retried_after: None,
             },
             Some(FlushSummary::Lost),
             Some("waited 1.4s"),
@@ -798,6 +822,7 @@ mod tests {
             CacheSummary::Kache {
                 program: &program,
                 store: &store,
+                retried_after: None,
             },
             None,
             None,
@@ -814,6 +839,7 @@ mod tests {
             CacheSummary::Kache {
                 program: &program,
                 store: &store,
+                retried_after: None,
             },
             Some(FlushSummary::Failed),
             None,
@@ -854,6 +880,34 @@ mod tests {
             verbose
                 .iter()
                 .any(|line| line.contains("cache: disabled (")),
+            "{verbose:?}"
+        );
+    }
+
+    #[test]
+    fn retried_kache_daemon_start_stays_quiet_by_default_and_shows_in_verbose() {
+        let program = PathBuf::from("/usr/local/bin/kache");
+        let store = PathBuf::from("/pool/oxide-kache-cache-v1");
+        let summary = sample_local(
+            OutputsSummary::TargetDir { verbose_note: None },
+            CacheSummary::Kache {
+                program: &program,
+                store: &store,
+                retried_after: Some("exit status: 1: socket busy"),
+            },
+            None,
+            None,
+        );
+        let plain = render_local(&summary, false, false);
+        assert_eq!(
+            plain,
+            vec!["oxide: release · slot 12890 warm · 45.0s · cache: kache"]
+        );
+        let verbose = render_local(&summary, true, false);
+        assert!(
+            verbose.iter().any(|line| line.contains(
+                "cache: kache (/usr/local/bin/kache, store /pool/oxide-kache-cache-v1; daemon start retried after exit status: 1: socket busy)"
+            )),
             "{verbose:?}"
         );
     }
