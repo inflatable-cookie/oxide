@@ -11,6 +11,7 @@ use super::tests::{lease, private_lease_fixture};
 use crate::cargo_layout::support::{cargo_1_100, toolchain_installed, TOOLCHAIN};
 use crate::cargo_prune::{finish_with, prepare_with, seam, Limits};
 use crate::identity::SlotKey;
+use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::fmt::Write as _;
 use std::fs;
@@ -274,6 +275,8 @@ fn git(dir: &Path, args: &[&str]) {
 
 fn cargo_test_build(checkout: &Path, build_dir: &Path) -> Output {
     let mut command = cargo_1_100(checkout);
+    // Inherit incremental mode as the build does so both commands use the
+    // same profile for shared dependencies and executables.
     command
         .args([
             "test",
@@ -285,7 +288,6 @@ fn cargo_test_build(checkout: &Path, build_dir: &Path) -> Output {
         ])
         .env("CARGO_BUILD_BUILD_DIR", build_dir)
         .env("CARGO_TARGET_DIR", checkout.join("target"))
-        .env("CARGO_INCREMENTAL", "1")
         .env_remove("__CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT");
     if cfg!(target_os = "macos") {
         command.env("CARGO_PROFILE_DEV_SPLIT_DEBUGINFO", "packed");
@@ -379,6 +381,7 @@ fn real_cargo_releases_trim_worktree_generations_and_keep_feature_selections_war
     assert!(held.reused);
     let old = SystemTime::now() - Duration::from_secs(3600);
     let mut generations = Vec::new();
+    let mut seen_units = BTreeSet::new();
     let mut current = PathBuf::new();
     for i in 0..4 {
         let worktree = root.join(format!("w{i}"));
@@ -395,24 +398,22 @@ fn real_cargo_releases_trim_worktree_generations_and_keep_feature_selections_war
                 .unwrap()
                 .map(|entry| entry.unwrap().path()),
         );
-        units.retain(|unit| {
-            !generations
-                .iter()
-                .flatten()
-                .any(|previous| unit == previous)
-        });
+        units.retain(|unit| seen_units.insert(unit.clone()));
         let find_output = |predicate: fn(&str) -> bool| {
-            units
+            let mut matches = units
                 .iter()
-                .find_map(|unit| {
-                    fs::read_dir(unit.join("out")).unwrap().find_map(|entry| {
-                        let entry = entry.unwrap();
-                        let name = entry.file_name();
-                        (entry.file_type().unwrap().is_file() && predicate(name.to_str().unwrap()))
-                            .then(|| entry.path())
-                    })
-                })
-                .expect("Cargo artifact")
+                .flat_map(|unit| fs::read_dir(unit.join("out")).unwrap())
+                .map(Result::unwrap)
+                .filter(|entry| {
+                    entry.file_type().unwrap().is_file()
+                        && predicate(entry.file_name().to_str().unwrap())
+                });
+            let output = matches.next().expect("new Cargo artifact").path();
+            assert!(
+                matches.next().is_none(),
+                "multiple new Cargo units for {output:?} in worktree {i}"
+            );
+            output
         };
         let binary = find_output(|name| name == "probe");
         let test = find_output(|name| {
