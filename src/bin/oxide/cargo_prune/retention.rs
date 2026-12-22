@@ -64,6 +64,7 @@ fn compile_target(name: &str) -> Option<(String, bool)> {
         "test-bench-",
         "test-bin-",
         "test-lib-",
+        "build-script-",
         "bin-",
         "example-",
     ] {

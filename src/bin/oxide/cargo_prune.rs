@@ -60,7 +60,7 @@ const PRUNE_MAX_ENTRIES: usize = 50_000;
 const PRUNE_MAX_DEPTH: usize = 32;
 /// Maximum stale unit directories deleted in one closeout pass.
 const PRUNE_MAX_DELETIONS: usize = 256;
-/// Retain the two most recently active generations of each compile unit.
+/// Retain the two most recent activity times for each compile-unit identity.
 const GENERATIONS_TO_KEEP: usize = 2;
 /// Settle retention in small batches so a large package cannot consume the
 /// entire pass before its first deletion.
@@ -70,7 +70,7 @@ const MAX_UNIT_META_ENTRIES: usize = 16;
 const MAX_FINGERPRINT_ENTRIES: usize = 64;
 
 pub(crate) const UNITS_DIR: &str = "units";
-const UNIT_RECORD_VERSION: u32 = 1;
+const UNIT_RECORD_VERSION: u32 = 2;
 const MAX_UNIT_RECORD_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_UNIT_RECORDS_PER_SLOT: usize = 16_384;
 const UNIT_TEMP_MAX_AGE: Duration = Duration::from_hours(1);
@@ -158,7 +158,7 @@ pub(crate) fn prepare(
 }
 
 /// Whether a warm check-only command can safely skip `cargo_prune`'s pre/post
-/// walks. Exact invalidation rule: the slot's v1 `units/<slot_id>.json` must
+/// walks. Exact invalidation rule: the slot's current `units/<slot_id>.json` must
 /// match `(store_id, slot_id, incarnation)`, its sibling `<slot_id>.complete`
 /// stamp must match `(store_id, incarnation, updated_ms)`, `updated_ms` must
 /// be within `PRUNE_RECHECK_INTERVAL` (and not in the future), and no recorded
@@ -170,7 +170,9 @@ fn can_skip_recent_check_prune(lease: &Lease, control_dir: &Path) -> bool {
     let Some(doc) = read_activity_file(&units_dir, lease, euid) else {
         return false;
     };
-    if doc.cursor.is_some() || !has_matching_complete_stamp(&units_dir, lease, doc.updated_ms, euid)
+    if doc.version != UNIT_RECORD_VERSION
+        || doc.cursor.is_some()
+        || !has_matching_complete_stamp(&units_dir, lease, doc.updated_ms, euid)
     {
         return false;
     }
@@ -408,6 +410,7 @@ fn persist_pre_arm_activity(
     if !changed {
         return Ok(());
     }
+    doc.version = UNIT_RECORD_VERSION;
     cap_activity(&mut doc.units);
     write_activity_file(&units_dir, lease, &doc)
 }
@@ -648,7 +651,7 @@ impl Closeout {
                 key: key.clone(),
                 name: name.to_owned(),
                 identity: identity.clone(),
-                rank: (active, mtime),
+                active,
             });
         }
         self.observed_keys.insert(key.clone());
@@ -678,13 +681,13 @@ impl Closeout {
             if budget.exhausted() {
                 break;
             }
-            let newer = witnesses
+            let newest = witnesses
                 .entry(&candidate.identity)
                 .or_insert_with(|| self.newest_generations(package, &candidate.identity, budget));
-            if newer.len() < GENERATIONS_TO_KEEP
-                || newer
-                    .iter()
-                    .any(|(rank, key)| (*rank, key) <= (candidate.rank, &candidate.key))
+            if newest.len() < GENERATIONS_TO_KEEP
+                || newest
+                    .last()
+                    .is_some_and(|active| *active <= candidate.active)
             {
                 continue;
             }
@@ -709,7 +712,7 @@ impl Closeout {
         package: &Package,
         identity: &str,
         budget: &mut WalkBudget,
-    ) -> Vec<((u64, u64), String)> {
+    ) -> Vec<u64> {
         let prefix = format!("{}/{}/", package.member, package.label);
         let mut matching: Vec<_> = self
             .activity
@@ -719,29 +722,39 @@ impl Closeout {
             .map(|(key, entry)| ((entry.last_active_ms, entry.observed_mtime_ms), key))
             .collect();
         matching.sort_unstable_by(|a, b| b.cmp(a));
-        matching
-            .into_iter()
-            .filter(|(rank, key)| {
-                if self.observed_keys.contains(*key) {
-                    return true;
-                }
-                // A cached observation is a hint. Confirm the unit still exists
-                // here and has the same identity before counting it as a keeper.
-                let hash = &key[prefix.len()..];
-                is_unit_hash(hash)
+        let mut newest = Vec::with_capacity(GENERATIONS_TO_KEEP);
+        for ((active, mtime), key) in matching {
+            if budget.exhausted() {
+                break;
+            }
+            // Multiple units can share a fingerprint identity and be used
+            // together, for example when Cargo builds several crate versions.
+            // They share one closeout activity time and count once.
+            if newest.last() == Some(&active) {
+                continue;
+            }
+            // Cached observations are hints. Confirm that a keeper still
+            // exists with the same identity before counting its activity.
+            let hash = &key[prefix.len()..];
+            let confirmed = self.observed_keys.contains(key)
+                || (is_unit_hash(hash)
                     && CString::new(hash)
                         .ok()
                         .and_then(|name| self.inspect(package, &name, budget))
-                        .filter(|unit| system_time_ms(unit.max_mtime) >= rank.1)
+                        .filter(|unit| system_time_ms(unit.max_mtime) >= mtime)
                         .and_then(|unit| {
                             retention::identity(&unit, hash, self.dev, self.euid, budget)
                         })
                         .as_deref()
-                        == Some(identity)
-            })
-            .take(GENERATIONS_TO_KEEP)
-            .map(|(rank, key)| (rank, key.clone()))
-            .collect()
+                        == Some(identity));
+            if confirmed {
+                newest.push(active);
+                if newest.len() == GENERATIONS_TO_KEEP {
+                    break;
+                }
+            }
+        }
+        newest
     }
 
     fn inspect(
@@ -785,7 +798,7 @@ struct Generation {
     key: String,
     name: CString,
     identity: String,
-    rank: (u64, u64),
+    active: u64,
 }
 
 fn cap_activity(units: &mut BTreeMap<String, UnitActivityEntry>) {
@@ -1403,7 +1416,10 @@ fn complete_stamp_path(units_dir: &Path, lease: &Lease) -> PathBuf {
 }
 
 fn complete_stamp_body(lease: &Lease, updated_ms: u64) -> String {
-    format!("{}\n{}\n{updated_ms}\n", lease.store_id, lease.incarnation)
+    format!(
+        "{UNIT_RECORD_VERSION}\n{}\n{}\n{updated_ms}\n",
+        lease.store_id, lease.incarnation
+    )
 }
 
 fn has_matching_complete_stamp(
@@ -1501,14 +1517,22 @@ fn read_activity_file(units_dir: &Path, lease: &Lease, euid: u32) -> Option<Unit
     if bytes.len() as u64 > MAX_UNIT_RECORD_BYTES {
         return None;
     }
-    let parsed: UnitActivityFile = serde_json::from_slice(&bytes).ok()?;
-    if parsed.version != UNIT_RECORD_VERSION
+    let mut parsed: UnitActivityFile = serde_json::from_slice(&bytes).ok()?;
+    if !matches!(parsed.version, 1 | UNIT_RECORD_VERSION)
         || parsed.store_id != lease.store_id
         || parsed.slot_id != lease.slot_id
         || parsed.incarnation != lease.incarnation
         || parsed.units.len() > MAX_UNIT_RECORDS_PER_SLOT
     {
         return None;
+    }
+    if parsed.version == 1 {
+        // Version 1 only supplies age observations. Build a new retention
+        // index from disk, even if a v1 completion stamp still matches.
+        parsed.cursor = None;
+        for entry in parsed.units.values_mut() {
+            entry.identity = None;
+        }
     }
     Some(parsed)
 }
@@ -2228,6 +2252,59 @@ mod tests {
         fs::create_dir_all(&first.build_dir).unwrap();
         store.release(first, None).unwrap();
         acquire_slot(store, key)
+    }
+
+    #[test]
+    fn migrates_v1_activity_without_losing_a_recent_read() {
+        let _seam = seam::scope();
+        let (root, store, key) = private_lease_fixture();
+        let held = warm_lease(&store, &key);
+        let hash = "0123456789abcdef";
+        let used = write_unit(&held.build_dir, "debug", "legacy", hash, b"used");
+        let idle = write_unit(&held.build_dir, "debug", "idle", hash, b"idle");
+        let old = SystemTime::now() - Duration::from_hours(192);
+        backdate_tree(&used, old, old);
+        backdate_tree(&idle, old, old);
+        let recent = system_time_ms(SystemTime::now() - Duration::from_mins(10));
+        let unit_key = format!("debug/legacy/{hash}");
+        let legacy = UnitActivityFile {
+            version: 1,
+            store_id: held.store_id.clone(),
+            slot_id: held.slot_id.clone(),
+            incarnation: held.incarnation.clone(),
+            updated_ms: recent,
+            cursor: None,
+            units: BTreeMap::from([(
+                unit_key.clone(),
+                UnitActivityEntry {
+                    last_active_ms: recent,
+                    observed_mtime_ms: system_time_ms(old),
+                    identity: None,
+                },
+            )]),
+        };
+        let units_dir = store.control().join(UNITS_DIR);
+        write_activity_file(&units_dir, &held, &legacy).unwrap();
+        write_complete_stamp(&units_dir, &held, recent).unwrap();
+        fs::write(
+            complete_stamp_path(&units_dir, &held),
+            format!("{}\n{}\n{recent}\n", held.store_id, held.incarnation),
+        )
+        .unwrap();
+        assert!(!can_skip_recent_check_prune(&held, store.control()));
+        let session = prepare_inner(
+            &held.build_dir,
+            Some((&held, store.control())),
+            unbounded_walk_limits(),
+        );
+        let report = finish_with(&held, store.control(), session, unbounded_walk_limits());
+        assert_eq!(report.pruned_units, 1);
+        assert!(used.exists() && !idle.exists());
+        let upgraded = activity_record(&store, &held);
+        assert_eq!(upgraded.version, UNIT_RECORD_VERSION);
+        assert_eq!(upgraded.units[&unit_key].last_active_ms, recent);
+        store.release(held, None).unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

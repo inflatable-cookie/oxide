@@ -314,6 +314,11 @@ fn checkout_fixture(repo: &Path) {
     )
     .unwrap();
     fs::write(outside.join("src/lib.rs"), "pub fn value() -> u32 { 7 }\n").unwrap();
+    fs::write(
+        outside.join("build.rs"),
+        "fn main() { println!(\"cargo:rerun-if-changed=build.rs\"); }\n",
+    )
+    .unwrap();
     git(repo, &["init", "-q"]);
     git(repo, &["add", "app", "outside"]);
     git(
@@ -392,12 +397,13 @@ fn real_cargo_releases_trim_worktree_generations_and_keep_feature_selections_war
             name.starts_with("liboutside-")
                 && Path::new(name).extension().is_some_and(|ext| ext == "rlib")
         });
+        let build_script = find_output(|name| name == "build_script_build");
         if cfg!(target_os = "macos") {
             for exe in [&binary, &test] {
                 assert!(exe.with_extension("dSYM").is_dir(), "{exe:?}");
             }
         }
-        let generation = [binary, test, library].map(|artifact| {
+        let generation = [binary, test, library, build_script].map(|artifact| {
             let unit = artifact.parent().unwrap().parent().unwrap().to_path_buf();
             if i < 3 {
                 let time = old + Duration::from_secs(i * 60);
@@ -442,7 +448,7 @@ fn real_cargo_releases_trim_worktree_generations_and_keep_feature_selections_war
         seam::simulate_read(&primary, SystemTime::now());
     }
     let report = finish_with(&held, store.control(), Some(session), limits());
-    assert!(report.pruned_units >= 6, "{report:?}");
+    assert!(report.pruned_units >= 8, "{report:?}");
     assert!(generations[..2].iter().flatten().all(|unit| !unit.exists()));
     assert!(generations[2..].iter().flatten().all(|unit| unit.exists()));
     store.release(held, None).unwrap();
@@ -477,6 +483,104 @@ fn real_cargo_releases_trim_worktree_generations_and_keep_feature_selections_war
             );
         }
         let _ = finish_with(&held, store.control(), Some(session), limits());
+        store.release(held, None).unwrap();
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn alternating_features_keep_three_co_current_versions_warm() {
+    if !toolchain_installed() {
+        eprintln!("skipped: Cargo {TOOLCHAIN} is not installed");
+        return;
+    }
+    let _seam = seam::scope();
+    let (root, store, key) = private_lease_fixture();
+    let app = &key.checkout;
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("Cargo.toml"),
+        r#"[package]
+name = "probe"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[features]
+multi = ["dep:a", "dep:b", "dep:c"]
+plain = []
+
+[dependencies]
+a = { package = "shared", path = "../v1", optional = true }
+b = { package = "shared", path = "../v2", optional = true }
+c = { package = "shared", path = "../v3", optional = true }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/lib.rs"),
+        "#[cfg(feature = \"multi\")] pub fn together() -> u32 { a::f() + b::f() + c::f() }\n",
+    )
+    .unwrap();
+    let old = SystemTime::now() - Duration::from_hours(2);
+    for i in 1..=3 {
+        let dep = app.parent().unwrap().join(format!("v{i}"));
+        fs::create_dir_all(dep.join("src")).unwrap();
+        fs::write(
+            dep.join("Cargo.toml"),
+            format!("[package]\nname = \"shared\"\nversion = \"0.{i}.0\"\nedition = \"2021\"\n"),
+        )
+        .unwrap();
+        fs::write(
+            dep.join("src/lib.rs"),
+            format!("pub fn f() -> u32 {{ {i} }}\n"),
+        )
+        .unwrap();
+        backdate_tree(&dep, old, old);
+    }
+    backdate_tree(&app.join("src"), old, old);
+    set_times(&app.join("Cargo.toml"), old, old);
+
+    let le = lease(&store, &key, None).expect("first lease");
+    let output = cargo_build(app, &le.build_dir, &["--features", "multi"], false);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let units: Vec<_> = fs::read_dir(le.build_dir.join("debug/build/shared"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(units.len(), 3);
+    for (i, unit) in units.iter().enumerate() {
+        let older = old + Duration::from_secs(3600 + i as u64 * 60);
+        backdate_tree(unit, older, older);
+    }
+    store.release(le, None).unwrap();
+
+    for (i, feature) in ["multi", "plain", "multi", "plain", "multi"]
+        .into_iter()
+        .enumerate()
+    {
+        let held = lease(&store, &key, None).expect("warm lease");
+        let session = prepare_with(&held.build_dir, limits()).expect("pre-build session");
+        let output = cargo_build(app, &held.build_dir, &["--features", feature], false);
+        let stderr = text(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        if i > 1 {
+            assert!(
+                !stderr.contains("Compiling "),
+                "{feature} should stay warm:\n{stderr}"
+            );
+        }
+        if feature == "multi" {
+            for unit in &units {
+                seam::simulate_read(&unit.join("fingerprint/lib-shared"), SystemTime::now());
+            }
+        }
+        let _ = finish_with(&held, store.control(), Some(session), limits());
+        assert!(
+            units.iter().all(|unit| unit.exists()),
+            "{feature} dropped a co-current version"
+        );
         store.release(held, None).unwrap();
     }
     fs::remove_dir_all(root).unwrap();
