@@ -659,7 +659,11 @@ pub(crate) fn lock_registry_for_publication(control: &Path) -> Result<File, Stri
 /// receipt publishes one reference per positively identified member and
 /// upgrades the document to schema 2, which only happens after the caller's
 /// forward fence.
-pub fn note_receipt(control: &Path, receipt: &Receipt) -> Result<(), String> {
+pub fn note_receipt(
+    control: &Path,
+    receipt: &Receipt,
+    old_reservation: Option<&outputs::Reservation>,
+) -> Result<(), String> {
     // One read and one validation: this is exactly the document whose
     // revision the receipt advances and whose rows it publishes into.
     let mut registry = read_registry(control)?.ok_or_else(|| registry_missing(control))?;
@@ -696,7 +700,13 @@ pub fn note_receipt(control: &Path, receipt: &Receipt) -> Result<(), String> {
         row.selected = false;
         row.pending = false;
     }
-    note_reservation(&mut registry, receipt, &receipt_path, checkout_volume_uuid)?;
+    note_reservation(
+        &mut registry,
+        receipt,
+        &receipt_path,
+        checkout_volume_uuid,
+        old_reservation,
+    )?;
     pin_references(control, receipt, &registry)?;
     // A recorded ID is the generation's identity. Backfill missing IDs from
     // Barge's markers once per area, even when many rows share that area.
@@ -883,6 +893,7 @@ fn note_reservation(
     receipt: &Receipt,
     receipt_path: &Path,
     checkout_volume_uuid: Option<String>,
+    old_reservation: Option<&outputs::Reservation>,
 ) -> Result<(), String> {
     let checkout_id = receipt.checkout_id();
     // A reservation is root-level: every member of this checkout shares the
@@ -904,6 +915,11 @@ fn note_reservation(
             continue;
         };
         if Some(id.as_str()) == current_id || row.cancelling.is_some() {
+            continue;
+        }
+        if old_reservation.is_some_and(|old| old.id == id && old.root == row.root) {
+            row.reservation = None;
+            row.pending = false;
             continue;
         }
         // Consumed: the commit (or the prepared transition) now references

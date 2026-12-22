@@ -107,6 +107,7 @@ fn recover_expired(store: &Store, context: &Context) -> Result<(), String> {
     let Some(mut receipt) = context.receipt()?.filter(Receipt::holds_selection) else {
         return Ok(());
     };
+    receipt.check_checkout(&context.workspace)?;
     for expired in &recorded {
         if !receipt
             .links()
@@ -280,6 +281,8 @@ fn bind_for_command_inner(
             keyed_state_matches(None, expected)?;
             return Ok((OutputBinding::unchecked(Outcome::default()), None));
         };
+        receipt.check_checkout(checkout)?;
+        keyed_incarnation_matches(&receipt, expected)?;
         let (outcome, receipt) = bind_ephemeral(&context, receipt, expected)?;
         return Ok((
             OutputBinding {
@@ -323,7 +326,9 @@ fn bind_for_command_inner(
                 None,
             ));
         };
+        receipt.check_checkout(checkout)?;
         keyed_state_matches(Some(&receipt), expected)?;
+        keyed_incarnation_matches(&receipt, expected)?;
         let Some(receipt) = gated_replay(&context, store, own_record, receipt)? else {
             drop(lock);
             if !announced {
@@ -415,6 +420,13 @@ pub(in crate::outputs) fn keyed_state_matches(
 ) -> Result<(), String> {
     let converted = receipt.is_some_and(|receipt| !receipt.selects_nothing());
     keyed_state_refusal(converted, expected)
+}
+
+fn keyed_incarnation_matches(receipt: &Receipt, expected: Option<&Plan>) -> Result<(), String> {
+    if expected.is_some_and(|plan| plan.root_suffix != receipt.root_suffix) {
+        return Err("outputs: the checkout's output root was replaced while this command waited; nothing was built. Run the command again".to_owned());
+    }
+    Ok(())
 }
 
 /// The shipped key mismatch refusal for one already-decided `converted` fact.
@@ -1532,6 +1544,7 @@ pub fn reserve(
     let Some(mut receipt) = context.receipt()? else {
         return Ok(());
     };
+    receipt.check_checkout(checkout)?;
     // Finish any exact cancellation a crash interrupted after its
     // receipt committed.
     crate::prune::finish_dropped_cancels(

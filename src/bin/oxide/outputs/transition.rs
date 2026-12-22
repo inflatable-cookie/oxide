@@ -5,7 +5,7 @@ use super::bind::reservation_matches;
 use super::git::refuse_link_git_exposure_at;
 use super::receipt::{
     link_path, member_destination, read_marker, remember_root, sync_directory, write_receipt,
-    Prepared, Receipt, ReceiptState, Selected,
+    CheckoutDirectory, Prepared, Receipt, ReceiptState, Selected,
 };
 use super::root::{
     binding_for_selected, ensure_member_ancestors, ensure_member_directory, ensure_root_with,
@@ -42,6 +42,7 @@ pub(in crate::outputs) fn desired_selection(
             Ok(registration) => external_spec(&registration, &context.workspace),
             Err(_) => local_spec(&context.workspace),
         }
+        .for_receipt(receipt)
     } else {
         match receipt.selected() {
             Some(selected) => spec_for(selected),
@@ -392,6 +393,9 @@ pub(in crate::outputs) fn finish_commit(
         .at(marker.generation)
         .with_nonce(marker.nonce.clone());
     let mut committed = receipt.clone();
+    if committed.checkout_directory.is_none() {
+        committed.checkout_directory = CheckoutDirectory::observe(&context.workspace);
+    }
     committed.state = ReceiptState::Committed;
     committed.generation = prepared.generation;
     let placement = committed

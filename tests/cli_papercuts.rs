@@ -59,6 +59,9 @@ mod scratch_concurrent;
 #[path = "cli_papercuts/cargo_cache_lock.rs"]
 mod cargo_cache_lock;
 
+#[path = "cli_papercuts/recreated_checkout.rs"]
+mod recreated_checkout;
+
 use serde_json::{json, Value};
 use sha2::Digest;
 use std::fs;

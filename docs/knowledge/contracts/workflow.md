@@ -1617,7 +1617,8 @@ compile. Every other command (`test --no-run`, `bench`, `build --all-targets`,
 - **Roots and marker.** A root is `<mount>/<outputs_dir>/<project>-<checkout id>/`
   on the registered volume (`outputs_dir` is `oxide-outputs` unless the
   registration names a nested directory such as `builds/oxide/outputs`), or the local fallback
-  `<checkout>/.oxide-outputs/local/`. Each root carries `.oxide-output.json` (the
+  `<checkout>/.oxide-outputs/local/`. When a checkout path is reused, its new
+  roots have a random suffix on either volume. Each root carries `.oxide-output.json` (the
   checkout, its id, the project label, the kind, the volume UUID and the creation
   generation). A link is owned only when it points at a real directory with this
   checkout's marker. A foreign link is never followed, adopted, swapped or cleaned
@@ -1677,8 +1678,35 @@ compile. Every other command (`test --no-run`, `bench`, `build --all-targets`,
   that real directory recreated, and its member links republished into the same
   root. Only the receipt's generation advances. A file or link named `target`
   refuses.
+- **Recreated checkout.** The receipt records the workspace directory's inode
+  and creation time. Ordinary edits, Git operations inside the directory and
+  deleting `target` preserve that evidence. Creation time distinguishes an
+  inode reused by the filesystem, and the inode distinguishes directories
+  born in the same clock tick. This also works without Git metadata. A move
+  away and back can preserve the same directory. A move to a different
+  canonical path uses that path's receipt. A backup restored into a new
+  directory normally has different evidence. A restore in place or a
+  snapshot that reproduces both facts can retain the old identity.
+- When both observations are available and differ, Oxide retires the previous
+  selection under the checkout barrier and binding lock before it keys a
+  slot. Its old roots stay intact and eligible for ordinary pruning. A missing
+  target can receive new owned links on the selected permanent drive, or in
+  a new local fallback root if the previous selection was local and Git
+  ignores the new root. The first-link Git checks still apply. If automatic
+  conversion is ineligible or interrupted before linking, the replacement
+  can build with a real target. Explicit `oxide outputs adopt` can select a
+  fresh owned root. A restored link at a recorded placement or a non-directory
+  `target` must be removed before the replacement can proceed.
+- An older receipt without directory evidence, or an observation without
+  usable inode and creation time, retains the path-based behaviour. The next
+  committed link transition can record the current directory when the
+  receipt lacked evidence. Until then a missing target can still reattach to
+  the old root. Unknown writer custody still refuses all replacement.
 - **Slot keys.** The destination is part of the slot key. A linked member and a
   real member never share a slot. Relinking to the same root keeps the key.
+  The first build for a replacement owned root keys directly for that root.
+  It needs a new slot because artifacts from the previous slot can refer to
+  the previous output root. Later builds can reuse the replacement's slot.
 - **Limits per command.** At most eight members per command and 32 per receipt. A
   non-empty real member directory is used locally, with a notice. An empty real
   member converts only under an explicit `adopt`.

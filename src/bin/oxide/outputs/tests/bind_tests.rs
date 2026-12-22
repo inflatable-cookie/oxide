@@ -48,6 +48,7 @@ fn a_dangling_member_link_never_transitions_automatically() {
     receipt.place_member("debug").selected = Some(external.clone());
     let plan = Plan {
         whole_target: false,
+        root_suffix: None,
         members: vec![PlannedMember {
             member: "debug".to_owned(),
             selected: Some(external.clone()),
@@ -95,6 +96,7 @@ fn a_profile_fallback_slot_refuses_a_live_external_member_before_cargo() {
     receipt.place_member("debug").selected = Some(external.clone());
     let plan = Plan {
         whole_target: false,
+        root_suffix: None,
         members: vec![PlannedMember {
             member: "debug".to_owned(),
             selected: Some(external.clone()),
@@ -177,6 +179,7 @@ fn a_local_plan_never_relinks_a_committed_external_member() {
     };
     let plan = Plan {
         whole_target: false,
+        root_suffix: None,
         members: vec![PlannedMember {
             member: "debug".to_owned(),
             selected: Some(local.clone()),
@@ -1074,6 +1077,7 @@ fn profile_slot_keys_use_the_outputs_3_namespace_only() {
         .with_nonce(Some("88888888888888888888888888888888".to_owned()));
     let profile = Plan {
         whole_target: false,
+        root_suffix: None,
         members: vec![
             PlannedMember {
                 member: "debug".to_owned(),
@@ -1103,6 +1107,7 @@ fn profile_slot_keys_use_the_outputs_3_namespace_only() {
     // suffix or extra token.
     let legacy = Plan {
         whole_target: true,
+        root_suffix: None,
         members: vec![PlannedMember {
             member: MEMBER.to_owned(),
             selected: Some(selected.clone()),

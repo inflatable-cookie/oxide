@@ -31,6 +31,7 @@ pub(crate) struct PlannedMember {
 pub struct Plan {
     pub(crate) whole_target: bool,
     pub(crate) members: Vec<PlannedMember>,
+    pub(crate) root_suffix: Option<String>,
 }
 
 impl Plan {
@@ -60,6 +61,7 @@ pub fn planned_destination(
     let Some(receipt) = context.receipt()? else {
         return Ok(None);
     };
+    receipt.check_checkout(checkout)?;
     // A detached profile checkout owns no destination at all: its command runs
     // locally through real directories, exactly as an unconverted checkout
     // does. Planning the receipt's (unselected) members as owned placements is
@@ -76,6 +78,7 @@ pub fn planned_destination(
             };
             Ok(Some(Plan {
                 whole_target: true,
+                root_suffix: receipt.root_suffix.clone(),
                 members: vec![PlannedMember {
                     member: MEMBER.to_owned(),
                     selected: Some(selected),
@@ -124,6 +127,7 @@ pub fn planned_destination(
             }
             Ok(Some(Plan {
                 whole_target: false,
+                root_suffix: receipt.root_suffix.clone(),
                 members,
             }))
         }

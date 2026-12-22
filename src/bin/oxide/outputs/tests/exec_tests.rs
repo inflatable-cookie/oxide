@@ -121,6 +121,7 @@ fn a_detached_profile_receipt_plans_no_destination_and_binds_locally() {
     // than running through a link the receipt no longer selects.
     let stale = Plan {
         whole_target: false,
+        root_suffix: None,
         members: vec![PlannedMember {
             member: "debug".to_owned(),
             selected: None,
@@ -809,6 +810,7 @@ fn the_tool_directory_notice_applies_only_to_a_derived_profile_plan() {
     let selected = fixture.local().selected(1);
     let owned = Plan {
         whole_target: false,
+        root_suffix: None,
         members: vec![PlannedMember {
             member: "debug".to_owned(),
             selected: Some(selected),
@@ -816,6 +818,7 @@ fn the_tool_directory_notice_applies_only_to_a_derived_profile_plan() {
     };
     let real = Plan {
         whole_target: false,
+        root_suffix: None,
         members: vec![PlannedMember {
             member: "release".to_owned(),
             selected: None,
@@ -823,6 +826,7 @@ fn the_tool_directory_notice_applies_only_to_a_derived_profile_plan() {
     };
     let whole = Plan {
         whole_target: true,
+        root_suffix: None,
         members: vec![PlannedMember {
             member: MEMBER.to_owned(),
             selected: Some(fixture.local().selected(1)),
@@ -830,6 +834,7 @@ fn the_tool_directory_notice_applies_only_to_a_derived_profile_plan() {
     };
     let empty = Plan {
         whole_target: false,
+        root_suffix: None,
         members: Vec::new(),
     };
     // The profile layout, owned or receipt-recorded real.

@@ -409,6 +409,7 @@ fn full_registry_compacts_and_allows_new_reservations() {
         &receipt,
         &outputs::receipt_path_public(fixture.control(), &marker.checkout_id),
         None,
+        None,
     )
     .unwrap();
     assert_eq!(compacted.rows.len(), 1);
