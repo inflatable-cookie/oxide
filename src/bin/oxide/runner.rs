@@ -580,6 +580,9 @@ impl ProgramCustody<'_> {
                 self.prune_session,
                 prune_successful,
             );
+            // Records of slots the pool's own capacity eviction removed.
+            let _ =
+                crate::unit_records::sweep_removed_slots(&self.store.pool, self.store.control());
         });
         if status.is_some() {
             self.store.release_finished(self.held, self.origin)

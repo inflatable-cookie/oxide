@@ -459,6 +459,7 @@ impl Store {
                     .map_err(|error| lease_error("cannot delete a lost slot", &error))?;
                 crate::summary::eprint_note(&idle_slot_evicted_message(&slot.slot_id, &reported));
             }
+            self.remove_unit_records(&slot.slot_id);
         }
         Ok(true)
     }

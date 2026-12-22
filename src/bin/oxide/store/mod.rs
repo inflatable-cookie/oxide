@@ -54,6 +54,8 @@ mod slots_tests;
 mod sync_tests;
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod unit_records_tests;
 
 pub(crate) use oxide_storage::lease::control::*;
 
@@ -776,6 +778,11 @@ impl Store {
                 .iter()
                 .any(|record| record.checkout.as_deref() == Some(checkout) && record.active())
         }))
+    }
+
+    /// Remove the stale-unit records of a slot this store just retired.
+    fn remove_unit_records(&self, slot_id: &str) {
+        crate::unit_records::remove_slot_records(&self.control, slot_id);
     }
 
     fn remove_record_files(&self, id: u64) {

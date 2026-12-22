@@ -96,6 +96,7 @@ pub(super) fn snapshot_of(
         cap_bytes: config.cap_bytes,
         payload,
         volume,
+        next_slot: ledger.next_slot,
         recorded_slots,
         unrecorded_slots: ledger.slots.len() - recorded_slots,
         recorded_total: (recorded_slots > 0).then_some(total),

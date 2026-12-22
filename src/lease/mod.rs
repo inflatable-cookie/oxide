@@ -595,6 +595,11 @@ pub struct PassiveSnapshot {
     pub payload: PathBuf,
     /// The recorded volume binding of an `apfs-volume-v1` pool.
     pub volume: Option<RecordedVolume>,
+    /// The ID the ledger gives the next slot. Slot IDs are allocated in
+    /// order from here and never reused, so a slot ID below this value that
+    /// no ledger row holds belongs to a slot that was removed, and a slot
+    /// created after this snapshot has an ID at or above it.
+    pub next_slot: u64,
     /// Ledger membership in ledger order.
     pub slots: Vec<LedgerSlot>,
     /// Slots recorded `Evicting`, in ledger order: a deletion is pending

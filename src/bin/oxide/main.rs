@@ -63,6 +63,7 @@ mod summary;
 #[path = "../../test_fixture.rs"]
 mod test_fixture;
 mod test_temp;
+mod unit_records;
 mod version;
 mod watchdog;
 mod wrapper;

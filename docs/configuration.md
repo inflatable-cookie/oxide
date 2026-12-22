@@ -47,7 +47,7 @@ An explicit pool path that does not exist is refused rather than created silentl
 
 ## Size budget
 
-The pool has a soft budget, 100 GB by default. Set it with `[pool] budget`, or for one session with `OXIDE_POOL_CAP`. Sizes are whole bytes, or whole decimal or binary units (`KB`, `MB`, `GB`, `TB`, `KiB`, `MiB`, `GiB`, `TiB`) from 1 MiB to 16 TiB.
+The internal pool has a soft budget, 100 GB by default. Set it with `[pool] budget`, or for one session with `OXIDE_POOL_CAP`. The budget applies only to the internal pool, including when it is the fallback for an absent drive. A [removable drive's](#removable-drives) pool is bound by the `--cap` recorded when the drive was registered, and `[pool] budget` does not change it. `oxide status` prints the limit that applies to the selected pool, and labels the config budget as the internal pool's. Sizes are whole bytes, or whole decimal or binary units (`KB`, `MB`, `GB`, `TB`, `KiB`, `MiB`, `GiB`, `TiB`) from 1 MiB to 16 TiB.
 
 The budget is not a quota. When a build needs room, Oxide evicts whole idle slots until the pool is under budget. If only slots that are in use remain, the build waits. A running build may go over the budget.
 
@@ -68,7 +68,7 @@ Commands beyond the limit wait in first-in, first-out order. `oxide status` list
 
 In `auto` mode, Oxide uses Kache on `PATH` for leased Cargo commands when it can establish an isolated store and daemon. Set `[compiler_cache] mode = "off"` or `OXIDE_COMPILER_CACHE=off` to disable it. `OXIDE_COMPILER_CACHE=auto` overrides the file. [Barge in-slot commands](knowledge/contracts/workflow.md#barge-in-slot-execution) also use isolated Kache when `kache` is on `PATH` and `BARGE_SHARED_CACHE_DIR` names an existing directory; inherited wrapper or Kache settings can disable setup.
 
-For local leases, Oxide keeps its private Kache store beside the selected pool's payload, on the same volume, and uses a private runtime and local-only config. An owner-only wrapper restores the isolated settings after Cargo applies its configuration and disables Kache target-directory maintenance. Existing Kache settings are not imported. If a Kache config, host config, socket, runtime or store environment variable is set, a host config exists, or private setup cannot be verified, Oxide bypasses Kache and reports why. `oxide status` shows the cache decision. `OXIDE_ALLOW_RUSTC_WRAPPER=1` instead keeps the inherited wrapper as an unqualified opt-in.
+For local leases, Oxide keeps its private Kache store beside the selected pool's payload, on the same volume, and uses a private runtime and local-only config. An owner-only wrapper restores the isolated settings after Cargo applies its configuration and disables Kache target-directory maintenance. Existing Kache settings are not imported. If a Kache config, host config, socket, runtime or store environment variable is set, a host config exists, or private setup cannot be verified, Oxide bypasses Kache and reports why. `oxide status` shows the cache decision and the store's size limit. Oxide sets no size for this store, so Kache's default applies: 5% of the volume, between 5 GiB and 100 GiB. Disk use can stay above it, because a file shared with a slot frees nothing when Kache evicts it. Status states the limit without scanning the store. `OXIDE_ALLOW_RUSTC_WRAPPER=1` instead keeps the inherited wrapper as an unqualified opt-in.
 
 ## Environment variables
 

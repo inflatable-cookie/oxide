@@ -2335,6 +2335,8 @@ impl Store {
         )?;
         if let Some((record, slot_id)) = retired {
             eprintln!("oxide: evicted idle slot {slot_id} (project slot cap {PROJECT_SLOT_CAP})");
+            // The slot is gone from the ledger whatever happened to its record.
+            self.remove_unit_records(slot_id);
             if victim_removed {
                 self.remove_record_files(record);
             }

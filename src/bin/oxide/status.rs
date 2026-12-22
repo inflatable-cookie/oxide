@@ -86,11 +86,17 @@ pub(crate) fn run(args: &[OsString]) -> Result<u8, String> {
     if policy != wrapper::Policy::Keep {
         match wrapper::kache_candidate(settings.compiler_cache, &pool) {
             Ok(kache) => match kache.inspect() {
-                Ok(()) => println!(
-                    "compiler cache: kache ({}, store {})",
-                    kache.program.display(),
-                    kache.cache.display()
-                ),
+                Ok(()) => {
+                    println!(
+                        "compiler cache: kache ({}, store {})",
+                        kache.program.display(),
+                        kache.cache.display()
+                    );
+                    println!(
+                        "  store size limit: {}; files shared with slots free nothing when evicted, so disk use can stay above it",
+                        kache.limit_text()
+                    );
+                }
                 Err(reason) => println!("compiler cache: disabled ({reason})"),
             },
             Err(reason) => println!("compiler cache: {reason}"),
@@ -109,6 +115,7 @@ pub(crate) fn run(args: &[OsString]) -> Result<u8, String> {
             control = Some(store.control().to_path_buf());
             print_pools(
                 &store,
+                &settings,
                 mode,
                 &mut budget,
                 removable
@@ -217,6 +224,7 @@ fn print_checkout(control: Option<PathBuf>, mode: StatusMode, budget: &mut Measu
 /// payload and every slot once, under one cumulative budget.
 fn print_pools(
     internal: &Store,
+    settings: &config::Settings,
     mode: StatusMode,
     budget: &mut MeasureBudget,
     removable: Option<&removable::RemovableStatus>,
@@ -232,6 +240,16 @@ fn print_pools(
         .and_then(|status| status.recorded.as_ref().err())
         .map(String::as_str);
     println!("{}", selection_line(removable, reason, measured));
+    println!(
+        "{}",
+        limit_line(
+            &internal_budget(settings),
+            removable,
+            removable_report.as_ref().map(|report| report.cap_bytes),
+            reason,
+            measured
+        )
+    );
     let removable_use = match (removable, &removable_report) {
         (None, _) => None,
         (Some(_), Some(report)) => Some(Ok(report.last_use.clone())),
@@ -374,6 +392,47 @@ fn selection_line(
         format!(
             "recorded selection: removable pool, but no volume is present at {mount}; the next build uses the internal pool until it returns"
         )
+    }
+}
+
+/// The internal pool's soft budget and where the setting came from.
+fn internal_budget(settings: &config::Settings) -> String {
+    format!(
+        "internal pool soft budget {} MB (from {})",
+        settings.budget / 1_000_000,
+        settings.budget_source.describe()
+    )
+}
+
+/// The storage limit of the pool the next build uses. The config budget bounds
+/// the internal pool only; a removable pool is bound by the cap it recorded
+/// when it was registered.
+fn limit_line(
+    internal: &str,
+    removable: Option<&removable::RemovableStatus>,
+    removable_cap: Option<u64>,
+    reason: Option<&str>,
+    measured: bool,
+) -> String {
+    let Some(status) = removable else {
+        return format!("limit for the selected pool: {internal}");
+    };
+    let selected = if measured {
+        reason.is_none()
+    } else {
+        status.present
+    };
+    if !selected {
+        return format!(
+            "limit for the selected pool: {internal}; the removable pool's own recorded cap applies when it is used"
+        );
+    }
+    match removable_cap {
+        Some(cap) => format!(
+            "limit for the selected pool: removable pool admission cap {} MiB, recorded at registration (the config budget does not apply to it)",
+            cap / MIB
+        ),
+        None => "limit for the selected pool: removable pool admission cap, recorded at registration (not read; the config budget does not apply to it)".to_owned(),
     }
 }
 
@@ -921,9 +980,8 @@ fn print_settings(settings: &config::Settings, scratch: &Result<Option<String>, 
         ),
     }
     println!(
-        "  soft budget {} MB (from {})",
-        settings.budget / 1_000_000,
-        settings.budget_source.describe()
+        "  {}; a removable pool uses the cap recorded when it was registered",
+        internal_budget(settings)
     );
     println!(
         "host-wide active-build limit: {} (from {})",
@@ -1058,6 +1116,55 @@ mod tests {
             .starts_with("recorded selection: removable pool (volume present at /Volumes/Drive"));
         assert!(selection_line(Some(&absent), Some("not used"), false)
             .contains("no volume is present at /Volumes/Drive"));
+    }
+
+    const INTERNAL_BUDGET: &str = "internal pool soft budget 100000 MB (from config file)";
+
+    /// The config budget is the internal pool's; a selected removable pool
+    /// is bound by its recorded cap, and the internal pool as a fallback or
+    /// on its own by the budget.
+    #[test]
+    fn the_limit_line_names_the_pool_it_applies_to() {
+        assert_eq!(
+            limit_line(INTERNAL_BUDGET, None, None, None, false),
+            format!("limit for the selected pool: {INTERNAL_BUDGET}")
+        );
+        let present = removable_status(Err("not used".to_owned()), true);
+        let recorded_cap = 715_255 * MIB;
+        let removable_selected = limit_line(
+            INTERNAL_BUDGET,
+            Some(&present),
+            Some(recorded_cap),
+            None,
+            false,
+        );
+        assert!(
+            removable_selected.contains("removable pool admission cap 715255 MiB"),
+            "{removable_selected}"
+        );
+        assert!(removable_selected.contains("config budget does not apply"));
+        assert!(
+            !removable_selected.contains("100000 MB"),
+            "{removable_selected}"
+        );
+        // A measured status that fell back to the internal pool.
+        let fallback = limit_line(
+            INTERNAL_BUDGET,
+            Some(&present),
+            Some(recorded_cap),
+            Some("below reserve"),
+            true,
+        );
+        assert!(fallback.contains(INTERNAL_BUDGET), "{fallback}");
+        assert!(!fallback.contains("715255"), "{fallback}");
+        // A recorded status with no volume present also uses the internal pool.
+        let absent = removable_status(Err("recorded pool unreadable".to_owned()), false);
+        let away = limit_line(INTERNAL_BUDGET, Some(&absent), None, None, false);
+        assert!(away.contains(INTERNAL_BUDGET), "{away}");
+        // A selected removable pool whose cap could not be read says so.
+        let unread = limit_line(INTERNAL_BUDGET, Some(&present), None, None, true);
+        assert!(unread.contains("not read"), "{unread}");
+        assert!(!unread.contains("100000 MB"), "{unread}");
     }
 
     fn view(slot_id: &str, dir: Option<&str>, checkout: &str) -> store::SlotView {

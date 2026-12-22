@@ -80,6 +80,9 @@ pub struct Kache {
 }
 
 const BARGE_KACHE_MAX_SIZE: &str = "12GiB";
+/// What Kache limits its store to when Oxide passes no size (`KACHE_MAX_SIZE`
+/// unset): Kache's own default, not an Oxide setting.
+const KACHE_DEFAULT_LIMIT: &str = "Kache's default of 5% of the volume holding the store, between 5 GiB and 100 GiB (Oxide sets no size)";
 /// Keep Unix-domain socket paths below the supported 100-byte limit.
 const KACHE_SOCKET_PATH_LIMIT: usize = 100;
 /// Included in the runtime directory key so an upgrade moves off a pre-fix
@@ -386,6 +389,15 @@ fn check_host_config(path: &Path) -> Result<(), String> {
 }
 
 impl Kache {
+    /// The store's size limit and where it comes from, for `status`. Reads
+    /// no store, runs no `kache` command and scans nothing.
+    pub fn limit_text(&self) -> String {
+        self.max_size.map_or_else(
+            || KACHE_DEFAULT_LIMIT.to_owned(),
+            |size| format!("{size} (set by Oxide)"),
+        )
+    }
+
     fn config_text(&self) -> Result<String, String> {
         let path = |p: &Path| -> Result<String, String> {
             let s = p.to_str().ok_or("Kache paths must be UTF-8")?;
