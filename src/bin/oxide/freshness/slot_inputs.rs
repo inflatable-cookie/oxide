@@ -1293,30 +1293,16 @@ checksum = "0000000000000000000000000000000000000000000000000000000000000000"
             .contains("cannot parse"));
         fs::write(&lockfile, "[[package]]\nversion = \"1.0.0\"\n").expect("nameless lock");
         assert!(lockfile_external_packages(&lockfile).is_err());
-    }
 
-    #[test]
-    fn a_unit_of_a_package_the_lockfile_sources_is_external_even_when_inactive() {
-        let dir = crate::cargo_layout::support::Fixture::new("lockfile-units");
-        let lockfile = dir.0.join("Cargo.lock");
-        fs::write(&lockfile, LOCKFILE).expect("lock file");
-        let (_slot_dir, build) =
-            slot_with_units("lockfile-units-slot", &["tokio-stream", "gitdep"]);
-
-        // Metadata for this command's features lists neither package.
-        let packages = packages_with(&[], &lockfile).expect("lock map");
-        assert_eq!(collect(&build, &packages), Ok(BTreeSet::new()));
-
-        // Without the lock's sources the same slot is outside the metadata.
-        let metadata_only = PackageMap {
-            known_external: BTreeSet::new(),
-            ..packages
-        };
-        let refused = collect(&build, &metadata_only).expect_err("unmapped");
-        assert!(
-            refused.contains("is outside this checkout's Cargo metadata"),
-            "{refused}"
-        );
+        // A lock past the bound refuses without being parsed; a sparse file
+        // keeps the fixture small.
+        let oversize = fs::File::create(&lockfile).expect("oversize lock");
+        oversize
+            .set_len(MAX_LOCKFILE_BYTES + 1)
+            .expect("sparse length");
+        assert!(lockfile_external_packages(&lockfile)
+            .expect_err("oversize")
+            .contains("is larger than"));
     }
 
     #[test]

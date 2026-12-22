@@ -1175,7 +1175,7 @@ recorded origin differs from the current checkout:
    dependency, or of a package the lock does not list, still refuses (`slot unit
    for package <name> is outside this checkout's Cargo metadata`). A name that is
    both local and external still refuses as ambiguous, and so does a lock that
-   cannot be read, parsed or fits within 16 MiB. Any metadata
+   cannot be read or parsed, or is larger than 16 MiB. Any metadata
    failure, oversize output, a local manifest Git cannot see, two packages in
    one directory or sharing a name, or unreadable/corrupt/unmapped/checksum-mode
    slot inputs refuses sharing before touching any file, and the command tries
