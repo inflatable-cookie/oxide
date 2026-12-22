@@ -1,5 +1,6 @@
 //! Leased Cargo/`exec` invocation lifecycle, slot custody and summary reporting.
 
+use crate::cache_wait::CacheWait;
 use crate::cli::{Invocation, Profile};
 use crate::freshness::{Gate, Refusal};
 use crate::identity::{RunPick, SlotKey};
@@ -1553,6 +1554,7 @@ fn execute_primary_group<'session>(
             group.id,
             cargo_lock::package_cache(&home),
             "this command's Cargo",
+            Duration::ZERO,
         )
     });
     // The execution window arms once here, at the observed start. A start
@@ -2444,6 +2446,9 @@ struct LeaseGrants {
     share: bool,
     excluded_shared: std::collections::BTreeSet<u64>,
     reserved: Option<Arc<store::HostPermit>>,
+    /// The wait for Cargo's package-cache lock, before leasing and in the
+    /// freshness probe together.
+    cache_wait: CacheWait,
 }
 
 impl LeaseGrants {
@@ -2456,12 +2461,45 @@ impl LeaseGrants {
             share: true,
             excluded_shared: std::collections::BTreeSet::new(),
             reserved: None,
+            cache_wait: CacheWait::new(budget::admission_deadline()),
         }
     }
 
     fn taken(&mut self) {
         self.remaining -= 1;
     }
+
+    /// The last grant was given back unrefused, so it does not count. The
+    /// cache wait bounds how often this happens.
+    fn returned(&mut self) {
+        self.remaining += 1;
+    }
+
+    /// End the command with the package-cache lock report. No slot is held.
+    fn cache_lock_stop<T>(&self, report: String) -> Result<Result<T, Stop>, String> {
+        if self.cache_wait.has_deadline() {
+            summary::eprint_error(&report);
+            return Ok(Err(Stop::Admission));
+        }
+        Err(report)
+    }
+}
+
+/// Give back a slot whose Cargo never started, with its record unchanged. One
+/// that holds another checkout's build (`foreign`) stays that checkout's.
+fn give_back(
+    store: &store::Store,
+    mut held: store::Lease,
+    foreign: Option<PathBuf>,
+) -> Result<(), String> {
+    if held.shared_from.is_none() {
+        held.shared_from = foreign;
+    }
+    if held.shared_from.is_some() {
+        return store.unshare(held);
+    }
+    let origin = held.prior.unchanged();
+    store.release(held, origin).map(drop)
 }
 
 fn lease_with_gate(
@@ -2478,20 +2516,17 @@ fn lease_with_gate(
         // process holds Cargo's package-cache lock exclusively (oxide#521).
         if let Ok(home) = crate::cargo_home::resolve() {
             let lock = cargo_lock::package_cache(&home);
-            let admission_deadline = budget::admission_deadline();
-            let deadline = admission_deadline
-                .unwrap_or_else(|| Instant::now() + budget::UNBUDGETED_LOCK_BOUND);
-            match cargo_lock::wait_before_lease(&lock, deadline, process::received_signal) {
+            match cargo_lock::wait_before_lease(
+                &lock,
+                &mut grants.cache_wait,
+                process::received_signal,
+            ) {
                 cargo_lock::PreLeaseOutcome::Clear => {}
                 cargo_lock::PreLeaseOutcome::Interrupted(signal) => {
                     return Ok(Err(Stop::Signal(signal)));
                 }
                 cargo_lock::PreLeaseOutcome::TimedOut(report) => {
-                    if admission_deadline.is_some() {
-                        summary::eprint_error(&report);
-                        return Ok(Err(Stop::Admission));
-                    }
-                    return Err(report);
+                    return grants.cache_lock_stop(report);
                 }
             }
         }
@@ -2523,6 +2558,7 @@ fn lease_with_gate(
                 &held.build_dir,
                 &held.prior,
                 request.resolution,
+                &mut grants.cache_wait,
             )
         });
         // Taken just now, or left on this checkout's record by a command
@@ -2550,30 +2586,20 @@ fn lease_with_gate(
             // Another process holds Cargo's package-cache lock, and every slot
             // sharing this Cargo home waits on it: report the lock and end the
             // command instead of trying the next slot.
-            Err(Refusal::CacheLock(message)) => {
-                if held.shared_from.is_none() && foreign.is_some() {
-                    held.shared_from = foreign;
-                }
-                if held.shared_from.is_some() {
-                    request.store.unshare(held)?;
-                } else {
-                    let origin = held.prior.unchanged();
-                    request.store.release(held, origin)?;
-                }
-                return Err(message);
+            Err(Refusal::CacheLock(report)) => {
+                give_back(request.store, held, foreign)?;
+                return grants.cache_lock_stop(report);
+            }
+            // The probe waits behind a long holder: let other commands use
+            // the slot, and wait for the lock before the next lease.
+            Err(Refusal::ReturnSlot) => {
+                give_back(request.store, held, foreign)?;
+                grants.returned();
+                continue;
             }
             Err(Refusal::Lock { code, message }) => {
                 eprint!("{message}");
-                if held.shared_from.is_none() && foreign.is_some() {
-                    held.shared_from = foreign;
-                }
-                // Metadata runs only for another checkout's slot.
-                if held.shared_from.is_some() {
-                    request.store.unshare(held)?;
-                } else {
-                    let origin = held.prior.unchanged();
-                    request.store.release(held, origin)?;
-                }
+                give_back(request.store, held, foreign)?;
                 return Ok(Err(Stop::Cargo(code)));
             }
         };
