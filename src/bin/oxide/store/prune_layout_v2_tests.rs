@@ -12,8 +12,10 @@ use crate::cargo_layout::support::{cargo_1_100, toolchain_installed, TOOLCHAIN};
 use crate::cargo_prune::{finish_with, prepare_with, seam, Limits};
 use crate::identity::SlotKey;
 use std::ffi::CString;
+use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -103,6 +105,30 @@ fn backdate_tree(path: &Path, atime: SystemTime, mtime: SystemTime) {
         }
     }
     set_times(path, atime, mtime);
+}
+
+fn list_unit_entries(root: &Path, dir: &Path, listing: &mut String) {
+    let mut paths: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    paths.sort();
+    for path in paths {
+        let meta = fs::symlink_metadata(&path).unwrap();
+        let mtime = meta.modified().unwrap();
+        let atime = meta.accessed().unwrap();
+        let observed_atime = seam::read_at(meta.dev(), meta.ino(), mtime).unwrap_or(atime);
+        writeln!(
+            listing,
+            "  {} mode={:#o} mtime={mtime:?} atime={atime:?} observed_atime={observed_atime:?}",
+            path.strip_prefix(root).unwrap().display(),
+            meta.mode(),
+        )
+        .unwrap();
+        if meta.is_dir() {
+            list_unit_entries(root, &path, listing);
+        }
+    }
 }
 
 fn probe_unit_dirs(build_dir: &Path) -> Vec<PathBuf> {
@@ -448,8 +474,30 @@ fn real_cargo_releases_trim_worktree_generations_and_keep_feature_selections_war
         seam::simulate_read(&primary, SystemTime::now());
     }
     let report = finish_with(&held, store.control(), Some(session), limits());
+    let survivors: Vec<_> = generations[..2]
+        .iter()
+        .flatten()
+        .filter(|unit| unit.exists())
+        .collect();
+    if !survivors.is_empty() {
+        let mut listing = String::new();
+        for unit in survivors {
+            writeln!(
+                listing,
+                "{}",
+                unit.strip_prefix(&held.build_dir).unwrap().display()
+            )
+            .unwrap();
+            list_unit_entries(unit, unit, &mut listing);
+        }
+        let record = store
+            .control()
+            .join("units")
+            .join(format!("{}.json", held.slot_id));
+        let record = fs::read_to_string(record).unwrap_or_else(|error| error.to_string());
+        panic!("superseded units survived {report:?}:\n{listing}\nActivity: {record}");
+    }
     assert!(report.pruned_units >= 8, "{report:?}");
-    assert!(generations[..2].iter().flatten().all(|unit| !unit.exists()));
     assert!(generations[2..].iter().flatten().all(|unit| unit.exists()));
     store.release(held, None).unwrap();
 

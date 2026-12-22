@@ -2044,7 +2044,7 @@ pub(crate) mod seam {
     }
 
     /// The atime a scoped read returns for an inode whose mtime is `mtime`.
-    pub(super) fn read_at(dev: u64, ino: u64, mtime: SystemTime) -> Option<SystemTime> {
+    pub(crate) fn read_at(dev: u64, ino: u64, mtime: SystemTime) -> Option<SystemTime> {
         STATE.with(|state| {
             let state = state.borrow();
             if !state.active {

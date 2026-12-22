@@ -476,7 +476,7 @@ outside = { path = "../outside" }
     let mut slot_build = None;
     let mut first_generation = Vec::new();
     let mut current = PathBuf::new();
-    for i in 0..7 {
+    for i in 0..20 {
         let worktree = root.join(format!("worktree-{i}"));
         git(&["worktree", "add", "--detach", worktree.to_str().unwrap()]);
         current = worktree.join("app");
@@ -493,21 +493,21 @@ outside = { path = "../outside" }
             assert_eq!(first_generation.len(), 2);
             slot_build = Some(slot);
         }
+        // A bounded release may miss a build's cohort. Switch again so later
+        // releases can observe fresh generations as well as revisit old ones.
+        if i >= 6
+            && first_generation.iter().all(|unit| !unit.exists())
+            && ["probe", "outside"]
+                .into_iter()
+                .all(|package| package_units(slot_build.as_ref().unwrap(), package).len() == 2)
+        {
+            break;
+        }
     }
     let stderr = build(&current);
     assert!(!stderr.contains("Compiling "), "{stderr}");
     let slot = find_slot_build_dir(&pool);
     assert_eq!(Some(&slot), slot_build.as_ref());
-    if ["probe", "outside"]
-        .into_iter()
-        .any(|package| package_units(&slot, package).len() > 2)
-    {
-        // A fast host can finish the last few releases within the pruner's
-        // one-second current-use guard. Let those timestamps clear the guard.
-        std::thread::sleep(Duration::from_secs(1));
-        let stderr = build(&current);
-        assert!(!stderr.contains("Compiling "), "{stderr}");
-    }
     for package in ["probe", "outside"] {
         let remaining = package_units(&slot, package);
         assert_eq!(remaining.len(), 2, "{package}: {remaining:?}");
