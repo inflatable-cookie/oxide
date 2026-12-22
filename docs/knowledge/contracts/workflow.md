@@ -1359,6 +1359,52 @@ taking the pool or admission lock for release:
   starts from ID 1.
   `oxide status` never deletes them.
 
+### Kache incremental graph ownership
+
+Kache 2.5.0 keeps private rustc graphs under
+`<profile>/incremental.kache-auto/v2/<unit-key>/rustc/`. A compiler lease
+takes a nonblocking exclusive `File::try_lock` on the unit's `unit.lock` and
+keeps it through compiler completion and state publication. Kache's graph
+cleanup retains the directory and lock inode so a process that already opened
+the file cannot lock a different inode from a later compiler. A completed
+compile replaces or removes `state.json`, updating the unit directory mtime.
+Kache's own age check uses the later of that mtime and `last_used_secs` in
+schema 1 `state.json`. An immediate lease can leave a graph without a state
+file. [Kache incremental policy and cleanup](https://github.com/kunobi-ninja/kache/tree/5a78a0c58fe395f2baed1a1aab9601f745b1bd1c/src/incremental_policy).
+
+Kache can also import a graph from another worktree. It opens the donor's
+existing `unit.lock` and takes the same nonblocking exclusive lock before it
+reads the seed marker or graph. It holds the lock through the copy or
+copy-on-write clone and publication of the receiver's private copy. The import
+does not update the donor's age record. This is distinct from seeding Cargo
+target files, which Oxide disables with `KACHE_SEED_NEW_TARGETS=0`.
+[Kache worktree seed importer](https://github.com/kunobi-ninja/kache/blob/5a78a0c58fe395f2baed1a1aab9601f745b1bd1c/src/incremental_policy/worktree_seed.rs#L360-L449).
+
+Oxide trims recognized graphs after a clean, closed Cargo build in a reused
+slot whose exclusive Barge hold it still owns. It checks the managed wrapper's
+release before Cargo and trims only the layout above on a verified local
+filesystem that enforces ownership. Direct Barge in-slot execution has
+path variables and leaves graph ownership with its outer runner. Oxide's Kache
+target maintenance settings stay disabled.
+
+The idle window is four hours. A Farmyard slot sampled on 2026-12-22 held 838
+graphs, of which only 17 had been written within that window. A candidate's
+unit mtime and recorded last use must both precede the idle cutoff and the
+current build. Oxide checks them under the existing `unit.lock`. A busy lock
+keeps the graph, including while another slot imports it. Unknown unit layouts,
+in-flight or unrecognized state, symlinks, foreign owners and other-device entries
+are retained.
+
+Oxide removes the seed marker and detaches the verified graph under the lock,
+then waits within the closeout budget for the rename to sync before unlinking
+its contents. It leaves the unit directory, lock inode and policy state in
+place. A later bounded pass can finish removing a detached graph after an
+interrupted unlink. Kache gets up to
+150 ms, 12,500 inspected entries and 64 graph removal attempts from the Cargo
+closeout's existing time, entry and deletion budgets. Filesystem calls reach
+their normal completion before the next deadline check. The slot keeps a
+cursor in sorted profile and unit order and wraps after the last profile.
+
 ## Crash recovery
 
 Oxide manages crash recovery for its own commands. Other lease users keep their

@@ -474,7 +474,7 @@ fn bounded(program: &str, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>
     bounded_with_timeout(program, args, input, READ_TIMEOUT)
 }
 
-fn bounded_with_timeout(
+pub(crate) fn bounded_with_timeout(
     program: &str,
     args: &[&str],
     input: Option<&[u8]>,

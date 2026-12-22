@@ -20,7 +20,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{mpsc, Arc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 pub(crate) fn apply_storage(
     command: &mut Command,
@@ -515,6 +515,7 @@ struct PreparedPrimary {
     wrapper_policy: wrapper::Policy,
     test_temp: Option<crate::test_temp::Outcome>,
     prune_session: Option<cargo_prune::Session>,
+    kache_build: Option<SystemTime>,
     /// Per-command sentinel the Kache shim creates when its compiler output
     /// carries the daemon's incomplete-response message (oxide#494). Set as
     /// `OXIDE_KACHE_HINT_FILE` on the child only when Oxide's own Kache shim
@@ -563,10 +564,11 @@ struct ProgramCustody<'a> {
     execution_started: Option<Instant>,
     child_temp: &'a child_temp::Chosen,
     prune_session: Option<cargo_prune::Session>,
+    kache_build: Option<SystemTime>,
 }
 
 impl ProgramCustody<'_> {
-    /// Prune stale layout v2 units under the slot's exclusive hold, then release it.
+    /// Prune stale Cargo units and Kache graphs under the exclusive hold, then release it.
     fn finish_and_release(
         self,
         prune_successful: bool,
@@ -579,6 +581,7 @@ impl ProgramCustody<'_> {
                 self.store.control(),
                 self.prune_session,
                 prune_successful,
+                self.kache_build,
             );
             // Records of slots the pool's own capacity eviction removed.
             let _ =
@@ -841,6 +844,7 @@ fn run_invocation_inner(
         execution_started: execution.execution_started,
         child_temp: &primary.chosen_temp,
         prune_session: primary.prune_session,
+        kache_build: primary.kache_build,
     };
     let mut snapshot = None;
     if let Some(target) = successful_run_target(&execution) {
@@ -1378,6 +1382,13 @@ fn prepare_primary_command(
         };
     }
     let may_produce_executables = !matches!(invocation.command.as_str(), "check" | "clippy");
+    let kache_build = prepared.kache.as_ref().and_then(|kache| {
+        if kache_active && !zigbuild_cache_bypassed && !prepared.exec {
+            cargo_prune::prepare_kache(&held, &kache.program)
+        } else {
+            None
+        }
+    });
     let prune_session = timing::timed(Phase::Prune, || {
         cargo_prune::prepare(&held, prepared.store.control(), may_produce_executables)
     });
@@ -1391,6 +1402,7 @@ fn prepare_primary_command(
             wrapper_policy,
             test_temp,
             prune_session,
+            kache_build,
             kache_hint,
             kache_active,
             kache_disabled,
@@ -3256,6 +3268,7 @@ mod tests {
             execution_started: None,
             child_temp: &chosen,
             prune_session: None,
+            kache_build: None,
         };
         // A control directory the caller cannot write makes the release's
         // final state write fail after the child never started.
@@ -3339,6 +3352,7 @@ mod tests {
             execution_started: None,
             child_temp: &chosen,
             prune_session: None,
+            kache_build: None,
         };
         let error = fail_unstarted(custody, "could not start the program".to_owned())
             .expect_err("the spawn failure is still an error");
@@ -3365,6 +3379,7 @@ mod tests {
             execution_started: None,
             child_temp: &chosen,
             prune_session: None,
+            kache_build: None,
         };
         let error = fail_unstarted(custody, "could not start the program".to_owned())
             .expect_err("the spawn failure is still an error");
@@ -3725,6 +3740,7 @@ mod tests {
                 execution_started: None,
                 child_temp: &chosen,
                 prune_session: None,
+                kache_build: None,
             };
             let status = Command::new("/bin/sh")
                 .args(["-c", "exit 0"])
@@ -3812,6 +3828,7 @@ mod tests {
                 execution_started: None,
                 child_temp: &chosen,
                 prune_session: None,
+                kache_build: None,
             };
             let execution = PrimaryExecution {
                 outcome: Ok((Some(status), None, true)),
@@ -3873,6 +3890,7 @@ mod tests {
                 execution_started: None,
                 child_temp: &chosen,
                 prune_session: None,
+                kache_build: None,
             };
             let manifest = root.join("Cargo.toml");
             let args = [OsString::from("-c"), OsString::from("exit 0")];

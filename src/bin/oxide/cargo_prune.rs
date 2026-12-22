@@ -22,6 +22,7 @@
 //! - Bounds both elapsed time and walked/deleted entry counts so slot release
 //!   never stalls.
 
+mod kache;
 mod retention;
 
 use crate::process;
@@ -469,6 +470,7 @@ pub(crate) fn finish(
     control_dir: &Path,
     session: Option<Session>,
     build_succeeded: bool,
+    kache_build: Option<SystemTime>,
 ) -> PruneReport {
     if !lease.has_exclusive_hold()
         || !build_succeeded
@@ -487,7 +489,22 @@ pub(crate) fn finish(
             ..PruneReport::default()
         };
     }
-    finish_with(lease, control_dir, session, Limits::production(max_elapsed))
+    let started = Instant::now();
+    let mut limits = Limits::production(max_elapsed);
+    if let Some(build_started) = kache_build.filter(|_| lease.reused) {
+        let usage = kache::prune(&lease.build_dir, build_started, limits);
+        limits.max_entries -= usage.entries;
+        limits.max_deletions -= usage.deleted;
+        limits.max_elapsed = max_elapsed.saturating_sub(started.elapsed());
+    }
+    finish_with(lease, control_dir, session, limits)
+}
+
+/// Qualify Kache before launching Cargo. Version probe waits are part of
+/// preparation, leaving the closeout window for the filesystem walk.
+pub(crate) fn prepare_kache(lease: &Lease, program: &Path) -> Option<SystemTime> {
+    (lease.reused && lease.has_exclusive_hold() && kache::supported(&lease.build_dir, program))
+        .then(SystemTime::now)
 }
 
 /// Inner post-build pruning entry point, shared with regression tests.
@@ -2520,7 +2537,7 @@ mod tests {
             );
         }
         assert_eq!(
-            finish(&held, store.control(), Some(failed_session), false).pruned_units,
+            finish(&held, store.control(), Some(failed_session), false, None).pruned_units,
             0
         );
         let mut session =
@@ -3026,7 +3043,7 @@ mod tests {
         assert!(session.is_some());
 
         // Failed build: never prunes.
-        let failed = finish(&held, store.control(), session, false);
+        let failed = finish(&held, store.control(), session, false, None);
         assert_eq!(failed.pruned_units, 0);
         assert!(stale.exists());
 
@@ -3468,14 +3485,14 @@ mod tests {
         // Full pass 1: `prepare` persists pre-arm atime then arms, and the
         // build fails (`finish(.., false)`).
         let failed_session = prepare(&held, store.control(), true).expect("full prepare");
-        let failed_report = finish(&held, store.control(), Some(failed_session), false);
+        let failed_report = finish(&held, store.control(), Some(failed_session), false, None);
         assert_eq!(failed_report.pruned_units, 0);
 
         // Full pass 2: succeeds without reading either unit. `used_by_skip`
         // must still be kept via the persisted pre-arm evidence, while
         // `truly_stale` is pruned.
         let next_session = prepare(&held, store.control(), true).expect("second full prepare");
-        let next_report = finish(&held, store.control(), Some(next_session), true);
+        let next_report = finish(&held, store.control(), Some(next_session), true, None);
         assert_eq!(
             next_report.pruned_units, 1,
             "only the truly unused unit should be pruned"
