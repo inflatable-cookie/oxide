@@ -1322,6 +1322,22 @@ taking the pool or admission lock for release:
   `atime` to `mtime - 1 s`, so units read only by skipped commands keep their
   observed use time even if that full pass fails, is interrupted or stops on a
   budget.
+- **Unit-record cleanup.** Slot IDs are allocated in order from the ledger's
+  `next_slot` and are never reused, so `units/<slot_id>.json` and
+  `units/<slot_id>.complete` belong to one slot for ever. Oxide removes both
+  where it retires a slot and knows the ID (`oxide clean --slots`, a
+  project-cap replacement, discarding an untrusted slot, recovering a lost
+  slot). Slots the pool's own capacity eviction removed, and records older
+  versions left, are swept after each leased command's prune closeout: Oxide
+  reads the ledger without the pool lock, then deletes a regular
+  `<decimal>.json` or `<decimal>.complete` file only when its ID is below
+  `next_slot` and no ledger row holds it. A slot created after the ledger read
+  has an ID at or above `next_slot`, so its records are never taken. An
+  unreadable ledger or a row that is not a numeric ID deletes nothing, and
+  every other name (temporary files, symlinks, unfamiliar names) stays. One
+  sweep deletes at most 256 records, scans at most 65,536 entries and takes at
+  most 100 ms (clamped to the remaining command budget), so a large directory
+  empties over several commands. `oxide status` never deletes them.
 
 ## Crash recovery
 
@@ -2007,6 +2023,14 @@ input, so the expected cross-slot hit remains unverified.
   `targets`, `units`, `recipe`, `last_used_ms` (Unix milliseconds) and
   the pool-local `use_sequence`. An empty `targets` list means Cargo's
   implicit host target.
+- `oxide status` names the storage limit of the selected pool. The config
+  budget is labelled as the internal pool's; a selected removable pool shows
+  the admission cap recorded at registration, and the internal pool as the
+  fallback shows the budget. When the compiler cache is active it also shows
+  the Kache store's size limit and its source: `12GiB` set by Oxide for a
+  Barge in-slot store, otherwise Kache's default (5% of the volume, between
+  5 GiB and 100 GiB), because Oxide passes no size to its local store. That
+  line reads no store, runs no `kache` command and scans nothing.
 - `oxide status --measure` runs the bounded walks (the whole payload, each slot,
   the checkout's stray-output scan and the Cargo home) under one 60-second budget.
   It still writes nothing. A pending deletion makes coverage unknown.

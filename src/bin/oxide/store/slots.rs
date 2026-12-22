@@ -201,6 +201,7 @@ impl Store {
         for (slot_id, bytes, record) in retiring {
             match evict_idle_slot(&self.pool, &slot_id) {
                 Ok(trash_kept) => {
+                    self.remove_unit_records(&slot_id);
                     clean.trash_kept.extend(trash_kept);
                     clean.retired.push(Retired {
                         slot_id,

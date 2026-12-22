@@ -338,6 +338,7 @@ impl Store {
             .map_err(|error| lease_error("could not release the slot", &error))?;
         evict_idle_slot(&self.pool, &held.slot_id)
             .map_err(|error| lease_error("cannot evict an untrusted slot", &error))?;
+        self.remove_unit_records(&held.slot_id);
         let _control = timing::span(timing::Phase::ReleaseControl);
         self.publish_update(
             gate,

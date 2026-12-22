@@ -126,7 +126,7 @@ oxide exec --manifest-path crates/app/Cargo.toml -- ./scripts/package.sh
 
 ## `oxide status`
 
-- `oxide status` is read-only and fast. It reports the selected pool, slots and holders (including ledger-idle slots whose Barge hold is still held by another process, when observable), waiting commands, the last recorded size of each slot and its age, the config file in use and the effective host limit.
+- `oxide status` is read-only and fast. It reports the selected pool, slots and holders (including ledger-idle slots whose Barge hold is still held by another process, when observable), waiting commands, the last recorded size of each slot and its age, the config file in use, the storage limit that applies to the selected pool (the config budget is the internal pool's; a removable pool uses the cap recorded at registration), the compiler cache's store size limit and the effective host limit.
 - Each slot shows recent build graphs and when they last used it. Use `oxide status --json` for the recorded slot inventory and full graph fingerprints.
 - A yielded `exec` shows as holding a slot without a host build permit. A session with active borrowers shows the borrowed permit.
 - `oxide status --measure` adds bounded walks of the pool, the slots, the checkout's stray output and the Cargo home, under one 60-second budget. It still writes nothing.

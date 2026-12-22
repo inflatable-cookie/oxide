@@ -64,7 +64,7 @@ const SUPERSEDED_EXE_KEEP: usize = 2;
 const MAX_UNIT_META_ENTRIES: usize = 16;
 const MAX_FINGERPRINT_ENTRIES: usize = 64;
 
-const UNITS_DIR: &str = "units";
+pub(crate) const UNITS_DIR: &str = "units";
 const UNIT_RECORD_VERSION: u32 = 1;
 const MAX_UNIT_RECORD_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_UNIT_RECORDS_PER_SLOT: usize = 16_384;
