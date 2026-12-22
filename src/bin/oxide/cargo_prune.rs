@@ -532,7 +532,7 @@ pub(crate) fn finish_with(
         euid,
         now_ms: system_time_ms(now),
         tracking_since_ms,
-        closeout_sequence,
+        sequence: closeout_sequence,
         cutoff: session
             .build_started
             .checked_sub(Duration::from_secs(1))
@@ -601,7 +601,7 @@ struct Closeout {
     euid: u32,
     now_ms: u64,
     tracking_since_ms: Option<u64>,
-    closeout_sequence: u64,
+    sequence: u64,
     cutoff: SystemTime,
     max_age_ms: u64,
     max_deletions: usize,
@@ -710,7 +710,7 @@ impl Closeout {
             identity,
             seen_build: if observed_in_build {
                 Some(SeenBuild {
-                    sequence: self.closeout_sequence,
+                    sequence: self.sequence,
                     through_ms: self.now_ms.max(atime).max(mtime),
                 })
             } else {
