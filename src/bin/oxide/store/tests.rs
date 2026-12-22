@@ -5497,6 +5497,108 @@ fn barge_held_idle_slot_recovers_via_second_slot_and_surfaces_in_status() {
 }
 
 #[test]
+fn full_pool_evicts_throwaway_before_reusable_orphan_and_live_checkouts() {
+    let (root, store, live_key) = lease_fixture("throwaway-ceiling");
+    let key_at = |name: &str, identity: &str| {
+        let checkout = root.join(name);
+        fs::create_dir(&checkout).unwrap();
+        SlotKey {
+            graph: None,
+            checkout_artifacts: None,
+            checkout,
+            identity: identity.to_owned(),
+            compatibility: live_key.compatibility.clone(),
+        }
+    };
+    let reusable_key = key_at("reusable", &live_key.identity);
+    let throwaway_key = key_at("throwaway", "throwaway");
+    let uncertain_key = key_at("uncertain", "uncertain");
+    let sibling_key = key_at("uncertain-sibling", &uncertain_key.identity);
+    let admit_and_release = |key: &SlotKey| {
+        let lease = lease_as(&store, key, false).unwrap();
+        let id = lease.slot_id.clone();
+        store.release(lease, None).unwrap();
+        id
+    };
+    let live = admit_and_release(&live_key);
+    let reusable = admit_and_release(&reusable_key);
+    let throwaway = admit_and_release(&throwaway_key);
+    let uncertain = admit_and_release(&uncertain_key);
+    admit_and_release(&sibling_key);
+    for index in 5..oxide_storage::lease::MAX_SLOTS {
+        let identity = format!("filler-{index}");
+        admit_and_release(&key_at(&identity, &identity));
+    }
+    fs::remove_dir(&reusable_key.checkout).unwrap();
+    fs::remove_dir(&throwaway_key.checkout).unwrap();
+
+    admit_and_release(&key_at("first", "first"));
+    let full = store.ledger().unwrap();
+    assert_eq!(full.slots.len(), oxide_storage::lease::MAX_SLOTS);
+    assert!(full.slots.iter().any(|slot| slot.slot_id == live));
+    assert!(full.slots.iter().any(|slot| slot.slot_id == reusable));
+    assert!(!full.slots.iter().any(|slot| slot.slot_id == throwaway));
+
+    // The sibling's checkout now yields ENOTDIR. The newer orphan stays in
+    // the ordinary orphan tier and the older one still goes first.
+    fs::remove_dir(&uncertain_key.checkout).unwrap();
+    fs::remove_dir(&sibling_key.checkout).unwrap();
+    let file = root.join("file");
+    fs::write(&file, b"file").unwrap();
+    let mut state = store.load().unwrap();
+    let sibling = state
+        .records
+        .iter_mut()
+        .find(|record| record.checkout.as_ref() == Some(&sibling_key.checkout))
+        .unwrap();
+    sibling.checkout = Some(file.join("child"));
+    store.save(&state).unwrap();
+
+    admit_and_release(&key_at("second", "second"));
+    let full = store.ledger().unwrap();
+    assert_eq!(full.slots.len(), oxide_storage::lease::MAX_SLOTS);
+    assert!(full.slots.iter().any(|slot| slot.slot_id == live));
+    assert!(!full.slots.iter().any(|slot| slot.slot_id == reusable));
+    assert!(full.slots.iter().any(|slot| slot.slot_id == uncertain));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn missing_project_checkout_evidence_does_not_promote_an_orphan() {
+    let (root, store, key) = lease_fixture("throwaway-evidence");
+    let missing_key = SlotKey {
+        graph: None,
+        checkout_artifacts: None,
+        checkout: root.join("missing"),
+        identity: key.identity.clone(),
+        compatibility: key.compatibility.clone(),
+    };
+    fs::create_dir(&missing_key.checkout).unwrap();
+    let other = lease_as(&store, &key, false).unwrap();
+    let orphan = lease_as(&store, &missing_key, false).unwrap();
+    let affinity = store.affinity_dir(orphan.record);
+    let other_record = other.record;
+    store.release(other, None).unwrap();
+    store.release(orphan, None).unwrap();
+    fs::remove_dir(&missing_key.checkout).unwrap();
+
+    let mut state = store.load().unwrap();
+    let other = state
+        .records
+        .iter_mut()
+        .find(|record| record.id == other_record)
+        .unwrap();
+    other.checkout = None;
+    assert!(!store.throwaway_checkouts(&state).contains_key(&affinity));
+    state.records.retain(|record| record.id != other_record);
+    assert_eq!(
+        store.throwaway_checkouts(&state).get(&affinity),
+        Some(&missing_key.checkout)
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn project_cap_prefers_newer_orphan_over_older_live_checkout() {
     let (root, store, key) = lease_fixture("orphan-project-cap");
     let orphan_path = root.join("orphan");

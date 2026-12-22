@@ -18,7 +18,7 @@ use crate::session_broker::{
 };
 use barge::run::{HostCapacity, HostReservation};
 use oxide_storage::lease::admission_cost::front;
-use oxide_storage::lease::managed::{with_current_lease, PreparedGrant};
+use oxide_storage::lease::managed::{with_current_lease_prioritizing, PreparedGrant};
 use oxide_storage::lease::{
     LeaseError, LeaseRequest, Leased, LedgerSlot, LedgerView, Profile as LeaseProfile,
     ReuseMeasurement, SlotLayout, SlotOccupancy,
@@ -26,7 +26,7 @@ use oxide_storage::lease::{
 use oxide_storage::timing;
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
@@ -583,8 +583,8 @@ impl SlotAttempt<'_> {
     }
 }
 
-struct SlotPlan {
-    original: State,
+struct SlotPlan<'a> {
+    original: &'a State,
     readiness: SlotReadiness,
     permit_watch: PermitWatch,
     claim: Option<PreparedClaim>,
@@ -1867,7 +1867,7 @@ impl Store {
                 None
             };
             let mut plan = SlotPlan {
-                original,
+                original: &original,
                 readiness,
                 permit_watch: PermitWatch::default(),
                 claim,
@@ -1891,14 +1891,15 @@ impl Store {
                     hook();
                 }
             });
-            let decided = with_current_lease(
+            let decided = with_current_lease_prioritizing(
                 &self.pool,
                 &view,
                 request.as_ref(),
+                || self.throwaway_checkouts(&original),
                 || {
                     if attempt.independent_limit().is_some() {
                         plan.readiness.active = self.watch_host_permits(
-                            &plan.original,
+                            plan.original,
                             plan.readiness.sibling.as_ref(),
                             &mut plan.permit_watch,
                         )?;
@@ -2089,7 +2090,7 @@ impl Store {
     fn commit_slot_attempt(
         &self,
         attempt: &SlotAttempt<'_>,
-        plan: SlotPlan,
+        plan: SlotPlan<'_>,
         state_path: &Path,
         grant: Option<PreparedGrant<'_>>,
     ) -> Result<Option<DecidedAttempt>, String> {
@@ -2121,7 +2122,7 @@ impl Store {
             return Ok(None);
         }
         let waiting = self
-            .slot_queue_position(&original, attempt.ticket, attempt.independent_limit())?
+            .slot_queue_position(original, attempt.ticket, attempt.independent_limit())?
             .or_else(|| readiness.cleaning.then_some(Wait::Clean))
             .or_else(|| readiness.capacity_wait(attempt.independent_limit()));
         if let Some(wait) = waiting {
@@ -2628,6 +2629,29 @@ impl Store {
             .iter()
             .filter(|record| record.identity == identity && self.record_has_slot(record, view))
             .count()
+    }
+
+    /// Group by the repository identity used for cross-checkout reuse. A
+    /// live or unverified checkout keeps all its project's orphans in their
+    /// usual tier. The caller passes the same state it rechecks at claim.
+    pub(super) fn throwaway_checkouts(&self, state: &State) -> BTreeMap<PathBuf, PathBuf> {
+        let records = state
+            .records
+            .iter()
+            .filter(|record| record.phase != Phase::Retired);
+        let mut all_absent = BTreeMap::new();
+        let mut observed = BTreeMap::new();
+        for record in records.clone() {
+            let project_absent = all_absent.entry(record.identity.as_str()).or_insert(true);
+            *project_absent = *project_absent
+                && *observed
+                    .entry(record.checkout.as_deref())
+                    .or_insert_with(|| checkout_is_orphaned(record.checkout.as_deref()));
+        }
+        records
+            .filter(|record| all_absent[record.identity.as_str()])
+            .filter_map(|record| Some((self.affinity_dir(record.id), record.checkout.clone()?)))
+            .collect()
     }
 
     /// Decide what this project's slot cap allows a record that owns no slot

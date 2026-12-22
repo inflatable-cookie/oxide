@@ -20,6 +20,7 @@ use super::{
 };
 use crate::lease::HeldEvictionFailure;
 use crate::volume::Binding;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
@@ -346,24 +347,24 @@ pub fn lease_measured(request: LeaseRequest) -> Result<Leased, LeaseError> {
 
 fn lease_once(request: &LeaseRequest) -> Result<Leased, LeaseError> {
     use super::prelock::{
-        discard_unused_pre_lease, prepare_lease, prepare_open, LockedOutcome, PreLease,
-        MAX_CONCURRENT_RETRIES,
+        discard_unused_pre_lease, prepare_lease, prepare_open, EvictionOrder, LockedOutcome,
+        PreLease, MAX_CONCURRENT_RETRIES,
     };
     for _ in 0..MAX_CONCURRENT_RETRIES {
         let pre_open = prepare_open(&request.pool, None);
         let cleanup_storage = pre_open.as_ref().and_then(|pre| pre.storage.clone());
-        let orphans = pre_open
+        let eviction_order = pre_open
             .as_ref()
-            .map_or_default(super::prelock::orphaned_checkouts);
+            .map_or_default(|pre| EvictionOrder::observe(pre, BTreeMap::new));
         let mut pre_lease = match pre_open.as_ref() {
-            Some(pre) => prepare_lease(request, pre, false)?,
+            Some(pre) => prepare_lease(request, pre, false, &eviction_order)?,
             None => PreLease::None,
         };
         let outcome = {
             match Pool::open_observed_with_prelock(&request.pool, Phase::Accounting, pre_open, true)
             {
                 Ok(LockedOutcome::Done(mut pool)) => {
-                    pool.orphaned_checkouts = orphans;
+                    pool.eviction_order = eviction_order;
                     pool.lease_with_prelock(request, &mut pre_lease, true)
                         .and_then(|outcome| pool.finish().map(|()| outcome))
                 }
@@ -443,8 +444,31 @@ pub fn with_current_lease<P, T>(
     prepare_decision: impl FnOnce() -> P,
     decide: impl FnOnce(P, Option<PreparedGrant<'_>>) -> T,
 ) -> Result<Option<T>, LeaseError> {
+    with_current_lease_prioritizing(
+        pool_root,
+        selection,
+        request,
+        BTreeMap::new,
+        prepare_decision,
+        decide,
+    )
+}
+
+/// As [`with_current_lease`], with advisory evidence from the front door.
+/// The observer returns affinity directories and their recorded checkouts
+/// for projects whose known checkouts are all positively absent. It runs
+/// before either lock, and only when there is a request and an orphan candidate.
+pub fn with_current_lease_prioritizing<P, T>(
+    pool_root: &Path,
+    selection: &LedgerView,
+    request: Option<&LeaseRequest>,
+    observe_throwaways: impl FnOnce() -> BTreeMap<PathBuf, PathBuf>,
+    prepare_decision: impl FnOnce() -> P,
+    decide: impl FnOnce(P, Option<PreparedGrant<'_>>) -> T,
+) -> Result<Option<T>, LeaseError> {
     use super::prelock::{
-        discard_unused_pre_lease, prepare_lease, prepare_open, LockedOutcome, PreLease,
+        discard_unused_pre_lease, prepare_lease, prepare_open, EvictionOrder, LockedOutcome,
+        PreLease,
     };
 
     if request.is_some_and(|request| request.pool != pool_root) {
@@ -454,11 +478,12 @@ pub fn with_current_lease<P, T>(
     }
     let pre_open = prepare_open(pool_root, None);
     let cleanup_storage = pre_open.as_ref().and_then(|pre| pre.storage.clone());
-    let orphans = pre_open
+    let eviction_order = pre_open
         .as_ref()
-        .map_or_default(super::prelock::orphaned_checkouts);
+        .filter(|_| request.is_some())
+        .map_or_default(|pre| EvictionOrder::observe(pre, observe_throwaways));
     let mut prepared = match (request, pre_open.as_ref()) {
-        (Some(request), Some(pre)) => prepare_lease(request, pre, true)?,
+        (Some(request), Some(pre)) => prepare_lease(request, pre, true, &eviction_order)?,
         _ => PreLease::None,
     };
     let decision = prepare_decision();
@@ -468,7 +493,7 @@ pub fn with_current_lease<P, T>(
         else {
             return Ok(None);
         };
-        pool.orphaned_checkouts = orphans;
+        pool.eviction_order = eviction_order;
         let current = pool.ledger_view();
         if selection.store_id != current.store_id
             || selection.backend != current.backend
@@ -617,8 +642,8 @@ pub fn release_prepared(
 /// recorded workspace in the same ledger write. A caller that gives an idle
 /// slot back unused (the freshness gate refused it) passes the workspace
 /// the slot held before the lease, so the ledger never names a checkout that
-/// did not build there. Eviction prefers slots whose recorded workspace is gone
-/// (`orphaned_checkouts`), so a refused try must not overwrite that fact.
+/// did not build there. Eviction uses the recorded workspace to identify
+/// orphaned slots, so a refused try must not overwrite that fact.
 pub fn release_restoring(
     pool: &Path,
     lease_id: &str,

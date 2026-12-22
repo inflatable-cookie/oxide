@@ -333,20 +333,66 @@ pub(super) fn prepare_open(root: &Path, releasing: Option<&str>) -> Option<PreOp
     })
 }
 
-/// Advisory checkout observations, bounded by the pool's slot ceiling. A
-/// changed generation or workspace does not inherit an old observation.
-pub(super) fn orphaned_checkouts(pre: &PreOpen) -> BTreeSet<(u64, u64, PathBuf)> {
-    pre.planned_ledger
-        .slots
-        .iter()
-        .filter(|slot| slot.is_idle())
-        .take(MAX_SLOTS)
-        .filter(|slot| {
-            fs::symlink_metadata(&slot.workspace)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-        })
-        .map(|slot| (slot.id, slot.incarnation, slot.workspace.clone()))
-        .collect()
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum EvictionTier {
+    Throwaway,
+    Orphan,
+    Other,
+}
+
+/// Advisory checkout observations, bounded by the pool's slot ceiling.
+#[derive(Default)]
+pub(super) struct EvictionOrder {
+    orphans: BTreeMap<(u64, u64), (PathBuf, PathBuf, EvictionTier)>,
+}
+
+impl EvictionOrder {
+    pub(super) fn observe(
+        pre: &PreOpen,
+        observe_throwaways: impl FnOnce() -> BTreeMap<PathBuf, PathBuf>,
+    ) -> Self {
+        let orphans: Vec<_> = pre
+            .planned_ledger
+            .slots
+            .iter()
+            .filter(|slot| slot.is_idle())
+            .take(MAX_SLOTS)
+            .filter(|slot| {
+                fs::symlink_metadata(&slot.workspace)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            })
+            .collect();
+        if orphans.is_empty() {
+            return Self::default();
+        }
+        let throwaways = observe_throwaways();
+        let orphans = orphans
+            .into_iter()
+            .map(|slot| {
+                let tier = if throwaways.get(&slot.project) == Some(&slot.workspace) {
+                    EvictionTier::Throwaway
+                } else {
+                    EvictionTier::Orphan
+                };
+                (
+                    (slot.id, slot.incarnation),
+                    (slot.project.clone(), slot.workspace.clone(), tier),
+                )
+            })
+            .collect();
+        Self { orphans }
+    }
+
+    pub(super) fn key(&self, slot: &SlotRecord) -> (EvictionTier, u64, u64) {
+        let tier = self
+            .orphans
+            .get(&(slot.id, slot.incarnation))
+            .filter(|(project, workspace, _)| {
+                *project == slot.project && *workspace == slot.workspace
+            })
+            .map_or(EvictionTier::Other, |(_, _, tier)| *tier);
+        (tier, slot.rank, slot.id)
+    }
 }
 
 /// Prepare warm reuse, ceiling eviction selection, or fresh root creation
@@ -355,6 +401,7 @@ pub(super) fn prepare_lease(
     request: &LeaseRequest,
     pre_open: &PreOpen,
     allow_missing_project: bool,
+    eviction_order: &EvictionOrder,
 ) -> Result<PreLease, LeaseError> {
     let _phase = admission_cost::front::span(admission_cost::front::Phase::Prelock);
     let Some(storage) = pre_open.storage.as_ref() else {
@@ -448,14 +495,14 @@ pub(super) fn prepare_lease(
     }
 
     // 2. If at the slot ceiling (after any explicit `replace_slot`), select an
-    //    unprotected LRU victim or diagnose the ceiling refusal out-of-lock.
+    //    unprotected victim in eviction order or diagnose the refusal out-of-lock.
     let effective_slots = ledger
         .slots
         .len()
         .saturating_sub(usize::from(request.replace_slot.is_some()));
     let mut ceiling_victim = None;
     if effective_slots >= MAX_SLOTS {
-        let mut candidates: Vec<(u64, &SlotRecord)> = ledger
+        let mut candidates: Vec<_> = ledger
             .slots
             .iter()
             .filter(|slot| {
@@ -464,17 +511,9 @@ pub(super) fn prepare_lease(
                     && slot.root.is_some()
                     && Some(slot.id) != request.replace_slot
             })
-            .map(|slot| (slot.rank, slot))
             .collect();
-        let orphans = orphaned_checkouts(pre_open);
-        candidates.sort_unstable_by_key(|(rank, slot)| {
-            (
-                !orphans.contains(&(slot.id, slot.incarnation, slot.workspace.clone())),
-                *rank,
-                slot.id,
-            )
-        });
-        for (_, slot) in candidates {
+        candidates.sort_unstable_by_key(|slot| eviction_order.key(slot));
+        for slot in candidates {
             let Some(root_id) = slot.root.as_deref() else {
                 continue;
             };
