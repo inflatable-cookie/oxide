@@ -832,7 +832,7 @@ impl Store {
     /// notice only means the warning can appear again.
     pub(crate) fn warn_without_freshness(&self, lease: &Lease, checkout: &Path, notice: &str) {
         let dir = self.affinity_dir(lease.record_id());
-        let directory = crate::outputs::CheckoutDirectory::observe(checkout);
+        let directory = crate::outputs::checkout_directory_evidence(checkout);
         let marker = serde_json::to_vec(&(&lease.incarnation, directory))
             .expect("slot incarnation and directory identity serialize");
         let seen = control_io::bounded_read(&dir.join(FRESHNESS_NOTICE), 4096)
