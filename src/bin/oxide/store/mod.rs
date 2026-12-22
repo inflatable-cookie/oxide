@@ -88,7 +88,7 @@ pub(crate) use status::{
 
 use crate::config::{self, Backup, Facts, Found, Settings};
 use crate::watchdog::Watchdog;
-use oxide_storage::lease::managed::{ledger_view, prepare_pool, snapshot};
+use oxide_storage::lease::managed::{describe_volume, ledger_view, prepare_pool, snapshot};
 use oxide_storage::lease::{
     read_writer_state, LedgerView, PoolStatus, BUDGET_BACKEND_DIRECTORY_V1, MANAGED_NAME,
     VOLUME_BACKEND_APFS_V1,
@@ -597,13 +597,18 @@ impl Store {
         self.budget.unwrap_or(recorded)
     }
 
-    /// The best-effort host-reserve watchdog for a supervised build. The
-    /// internal pool has one; a removable pool checks its volume reserve
-    /// when a build starts.
-    pub fn watchdog(&self) -> Option<Watchdog> {
+    /// Supervise the host reserve for internal builds and the mount for
+    /// removable builds. The payload path can be nested under the mount.
+    pub fn watchdog(&self) -> Watchdog {
         match self.backend {
-            Backend::ApfsVolume => self.payload.parent().map(Watchdog::for_volume),
-            Backend::DirectoryBudget => Some(Watchdog::for_pool(&self.payload)),
+            Backend::ApfsVolume => match describe_volume(&self.pool) {
+                Ok(volume) => Watchdog::for_volume(volume.mount_point, volume.volume_uuid),
+                Err(error) => Watchdog::unbound_volume(
+                    &self.payload,
+                    format!("cannot read the pool's recorded mount: {error}"),
+                ),
+            },
+            Backend::DirectoryBudget => Watchdog::for_pool(&self.payload),
         }
     }
 

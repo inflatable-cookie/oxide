@@ -10,13 +10,14 @@
 //!
 //! On a removable pool the same stop runs when the volume disappears: about
 //! once a second it checks that the mount root still opens as the uuid the
-//! build started on. A build script or other program whose executable lived
+//! build started on. If access is refused, it checks the bound mount in the
+//! kernel table instead. A program whose executable lived
 //! on a forcibly removed volume can spin instead of exiting, so without the
 //! stop the wait for Cargo's group would never end (oxide#098).
 
 use crate::store::{GIB, HOST_RESERVE_BYTES};
-use barge::Os;
-use oxide_storage::volume::FailureKind;
+use oxide_storage::storage::judge_mount_identity;
+use oxide_storage::volume::{self, FailureKind, MountIdentity};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -32,20 +33,7 @@ enum Source {
     Statfs(PathBuf),
     #[cfg(all(debug_assertions, feature = "test-fixture-pools"))]
     Fixture,
-    /// A removable pool's mount root and the uuid bound when the build
-    /// started (`None`: it did not bind, so the first poll stops).
-    Volume {
-        mount: PathBuf,
-        uuid: Option<String>,
-    },
-    /// Tests only: inject the volume identity result while running the same
-    /// classification and stop path as a real volume sample.
-    #[cfg(test)]
-    InjectedVolume {
-        mount: PathBuf,
-        uuid: Option<String>,
-        sample: Result<Option<String>, oxide_storage::volume::Error>,
-    },
+    Volume(VolumeWatch),
     /// Debug builds only: `OXIDE_TEST_WATCHDOG_READINGS` names a file holding
     /// the available-bytes reading, so the fixture proof never consumes host
     /// space to reach a trigger.
@@ -53,21 +41,156 @@ enum Source {
     Injected(PathBuf),
 }
 
-/// Why a removable volume sample failed. Absence and a different observed
-/// volume are both "gone"; permission refusals keep their kind; anything else
-/// keeps its reason.
+/// Why a removable volume sample stopped the group.
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum VolumeFailure {
-    Gone,
-    Refused(FailureKind),
+    Absent,
+    Different,
+    Refused(volume::Error, String),
     Unchecked(String),
+}
+
+impl VolumeFailure {
+    fn from_observation(error: volume::Error) -> Self {
+        match error.kind() {
+            FailureKind::NotFound => Self::Absent,
+            FailureKind::OperationNotPermitted | FailureKind::PermissionDenied => Self::Refused(
+                error,
+                "no mount identity could be bound at command start".to_owned(),
+            ),
+            FailureKind::Other => Self::Unchecked(error.to_string()),
+        }
+    }
 }
 
 enum Sampled {
     Reading(u64),
-    /// `None` for a non-volume sample failure; a removable volume failure
-    /// keeps why its identity observation failed.
+    VolumeHealthy,
     Failed(Option<VolumeFailure>),
+}
+
+enum VolumeNotice {
+    Refused(String),
+    Recovered(String),
+}
+
+#[derive(Clone)]
+struct VolumeSample {
+    uuid: String,
+    identity: MountIdentity,
+}
+
+struct VolumeWatch {
+    mount: PathBuf,
+    uuid: String,
+    bound: Result<MountIdentity, VolumeFailure>,
+    refusal: Option<volume::Error>,
+    #[cfg(test)]
+    injected: Option<Box<InjectedVolume>>,
+}
+
+#[cfg(test)]
+struct InjectedVolume {
+    observation: Result<Option<VolumeSample>, volume::Error>,
+    table: Result<Option<MountIdentity>, String>,
+}
+
+impl VolumeWatch {
+    fn observe(&self) -> Result<Option<VolumeSample>, volume::Error> {
+        #[cfg(test)]
+        if let Some(injected) = &self.injected {
+            return injected.observation.clone();
+        }
+        observe_mount(&self.mount)
+    }
+
+    fn mounted_identity(&self) -> Result<Option<MountIdentity>, String> {
+        #[cfg(test)]
+        if let Some(injected) = &self.injected {
+            return injected.table.clone();
+        }
+        volume::mounted_identity(&self.mount)
+    }
+
+    fn sample(&mut self) -> Result<Option<VolumeNotice>, VolumeFailure> {
+        let bound = self.bound.as_ref().map_err(Clone::clone)?;
+        match self.observe() {
+            Ok(Some(observed))
+                if observed.uuid.eq_ignore_ascii_case(&self.uuid)
+                    && observed.identity == *bound =>
+            {
+                Ok(self.refusal.take().map(|error| {
+                    VolumeNotice::Recovered(format!(
+                        "{}: access to removable volume {} restored after {error}",
+                        crate::process::rfc3339(crate::process::now_ms() / 1000),
+                        self.mount.display()
+                    ))
+                }))
+            }
+            Ok(Some(_)) => Err(VolumeFailure::Different),
+            Ok(None) => Err(VolumeFailure::Absent),
+            Err(error) => match error.kind() {
+                FailureKind::OperationNotPermitted | FailureKind::PermissionDenied => {
+                    self.check_refused_mount(bound, &error)?;
+                    Ok(self.note_refusal(error))
+                }
+                _ => Err(VolumeFailure::from_observation(error)),
+            },
+        }
+    }
+
+    fn check_refused_mount(
+        &self,
+        bound: &MountIdentity,
+        error: &volume::Error,
+    ) -> Result<(), VolumeFailure> {
+        match self.mounted_identity() {
+            Ok(Some(observed)) if observed == *bound => (),
+            Ok(Some(_)) => return Err(VolumeFailure::Different),
+            Ok(None) => return Err(VolumeFailure::Absent),
+            Err(reason) => {
+                return Err(VolumeFailure::Refused(
+                    error.clone(),
+                    format!("the mount table could not be checked: {reason}"),
+                ))
+            }
+        }
+        Ok(())
+    }
+
+    fn note_refusal(&mut self, error: volume::Error) -> Option<VolumeNotice> {
+        if self.refusal.is_some() {
+            return None;
+        }
+        let message = format!(
+            "{}: removable volume {}: access was refused ({error}). The same volume is still mounted, so Oxide will keep watching.{}",
+            crate::process::rfc3339(crate::process::now_ms() / 1000),
+            self.mount.display(),
+            access_hint(&error),
+        );
+        self.refusal = Some(error);
+        Some(VolumeNotice::Refused(message))
+    }
+}
+
+fn access_hint(error: &volume::Error) -> String {
+    if error.kind() == FailureKind::OperationNotPermitted {
+        format!(" {}", volume::MACOS_ACCESS_HINT)
+    } else {
+        String::new()
+    }
+}
+
+fn observe_mount(mount: &Path) -> Result<Option<VolumeSample>, volume::Error> {
+    let facts = volume::observe_path(mount)?;
+    let uuid = judge_mount_identity(mount, &facts).map_err(volume::Error::other)?;
+    Ok(uuid.map(|uuid| VolumeSample {
+        uuid,
+        identity: MountIdentity {
+            device: facts.device,
+            filesystem_id: facts.filesystem_id,
+        },
+    }))
 }
 
 struct Stop {
@@ -109,38 +232,54 @@ impl Watchdog {
         Self::new(Source::Statfs(payload.to_path_buf()), GRACE, CLOSE_BOUND)
     }
 
-    /// The removal stop for a removable pool mounted at `mount`.
-    pub fn for_volume(mount: &Path) -> Self {
-        let uuid = oxide_storage::storage::OxideOs
-            .volume_identity(mount)
-            .ok()
-            .flatten();
-        let mut watchdog = Self::new(
-            Source::Volume {
-                mount: mount.to_path_buf(),
+    /// Bind the recorded removable volume before the child starts.
+    pub fn for_volume(mount: PathBuf, uuid: String) -> Self {
+        let bound = match observe_mount(&mount) {
+            Ok(Some(sample)) if !sample.uuid.eq_ignore_ascii_case(&uuid) => {
+                Err(VolumeFailure::Different)
+            }
+            Ok(Some(sample))
+                if sample.identity.device.is_empty() || sample.identity.filesystem_id == [0; 2] =>
+            {
+                Err(VolumeFailure::Unchecked(
+                    "the mount reports no device or filesystem ID".to_owned(),
+                ))
+            }
+            Ok(Some(sample)) => Ok(sample.identity),
+            Ok(None) => Err(VolumeFailure::Absent),
+            Err(error) => Err(VolumeFailure::from_observation(error)),
+        };
+        Self::volume(mount, uuid, bound)
+    }
+
+    /// A removable pool without readable recorded mount information still
+    /// gets a watchdog. It stops at the first poll.
+    pub fn unbound_volume(payload: &Path, reason: String) -> Self {
+        Self::volume(
+            payload.to_path_buf(),
+            String::new(),
+            Err(VolumeFailure::Unchecked(reason)),
+        )
+    }
+
+    fn volume(mount: PathBuf, uuid: String, bound: Result<MountIdentity, VolumeFailure>) -> Self {
+        Self::new(
+            Source::Volume(VolumeWatch {
+                mount,
                 uuid,
-            },
+                bound,
+                refusal: None,
+                #[cfg(test)]
+                injected: None,
+            }),
             GRACE,
             CLOSE_BOUND,
-        );
-        // Only a failed sample stops: there is no space trigger.
-        watchdog.trigger = 0;
-        watchdog
+        )
     }
 
-    /// Whether this watchdog stops on removal of a removable volume rather
-    /// than on host free space.
+    /// Whether this watchdog supervises a removable volume.
     pub fn removal(&self) -> bool {
-        self.volume_mount().is_some()
-    }
-
-    fn volume_mount(&self) -> Option<&Path> {
-        match &self.source {
-            Source::Volume { mount, .. } => Some(mount),
-            #[cfg(test)]
-            Source::InjectedVolume { mount, .. } => Some(mount),
-            _ => None,
-        }
+        matches!(self.source, Source::Volume(_))
     }
 
     fn new(source: Source, grace: Duration, close_bound: Duration) -> Self {
@@ -158,12 +297,20 @@ impl Watchdog {
     /// Call on every wait poll for the live group. Samples once per interval
     /// until a stop, then on every poll so the minimum is recorded.
     pub fn poll(&mut self, group: i32) {
+        self.poll_with_notice(group, |notice| match notice {
+            VolumeNotice::Refused(message) => crate::summary::eprint_warning(&message),
+            VolumeNotice::Recovered(message) => crate::summary::eprint_note(&message),
+        });
+    }
+
+    fn poll_with_notice(&mut self, group: i32, notice: impl FnOnce(VolumeNotice)) {
         let now = Instant::now();
         if self.stop.is_none() && now < self.next {
             return;
         }
         self.next = now + INTERVAL;
-        let (reading, volume_failure) = match self.sample() {
+        let (reading, volume_failure) = match self.sample(notice) {
+            Sampled::VolumeHealthy => return,
             Sampled::Reading(bytes) => (Some(bytes), None),
             Sampled::Failed(failure) => (None, failure),
         };
@@ -220,20 +367,22 @@ impl Watchdog {
             || "closure not confirmed".to_owned(),
             |closed| format!("{} ms", closed.duration_since(stop.at).as_millis()),
         );
-        if let Some(mount) = self.volume_mount() {
+        if let Source::Volume(volume) = &self.source {
+            let mount = volume.mount.display();
             let cause = match stop.volume_failure.as_ref() {
-                Some(VolumeFailure::Gone) | None => format!("{} is gone", mount.display()),
-                Some(VolumeFailure::Refused(FailureKind::OperationNotPermitted)) => format!(
-                    "{}: access was refused; {}",
-                    mount.display(),
-                    oxide_storage::volume::MACOS_ACCESS_HINT
-                ),
-                Some(VolumeFailure::Refused(_)) => {
-                    format!("{}: access was refused", mount.display())
+                Some(VolumeFailure::Absent | VolumeFailure::Different) => {
+                    format!("{mount} is gone")
+                }
+                Some(VolumeFailure::Refused(error, reason)) => {
+                    format!(
+                        "{mount}: access was refused ({error}); {reason}.{}",
+                        access_hint(error)
+                    )
                 }
                 Some(VolumeFailure::Unchecked(reason)) => {
-                    format!("{} could not be checked: {reason}", mount.display())
+                    format!("{mount} could not be checked: {reason}")
                 }
+                None => unreachable!("a removable volume stop records its failure"),
             };
             return format!(
                 "oxide: removable volume {cause}; stopped Cargo group {group}: {signals}, stop latency {latency}"
@@ -257,13 +406,11 @@ impl Watchdog {
             |bytes| self.trigger.saturating_sub(bytes).to_string(),
         );
         let source = match self.source {
-            Source::Statfs(_) | Source::Volume { .. } => "",
+            Source::Statfs(_) | Source::Volume(_) => "",
             #[cfg(all(debug_assertions, feature = "test-fixture-pools"))]
             Source::Fixture => " (fixture pool)",
             #[cfg(debug_assertions)]
             Source::Injected(_) => " (injected test readings)",
-            #[cfg(test)]
-            Source::InjectedVolume { .. } => "",
         };
         format!(
             "oxide: reserve stop{source}: {cause} ({} GiB reserve + {} GiB margin); Cargo group {group}: {signals}; sampled minimum {minimum} bytes, overshoot past trigger {overshoot} bytes, stop latency {latency}; budget-only pool: best-effort stop, no guarantee against faster writers or other processes",
@@ -272,54 +419,30 @@ impl Watchdog {
         )
     }
 
-    fn sample(&self) -> Sampled {
-        match &self.source {
+    fn sample(&mut self, notice: impl FnOnce(VolumeNotice)) -> Sampled {
+        match &mut self.source {
             Source::Statfs(path) => {
                 available_bytes(path).map_or(Sampled::Failed(None), Sampled::Reading)
             }
             #[cfg(all(debug_assertions, feature = "test-fixture-pools"))]
             Source::Fixture => Sampled::Reading(HOST_RESERVE_BYTES + MARGIN_BYTES),
-            Source::Volume { mount, uuid } => classify_volume(
-                uuid.as_deref(),
-                oxide_storage::storage::OxideOs.observed_identity(mount),
-            ),
-            #[cfg(test)]
-            Source::InjectedVolume { uuid, sample, .. } => {
-                classify_volume(uuid.as_deref(), sample.clone())
-            }
+            // Once stopped, only the escalation clock matters for a volume.
+            Source::Volume(_) if self.stop.is_some() => Sampled::Failed(None),
+            Source::Volume(volume) => match volume.sample() {
+                Ok(event) => {
+                    if let Some(event) = event {
+                        notice(event);
+                    }
+                    Sampled::VolumeHealthy
+                }
+                Err(error) => Sampled::Failed(Some(error)),
+            },
             #[cfg(debug_assertions)]
             Source::Injected(path) => std::fs::read_to_string(path)
                 .ok()
                 .and_then(|text| text.trim().parse().ok())
                 .map_or(Sampled::Failed(None), Sampled::Reading),
         }
-    }
-}
-
-/// Classify one volume identity observation, keeping the failure kind as a
-/// value instead of matching message text.
-fn classify_volume(
-    expected: Option<&str>,
-    observed: Result<Option<String>, oxide_storage::volume::Error>,
-) -> Sampled {
-    match observed {
-        Ok(Some(observed)) => match expected {
-            Some(expected) if observed.eq_ignore_ascii_case(expected) => Sampled::Reading(u64::MAX),
-            Some(_) => Sampled::Failed(Some(VolumeFailure::Gone)),
-            None => Sampled::Failed(Some(VolumeFailure::Unchecked(
-                "no volume identity was bound when the build started".to_owned(),
-            ))),
-        },
-        Ok(None) => Sampled::Failed(Some(VolumeFailure::Gone)),
-        Err(error) => match error.kind() {
-            FailureKind::NotFound => Sampled::Failed(Some(VolumeFailure::Gone)),
-            FailureKind::OperationNotPermitted | FailureKind::PermissionDenied => {
-                Sampled::Failed(Some(VolumeFailure::Refused(error.kind())))
-            }
-            FailureKind::Other => {
-                Sampled::Failed(Some(VolumeFailure::Unchecked(error.to_string())))
-            }
-        },
     }
 }
 
@@ -380,104 +503,245 @@ mod tests {
 
     const VOLUME_UUID: &str = "11111111-2222-3333-4444-555555555555";
     const OTHER_UUID: &str = "99999999-2222-3333-4444-555555555555";
+    const MOUNT: &str = "/Volumes/TestBuilds";
 
-    fn volume_error(raw: i32, mount: &Path) -> oxide_storage::volume::Error {
-        let error = std::io::Error::from_raw_os_error(raw);
-        oxide_storage::volume::Error::io(
-            |error| format!("cannot open {}: {error}", mount.display()),
-            &error,
-        )
+    fn mount_identity() -> MountIdentity {
+        MountIdentity {
+            device: "/dev/disk12s1".to_owned(),
+            filesystem_id: [7, 1],
+        }
     }
 
-    fn injected_volume_watchdog(
-        mount: &Path,
-        sample: Result<Option<String>, oxide_storage::volume::Error>,
-    ) -> Watchdog {
-        let mut watchdog = Watchdog::new(
-            Source::InjectedVolume {
-                mount: mount.to_path_buf(),
-                uuid: Some(VOLUME_UUID.to_owned()),
-                sample,
-            },
-            Duration::from_millis(100),
-            Duration::from_secs(5),
+    fn observed(uuid: &str) -> VolumeSample {
+        VolumeSample {
+            uuid: uuid.to_owned(),
+            identity: mount_identity(),
+        }
+    }
+
+    fn volume_error(raw: i32) -> volume::Error {
+        let error = std::io::Error::from_raw_os_error(raw);
+        volume::Error::io(|error| format!("cannot open {MOUNT}: {error}"), &error)
+    }
+
+    fn injected_volume_watchdog() -> Watchdog {
+        let mut watchdog = Watchdog::volume(
+            PathBuf::from(MOUNT),
+            VOLUME_UUID.to_owned(),
+            Ok(mount_identity()),
         );
-        watchdog.trigger = 0;
+        watchdog.grace = Duration::from_millis(100);
+        watchdog.close_bound = Duration::from_secs(5);
         watchdog
     }
 
-    fn volume_report(
-        mount: &Path,
-        sample: Result<Option<String>, oxide_storage::volume::Error>,
-    ) -> String {
-        let mut watchdog = injected_volume_watchdog(mount, sample);
-        watchdog.poll(0);
-        assert!(watchdog.stopped());
-        watchdog.report(0, None)
+    fn inject(
+        watchdog: &mut Watchdog,
+        observation: Result<Option<VolumeSample>, volume::Error>,
+        table: Result<Option<MountIdentity>, String>,
+    ) {
+        let Source::Volume(volume) = &mut watchdog.source else {
+            panic!("expected a removable watchdog");
+        };
+        volume.injected = Some(Box::new(InjectedVolume { observation, table }));
+        watchdog.next = Instant::now();
     }
 
     #[test]
-    fn removable_volume_failures_keep_their_kind_in_the_report() {
-        let mount = Path::new("/Volumes/Stash/builds/oxide");
+    fn refusal_on_the_same_mount_warns_once_then_recovers_and_keeps_the_child_status() {
+        use std::io::Write;
+        use std::process::Stdio;
 
-        let absent = volume_report(mount, Ok(None));
-        assert!(absent.contains("is gone"), "{absent}");
-        assert!(!absent.contains("access was refused"), "{absent}");
-        assert!(!absent.contains("could not be checked"), "{absent}");
-
-        let different = volume_report(mount, Ok(Some(OTHER_UUID.to_owned())));
-        assert!(different.contains("is gone"), "{different}");
-        assert!(!different.contains("access was refused"), "{different}");
-        assert!(!different.contains("could not be checked"), "{different}");
-
-        let eperm = volume_report(mount, Err(volume_error(libc::EPERM, mount)));
-        assert!(eperm.contains("access was refused"), "{eperm}");
-        assert!(
-            eperm.contains("macOS may be blocking this process"),
-            "{eperm}"
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "read -r line; exit 37"])
+            .stdin(Stdio::piped());
+        let mut child = process::OwnedGroup::spawn(&mut command);
+        let mut watchdog = injected_volume_watchdog();
+        let mut notices = Vec::new();
+        inject(
+            &mut watchdog,
+            Err(volume_error(libc::EPERM)),
+            Ok(Some(mount_identity())),
         );
-        assert!(eperm.contains("Removable Volumes"), "{eperm}");
-        assert!(
-            eperm.contains("System Settings > Privacy & Security > Files and Folders"),
-            "{eperm}"
+        watchdog.poll_with_notice(child.id, |notice| notices.push(notice));
+        assert!(!watchdog.stopped());
+        inject(
+            &mut watchdog,
+            Err(volume_error(libc::EACCES)),
+            Ok(Some(mount_identity())),
         );
-        assert!(!eperm.contains("is gone"), "{eperm}");
+        watchdog.poll_with_notice(child.id, |notice| notices.push(notice));
+        assert!(!watchdog.stopped());
 
-        let eacces = volume_report(mount, Err(volume_error(libc::EACCES, mount)));
-        assert!(eacces.contains("access was refused"), "{eacces}");
-        assert!(!eacces.contains("macOS may be blocking"), "{eacces}");
-        assert!(!eacces.contains("Removable Volumes"), "{eacces}");
-        assert!(!eacces.contains("is gone"), "{eacces}");
-
-        let other = volume_report(mount, Err(volume_error(libc::EIO, mount)));
-        assert!(other.contains("could not be checked"), "{other}");
-        assert!(other.contains("cannot open"), "{other}");
-        assert!(!other.contains("is gone"), "{other}");
-        assert!(!other.contains("access was refused"), "{other}");
-    }
-
-    #[test]
-    fn every_volume_failure_kind_still_stops_the_group() {
-        let mount = Path::new("/Volumes/Stash/builds/oxide");
-        let failures = [
-            Ok(None),
-            Ok(Some(OTHER_UUID.to_owned())),
-            Err(volume_error(libc::EPERM, mount)),
-            Err(volume_error(libc::EACCES, mount)),
-            Err(volume_error(libc::EIO, mount)),
-        ];
-        for (index, sample) in failures.into_iter().enumerate() {
-            let mut child = group("sleep 30");
-            let mut watchdog = injected_volume_watchdog(mount, sample);
-            let closed = settle(&mut watchdog, &mut child);
-            assert!(closed.is_some(), "case {index} closes the group");
-            assert!(watchdog.stopped(), "case {index} recorded a stop");
-            let report = watchdog.report(child.id, closed);
-            assert!(
-                report.contains("stopped Cargo group") && report.contains("TERM"),
-                "case {index}: {report}"
+        for _ in 0..2 {
+            inject(
+                &mut watchdog,
+                Ok(Some(observed(VOLUME_UUID))),
+                Err("must not need the table".to_owned()),
             );
+            watchdog.poll_with_notice(child.id, |notice| notices.push(notice));
         }
+        let [VolumeNotice::Refused(warning), VolumeNotice::Recovered(recovery)] =
+            notices.as_slice()
+        else {
+            panic!("expected one warning and one recovery notice");
+        };
+        for text in [
+            "Z: removable volume",
+            "access was refused",
+            "Operation not permitted (os error 1)",
+            "macOS may be blocking the app that started this command",
+            "can clear by itself",
+            "System Settings > Privacy & Security",
+            "Full Disk Access",
+            "Files and Folders > Removable Volumes",
+            "log show --info --last 5m --predicate 'process == \"tccd\"'",
+        ] {
+            assert!(warning.contains(text), "{warning}");
+        }
+        assert!(
+            recovery.contains("Z: access to removable volume"),
+            "{recovery}"
+        );
+        assert!(recovery.contains("restored after"), "{recovery}");
+        assert!(
+            recovery.contains("Operation not permitted (os error 1)"),
+            "{recovery}"
+        );
+
+        // A later refusal is a new episode even on the same mount.
+        inject(
+            &mut watchdog,
+            Err(volume_error(libc::EACCES)),
+            Ok(Some(mount_identity())),
+        );
+        watchdog.poll_with_notice(child.id, |notice| notices.push(notice));
+        let Some(VolumeNotice::Refused(warning)) = notices.get(2) else {
+            panic!("expected a new warning");
+        };
+        assert!(
+            warning.contains("Permission denied (os error 13)"),
+            "{warning}"
+        );
+        assert!(!warning.contains("macOS may be blocking"), "{warning}");
+        assert!(!watchdog.stopped());
+        child
+            .child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"continue\n")
+            .unwrap();
+        let mut budget = process::Stop::new();
+        let status = process::wait_leader_watched(&mut child, &mut watchdog, &mut budget)
+            .unwrap()
+            .expect("the child exited on its own");
+        assert_eq!(status.code(), Some(37));
+        assert!(!watchdog.stopped());
+    }
+
+    #[test]
+    fn refusal_stops_when_the_bound_mount_disappears_or_cannot_be_confirmed() {
+        let changed_device = MountIdentity {
+            device: "/dev/disk15s1".to_owned(),
+            ..mount_identity()
+        };
+        let changed_filesystem = MountIdentity {
+            filesystem_id: [7, 2],
+            ..mount_identity()
+        };
+        for (table, reason) in [
+            (Ok(None), "is gone"),
+            (Ok(Some(changed_device)), "is gone"),
+            (Ok(Some(changed_filesystem)), "is gone"),
+            (
+                Err("injected table error".to_owned()),
+                "the mount table could not be checked: injected table error",
+            ),
+        ] {
+            let mut child = group("exec sleep 30");
+            let mut watchdog = injected_volume_watchdog();
+            inject(
+                &mut watchdog,
+                Err(volume_error(libc::EACCES)),
+                Ok(Some(mount_identity())),
+            );
+            watchdog.poll_with_notice(child.id, |notice| {
+                assert!(matches!(notice, VolumeNotice::Refused(_)));
+            });
+            assert!(!watchdog.stopped());
+
+            inject(&mut watchdog, Err(volume_error(libc::EACCES)), table);
+            watchdog.poll_with_notice(child.id, |_| panic!("the episode already warned"));
+            assert!(
+                watchdog.stopped(),
+                "must stop on the first failed mount check"
+            );
+            let closed = settle(&mut watchdog, &mut child).expect("the group closed");
+            let report = watchdog.report(child.id, Some(closed));
+            assert!(report.contains(reason), "{report}");
+            assert!(report.contains("TERM"), "{report}");
+            if reason != "is gone" {
+                assert!(report.contains("access was refused"), "{report}");
+                assert!(
+                    report.contains("Permission denied (os error 13)"),
+                    "{report}"
+                );
+                assert!(!report.contains("is gone"), "{report}");
+                assert!(!report.contains("macOS may be blocking"), "{report}");
+            }
+        }
+    }
+
+    #[test]
+    fn absence_replacement_and_other_errors_stop_on_the_first_sample() {
+        for (sample, reason) in [
+            (Ok(None), "is gone"),
+            (Err(volume_error(libc::ENOENT)), "is gone"),
+            (Ok(Some(observed(OTHER_UUID))), "is gone"),
+            (
+                Err(volume_error(libc::EIO)),
+                "could not be checked: cannot open",
+            ),
+        ] {
+            let mut child = group("exec sleep 30");
+            let mut watchdog = injected_volume_watchdog();
+            inject(&mut watchdog, sample, Ok(Some(mount_identity())));
+            watchdog.poll_with_notice(child.id, |_| panic!("a non-refusal must not warn"));
+            assert!(watchdog.stopped());
+            let closed = settle(&mut watchdog, &mut child).expect("the group closed");
+            let report = watchdog.report(child.id, Some(closed));
+            assert!(report.contains(reason), "{report}");
+            assert!(!report.contains("access was refused"), "{report}");
+        }
+    }
+
+    #[test]
+    fn an_initial_permission_failure_stops_without_a_bound_mount() {
+        let mut watchdog = Watchdog::volume(
+            PathBuf::from(MOUNT),
+            VOLUME_UUID.to_owned(),
+            Err(VolumeFailure::from_observation(volume_error(libc::EPERM))),
+        );
+        inject(
+            &mut watchdog,
+            Err(volume_error(libc::EPERM)),
+            Ok(Some(mount_identity())),
+        );
+        watchdog.poll_with_notice(0, |_| panic!("continuing without a startup binding"));
+        assert!(watchdog.stopped());
+        let report = watchdog.report(0, None);
+        for text in [
+            "access was refused",
+            "Operation not permitted (os error 1)",
+            "no mount identity could be bound",
+            "Full Disk Access",
+            "log show --info --last 5m --predicate 'process == \"tccd\"'",
+        ] {
+            assert!(report.contains(text), "{report}");
+        }
+        assert!(!report.contains("is gone"), "{report}");
     }
 
     #[test]
@@ -490,7 +754,7 @@ mod tests {
     #[test]
     fn an_absent_removable_volume_stops_at_the_first_poll() {
         let mount = PathBuf::from(format!("/Volumes/oxide-absent-{}", std::process::id()));
-        let mut watchdog = Watchdog::for_volume(&mount);
+        let mut watchdog = Watchdog::for_volume(mount, VOLUME_UUID.to_owned());
         assert!(watchdog.removal() && !watchdog.stopped());
         // Group 0 is never signalled; the stop is recorded.
         watchdog.poll(0);

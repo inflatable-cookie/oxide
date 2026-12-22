@@ -345,7 +345,7 @@ impl Store {
             entry.retired = Some(described.clone());
             entry.lost = Some(found);
             Some(FlushNotice::Lost(format!(
-                "removable volume gone; slot {slot_id} is {described}"
+                "removable volume could not be checked after a failed flush ({error}); slot {slot_id} stays held"
             )))
         } else {
             entry.process_group = None;
@@ -384,7 +384,7 @@ impl Store {
         )?;
         if quarantined {
             crate::summary::eprint_warning(&format!(
-                "removable volume gone; slot {} is {described}",
+                "slot {} is quarantined because writer closure could not be confirmed",
                 held.slot_id
             ));
         }

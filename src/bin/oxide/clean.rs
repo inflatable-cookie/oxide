@@ -990,7 +990,7 @@ fn run_selected(args: &[OsString], workspace: &Path, settings: &Settings) -> Res
     // positively witnessed before the barrier lifts. The removable watchdog
     // watches for volume removal only; it is not a continuous free-space
     // sampler.
-    let mut watchdog = store.as_ref().and_then(Store::watchdog);
+    let mut watchdog = store.as_ref().map(Store::watchdog);
     let status = process::spawn_group(&mut cargo).and_then(|mut group| {
         cargo_started = true;
         let recorded = match (&store, &guard) {

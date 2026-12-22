@@ -163,15 +163,6 @@ impl AreaConfig {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OxideOs;
 
-impl OxideOs {
-    /// Read the volume identity at `mount`, keeping the observation failure
-    /// kind as a value so callers can tell refused access from absence without
-    /// parsing the message.
-    pub fn observed_identity(&self, mount: &Path) -> Result<Option<String>, crate::volume::Error> {
-        identity_kind(mount)
-    }
-}
-
 impl barge::Os for OxideOs {
     fn volume_identity(&self, mount: &Path) -> barge::Result<Option<String>> {
         identity_kind(mount).map_err(|error| identity_refusal(mount, &error))
@@ -194,7 +185,7 @@ fn identity_refusal(mount: &Path, error: &crate::volume::Error) -> barge::Error 
         crate::volume::FailureKind::PermissionDenied => {
             format!("access was refused ({error})")
         }
-        _ => error.to_string(),
+        _ => format!("the volume could not be checked: {error}"),
     };
     barge::Error::unknown_state(format!(
         "cannot read the volume identity at {}: {reason}",
@@ -2725,6 +2716,7 @@ mod identity_tests {
         crate::volume::Facts {
             mounted_on: mounted_on.to_path_buf(),
             device: "/dev/disk9s1".to_owned(),
+            filesystem_id: [1, 1],
             fstype: "apfs".to_owned(),
             read_only: false,
             root_fs: false,
@@ -2841,15 +2833,17 @@ mod identity_tests {
             "{eperm}"
         );
         assert!(eperm.contains("access was refused"), "{eperm}");
-        assert!(
-            eperm.contains("macOS may be blocking this process"),
-            "{eperm}"
-        );
-        assert!(eperm.contains("Removable Volumes"), "{eperm}");
-        assert!(
-            eperm.contains("System Settings > Privacy & Security > Files and Folders"),
-            "{eperm}"
-        );
+        for text in [
+            "Operation not permitted (os error 1)",
+            "macOS may be blocking the app that started this command",
+            "can clear by itself",
+            "System Settings > Privacy & Security",
+            "Full Disk Access",
+            "Files and Folders > Removable Volumes",
+            "log show --info --last 5m --predicate 'process == \"tccd\"'",
+        ] {
+            assert!(eperm.contains(text), "{eperm}");
+        }
 
         let eacces = refusal(libc::EACCES);
         assert!(
@@ -2866,6 +2860,7 @@ mod identity_tests {
         )
         .to_string();
         assert!(other.contains("fstatfs failed: injected"), "{other}");
+        assert!(other.contains("could not be checked"), "{other}");
         assert!(!other.contains("access was refused"), "{other}");
     }
 }

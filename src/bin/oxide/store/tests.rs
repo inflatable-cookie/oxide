@@ -2583,46 +2583,55 @@ fn the_return_flush_runs_outside_admission() {
 /// stays held and never goes idle, even though the flush ran outside admission.
 #[test]
 fn a_failed_return_flush_still_retires_the_slot() {
-    let (root, mut store, key) = lease_fixture("return-flush-fails");
-    let leased = lease(&store, &key, None).expect("a slot");
-    let (record_id, slot_id) = (leased.record_id(), leased.slot_id.clone());
-    store.backend = Backend::ApfsVolume;
-    let disposition =
-        store.release_with_flush(leased, None, super::release::ReleaseKind::Ordinary, |_| {
-            Err(LeaseError::Io("fsync_volume_np failed".to_owned()))
-        });
-    assert_eq!(
-        disposition,
-        Ok(ReleaseDisposition::Deferred),
-        "a failed flush defers the release"
-    );
-    let state = store.load().unwrap();
-    let record = state
-        .records
-        .iter()
-        .find(|record| record.id == record_id)
-        .expect("the retired record is kept");
-    assert_eq!(record.phase, Phase::Retired);
-    assert!(record.retired.is_some(), "the retirement is recorded");
-    assert!(
-        state
-            .flushes
+    for (label, error) in [
+        (
+            "return-flush-fails",
+            LeaseError::Io("fsync_volume_np failed".to_owned()),
+        ),
+        // flush_volume reports a refused volume open as a backing mismatch.
+        ("return-flush-access-refused", LeaseError::BackingMismatch),
+    ] {
+        let (root, mut store, key) = lease_fixture(label);
+        let leased = lease(&store, &key, None).expect("a slot");
+        let (record_id, slot_id) = (leased.record_id(), leased.slot_id.clone());
+        store.backend = Backend::ApfsVolume;
+        let disposition =
+            store.release_with_flush(leased, None, super::release::ReleaseKind::Ordinary, |_| {
+                Err(error)
+            });
+        assert_eq!(
+            disposition,
+            Ok(ReleaseDisposition::Deferred),
+            "a failed flush defers the release"
+        );
+        let state = store.load().unwrap();
+        let record = state
+            .records
             .iter()
-            .any(|flush| flush.slot_id == slot_id && flush.error.is_some()),
-        "the failed flush is recorded"
-    );
-    // The pool ledger never saw the release, so the slot is still held on
-    // disk. The ledger view can read it idle once the lease's Barge hold
-    // drops; admission excludes retired records, so that view is not reuse.
-    let ledger: serde_json::Value =
-        serde_json::from_slice(&fs::read(store.pool.join("ledger.json")).unwrap()).unwrap();
-    let held_on_disk = ledger["slots"]
-        .as_array()
-        .expect("slots")
-        .iter()
-        .any(|slot| slot["state"] == serde_json::json!("held"));
-    assert!(held_on_disk, "the pool ledger still records the slot held");
-    fs::remove_dir_all(root).unwrap();
+            .find(|record| record.id == record_id)
+            .expect("the retired record is kept");
+        assert_eq!(record.phase, Phase::Retired);
+        assert!(record.retired.is_some(), "the retirement is recorded");
+        assert!(
+            state
+                .flushes
+                .iter()
+                .any(|flush| flush.slot_id == slot_id && flush.error.is_some()),
+            "the failed flush is recorded"
+        );
+        // The pool ledger never saw the release, so the slot is still held on
+        // disk. The ledger view can read it idle once the lease's Barge hold
+        // drops; admission excludes retired records, so that view is not reuse.
+        let ledger: serde_json::Value =
+            serde_json::from_slice(&fs::read(store.pool.join("ledger.json")).unwrap()).unwrap();
+        let held_on_disk = ledger["slots"]
+            .as_array()
+            .expect("slots")
+            .iter()
+            .any(|slot| slot["state"] == serde_json::json!("held"));
+        assert!(held_on_disk, "the pool ledger still records the slot held");
+        fs::remove_dir_all(root).unwrap();
+    }
 }
 
 /// Regression (oxide#440): a crash after a successful return flush and before

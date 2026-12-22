@@ -1624,31 +1624,40 @@ slot scratch. An inherited temp directory continues to be used as-is.
   boot-container or APFS-role checks; registration runs those, and the registered
   UUID pins the volume. Positive absence falls back to the internal pool with a
   warning. An unknown or different identity refuses and never falls back. A
-  permission refusal says access was refused: `EPERM` adds the hint that macOS
-  may be blocking the process, to stop the command and start it again, and if it
-  persists to allow Removable Volumes for the launching app in System Settings >
-  Privacy & Security > Files and Folders; `EACCES` is ordinary file permissions
-  and carries no macOS hint. Other failures keep their reason. Free space below
-  the reserve starts Barge's reserve pruning and never refuses selection; the
-  floor refuses admission only when that space cannot be recovered. A running
-  command never switches volumes.
+  permission failure refuses startup and says access was refused. For `EPERM`,
+  Oxide says macOS may be blocking the app that started the command and the
+  refusal can clear by itself. Check the app under System Settings >
+  Privacy & Security (Full Disk Access or Files and Folders > Removable
+  Volumes). To capture evidence while it is available, run
+  `log show --info --last 5m --predicate 'process == "tccd"'`.
+  `EACCES` carries the OS error without the macOS hint. Other failures keep
+  their reason. Free space below the reserve starts Barge's reserve pruning
+  and never refuses selection. The floor refuses admission only when that
+  space cannot be recovered. A running command never switches volumes.
 - **Registration failure:** paths whose creation by the failed attempt cannot be
   established are retained and reported for inspection before another attempt.
 - **Modes:** both modes use the same checks. `ephemeral` keeps final outputs local.
   `permanent` places them on the drive (see [final outputs](#final-outputs)). A
   permanent drive that cannot be used produces a warning before admission, with the
   reason.
-- **Surprise removal:** the watchdog stops the running command when a volume
-  sample fails, with the same TERM-then-KILL timing and custody. Its report says
-  the volume is gone only when absence or a different volume was observed, says
-  access was refused for a permission failure (`EPERM` with the same macOS
-  privacy hint as selection, `EACCES` without it), and says it could not be
-  checked with the reason for anything else. A slot whose writer closure is
-  unknown stays held or quarantined. `recover-interrupted` can release an
-  interrupted slot; legacy quarantined generations remain retained. A removable
-  slot is flushed before it goes idle. The flush runs outside admission, under
-  the slot's record lock, and its outcome is recorded under admission (see
-  [local lease](local-lease.md#commands)). A failed flush retires the slot.
+- **Surprise removal:** the watchdog binds the registered mount point, device
+  and kernel filesystem ID before the child starts, alongside the volume UUID.
+  It samples once per second. On `EPERM` or `EACCES` it reads the kernel mount
+  table without opening the path. When the bound mount point, device and
+  filesystem ID still match, the group keeps running. Oxide prints one warning
+  per refusal episode with the UTC time and OS error (`EPERM` includes the same
+  privacy hint as selection) and one notice when access returns.
+  A missing or changed mount, an unverified mount table, or any other failed
+  sample stops the group on that sample with TERM and escalates to KILL if
+  necessary. The stop report says the volume is gone only for observed absence
+  or replacement. It reports refused access with the OS error and explains when
+  a mount could not be checked. A slot whose writer closure is unknown stays
+  held or quarantined. `recover-interrupted` can release an interrupted slot.
+  Legacy quarantined generations remain retained. A removable slot is flushed
+  before it goes idle. The flush runs outside admission under the slot's record
+  lock, and its outcome is recorded under admission (see
+  [local lease](local-lease.md#commands)). A failed flush, including when access
+  is still refused, leaves the slot held.
 - **Previous registrations:** a registration under another pool's control root is
   never moved, adopted or removed. `register-removable` refuses while one exists
   or while the payload directory is not empty.
