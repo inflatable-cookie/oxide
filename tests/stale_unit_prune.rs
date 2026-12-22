@@ -1,7 +1,7 @@
 //! End-to-end CLI wiring test for Cargo 1.100.0 layout v2 stale-unit pruning
 //! through the compiled `oxide` binary on a fresh `TMPDIR` fixture.
 //!
-//! This test asserts wiring only: the warm pass reuses active units as Fresh, the
+//! The basic wiring test checks that a warm pass reuses active units as Fresh, the
 //! release closeout reaches pruning, and any closeout record written for this pass
 //! names only units this run built. It does not assert deletion of stale units,
 //! that a record is written, or which units a single pass reached. Whether a unit
@@ -18,6 +18,7 @@
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
+use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -177,12 +178,20 @@ fn now_ms() -> u64 {
 #[derive(Debug, Deserialize)]
 struct ActivityRecord {
     updated_ms: u64,
+    #[serde(default)]
+    closeout_sequence: u64,
     units: BTreeMap<String, ActivityUnit>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ActivityUnit {
     observed_mtime_ms: u64,
+    seen_build: Option<ActivityBuild>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ActivityBuild {
+    sequence: u64,
 }
 
 fn read_activity_record(pool: &Path) -> Option<ActivityRecord> {
@@ -366,6 +375,123 @@ fn oxide_cli_warm_pass_closes_out_and_keeps_active_units_warm() {
     assert!(out4.status.success(), "{stderr4}");
     assert!(stderr4.contains("Fresh probe"), "{stderr4}");
     assert!(!stderr4.contains("Compiling probe"), "{stderr4}");
+}
+
+#[test]
+fn alternating_features_keep_five_versions_warm_with_real_atime() {
+    if !toolchain_installed() {
+        eprintln!("skipped: Cargo {TOOLCHAIN} is not installed");
+        return;
+    }
+    let scratch = Scratch::new("prune-co-current");
+    let root = scratch.path();
+    if !host_reports_atime(root) {
+        eprintln!("skipped: the fixture mount does not report access times");
+        return;
+    }
+    let checkout = root.join("checkout");
+    let pool = root.join("pool");
+    fs::create_dir_all(checkout.join("src")).unwrap();
+    let mut manifest = String::from(
+        r#"[package]
+name = "probe"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+plain = []
+multi = ["dep:v1", "dep:v2", "dep:v3", "dep:v4", "dep:v5"]
+
+[dependencies]
+"#,
+    );
+    for version in 1..=5 {
+        writeln!(
+            manifest,
+            "v{version} = {{ package = \"shared\", path = \"../v{version}\", optional = true }}"
+        )
+        .unwrap();
+        let dependency = root.join(format!("v{version}"));
+        fs::create_dir_all(dependency.join("src")).unwrap();
+        fs::write(
+            dependency.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"shared\"\nversion = \"0.{version}.0\"\nedition = \"2021\"\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dependency.join("src/lib.rs"),
+            format!("pub fn value() -> u32 {{ {version} }}\n"),
+        )
+        .unwrap();
+    }
+    fs::write(checkout.join("Cargo.toml"), manifest).unwrap();
+    fs::write(
+        checkout.join("src/lib.rs"),
+        r#"#[cfg(feature = "multi")]
+pub fn total() -> u32 {
+    v1::value() + v2::value() + v3::value() + v4::value() + v5::value()
+}
+"#,
+    )
+    .unwrap();
+
+    let mut slot_build = PathBuf::new();
+    let mut units = Vec::new();
+    let mut observed_warm_use = false;
+    for step in 0..13 {
+        let feature = if step % 2 == 0 { "multi" } else { "plain" };
+        let output = oxide_command(
+            root,
+            &checkout,
+            &pool,
+            &["build", "-v", "--offline", "--features", feature],
+        )
+        .env("OXIDE_COMPILER_CACHE", "off")
+        .output()
+        .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "build {step} ({feature}):\n{stderr}"
+        );
+        if step >= 2 {
+            assert!(
+                !stderr.contains("Compiling "),
+                "build {step} ({feature}) rebuilt unchanged units:\n{stderr}"
+            );
+        }
+        if step == 0 {
+            slot_build = find_slot_build_dir(&pool);
+            units = fs::read_dir(slot_build.join("debug/build/shared"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            assert_eq!(units.len(), 5);
+        } else {
+            assert_eq!(
+                find_slot_build_dir(&pool),
+                slot_build,
+                "build {step} changed slots"
+            );
+        }
+        assert!(
+            units.iter().all(|unit| unit.exists()),
+            "build {step} ({feature}) removed a shared version"
+        );
+        if step >= 2 && feature == "multi" {
+            observed_warm_use |= read_activity_record(&pool).is_some_and(|record| {
+                record.units.iter().any(|(key, entry)| {
+                    key.starts_with("debug/shared/")
+                        && entry.seen_build.as_ref().is_some_and(|build| {
+                            build.sequence == record.closeout_sequence && build.sequence > 1
+                        })
+                })
+            });
+        }
+    }
+    assert!(observed_warm_use, "expected a real warm reuse observation");
 }
 
 #[test]

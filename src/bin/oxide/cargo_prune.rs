@@ -60,7 +60,7 @@ const PRUNE_MAX_ENTRIES: usize = 50_000;
 const PRUNE_MAX_DEPTH: usize = 32;
 /// Maximum stale unit directories deleted in one closeout pass.
 const PRUNE_MAX_DELETIONS: usize = 256;
-/// Retain the two most recent activity times for each compile-unit identity.
+/// Retain the two newest evidenced generations of each compile-unit identity.
 const GENERATIONS_TO_KEEP: usize = 2;
 /// Settle retention in small batches so a large package cannot consume the
 /// entire pass before its first deletion.
@@ -70,7 +70,7 @@ const MAX_UNIT_META_ENTRIES: usize = 16;
 const MAX_FINGERPRINT_ENTRIES: usize = 64;
 
 pub(crate) const UNITS_DIR: &str = "units";
-const UNIT_RECORD_VERSION: u32 = 2;
+const UNIT_RECORD_VERSION: u32 = 3;
 const MAX_UNIT_RECORD_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_UNIT_RECORDS_PER_SLOT: usize = 16_384;
 const UNIT_TEMP_MAX_AGE: Duration = Duration::from_hours(1);
@@ -85,6 +85,19 @@ pub(crate) struct Session {
     pub(crate) armed_units: BTreeSet<String>,
     pub(crate) pre_arm_atime_ms: BTreeMap<String, u64>,
     prepared: ScanProgress,
+    tracking_since_ms: Option<u64>,
+}
+
+impl Session {
+    fn new(build_started: SystemTime) -> Self {
+        Self {
+            build_started,
+            armed_units: BTreeSet::new(),
+            pre_arm_atime_ms: BTreeMap::new(),
+            prepared: ScanProgress::default(),
+            tracking_since_ms: None,
+        }
+    }
 }
 
 /// Summary of one post-build pruning pass.
@@ -128,27 +141,43 @@ impl Limits {
     }
 }
 
-/// Prepare stale-unit observation before Cargo starts on a warm layout-v2 slot.
+/// Record the tracking boundary and prepare observations before Cargo starts.
 ///
 /// Verifies that the slot's filesystem updates `atime` on reads when
 /// `atime < mtime`, records the pre-build timestamp, and ensures each existing
-/// layout-v2 unit's primary fingerprint file has `atime < mtime` without
-/// altering `mtime`. Returns `None` when the slot is fresh, unheld, on a
-/// `noatime` filesystem, or lacks an active admission window.
+/// layout-v2 unit's observed files have `atime < mtime` without altering
+/// `mtime`. Cold slots only record the boundary. Pruning is skipped on
+/// `noatime` filesystems, without an exclusive hold or when out of budget.
 pub(crate) fn prepare(
     lease: &Lease,
     control_dir: &Path,
     may_produce_executables: bool,
 ) -> Option<Session> {
-    if !lease.reused || !lease.has_exclusive_hold() {
+    if !lease.has_exclusive_hold() {
         return None;
     }
-    if !may_produce_executables && can_skip_recent_check_prune(lease, control_dir) {
+    if lease.reused && !may_produce_executables && can_skip_recent_check_prune(lease, control_dir) {
         return None;
     }
     let max_elapsed = crate::budget::clamp(PRE_ARM_MAX_ELAPSED);
     if max_elapsed.is_zero() {
         return None;
+    }
+    if !lease.reused {
+        let started = SystemTime::now();
+        if !lease.build_dir.parent().is_some_and(supports_atime) {
+            return None;
+        }
+        // Fence the very first writer too. If it fails, its writes must
+        // still be distinguishable from legacy units at the next warm lease.
+        let _ = persist_pre_arm_activity(
+            lease,
+            control_dir,
+            &[],
+            crate::process::effective_uid(),
+            system_time_ms(started),
+        );
+        return Some(Session::new(started));
     }
     prepare_inner(
         &lease.build_dir,
@@ -171,6 +200,7 @@ fn can_skip_recent_check_prune(lease: &Lease, control_dir: &Path) -> bool {
         return false;
     };
     if doc.version != UNIT_RECORD_VERSION
+        || doc.tracking_since_ms.is_none()
         || doc.cursor.is_some()
         || !has_matching_complete_stamp(&units_dir, lease, doc.updated_ms, euid)
     {
@@ -189,7 +219,9 @@ fn can_skip_recent_check_prune(lease: &Lease, control_dir: &Path) -> bool {
 /// Inner pre-Cargo arming entry point, shared with regression tests.
 #[cfg(test)]
 pub(crate) fn prepare_with(build_dir: &Path, limits: Limits) -> Option<Session> {
-    prepare_inner(build_dir, None, limits)
+    let mut session = prepare_inner(build_dir, None, limits)?;
+    session.tracking_since_ms = Some(system_time_ms(session.build_started));
+    Some(session)
 }
 
 struct PendingArm {
@@ -227,12 +259,7 @@ fn prepare_inner(
         max_elapsed: (limits.max_elapsed / 2).saturating_sub(started.elapsed()),
         ..limits
     });
-    let mut session = Session {
-        build_started,
-        armed_units: BTreeSet::new(),
-        pre_arm_atime_ms: BTreeMap::new(),
-        prepared: ScanProgress::default(),
-    };
+    let mut session = Session::new(build_started);
     let mut pending = Vec::new();
     session.prepared = walk_packages(
         build_dir,
@@ -277,12 +304,24 @@ fn prepare_inner(
             }
         },
     );
-    if pending.is_empty() || started.elapsed() >= limits.max_elapsed {
+    let needs_fence = persist_to.is_some()
+        && prior
+            .as_ref()
+            .and_then(|doc| doc.tracking_since_ms)
+            .is_none();
+    if (!needs_fence && pending.is_empty()) || started.elapsed() >= limits.max_elapsed {
         return Some(session);
     }
     // Preserve reads from earlier commands before resetting their access times.
     let persisted = persist_to.is_none_or(|(lease, control_dir)| {
-        persist_pre_arm_activity(lease, control_dir, &pending, euid).is_ok()
+        persist_pre_arm_activity(
+            lease,
+            control_dir,
+            &pending,
+            euid,
+            system_time_ms(build_started),
+        )
+        .is_ok()
     });
     if persisted {
         for arm in pending {
@@ -363,6 +402,7 @@ fn persist_pre_arm_activity(
     control_dir: &Path,
     pending_arms: &[PendingArm],
     euid: u32,
+    started_ms: u64,
 ) -> io::Result<()> {
     let units_dir = control_dir.join(UNITS_DIR);
     let mut doc = read_activity_file(&units_dir, lease, euid).unwrap_or_else(|| UnitActivityFile {
@@ -371,10 +411,13 @@ fn persist_pre_arm_activity(
         slot_id: lease.slot_id.clone(),
         incarnation: lease.incarnation.clone(),
         updated_ms: 0,
+        tracking_since_ms: None,
+        closeout_sequence: 0,
         cursor: None,
         units: BTreeMap::new(),
     });
-    let mut changed = false;
+    let mut changed = doc.tracking_since_ms.is_none();
+    doc.tracking_since_ms.get_or_insert(started_ms);
     for item in pending_arms {
         if item.observed_atime_ms == 0 {
             continue;
@@ -400,6 +443,7 @@ fn persist_pre_arm_activity(
                         last_active_ms: item.observed_atime_ms,
                         observed_mtime_ms: item.observed_mtime_ms,
                         identity: None,
+                        seen_build: None,
                     },
                 );
                 changed = true;
@@ -458,18 +502,13 @@ pub(crate) fn finish_with(
     }
     let mut budget = WalkBudget::new(limits);
     let session = match (lease.reused, session) {
-        (true, Some(session)) => session,
+        (_, Some(session)) => session,
         (true, None) => return PruneReport::default(),
         (false, _) => {
             if !lease.build_dir.parent().is_some_and(supports_atime) {
                 return PruneReport::default();
             }
-            Session {
-                build_started: SystemTime::now(),
-                armed_units: BTreeSet::new(),
-                pre_arm_atime_ms: BTreeMap::new(),
-                prepared: ScanProgress::default(),
-            }
+            Session::new(SystemTime::now())
         }
     };
     let euid = crate::process::effective_uid();
@@ -480,10 +519,20 @@ pub(crate) fn finish_with(
     let prior = read_activity_file(&units_dir, lease, euid);
     let after = prior.as_ref().and_then(|doc| doc.cursor.as_ref());
     let now = SystemTime::now();
+    let tracking_since_ms = prior
+        .as_ref()
+        .and_then(|doc| doc.tracking_since_ms)
+        .or(session.tracking_since_ms);
+    let closeout_sequence = prior
+        .as_ref()
+        .map_or(0, |doc| doc.closeout_sequence)
+        .saturating_add(1);
     let mut closeout = Closeout {
         dev: build_dev,
         euid,
         now_ms: system_time_ms(now),
+        tracking_since_ms,
+        closeout_sequence,
         cutoff: session
             .build_started
             .checked_sub(Duration::from_secs(1))
@@ -526,6 +575,8 @@ pub(crate) fn finish_with(
             slot_id: lease.slot_id.clone(),
             incarnation: lease.incarnation.clone(),
             updated_ms: closeout.now_ms,
+            tracking_since_ms,
+            closeout_sequence,
             cursor: if progress.bounded {
                 progress.position.or_else(|| after.cloned())
             } else {
@@ -549,6 +600,8 @@ struct Closeout {
     dev: u64,
     euid: u32,
     now_ms: u64,
+    tracking_since_ms: Option<u64>,
+    closeout_sequence: u64,
     cutoff: SystemTime,
     max_age_ms: u64,
     max_deletions: usize,
@@ -621,19 +674,24 @@ impl Closeout {
                 .copied()
                 .unwrap_or_default(),
         );
-        let active = if !self.reused || unit.touched_since_cutoff {
+        let previous = self
+            .activity
+            .get(&key)
+            .filter(|entry| mtime >= entry.observed_mtime_ms);
+        let previous_build = previous.and_then(|entry| entry.seen_build);
+        let was_armed = self.session.armed_units.contains(&key);
+        let observed_in_build = !self.reused
+            || unit.max_mtime >= self.session.build_started
+            || (was_armed && unit.max_atime >= self.session.build_started);
+        let active = if observed_in_build {
             self.now_ms
         } else {
-            let prior = self
-                .activity
-                .get(&key)
-                .filter(|entry| mtime >= entry.observed_mtime_ms)
-                .map_or(0, |entry| entry.last_active_ms);
-            mtime.max(atime).max(prior)
+            mtime
+                .max(atime)
+                .max(previous.map_or(0, |entry| entry.last_active_ms))
         };
 
-        let armed =
-            self.reused && !unit.touched_since_cutoff && self.session.armed_units.contains(&key);
+        let armed = self.reused && !unit.touched_since_cutoff && was_armed;
         if armed
             && self.now_ms.saturating_sub(active) >= self.max_age_ms
             && self.delete(package, name, &unit, budget)
@@ -646,23 +704,31 @@ impl Closeout {
         } else {
             None
         };
-        if let Some(identity) = identity.as_ref().filter(|_| armed) {
+        let entry = UnitActivityEntry {
+            last_active_ms: active,
+            observed_mtime_ms: mtime,
+            identity,
+            seen_build: if observed_in_build {
+                Some(SeenBuild {
+                    sequence: self.closeout_sequence,
+                    through_ms: self.now_ms.max(atime).max(mtime),
+                })
+            } else {
+                previous_build
+            },
+        };
+        if let (true, Some(identity), Some(cohort)) =
+            (armed, &entry.identity, entry.cohort(self.tracking_since_ms))
+        {
             eligible.push(Generation {
                 key: key.clone(),
                 name: name.to_owned(),
                 identity: identity.clone(),
-                active,
+                cohort,
             });
         }
         self.observed_keys.insert(key.clone());
-        self.activity.insert(
-            key,
-            UnitActivityEntry {
-                last_active_ms: active,
-                observed_mtime_ms: mtime,
-                identity,
-            },
-        );
+        self.activity.insert(key, entry);
         if !self.reused || unit.touched_since_cutoff {
             arm_unit_fingerprints(&unit.fp_fd, &unit.arm_targets, budget);
         }
@@ -687,7 +753,7 @@ impl Closeout {
             if newest.len() < GENERATIONS_TO_KEEP
                 || newest
                     .last()
-                    .is_some_and(|active| *active <= candidate.active)
+                    .is_some_and(|cohort| *cohort <= candidate.cohort)
             {
                 continue;
             }
@@ -712,25 +778,30 @@ impl Closeout {
         package: &Package,
         identity: &str,
         budget: &mut WalkBudget,
-    ) -> Vec<u64> {
+    ) -> Vec<Cohort> {
         let prefix = format!("{}/{}/", package.member, package.label);
         let mut matching: Vec<_> = self
             .activity
             .range(prefix.clone()..)
             .take_while(|(key, _)| key.starts_with(&prefix))
             .filter(|(_, entry)| entry.identity.as_deref() == Some(identity))
-            .map(|(key, entry)| ((entry.last_active_ms, entry.observed_mtime_ms), key))
+            .filter_map(|(key, entry)| {
+                Some((
+                    (
+                        entry.cohort(self.tracking_since_ms)?,
+                        entry.observed_mtime_ms,
+                    ),
+                    key,
+                ))
+            })
             .collect();
         matching.sort_unstable_by(|a, b| b.cmp(a));
         let mut newest = Vec::with_capacity(GENERATIONS_TO_KEEP);
-        for ((active, mtime), key) in matching {
+        for ((cohort, mtime), key) in matching {
             if budget.exhausted() {
                 break;
             }
-            // Multiple units can share a fingerprint identity and be used
-            // together, for example when Cargo builds several crate versions.
-            // They share one closeout activity time and count once.
-            if newest.last() == Some(&active) {
+            if newest.last() == Some(&cohort) {
                 continue;
             }
             // Cached observations are hints. Confirm that a keeper still
@@ -748,7 +819,7 @@ impl Closeout {
                         .as_deref()
                         == Some(identity));
             if confirmed {
-                newest.push(active);
+                newest.push(cohort);
                 if newest.len() == GENERATIONS_TO_KEEP {
                     break;
                 }
@@ -798,7 +869,13 @@ struct Generation {
     key: String,
     name: CString,
     identity: String,
-    active: u64,
+    cohort: Cohort,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Cohort {
+    LegacyWrite(u64),
+    Build(u64),
 }
 
 fn cap_activity(units: &mut BTreeMap<String, UnitActivityEntry>) {
@@ -1405,6 +1482,10 @@ struct UnitActivityFile {
     incarnation: String,
     updated_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    tracking_since_ms: Option<u64>,
+    #[serde(default)]
+    closeout_sequence: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     cursor: Option<Position>,
     units: BTreeMap<String, UnitActivityEntry>,
 }
@@ -1487,6 +1568,32 @@ struct UnitActivityEntry {
     observed_mtime_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seen_build: Option<SeenBuild>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SeenBuild {
+    sequence: u64,
+    through_ms: u64,
+}
+
+impl UnitActivityEntry {
+    fn cohort(&self, tracking_since_ms: Option<u64>) -> Option<Cohort> {
+        if let Some(build) = self.seen_build {
+            // A later access may come from an unstamped build or closeout
+            // housekeeping. Either way, it cannot split an observed cohort
+            // or serve as evidence that another generation was superseded.
+            return (self.last_active_ms <= build.through_ms)
+                .then_some(Cohort::Build(build.sequence));
+        }
+        // Older slots have no build sequence. Distinct writes are evidence
+        // only for legacy units without an unexplained subsequent read.
+        (self.last_active_ms <= self.observed_mtime_ms
+            && tracking_since_ms.is_some_and(|since| self.observed_mtime_ms < since))
+        .then_some(Cohort::LegacyWrite(self.observed_mtime_ms))
+    }
 }
 
 fn read_activity_file(units_dir: &Path, lease: &Lease, euid: u32) -> Option<UnitActivityFile> {
@@ -1518,7 +1625,7 @@ fn read_activity_file(units_dir: &Path, lease: &Lease, euid: u32) -> Option<Unit
         return None;
     }
     let mut parsed: UnitActivityFile = serde_json::from_slice(&bytes).ok()?;
-    if !matches!(parsed.version, 1 | UNIT_RECORD_VERSION)
+    if !(1..=UNIT_RECORD_VERSION).contains(&parsed.version)
         || parsed.store_id != lease.store_id
         || parsed.slot_id != lease.slot_id
         || parsed.incarnation != lease.incarnation
@@ -1526,12 +1633,14 @@ fn read_activity_file(units_dir: &Path, lease: &Lease, euid: u32) -> Option<Unit
     {
         return None;
     }
-    if parsed.version == 1 {
-        // Version 1 only supplies age observations. Build a new retention
-        // index from disk, even if a v1 completion stamp still matches.
+    if parsed.version < UNIT_RECORD_VERSION {
+        // Previous records supply age observations without cohort evidence.
         parsed.cursor = None;
+        parsed.tracking_since_ms = None;
+        parsed.closeout_sequence = 0;
         for entry in parsed.units.values_mut() {
             entry.identity = None;
+            entry.seen_build = None;
         }
     }
     Some(parsed)
@@ -2273,6 +2382,8 @@ mod tests {
             slot_id: held.slot_id.clone(),
             incarnation: held.incarnation.clone(),
             updated_ms: recent,
+            tracking_since_ms: None,
+            closeout_sequence: 0,
             cursor: None,
             units: BTreeMap::from([(
                 unit_key.clone(),
@@ -2280,11 +2391,17 @@ mod tests {
                     last_active_ms: recent,
                     observed_mtime_ms: system_time_ms(old),
                     identity: None,
+                    seen_build: None,
                 },
             )]),
         };
         let units_dir = store.control().join(UNITS_DIR);
         write_activity_file(&units_dir, &held, &legacy).unwrap();
+        let path = units_dir.join(format!("{}.json", held.slot_id));
+        let mut bytes: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        bytes.as_object_mut().unwrap().remove("closeout_sequence");
+        fs::write(path, serde_json::to_vec(&bytes).unwrap()).unwrap();
         write_complete_stamp(&units_dir, &held, recent).unwrap();
         fs::write(
             complete_stamp_path(&units_dir, &held),
@@ -2303,6 +2420,102 @@ mod tests {
         let upgraded = activity_record(&store, &held);
         assert_eq!(upgraded.version, UNIT_RECORD_VERSION);
         assert_eq!(upgraded.units[&unit_key].last_active_ms, recent);
+        store.release(held, None).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn late_access_times_do_not_split_a_build_cohort() {
+        let _seam = seam::scope();
+        let (root, store, key) = private_lease_fixture();
+        let held = warm_lease(&store, &key);
+        let old = SystemTime::now() - Duration::from_hours(1);
+        let mut units = Vec::new();
+        for n in 0..5 {
+            let hash = format!("{n:016x}");
+            let unit = write_unit(&held.build_dir, "debug", "shared", &hash, b"compiled");
+            backdate_tree(&unit, old, old);
+            units.push(unit);
+        }
+        let limits = unbounded_walk_limits();
+        let session =
+            prepare_inner(&held.build_dir, Some((&held, store.control())), limits).unwrap();
+        for unit in &units {
+            seam::simulate_read(&unit.join("fingerprint/lib-shared"), SystemTime::now());
+        }
+        finish_with(&held, store.control(), Some(session), limits);
+        let prior = activity_record(&store, &held);
+        assert_eq!(prior.units.len(), units.len());
+        for (i, unit) in units.iter().enumerate() {
+            let observed = UNIX_EPOCH + Duration::from_millis(prior.updated_ms + 2 + i as u64);
+            let hash = unit.file_name().unwrap().to_str().unwrap();
+            seam::simulate_read(&unit.join(format!("out/libshared-{hash}.rmeta")), observed);
+        }
+        let mut session =
+            prepare_inner(&held.build_dir, Some((&held, store.control())), limits).unwrap();
+        // Make the next build start strictly after all the late accesses
+        // without depending on how fast this test runs.
+        session.build_started = UNIX_EPOCH + Duration::from_millis(prior.updated_ms + 2000);
+        let report = finish_with(&held, store.control(), Some(session), limits);
+        assert_eq!(report.pruned_units, 0);
+        let next = activity_record(&store, &held);
+        assert_eq!(next.units.len(), units.len());
+        for (name, entry) in &next.units {
+            assert_eq!(entry.seen_build.unwrap().sequence, prior.closeout_sequence);
+            assert!(entry.last_active_ms > prior.updated_ms, "{name}");
+            assert!(entry.cohort(next.tracking_since_ms).is_none(), "{name}");
+        }
+        assert!(units.iter().all(|unit| unit.exists()));
+        store.release(held, None).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unstamped_reads_do_not_create_retention_cohorts() {
+        let _seam = seam::scope();
+        let (root, store, key) = private_lease_fixture();
+        let held = warm_lease(&store, &key);
+        let old = SystemTime::now() - Duration::from_hours(1);
+        let mut units = Vec::new();
+        for n in 0..5 {
+            let unit = write_unit(
+                &held.build_dir,
+                "debug",
+                "shared",
+                &format!("{n:016x}"),
+                b"compiled",
+            );
+            let written = old + Duration::from_secs(n);
+            backdate_tree(&unit, written, written);
+            units.push(unit);
+        }
+        let limits = unbounded_walk_limits();
+        let failed_session =
+            prepare_inner(&held.build_dir, Some((&held, store.control())), limits).unwrap();
+        let read = failed_session.build_started + Duration::from_millis(1);
+        for (i, unit) in units.iter().enumerate() {
+            seam::simulate_read(
+                &unit.join("fingerprint/lib-shared"),
+                read + Duration::from_millis(i as u64),
+            );
+        }
+        assert_eq!(
+            finish(&held, store.control(), Some(failed_session), false).pruned_units,
+            0
+        );
+        let mut session =
+            prepare_inner(&held.build_dir, Some((&held, store.control())), limits).unwrap();
+        session.build_started = read + Duration::from_secs(2);
+        let report = finish_with(&held, store.control(), Some(session), limits);
+        assert_eq!(report.pruned_units, 0);
+        let record = activity_record(&store, &held);
+        assert_eq!(record.units.len(), units.len());
+        assert!(record.units.values().all(|entry| {
+            entry.seen_build.is_none()
+                && entry.cohort(record.tracking_since_ms).is_none()
+                && entry.last_active_ms >= system_time_ms(read)
+        }));
+        assert!(units.iter().all(|unit| unit.exists()));
         store.release(held, None).unwrap();
         fs::remove_dir_all(root).unwrap();
     }

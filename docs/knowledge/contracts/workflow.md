@@ -1297,11 +1297,15 @@ taking the pool or admission lock for release:
   config. The path and dependency hashes may differ across worktrees. Cargo
   executable outputs may have plain or unit-hashed names, with a matching
   macOS `.dSYM` bundle. This includes build-script compile executables.
-  Oxide keeps the two newest distinct activity times in each group. Units
-  observed in use during the same build share one activity time, so several
-  versions of the same crate can stay warm together when another feature
-  selection runs. Every unit used in the current build stays. Ambiguous
-  output shapes and build-script run units are ineligible for superseded pruning.
+  Oxide keeps the two newest evidenced generations in each group. Units
+  observed in use during the same build share a closeout sequence number.
+  Access times can extend age protection without advancing that sequence.
+  Unattributed activity, including reads from skipped, failed or partially
+  observed builds, neither supplies a newer generation nor makes its unit
+  eligible for early deletion. Legacy units can supply generations by write
+  time when they predate tracking and show no later read. Every unit used in
+  the current build stays. Ambiguous output shapes and build-script run units
+  are ineligible for superseded pruning.
 - **Conservative shape & boundary checks:** layout v1 members (those holding
   `deps/` or `.fingerprint/`), units missing `fingerprint/` or holding entries
   outside `{fingerprint, out, run}`, symlinks, foreign-owned entries and
@@ -1317,15 +1321,16 @@ taking the pool or admission lock for release:
   order and the next warm release resumes there before wrapping to the
   beginning. A directory exceeding its listing cap is skipped. Partial scans
   can trim against two newer known generations whose identities still match.
-- **Activity:** the version 2 record
+- **Activity:** the version 3 record
   `<pool>/oxide-managed/units/<slot_id>.json` is bound to the current store,
-  slot and incarnation. Before resetting access times, Oxide persists newer
+  slot and incarnation. It records when tracking began before the first
+  build it tracks. Before resetting access times, Oxide persists newer
   pre-arm observations so failed or interrupted builds preserve earlier
   reads. Check-only commands (`check` and `clippy`) can skip the walks for
   one hour after an uninterrupted full scan with a matching
   `<slot_id>.complete` stamp, while all recorded units are younger than seven
-  days. Version 1 records still supply age observations. A complete version
-  2 scan rebuilds the retention index and enables the check shortcut.
+  days. Version 1 and 2 records still supply age observations. A complete
+  version 3 scan rebuilds the retention index and enables the check shortcut.
 - **Unit-record cleanup.** Slot IDs are allocated in order from the ledger's
   `next_slot` and are never reused, so `units/<slot_id>.json` and
   `units/<slot_id>.complete` belong to one slot for ever. Oxide removes both
@@ -2308,11 +2313,13 @@ the installed binary, instead of refusing:
   receipts. Keep a version-4-capable binary for checkouts whose receipts were
   written in version 4. There is no version 4 to version 3 conversion because
   the older format cannot preserve checkout identity and its root namespace.
-- **Unit activity downgrade, version 2 to version 1.** Include owner-only
-  backups of the unit activity records in the paused downgrade. In each
-  affected pool, convert version 2 records in `oxide-managed/units/` by setting
-  `version` to 1, removing the top-level `cursor` and each unit's `identity`,
-  and preserving the slot identifiers and all activity timestamps. After
+- **Unit activity downgrade to version 1.** Include owner-only backups of
+  the unit activity records in the paused downgrade. In each affected pool,
+  convert version 2 or 3 records in `oxide-managed/units/` by setting
+  `version` to 1 and removing the top-level `cursor`, `tracking_since_ms` and
+  `closeout_sequence` and each unit's `identity` and `seen_build`. Preserve the
+  slot identifiers and the age timestamps `updated_ms`, `last_active_ms`
+  and `observed_mtime_ms`. After
   atomically replacing each record, remove its matching `.complete` stamp
   so the older writer performs a full walk. The timestamps preserve prior
   reads whose filesystem access times were reset during arming.
