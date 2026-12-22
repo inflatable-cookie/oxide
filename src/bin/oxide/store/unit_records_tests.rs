@@ -68,7 +68,7 @@ fn set_next_slot(store: &Store, next: u64) {
 
 fn limits(deletions: usize) -> Limits {
     Limits {
-        scanned: 100_000,
+        ids: 100_000,
         deletions,
         elapsed: Duration::from_secs(60),
     }
@@ -161,14 +161,11 @@ fn thousands_of_leftovers_empty_over_several_sweeps() {
     assert_eq!(names(&store), 2 * 1_998 + 2);
 
     let mut passes = 0;
-    loop {
+    while names(&store) > 2 {
         let before = names(&store);
         let deleted = sweep_with(&store.pool, store.control(), limits(500), || {});
-        if deleted == 0 {
-            break;
-        }
         passes += 1;
-        assert!(deleted <= 500);
+        assert!(deleted > 0 && deleted <= 500, "pass {passes}: {deleted}");
         assert_eq!(names(&store), before - deleted);
     }
     assert_eq!(passes, 8, "3,996 leftovers at 500 a pass");
@@ -225,45 +222,70 @@ fn an_unreadable_ledger_deletes_nothing() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// Entries a sweep keeps never hide the stale records past them: the sweep
+/// probes slot IDs from a saved position, so nothing is replayed.
 #[test]
-fn a_retained_prefix_longer_than_the_scan_limit_does_not_hide_stale_records() {
-    let (root, store, key) = lease_fixture("unit-records-prefix");
+fn a_large_retained_set_does_not_hide_stale_records() {
+    let (root, store, key) = lease_fixture("unit-records-retained");
     let live = build(&store, &key, &root, "a");
-    set_next_slot(&store, 300);
+    set_next_slot(&store, 5_000);
     write_records(&store, &live);
     let dir = units_dir(&store);
-    // 200 entries a sweep always keeps, far more than one sweep scans, mixed
-    // into the directory with 100 stale records whatever its order.
-    for n in 0..100 {
+    // Entries every sweep keeps: unfamiliar names and records of IDs not yet
+    // allocated, many more than one sweep probes.
+    for n in 0..300 {
         fs::write(dir.join(format!("unknown-{n}.txt")), b"keep").unwrap();
-        write_records(&store, &(10_000 + n).to_string());
     }
-    for id in 2..102 {
-        fs::write(dir.join(format!("{id}.json")), b"{}").unwrap();
+    for id in 5_000..5_100 {
+        write_records(&store, &id.to_string());
+    }
+    for id in 4_000..4_100 {
+        write_records(&store, &id.to_string());
     }
     let limits = Limits {
-        scanned: 40,
+        ids: 50,
         deletions: 1_000,
         elapsed: Duration::from_secs(60),
     };
     let mut total = 0;
     let mut passes = 0;
-    while total < 100 {
+    while passes == 0 || dir.join(".sweep-cursor").exists() {
         passes += 1;
-        assert!(
-            passes <= 40,
-            "{total} of 100 stale records after {passes} sweeps"
-        );
+        assert!(passes <= 100, "{total} of 200 after {passes} sweeps");
         total += sweep_with(&store.pool, store.control(), limits, || {});
     }
-    assert_eq!(total, 100);
+    assert_eq!(total, 200);
+    assert_eq!(passes, 100, "4,999 IDs at 50 a sweep");
     assert_eq!(has_records(&store, &live), [true, true]);
-    // 100 unknown names, 200 records of IDs not yet allocated and the live pair.
-    assert_eq!(names(&store), 100 + 200 + 2);
-    // Reaching the end clears the cursor, so the next cycle starts at the front.
-    while sweep_with(&store.pool, store.control(), limits, || {}) == 0
-        && dir.join(".sweep-cursor").exists()
-    {}
-    assert!(!dir.join(".sweep-cursor").exists());
+    assert_eq!(names(&store), 300 + 200 + 2);
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// A sweep that has no time left still probes one ID and moves on, so spent
+/// time never leaves the same position to be retried for ever.
+#[test]
+fn a_sweep_with_no_time_left_still_advances() {
+    let (root, store, key) = lease_fixture("unit-records-no-time");
+    let live = build(&store, &key, &root, "a");
+    set_next_slot(&store, 200);
+    write_records(&store, &live);
+    for id in 150..170 {
+        write_records(&store, &id.to_string());
+    }
+    let dir = units_dir(&store);
+    let limits = Limits {
+        ids: 100_000,
+        deletions: 1_000,
+        elapsed: Duration::from_nanos(1),
+    };
+    let mut total = 0;
+    let mut passes = 0;
+    while passes == 0 || dir.join(".sweep-cursor").exists() {
+        passes += 1;
+        assert!(passes <= 200, "{total} of 40 after {passes} sweeps");
+        total += sweep_with(&store.pool, store.control(), limits, || {});
+    }
+    assert_eq!(total, 40);
+    assert_eq!(has_records(&store, &live), [true, true]);
     fs::remove_dir_all(root).unwrap();
 }

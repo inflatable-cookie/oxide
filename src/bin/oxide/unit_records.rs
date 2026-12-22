@@ -8,15 +8,20 @@
 //! - [`remove_slot_records`] runs where Oxide itself retires a slot and knows
 //!   its ID.
 //! - [`sweep_removed_slots`] clears what the library's own capacity eviction,
-//!   and older Oxide versions, left behind. It deletes a record only when its
-//!   slot ID is below the ledger's `next_slot` (the slot existed when the
-//!   ledger was read) and no ledger row holds it. A slot created after that
-//!   read has an ID at or above `next_slot`, so it is never taken for a
-//!   removed one. An unreadable ledger, an unparsable row or an unfamiliar
-//!   file name deletes nothing.
+//!   and older Oxide versions, left behind. A record's name is fixed by its
+//!   slot ID, so the sweep never lists the directory: it probes slot IDs in
+//!   order, from a saved position up to the ledger's `next_slot`, and removes
+//!   the two record files of each ID that no ledger row holds. A slot created
+//!   after the ledger read has an ID at or above `next_slot`, so it is never
+//!   taken for a removed one. An unreadable ledger or an unparsable row
+//!   deletes nothing, and a name that is not exactly a regular record file of
+//!   a probed ID is never touched.
 //!
-//! The sweep works in bounded batches, so a directory with thousands of
-//! leftovers empties over several commands and never stalls one.
+//! Each sweep probes a bounded number of IDs, deletes a bounded number of
+//! files and takes bounded time, then saves where the next one resumes. The
+//! position is one number, so resuming costs nothing however large the
+//! directory is, and a sweep always probes at least one ID, so every sweep
+//! advances.
 
 use crate::cargo_prune::UNITS_DIR;
 use std::collections::BTreeSet;
@@ -26,43 +31,36 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// Directory entries one sweep looks at.
-const SWEEP_MAX_SCANNED: usize = 65_536;
+/// Slot IDs one sweep probes.
+const SWEEP_MAX_IDS: u64 = 1_024;
 /// Records one sweep deletes.
 const SWEEP_MAX_DELETIONS: usize = 256;
-/// The sweep's resume position, kept beside the records. Its name is not a
-/// record name, so no sweep deletes it.
-const CURSOR_FILE: &str = ".sweep-cursor";
-/// The largest resume position taken at face value.
-const CURSOR_MAX: usize = 1 << 22;
-/// Time one sweep may take.
+/// Time one sweep may take, past its first ID.
 const SWEEP_MAX_ELAPSED: Duration = Duration::from_millis(100);
+/// The sweep's resume position (the next slot ID to probe), kept beside the
+/// records. Its name is not a record name, so no sweep deletes it.
+const CURSOR_FILE: &str = ".sweep-cursor";
 
 /// Bounds of one sweep, parameterized for tests.
 #[derive(Clone, Copy)]
 pub(crate) struct Limits {
-    pub(crate) scanned: usize,
+    pub(crate) ids: u64,
     pub(crate) deletions: usize,
     pub(crate) elapsed: Duration,
 }
 
 impl Limits {
     pub(crate) const PRODUCTION: Self = Self {
-        scanned: SWEEP_MAX_SCANNED,
+        ids: SWEEP_MAX_IDS,
         deletions: SWEEP_MAX_DELETIONS,
         elapsed: SWEEP_MAX_ELAPSED,
     };
 }
 
-/// The slot ID a record file name carries: canonical decimal, then `.json` or
-/// `.complete`. Temporary files and anything else are not records.
-fn record_slot_id(name: &str) -> Option<u64> {
-    let (stem, extension) = name.rsplit_once('.')?;
-    if !matches!(extension, "json" | "complete") {
-        return None;
-    }
-    let id: u64 = stem.parse().ok()?;
-    (id != 0 && id.to_string() == stem).then_some(id)
+/// A canonical decimal slot ID: no sign, no leading zero, not zero.
+fn canonical_slot_id(text: &str) -> Option<u64> {
+    let id: u64 = text.parse().ok()?;
+    (id != 0 && id.to_string() == text).then_some(id)
 }
 
 /// The units directory when it is a real directory this user owns.
@@ -86,11 +84,7 @@ fn remove_if_present(path: &Path) {
 /// Remove the records of a slot Oxide just retired. A slot ID that is not
 /// canonical decimal names nothing.
 pub(crate) fn remove_slot_records(control: &Path, slot_id: &str) {
-    let Some(id) = slot_id
-        .parse::<u64>()
-        .ok()
-        .filter(|id| id.to_string() == slot_id)
-    else {
+    let Some(id) = canonical_slot_id(slot_id) else {
         return;
     };
     let Some(units) = owned_units_dir(control) else {
@@ -106,7 +100,22 @@ pub(crate) fn sweep_removed_slots(pool: &Path, control: &Path) -> usize {
     sweep_with(pool, control, Limits::PRODUCTION, || {})
 }
 
-/// The sweep, with the moment between the ledger read and the directory scan
+/// Delete the record files of one removed slot, counting what went. A name
+/// that is not a regular file (a symlink, a directory) stays.
+fn sweep_id(units: &Path, id: u64) -> usize {
+    let mut deleted = 0;
+    for extension in ["json", "complete"] {
+        let path = units.join(format!("{id}.{extension}"));
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file())
+            && fs::remove_file(&path).is_ok()
+        {
+            deleted += 1;
+        }
+    }
+    deleted
+}
+
+/// The sweep, with the moment between the ledger read and the first probe
 /// exposed so a test can create a slot there.
 pub(crate) fn sweep_with(
     pool: &Path,
@@ -137,98 +146,56 @@ pub(crate) fn sweep_with(
         };
     }
     after_ledger();
-    let Ok(mut entries) = fs::read_dir(&units) else {
-        return 0;
-    };
-    // Entries the sweep keeps (live records, unknown names, symlinks, IDs not
-    // yet allocated) sit in the same directory order every time, so a sweep
-    // that always started at the front would revisit them and never reach
-    // what lies past them. The cursor counts the entries a previous sweep
-    // passed over and kept; this one skips that many and carries on.
-    let start = read_cursor(&units);
-    let mut retained = start;
-    let mut reached_end = false;
-    for _ in 0..start {
-        if entries.next().is_none() {
-            reached_end = true;
-            break;
-        }
-    }
-    let mut scanned = 0;
+    let start = read_cursor(&units).filter(|id| *id < snapshot.next_slot);
+    let first = start.unwrap_or(1);
+    let mut next = first;
+    let mut probed = 0;
     let mut deleted = 0;
-    while !reached_end
-        && scanned < limits.scanned
-        && deleted < limits.deletions
-        && started.elapsed() < allowed
-    {
-        let Some(entry) = entries.next() else {
-            reached_end = true;
+    // At least one ID per sweep, so a sweep that is out of time still moves
+    // the position on.
+    while next < snapshot.next_slot {
+        if !live.contains(&next) {
+            deleted += sweep_id(&units, next);
+        }
+        next += 1;
+        probed += 1;
+        if probed >= limits.ids || deleted >= limits.deletions || started.elapsed() >= allowed {
             break;
-        };
-        scanned += 1;
-        if stale_record(entry, snapshot.next_slot, &live) {
-            deleted += 1;
-        } else {
-            retained += 1;
         }
     }
-    // The end of the directory starts the next sweep from the front again.
-    let next = if reached_end { 0 } else { retained };
-    if next != start {
-        write_cursor(&units, next);
+    // Past the last allocated ID the next sweep starts again from the first.
+    let resume = (next < snapshot.next_slot).then_some(next);
+    if resume != start {
+        write_cursor(&units, resume);
     }
     deleted
 }
 
-/// Delete one entry when it is a regular record file of a removed slot.
-fn stale_record(entry: io::Result<fs::DirEntry>, next_slot: u64, live: &BTreeSet<u64>) -> bool {
-    let Ok(entry) = entry else {
-        return false;
-    };
-    let name = entry.file_name();
-    let Some(id) = name.to_str().and_then(record_slot_id) else {
-        return false;
-    };
-    if id >= next_slot || live.contains(&id) {
-        return false;
-    }
-    entry.file_type().is_ok_and(|kind| kind.is_file()) && fs::remove_file(entry.path()).is_ok()
-}
-
-/// The sweep's resume position. It is only a hint: a missing, unreadable or
-/// absurd value starts from the front, and a wrong one skips some entries for
-/// one cycle at most.
-fn read_cursor(units: &Path) -> usize {
+/// The sweep's resume position. It is only a hint: a missing or unreadable
+/// one starts from the first ID.
+fn read_cursor(units: &Path) -> Option<u64> {
     use std::io::Read as _;
     use std::os::unix::fs::OpenOptionsExt;
 
-    let Ok(file) = fs::OpenOptions::new()
+    let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(units.join(CURSOR_FILE))
-    else {
-        return 0;
-    };
+        .ok()?;
     let mut text = String::new();
-    if file.take(32).read_to_string(&mut text).is_err() {
-        return 0;
-    }
-    text.trim()
-        .parse::<usize>()
-        .ok()
-        .filter(|cursor| *cursor <= CURSOR_MAX)
-        .unwrap_or(0)
+    file.take(32).read_to_string(&mut text).ok()?;
+    canonical_slot_id(text.trim())
 }
 
-fn write_cursor(units: &Path, cursor: usize) {
+fn write_cursor(units: &Path, cursor: Option<u64>) {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt;
 
     let path = units.join(CURSOR_FILE);
-    if cursor == 0 {
+    let Some(cursor) = cursor else {
         let _ = fs::remove_file(&path);
         return;
-    }
+    };
     let written = fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -238,32 +205,29 @@ fn write_cursor(units: &Path, cursor: usize) {
         .open(&path)
         .and_then(|mut file| file.write_all(cursor.to_string().as_bytes()));
     if written.is_err() {
-        // A cursor that cannot be kept only costs progress past the prefix.
+        // A cursor that cannot be kept only restarts the next sweep.
         let _ = fs::remove_file(&path);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::record_slot_id;
+    use super::canonical_slot_id;
 
     #[test]
-    fn only_canonical_slot_records_are_recognised() {
-        assert_eq!(record_slot_id("7.json"), Some(7));
-        assert_eq!(record_slot_id("1234.complete"), Some(1234));
-        for name in [
-            "0.json",
-            "07.json",
-            "+7.json",
-            "7.json.tmp-1-2",
-            ".7.complete.tmp.99",
-            "7.txt",
-            "7",
-            "seven.json",
-            "99999999999999999999999.json",
-            "-1.json",
+    fn only_canonical_slot_ids_name_records() {
+        assert_eq!(canonical_slot_id("7"), Some(7));
+        assert_eq!(canonical_slot_id("1234"), Some(1234));
+        for text in [
+            "0",
+            "07",
+            "+7",
+            "-1",
+            "seven",
+            "",
+            "99999999999999999999999",
         ] {
-            assert_eq!(record_slot_id(name), None, "{name}");
+            assert_eq!(canonical_slot_id(text), None, "{text:?}");
         }
     }
 }

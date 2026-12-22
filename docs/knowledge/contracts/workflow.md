@@ -1329,19 +1329,20 @@ taking the pool or admission lock for release:
   project-cap replacement, discarding an untrusted slot, recovering a lost
   slot). Slots the pool's own capacity eviction removed, and records older
   versions left, are swept after each leased command's prune closeout: Oxide
-  reads the ledger without the pool lock, then deletes a regular
-  `<decimal>.json` or `<decimal>.complete` file only when its ID is below
-  `next_slot` and no ledger row holds it. A slot created after the ledger read
-  has an ID at or above `next_slot`, so its records are never taken. An
-  unreadable ledger or a row that is not a numeric ID deletes nothing, and
-  every other name (temporary files, symlinks, unfamiliar names) stays. One
-  sweep deletes at most 256 records, scans at most 65,536 entries and takes at
-  most 100 ms (clamped to the remaining command budget), so a large directory
-  empties over several commands. Entries a sweep keeps sit in the same
-  directory order each time, so a sweep that stops at a bound records how many
-  it passed over and kept in `units/.sweep-cursor`; the next sweep skips that
-  many and carries on, and reaching the end of the directory clears the cursor.
-  The cursor is only a hint: a missing or unreadable one starts from the front.
+  reads the ledger without the pool lock, then probes slot IDs in order and
+  deletes the regular `<id>.json` and `<id>.complete` files of each ID that is
+  below `next_slot` and that no ledger row holds. A record's name is fixed by
+  its slot ID, so the sweep never lists the directory and never touches any
+  other name (temporary files, symlinks, unfamiliar names). A slot created
+  after the ledger read has an ID at or above `next_slot`, so its records are
+  never taken. An unreadable ledger or a row that is not a numeric ID deletes
+  nothing. One sweep probes at most 1,024 IDs, deletes at most 256 files and
+  takes at most 100 ms (clamped to the remaining command budget), but always
+  probes at least one ID. It saves the next ID to probe in
+  `units/.sweep-cursor` and resumes there, so a large directory empties over
+  several commands without replaying anything; passing the last allocated ID
+  clears the cursor. The cursor is only a hint: a missing or unreadable one
+  starts from ID 1.
   `oxide status` never deletes them.
 
 ## Crash recovery
