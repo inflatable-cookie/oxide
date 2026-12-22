@@ -387,6 +387,9 @@ pub struct Lease {
     /// Checkout whose idle slot this command took; restored if the gate
     /// refuses.
     pub shared_from: Option<PathBuf>,
+    /// The workspace the pool ledger recorded for this slot before the lease
+    /// took it; restored with the checkout if the gate refuses it.
+    pub previous_workspace: Option<PathBuf>,
     /// The library's reuse walk of this slot generation when it was leased;
     /// `None` for a new slot or a held replay.
     pub measured: Option<ReuseMeasurement>,
@@ -2376,6 +2379,7 @@ impl Store {
             grant,
             measured,
             hold: root_hold,
+            previous_workspace,
             ..
         })) = outcome
         else {
@@ -2396,6 +2400,7 @@ impl Store {
             prior,
             completed_graph: None,
             shared_from: choice.shared_from.take(),
+            previous_workspace,
             measured,
             lease_id: grant.lease_id,
             record: claimed.record,

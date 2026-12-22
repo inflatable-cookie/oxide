@@ -5535,6 +5535,48 @@ fn project_cap_prefers_newer_orphan_over_older_live_checkout() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// A refused share gives the slot back to the ledger as well as the control
+/// record: the borrowing checkout must not stay recorded as its workspace.
+#[test]
+fn a_refused_share_restores_the_ledger_workspace() {
+    let (root, store, key) = lease_fixture("refused-share-workspace");
+    let first = lease_as(&store, &key, false).unwrap();
+    let slot = first.slot_id.clone();
+    store
+        .release(first, Some(trusted_content_origin(&key.checkout)))
+        .unwrap();
+    let workspace_of = |store: &Store| {
+        store
+            .ledger()
+            .unwrap()
+            .slots
+            .into_iter()
+            .find(|row| row.slot_id == slot)
+            .unwrap()
+            .workspace
+    };
+    assert_eq!(workspace_of(&store), key.checkout);
+
+    let other_path = root.join("other");
+    fs::create_dir(&other_path).unwrap();
+    let other = SlotKey {
+        graph: None,
+        checkout_artifacts: None,
+        checkout: other_path.clone(),
+        identity: key.identity.clone(),
+        compatibility: key.compatibility.clone(),
+    };
+    let held = lease_as(&store, &other, true).unwrap();
+    assert_eq!(held.slot_id, slot);
+    assert_eq!(held.shared_from.as_ref(), Some(&key.checkout));
+    assert_eq!(held.previous_workspace.as_ref(), Some(&key.checkout));
+    assert_eq!(workspace_of(&store), other_path);
+
+    store.unshare(held).unwrap();
+    assert_eq!(workspace_of(&store), key.checkout);
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn orphan_checkout_observation_is_conservative() {
     let (root, _store, _key) = lease_fixture("orphan-observation");

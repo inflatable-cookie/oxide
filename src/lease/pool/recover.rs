@@ -528,6 +528,7 @@ impl Pool {
         &mut self,
         lease_id: &str,
         prepared: Option<&super::managed::PreparedRelease<'_>>,
+        restore_workspace: Option<&Path>,
     ) -> Result<ReleaseReceipt, LeaseError> {
         let _timing = crate::timing::span(crate::timing::Phase::ReleaseLedger);
         validate_lease_id(lease_id)?;
@@ -568,6 +569,9 @@ impl Pool {
         self.ledger.slots[index].state = SlotPersistState::Idle;
         self.ledger.slots[index].lease_id = None;
         self.ledger.slots[index].recorded = recorded;
+        if let Some(workspace) = restore_workspace {
+            self.ledger.slots[index].workspace = workspace.to_path_buf();
+        }
         let released = self.ledger.slots[index].id;
         self.stamp_rank(released)?;
         crate::release_trace::phase("ledger write", || self.persist_revised())?;

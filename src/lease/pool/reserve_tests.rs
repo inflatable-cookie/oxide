@@ -34,7 +34,9 @@ fn return_fixture_slot(opened: Pool, leased: &Leased) -> Pool {
     let size = managed::prepare_release(&path, lease_id, leased.hold.as_ref()).unwrap();
     let mut opened = Pool::open_for_release(&path, Some(lease_id)).unwrap();
     opened.storage = storage;
-    opened.release_or_recover(lease_id, Some(&size)).unwrap();
+    opened
+        .release_or_recover(lease_id, Some(&size), None)
+        .unwrap();
     opened
 }
 
@@ -184,7 +186,7 @@ fn a_committed_rename_with_kept_trash_is_progress_for_the_reserve_loop() {
         fs::create_dir(&deep).unwrap();
     }
     opened
-        .release_or_recover(&victim.grant.lease_id, None)
+        .release_or_recover(&victim.grant.lease_id, None, None)
         .unwrap();
     drop(victim);
 

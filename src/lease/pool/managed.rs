@@ -610,11 +610,26 @@ pub fn release_prepared(
     lease_id: &str,
     prepared: Option<&PreparedRelease<'_>>,
 ) -> Result<ReleaseReceipt, LeaseError> {
+    release_restoring(pool, lease_id, prepared, None)
+}
+
+/// Release a lease and, when `workspace` is given, put it back as the slot's
+/// recorded workspace in the same ledger write. A caller that gives an idle
+/// slot back unused (the freshness gate refused it) passes the workspace
+/// the slot held before the lease, so the ledger never names a checkout that
+/// did not build there. Eviction prefers slots whose recorded workspace is gone
+/// (`orphaned_checkouts`), so a refused try must not overwrite that fact.
+pub fn release_restoring(
+    pool: &Path,
+    lease_id: &str,
+    prepared: Option<&PreparedRelease<'_>>,
+    workspace: Option<&Path>,
+) -> Result<ReleaseReceipt, LeaseError> {
     until_current(|| {
         let mut pool = crate::release_trace::phase("pool open", || {
             Pool::open_for_release(pool, Some(lease_id))
         })?;
-        let receipt = pool.release_or_recover(lease_id, prepared)?;
+        let receipt = pool.release_or_recover(lease_id, prepared, workspace)?;
         pool.finish()?;
         Ok(receipt)
     })

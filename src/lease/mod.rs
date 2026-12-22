@@ -728,6 +728,11 @@ pub struct Leased {
     /// Their charge is not reported: only the incomplete outcome is, so a
     /// caller can record it as the oxide#128 diagnostic fact.
     pub unmeasured: Vec<UnmeasuredSlot>,
+    /// The workspace the ledger recorded for a reused idle slot before this
+    /// lease took it; `None` for a new slot. A caller that gives the slot back
+    /// unused restores it with [`managed::release_restoring`] so the ledger
+    /// does not keep naming a checkout that never built there.
+    pub previous_workspace: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

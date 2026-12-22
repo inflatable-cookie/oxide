@@ -3840,6 +3840,83 @@ fn budget_eviction_prefers_orphans_and_preserves_lru_within_each_tier() {
     }
 }
 
+/// A refused try takes a slot for a new workspace and gives it back unused.
+/// Restoring the recorded workspace keeps a slot from a deleted worktree the
+/// preferred eviction victim, even though it was just released.
+#[test]
+fn a_slot_given_back_unused_keeps_its_orphaned_workspace_for_eviction() {
+    for restore in [true, false] {
+        let fixture = Fixture::new("orphan-after-refused-try");
+        let pool = fixture.pool();
+        let mut ids = Vec::new();
+        let mut projects = Vec::new();
+        let mut workspaces = Vec::new();
+        for index in 0..3 {
+            let project = fixture.dir(&format!("project-{index}"));
+            let workspace = fixture.dir(&format!("workspace-{index}"));
+            let leased = managed::lease_measured(request(
+                &pool,
+                &project,
+                &workspace,
+                &format!("holder-{index}"),
+            ))
+            .unwrap();
+            fill(&leased, 1 << 20);
+            ids.push(leased.grant.slot_id.clone());
+            let lease = leased.grant.lease_id.clone();
+            drop(leased);
+            managed::release(&pool, &lease).unwrap();
+            projects.push(project);
+            workspaces.push(workspace);
+        }
+        fs::remove_dir(&workspaces[1]).unwrap();
+
+        // Another worktree of project 1 takes the orphan's slot, then gives it
+        // back. It is the newest release, so only its orphan state ranks it.
+        let tried = managed::lease_measured(request(
+            &pool,
+            &projects[1],
+            &fixture.dir("refused-workspace"),
+            "refused",
+        ))
+        .unwrap();
+        assert_eq!(tried.grant.slot_id, ids[1]);
+        assert_eq!(tried.previous_workspace.as_ref(), Some(&workspaces[1]));
+        let lease = tried.grant.lease_id.clone();
+        let previous = tried.previous_workspace.clone();
+        drop(tried);
+        managed::release_restoring(&pool, &lease, None, previous.as_deref().filter(|_| restore))
+            .unwrap();
+        let recorded = managed::status(&pool)
+            .unwrap()
+            .slots
+            .into_iter()
+            .find(|slot| slot.slot_id == ids[1])
+            .unwrap()
+            .workspace;
+        assert_eq!(recorded == workspaces[1], restore);
+
+        let mut next = request(
+            &pool,
+            &fixture.dir("next-project"),
+            &fixture.dir("next-workspace"),
+            "next",
+        );
+        next.budget_bytes = Some(3 << 20);
+        let _lease = managed::lease_measured(next).unwrap();
+        let status = managed::status(&pool).unwrap();
+        // Restored: the orphan goes. Not restored: the live-looking slot hides
+        // it and the oldest slot goes instead.
+        let victim = usize::from(restore);
+        assert!(!status.slots.iter().any(|slot| slot.slot_id == ids[victim]));
+        for (index, id) in ids.iter().enumerate() {
+            if index != victim {
+                assert!(status.slots.iter().any(|slot| &slot.slot_id == id));
+            }
+        }
+    }
+}
+
 #[test]
 fn a_warm_mismatch_after_retries_releases_its_hold_before_readmission() {
     let fixture = Fixture::new("warm-mismatch-no-retry");

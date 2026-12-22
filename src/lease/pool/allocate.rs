@@ -432,7 +432,7 @@ impl Pool {
                         return Err(error);
                     }
                 }
-                let grant = match self.take_idle_with_hold(
+                let (grant, previous_workspace) = match self.take_idle_with_hold(
                     slot_id,
                     incarnation,
                     hold,
@@ -440,7 +440,7 @@ impl Pool {
                     workspace,
                     request,
                 ) {
-                    Ok(grant) => grant,
+                    Ok(taken) => taken,
                     Err(error) => {
                         if let Some(hold) = self.pending_hold.take() {
                             *pre_lease = prelock::PreLease::Warm {
@@ -459,6 +459,7 @@ impl Pool {
                     measured: None,
                     admission_note: None,
                     unmeasured: Vec::new(),
+                    previous_workspace: Some(previous_workspace),
                 };
                 self.attach_eviction_notes(&mut leased);
                 Ok(prelock::LockedOutcome::Done(leased))
@@ -759,7 +760,7 @@ impl Pool {
             hold,
         } = candidate
         {
-            let grant =
+            let (grant, previous_workspace) =
                 self.take_idle_with_hold(slot_id, incarnation, *hold, project, workspace, request)?;
             return Ok(Leased {
                 grant,
@@ -767,6 +768,7 @@ impl Pool {
                 measured: None,
                 admission_note: None,
                 unmeasured: Vec::new(),
+                previous_workspace: Some(previous_workspace),
             });
         }
         self.ensure_capacity_policy()?;
@@ -778,6 +780,7 @@ impl Pool {
             measured: None,
             admission_note: self.admission_note.take(),
             unmeasured,
+            previous_workspace: None,
         })
     }
 
@@ -822,10 +825,10 @@ impl Pool {
         project: PathBuf,
         workspace: PathBuf,
         request: &LeaseRequest,
-    ) -> Result<LeaseGrant, LeaseError> {
+    ) -> Result<(LeaseGrant, PathBuf), LeaseError> {
         self.pending_hold = Some(hold);
         let lease_id = self.mint_lease_id(slot_id, incarnation)?;
-        {
+        let previous_workspace = {
             let slot = self
                 .slot_mut(slot_id)
                 .ok_or(LeaseError::UnknownAccounting)?;
@@ -834,7 +837,7 @@ impl Pool {
             }
             slot.state = SlotPersistState::Held;
             slot.project = project;
-            slot.workspace = workspace;
+            let previous_workspace = std::mem::replace(&mut slot.workspace, workspace);
             slot.holder.clone_from(&request.holder);
             slot.lease_id = Some(lease_id.clone());
             slot.last_lease_id = lease_id;
@@ -842,11 +845,12 @@ impl Pool {
             // never keeps a rename intent from its idle generation.
             slot.recorded = None;
             slot.hold_intent = None;
-        }
+            previous_workspace
+        };
         self.stamp_rank(slot_id)?;
         self.persist_revised()?;
         let slot = self.slot(slot_id).ok_or(LeaseError::UnknownAccounting)?;
-        self.grant_from(slot, true)
+        Ok((self.grant_from(slot, true)?, previous_workspace))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -987,6 +991,7 @@ impl Pool {
             measured: None,
             admission_note: self.admission_note.take(),
             unmeasured,
+            previous_workspace: None,
         };
         self.attach_eviction_notes(&mut leased);
         Ok(prelock::LockedOutcome::Done(leased))

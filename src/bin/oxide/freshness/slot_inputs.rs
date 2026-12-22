@@ -48,13 +48,66 @@ pub(super) struct PackageMap {
     /// In-checkout local package name -> directory relative to `current_top`
     /// (`""` for a package at the repository root).
     pub(super) local_in_checkout: BTreeMap<String, String>,
-    /// Package names of registry, Git and outside-checkout local dependencies.
+    /// Package names of registry, Git and outside-checkout local dependencies:
+    /// those the command's metadata lists, plus every sourced package the
+    /// current `Cargo.lock` lists (see [`lockfile_external_packages`]), so a
+    /// slot built with more features than this command still maps.
     pub(super) known_external: BTreeSet<String>,
     /// All in-checkout local package directories relative to `current_top`.
     pub(super) local_dirs: BTreeSet<String>,
     /// All in-checkout foreign (vendored registry/Git) package directories
     /// relative to `current_top`.
     pub(super) foreign_dirs: BTreeSet<String>,
+}
+
+/// Bound on the `Cargo.lock` this reader parses. Larger files refuse sharing.
+const MAX_LOCKFILE_BYTES: u64 = 16 * MIB;
+
+/// The `[[package]]` rows of a `Cargo.lock` this reader needs.
+#[derive(serde::Deserialize)]
+struct LockFile {
+    #[serde(default)]
+    package: Vec<LockPackage>,
+}
+
+#[derive(serde::Deserialize)]
+struct LockPackage {
+    name: String,
+    /// Present for registry and Git packages; Cargo records no source for a
+    /// path package.
+    source: Option<String>,
+}
+
+/// Names of the packages `lockfile` records with a registry or Git source.
+///
+/// `cargo metadata` lists only the packages the command's own features
+/// activate, while the lock records every feature's. A slot built with more
+/// features holds units for packages this command never activates. Their
+/// sources are not this checkout's files, so naming them here lets such a slot
+/// be reused. A path package carries no source and is never named, so an
+/// inactive path dependency still refuses. A lock that cannot be read,
+/// parsed or bounded refuses sharing.
+pub(super) fn lockfile_external_packages(lockfile: &Path) -> Result<BTreeSet<String>, String> {
+    let file = fs::File::open(lockfile)
+        .map_err(|error| format!("cannot read {}: {error}", lockfile.display()))?;
+    let mut text = String::new();
+    file.take(MAX_LOCKFILE_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|error| format!("cannot read {}: {error}", lockfile.display()))?;
+    if u64::try_from(text.len()).map_or(true, |len| len > MAX_LOCKFILE_BYTES) {
+        return Err(format!(
+            "{} is larger than {MAX_LOCKFILE_BYTES} bytes",
+            lockfile.display()
+        ));
+    }
+    let parsed: LockFile = toml::from_str(&text)
+        .map_err(|error| format!("cannot parse {}: {error}", lockfile.display()))?;
+    Ok(parsed
+        .package
+        .into_iter()
+        .filter(|package| package.source.is_some())
+        .map(|package| package.name)
+        .collect())
 }
 
 /// One discovered unit fingerprint directory in a slot's build directory.
@@ -1156,6 +1209,149 @@ mod tests {
         assert_eq!(parse_v1_unit_dir_name("app-0123456789abcdef"), Some("app"));
         assert_eq!(parse_v1_unit_dir_name("app-short"), None);
         assert_eq!(parse_v1_unit_dir_name("-0123456789abcdef"), None);
+    }
+
+    const LOCKFILE: &str = r#"
+version = 4
+
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = ["gitdep", "inactive", "tokio-stream"]
+
+[[package]]
+name = "gitdep"
+version = "0.1.0"
+source = "git+https://example.invalid/gitdep#0123456789abcdef0123456789abcdef01234567"
+
+[[package]]
+name = "inactive"
+version = "0.1.0"
+
+[[package]]
+name = "tokio-stream"
+version = "0.1.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0000000000000000000000000000000000000000000000000000000000000000"
+"#;
+
+    fn slot_with_units(
+        label: &str,
+        packages: &[&str],
+    ) -> (crate::cargo_layout::support::Fixture, PathBuf) {
+        let dir = crate::cargo_layout::support::Fixture::new(label);
+        let build = dir.0.join("slot");
+        for package in packages {
+            fs::create_dir_all(build.join(format!(
+                "debug/build/{package}/0123456789abcdef/fingerprint"
+            )))
+            .expect("unit fingerprint directory");
+        }
+        (dir, build)
+    }
+
+    fn packages_with(local: &[(&str, &str)], lockfile: &Path) -> Result<PackageMap, String> {
+        Ok(PackageMap {
+            local_in_checkout: local
+                .iter()
+                .map(|(name, dir)| ((*name).to_owned(), (*dir).to_owned()))
+                .collect(),
+            known_external: lockfile_external_packages(lockfile)?,
+            local_dirs: BTreeSet::new(),
+            foreign_dirs: BTreeSet::new(),
+        })
+    }
+
+    fn collect(build: &Path, packages: &PackageMap) -> Result<BTreeSet<String>, String> {
+        collect_slot_inputs(
+            build,
+            Path::new("/a"),
+            Path::new("/b"),
+            Path::new("/b"),
+            packages,
+            &[],
+        )
+    }
+
+    #[test]
+    fn the_lockfile_names_registry_and_git_packages_but_not_path_packages() {
+        let dir = crate::cargo_layout::support::Fixture::new("lockfile-external");
+        let lockfile = dir.0.join("Cargo.lock");
+        fs::write(&lockfile, LOCKFILE).expect("lock file");
+        assert_eq!(
+            lockfile_external_packages(&lockfile).expect("parses"),
+            BTreeSet::from(["gitdep".to_owned(), "tokio-stream".to_owned()])
+        );
+
+        // An unreadable or unparseable lock refuses rather than naming nothing.
+        assert!(lockfile_external_packages(&dir.0.join("missing.lock"))
+            .expect_err("missing")
+            .contains("cannot read"));
+        fs::write(&lockfile, "[[package]\nname =").expect("corrupt lock");
+        assert!(lockfile_external_packages(&lockfile)
+            .expect_err("corrupt")
+            .contains("cannot parse"));
+        fs::write(&lockfile, "[[package]]\nversion = \"1.0.0\"\n").expect("nameless lock");
+        assert!(lockfile_external_packages(&lockfile).is_err());
+
+        // A lock past the bound refuses without being parsed; a sparse file
+        // keeps the fixture small.
+        let oversize = fs::File::create(&lockfile).expect("oversize lock");
+        oversize
+            .set_len(MAX_LOCKFILE_BYTES + 1)
+            .expect("sparse length");
+        assert!(lockfile_external_packages(&lockfile)
+            .expect_err("oversize")
+            .contains("is larger than"));
+    }
+
+    #[test]
+    fn a_unit_of_a_package_the_lockfile_sources_is_external_even_when_inactive() {
+        let dir = crate::cargo_layout::support::Fixture::new("lockfile-units");
+        let lockfile = dir.0.join("Cargo.lock");
+        fs::write(&lockfile, LOCKFILE).expect("lock file");
+        let (_slot_dir, build) =
+            slot_with_units("lockfile-units-slot", &["tokio-stream", "gitdep"]);
+
+        // Metadata for this command's features lists neither package.
+        let packages = packages_with(&[], &lockfile).expect("lock map");
+        assert_eq!(collect(&build, &packages), Ok(BTreeSet::new()));
+
+        // Without the lock's sources the same slot is outside the metadata.
+        let metadata_only = PackageMap {
+            known_external: BTreeSet::new(),
+            ..packages
+        };
+        let refused = collect(&build, &metadata_only).expect_err("unmapped");
+        assert!(
+            refused.contains("is outside this checkout's Cargo metadata"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn an_unsourced_or_unlisted_package_still_refuses_and_a_clashing_name_is_ambiguous() {
+        let dir = crate::cargo_layout::support::Fixture::new("lockfile-refusals");
+        let lockfile = dir.0.join("Cargo.lock");
+        fs::write(&lockfile, LOCKFILE).expect("lock file");
+
+        // A path package carries no source in the lock, so it is not external.
+        let (_a, build) = slot_with_units("lockfile-path-slot", &["inactive"]);
+        let packages = packages_with(&[], &lockfile).expect("lock map");
+        let refused = collect(&build, &packages).expect_err("path package");
+        assert!(refused.contains("`inactive`"), "{refused}");
+
+        // A package the lock does not list at all refuses too.
+        let (_b, build) = slot_with_units("lockfile-ghost-slot", &["ghost"]);
+        assert!(collect(&build, &packages)
+            .expect_err("ghost")
+            .contains("`ghost`"));
+
+        // A local package that shares its name with a sourced one is ambiguous.
+        let (_c, build) = slot_with_units("lockfile-clash-slot", &["tokio-stream"]);
+        let clash = packages_with(&[("tokio-stream", "crates/stream")], &lockfile).expect("map");
+        let refused = collect(&build, &clash).expect_err("clash");
+        assert!(refused.contains("both local and external"), "{refused}");
     }
 
     #[test]
