@@ -2071,7 +2071,9 @@ leasing, every 200 ms in the probe):
 When the holder cannot be identified (another user's process, a shared holder on
 Linux, no `lsof`, or a changed kernel flag), that look is no evidence of progress.
 The wait then gives up after 120 s without other progress, and the message says
-that Oxide could not see who holds the lock.
+that Oxide could not see who holds the lock. The same applies in the probe when the
+lock is held but `lsof` cannot list anyone using it: Oxide cannot tell whether the
+probe is waiting, so it counts the time as waiting, not as the probe's 60 s of work.
 
 Before leasing, Oxide also queues for the lock as Cargo does: a thread blocks in
 `flock` for a shared lock and drops it at once. Checking alone is not enough: a
@@ -2091,6 +2093,8 @@ If the probe has to wait, its slot depends on the holder:
   slot. Its Cargo is already in the kernel's queue, and stopping it would lose that
   place and make the command queue again before and after the next lease. An
   ordinary metadata call takes less than 5 s.
+- **Nobody can be listed:** the probe keeps the slot, because its own Cargo may be
+  the one holding the lock.
 - **A shared holder:** the probe keeps the slot, because the wait before leasing
   only waits for exclusive holders.
 

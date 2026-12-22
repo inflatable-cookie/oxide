@@ -514,9 +514,11 @@ pub(crate) enum Look {
     /// The group is queued behind these holders. The set is empty when the
     /// holder cannot be identified.
     Waiting(BTreeSet<i32>),
-    /// The group has not opened the file, or `lsof` could not run: nothing
-    /// is known about a wait.
-    Unknown,
+    /// The group has not opened the file yet, so it is not waiting for it.
+    Unopened,
+    /// The lock is held, but the processes using it could not be listed. The
+    /// group may be waiting for the lock or hold it.
+    Blind,
 }
 
 /// Whether the process group `group` is waiting on this lock: it has the
@@ -528,13 +530,19 @@ pub(crate) fn look(group: i32, lock: &Path) -> Look {
     if !lock_contended(lock) {
         return Look::Clear;
     }
-    let Some(openers) = openers(lock) else {
-        return Look::Unknown;
+    judge(openers(lock).as_deref(), group)
+}
+
+/// What the listed openers of a held lock say about `group`. An empty list is
+/// no better than none: somebody holds the lock, so `lsof` missed it.
+fn judge(openers: Option<&[Opener]>, group: i32) -> Look {
+    let Some(openers) = openers.filter(|openers| !openers.is_empty()) else {
+        return Look::Blind;
     };
-    match classify(&openers, group) {
+    match classify(openers, group) {
         Verdict::Waiting(others) => Look::Waiting(holding(&others)),
         Verdict::Idle if openers.iter().any(|opener| opener.group == group) => Look::Clear,
-        Verdict::Idle => Look::Unknown,
+        Verdict::Idle => Look::Unopened,
     }
 }
 
@@ -1073,6 +1081,23 @@ mod tests {
         assert_eq!(
             classify(&openers, 10),
             Verdict::Waiting(vec![opener(4242, 4242, "cargo update")])
+        );
+    }
+
+    #[test]
+    fn a_held_lock_without_listed_openers_is_a_blind_look() {
+        assert_eq!(judge(None, 10), Look::Blind);
+        assert_eq!(judge(Some(&[]), 10), Look::Blind);
+        let other = opener(20, 20, "cargo update");
+        assert_eq!(
+            judge(Some(std::slice::from_ref(&other)), 10),
+            Look::Unopened
+        );
+        let own = opener(10, 10, "cargo metadata");
+        assert_eq!(judge(Some(std::slice::from_ref(&own)), 10), Look::Clear);
+        assert_eq!(
+            judge(Some(&[own, other]), 10),
+            Look::Waiting(BTreeSet::new())
         );
     }
 

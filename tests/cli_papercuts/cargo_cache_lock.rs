@@ -503,3 +503,38 @@ fn a_deadline_or_signal_ends_a_wait_that_began_in_the_slot() {
         assert_eq!(idle_slots(root, &second), [true], "{stderr}");
     }
 }
+
+/// The same late holder when `lsof` finds nothing: the probe may be waiting or
+/// holding the lock itself, so it keeps the slot and waits the holder out.
+#[test]
+fn a_late_holder_without_lsof_is_waited_out_in_the_slot() {
+    let scratch = Scratch::new("late-cache-holder-blind");
+    let root = scratch.path();
+    let (second, slot) = late_holder_fixture(root);
+    let release = Release(root.to_path_buf());
+    let lsof = root.join("bin/lsof");
+    fs::write(&lsof, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&lsof, fs::Permissions::from_mode(0o755)).unwrap();
+    let log = root.join("late.stderr");
+    let mut child = oxide_command(root, &second)
+        .args(["check", "--offline"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(fs::File::create(&log).unwrap()))
+        .spawn()
+        .unwrap();
+    let limit = Instant::now() + Duration::from_secs(60);
+    while !root.join("holder-pid").exists() {
+        assert!(Instant::now() < limit, "the late holder never arrived");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Longer than a seen wait keeps the slot.
+    std::thread::sleep(Duration::from_secs(7));
+    assert!(child.try_wait().unwrap().is_none());
+    assert_eq!(idle_slots(root, &second), [false], "the slot was returned");
+    drop(release);
+    assert!(child.wait().unwrap().success());
+    let stderr = fs::read_to_string(&log).unwrap();
+    assert_eq!(summary_slot(&stderr), slot, "{stderr}");
+    assert!(stderr.contains("from another checkout's build"), "{stderr}");
+}

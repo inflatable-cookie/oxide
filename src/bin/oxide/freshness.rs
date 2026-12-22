@@ -1860,7 +1860,11 @@ fn probe(
         command,
         MAX_METADATA_BYTES,
         timeout,
-        lock.as_deref().map(|path| LockWait { path, wait }),
+        lock.as_deref().map(|path| LockWait {
+            path,
+            wait,
+            look: cargo_lock::look,
+        }),
     );
     let output = match output {
         Ok(output) => output,
@@ -1885,21 +1889,16 @@ fn probe(
 
 /// What a failed probe means for the slot. A wait that reached its limit
 /// while another process still holds the package-cache lock is that lock's
-/// refusal, and so is a timeout when nobody could see whether the probe was
-/// waiting. Any other failure keeps its ordinary reason.
+/// refusal. Any other failure keeps its ordinary reason.
 fn call_refusal(error: &CallError, lock: Option<&Path>, wait: &CacheWait) -> Refusal {
     let now = Instant::now();
-    let reason = match error {
+    let report = match error {
         CallError::ReturnSlot => return Refusal::ReturnSlot,
-        CallError::LockWait(expiry) => Some(wait.reason(*expiry, now)),
-        CallError::TimedOut { blind: true } => {
-            Some("oxide could not see whether the check was waiting for it".to_owned())
-        }
-        CallError::TimedOut { blind: false } | CallError::Failed(_) => None,
+        CallError::LockWait(expiry) => lock.and_then(|lock| {
+            cargo_lock::blocked_report(lock, wait.waited(now), &wait.reason(*expiry, now))
+        }),
+        CallError::TimedOut | CallError::Failed(_) => None,
     };
-    let report = reason
-        .zip(lock)
-        .and_then(|(reason, lock)| cargo_lock::blocked_report(lock, wait.waited(now), &reason));
     match report {
         Some(report) => Refusal::CacheLock(report),
         None => Refusal::Unvouched(error.to_string()),
@@ -1909,11 +1908,8 @@ fn call_refusal(error: &CallError, lock: Option<&Path>, wait: &CacheWait) -> Ref
 /// Why a bounded Cargo call gave no output.
 #[derive(Debug)]
 enum CallError {
-    /// The call outlived its work clock. `blind`: at the last look nobody
-    /// could tell whether it was waiting for the package-cache lock.
-    TimedOut {
-        blind: bool,
-    },
+    /// The call outlived its work clock.
+    TimedOut,
     /// The command's package-cache lock wait reached this limit.
     LockWait(Expiry),
     /// The call waits behind a long holder; see [`Refusal::ReturnSlot`].
@@ -1924,7 +1920,7 @@ enum CallError {
 impl std::fmt::Display for CallError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::TimedOut { .. } => f.write_str("Cargo did not finish in time"),
+            Self::TimedOut => f.write_str("Cargo did not finish in time"),
             Self::LockWait(_) => f.write_str("Cargo waited too long for its package-cache lock"),
             Self::ReturnSlot => f.write_str("Cargo is waiting for its package-cache lock"),
             Self::Failed(reason) => f.write_str(reason),
@@ -2007,33 +2003,48 @@ impl WorkClock {
 struct LockWait<'a> {
     path: &'a Path,
     wait: &'a mut CacheWait,
+    look: fn(i32, &Path) -> cargo_lock::Look,
 }
 
 impl LockWait<'_> {
-    /// Apply one look at the child's lock state to both clocks. An error ends
-    /// the call. Returns whether the look could tell anything.
-    fn step(&mut self, look: &cargo_lock::Look, clock: &mut WorkClock) -> Result<bool, CallError> {
+    /// Look at the child's lock state and apply it to both clocks. An error
+    /// ends the call.
+    fn step(&mut self, group: i32, clock: &mut WorkClock) -> Result<(), CallError> {
+        use cargo_lock::Look;
+
+        let look = (self.look)(group, self.path);
         let now = Instant::now();
-        match look {
-            cargo_lock::Look::Waiting(holders) => {
-                clock.pause(now);
-                self.wait.waiting(holders, now);
-                if let Some(expiry) = self.wait.expired(now) {
-                    return Err(CallError::LockWait(expiry));
+        let holders = match &look {
+            Look::Waiting(holders) => holders,
+            // The child may be blocked, so this is a wait without progress
+            // and never spends the work allowance.
+            Look::Blind => &BTreeSet::new(),
+            Look::Clear | Look::Unopened => {
+                if look == Look::Clear {
+                    self.wait.clear(now);
+                } else {
+                    self.wait.pause(now);
                 }
-                // A shared holder does not stop the wait before leasing, so
-                // giving the slot back would gain nothing.
-                if self.wait.should_return_slot(now) && cargo_lock::exclusively_held(self.path) {
-                    self.wait.return_slot(now);
-                    return Err(CallError::ReturnSlot);
-                }
-                return Ok(true);
+                clock.run(now);
+                return Ok(());
             }
-            cargo_lock::Look::Clear => self.wait.clear(now),
-            cargo_lock::Look::Unknown => self.wait.pause(now),
+        };
+        clock.pause(now);
+        self.wait.waiting(holders, now);
+        if let Some(expiry) = self.wait.expired(now) {
+            return Err(CallError::LockWait(expiry));
         }
-        clock.run(now);
-        Ok(*look == cargo_lock::Look::Clear)
+        // Give the slot back only for a wait that was seen: a blind look may
+        // be the child holding the lock itself. A shared holder does not stop
+        // the wait before leasing, so returning the slot would gain nothing.
+        if look != Look::Blind
+            && self.wait.should_return_slot(now)
+            && cargo_lock::exclusively_held(self.path)
+        {
+            self.wait.return_slot(now);
+            return Err(CallError::ReturnSlot);
+        }
+        Ok(())
     }
 }
 
@@ -2089,7 +2100,6 @@ fn run_cargo_bounded(
         clock.run(Instant::now());
     }
     let mut next_lock_poll = Instant::now();
-    let mut blind = false;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
@@ -2098,9 +2108,8 @@ fn run_cargo_bounded(
                 if let (Some(lock), Some(group)) = (lock.as_mut(), group) {
                     if now >= next_lock_poll {
                         next_lock_poll = now + LOCK_POLL;
-                        match lock.step(&cargo_lock::look(group, lock.path), &mut clock) {
-                            Ok(seen) => blind = !seen,
-                            Err(error) => break Err(error),
+                        if let Err(error) = lock.step(group, &mut clock) {
+                            break Err(error);
                         }
                     }
                     if crate::process::received_signal().is_some() {
@@ -2113,7 +2122,7 @@ fn run_cargo_bounded(
                     }
                 }
                 if clock.expired(now) {
-                    break Err(CallError::TimedOut { blind });
+                    break Err(CallError::TimedOut);
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -3368,7 +3377,7 @@ mod tests {
         let error = run_cargo_bounded(command, 1024, Duration::from_millis(300), None)
             .err()
             .expect("a timed-out call is refused");
-        assert!(matches!(error, CallError::TimedOut { .. }), "{error:?}");
+        assert!(matches!(error, CallError::TimedOut), "{error:?}");
         assert_gone(read_pid(&pidfile));
         fs::remove_dir_all(&dir).expect("remove own fixture");
     }
@@ -3507,7 +3516,11 @@ mod tests {
             lock_metadata_command(dir, home),
             MAX_METADATA_BYTES,
             work,
-            Some(LockWait { path: lock, wait }),
+            Some(LockWait {
+                path: lock,
+                wait,
+                look: cargo_lock::look,
+            }),
         )
     }
 
@@ -3579,6 +3592,61 @@ mod tests {
             "the call returned in {elapsed:?} without waiting out the {hold:?} hold"
         );
         fs::remove_dir_all(&dir).expect("remove own fixture");
+    }
+
+    /// Regression (oxide#550 review): when `lsof` cannot run, a holder that
+    /// arrives after the lease is still waited out past the work allowance and
+    /// past the point where a seen wait returns the slot. A holder that stays
+    /// ends the wait at the no-progress limit, as the lock's refusal.
+    #[test]
+    fn a_blind_wait_keeps_the_no_progress_limit_and_the_slot() {
+        fn blind(_: i32, lock: &Path) -> cargo_lock::Look {
+            if cargo_lock::exclusively_held(lock) {
+                cargo_lock::Look::Blind
+            } else {
+                cargo_lock::Look::Clear
+            }
+        }
+        for (hold, stalled) in [(4, 60), (3600, 4)] {
+            let (dir, home, lock) = lock_fixture("cache-lock-blind");
+            let _holder = hold_lock(&lock, Duration::from_secs(hold), false);
+            let mut wait = CacheWait::with_limits(
+                None,
+                crate::cache_wait::Limits {
+                    stalled: Duration::from_secs(stalled),
+                    total: Duration::from_secs(120),
+                    keep_slot: Duration::from_secs(1),
+                },
+            );
+            let result = run_cargo_bounded(
+                lock_metadata_command(&dir, &home),
+                MAX_METADATA_BYTES,
+                Duration::from_secs(2),
+                Some(LockWait {
+                    path: &lock,
+                    wait: &mut wait,
+                    look: blind,
+                }),
+            );
+            let waited = wait.waited(Instant::now());
+            assert!(waited > Duration::from_secs(2), "{waited:?}");
+            match result {
+                Ok(output) => {
+                    assert!(hold < stalled, "the stuck holder was not refused");
+                    assert!(output.status.success(), "{}", output.stderr);
+                }
+                Err(error) => {
+                    assert!(hold > stalled, "a build was lost: {error:?}");
+                    match call_refusal(&error, Some(&lock), &wait) {
+                        Refusal::CacheLock(report) => {
+                            assert!(report.contains("could not see who holds it"), "{report}");
+                        }
+                        other => panic!("expected the lock refusal, got {other:?}"),
+                    }
+                }
+            }
+            fs::remove_dir_all(&dir).expect("remove own fixture");
+        }
     }
 
     use crate::cargo_layout::support::Fixture;
