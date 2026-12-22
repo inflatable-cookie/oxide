@@ -233,82 +233,252 @@ fn old_unused_v2_units_are_pruned_while_active_units_remain_warm_and_usable() {
     fs::remove_dir_all(root).unwrap();
 }
 
+fn git(dir: &Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "{args:?}: {}",
+        text(&output.stderr)
+    );
+}
+
+fn cargo_test_build(checkout: &Path, build_dir: &Path) -> Output {
+    let mut command = cargo_1_100(checkout);
+    command
+        .args([
+            "test",
+            "-v",
+            "--offline",
+            "--test",
+            "generation",
+            "--no-run",
+        ])
+        .env("CARGO_BUILD_BUILD_DIR", build_dir)
+        .env("CARGO_TARGET_DIR", checkout.join("target"))
+        .env("CARGO_INCREMENTAL", "1")
+        .env_remove("__CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT");
+    if cfg!(target_os = "macos") {
+        command.env("CARGO_PROFILE_DEV_SPLIT_DEBUGINFO", "packed");
+    }
+    let output = command.output().expect("cargo 1.100.0 test");
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    output
+}
+
+fn build_with_debug_info(checkout: &Path, build_dir: &Path, features: &[&str]) -> Output {
+    let mut command = cargo_1_100(checkout);
+    command
+        .args(["build", "-v", "--offline"])
+        .args(features)
+        .env("CARGO_BUILD_BUILD_DIR", build_dir)
+        .env("CARGO_TARGET_DIR", checkout.join("target"))
+        .env_remove("__CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT");
+    if cfg!(target_os = "macos") {
+        command.env("CARGO_PROFILE_DEV_SPLIT_DEBUGINFO", "packed");
+    }
+    let output = command.output().expect("cargo 1.100.0 build");
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    output
+}
+
+fn checkout_fixture(repo: &Path) {
+    let app = repo.join("app");
+    write_project(&app);
+    fs::write(
+        app.join("Cargo.toml"),
+        format!(
+            "{MANIFEST}\n[workspace]\n\n[dependencies]\noutside = {{ path = \"../outside\" }}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/main.rs"),
+        "fn main() { println!(\"{}\", outside::value()); }\n",
+    )
+    .unwrap();
+    fs::create_dir_all(app.join("tests")).unwrap();
+    fs::write(
+        app.join("tests/generation.rs"),
+        "#[test] fn works() { assert_eq!(outside::value(), 7); }\n",
+    )
+    .unwrap();
+    let outside = repo.join("outside");
+    fs::create_dir_all(outside.join("src")).unwrap();
+    fs::write(
+        outside.join("Cargo.toml"),
+        "[package]\nname = \"outside\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(outside.join("src/lib.rs"), "pub fn value() -> u32 { 7 }\n").unwrap();
+    git(repo, &["init", "-q"]);
+    git(repo, &["add", "app", "outside"]);
+    git(
+        repo,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "Initial workspace",
+        ],
+    );
+}
+
 #[test]
-fn real_cargo_test_generations_with_codegen_objects_are_pruned() {
+fn real_cargo_releases_trim_worktree_generations_and_keep_feature_selections_warm() {
     if !toolchain_installed() {
         eprintln!("skipped: Cargo {TOOLCHAIN} is not installed");
         return;
     }
     let _seam = seam::scope();
     let (root, store, key) = private_lease_fixture();
-    write_project(&key.checkout);
-    fs::write(
-        key.checkout.join("Cargo.toml"),
-        format!("{MANIFEST}\nfirst = []\nsecond = []\n"),
-    )
-    .unwrap();
-    fs::create_dir_all(key.checkout.join("tests")).unwrap();
-    fs::write(
-        key.checkout.join("tests/generation.rs"),
-        "#[test] fn works() { assert_eq!(probe::f(), 7); }\n",
-    )
-    .unwrap();
+    let repo = root.join("repo");
+    checkout_fixture(&repo);
     let first = lease(&store, &key, None).expect("first lease");
     store.release(first, None).unwrap();
     let held = lease(&store, &key, None).expect("warm lease");
     assert!(held.reused);
-    let mut generations = Vec::new();
-    for features in ["", "first", "second", "first,second"] {
-        let mut command = cargo_1_100(&key.checkout);
-        command
-            .args(["test", "--offline", "--test", "generation", "--no-run"])
-            .env("CARGO_BUILD_BUILD_DIR", &held.build_dir)
-            .env("CARGO_TARGET_DIR", key.checkout.join("target"))
-            .env("CARGO_INCREMENTAL", "1")
-            .env_remove("__CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT");
-        if !features.is_empty() {
-            command.args(["--features", features]);
-        }
-        let output = command.output().expect("cargo 1.100.0 test");
-        assert!(output.status.success(), "{}", text(&output.stderr));
-        let units: Vec<_> = probe_unit_dirs(&held.build_dir)
-            .into_iter()
-            .filter(|unit| {
-                fs::read_dir(unit.join("out")).unwrap().any(|entry| {
-                    entry
-                        .unwrap()
-                        .file_name()
-                        .to_string_lossy()
-                        .starts_with("generation-")
-                })
-            })
-            .collect();
-        let new: Vec<_> = units
-            .into_iter()
-            .filter(|unit| !generations.contains(unit))
-            .collect();
-        assert_eq!(new.len(), 1, "one new test unit for {features:?}");
-        assert!(
-            fs::read_dir(new[0].join("out")).unwrap().any(|entry| entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .ends_with(".rcgu.o")),
-            "real Cargo test unit has codegen objects"
-        );
-        generations.push(new[0].clone());
-    }
     let old = SystemTime::now() - Duration::from_secs(3600);
-    for (i, unit) in generations.iter().enumerate() {
-        let time = old + Duration::from_secs(i as u64 * 60);
-        backdate_tree(unit, time, time);
+    let mut generations = Vec::new();
+    let mut current = PathBuf::new();
+    for i in 0..4 {
+        let worktree = root.join(format!("w{i}"));
+        git(
+            &repo,
+            &["worktree", "add", "--detach", worktree.to_str().unwrap()],
+        );
+        current = worktree.join("app");
+        build_with_debug_info(&current, &held.build_dir, &[]);
+        cargo_test_build(&current, &held.build_dir);
+        let mut units = probe_unit_dirs(&held.build_dir);
+        units.extend(
+            fs::read_dir(held.build_dir.join("debug/build/outside"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path()),
+        );
+        units.retain(|unit| {
+            !generations
+                .iter()
+                .flatten()
+                .any(|previous| unit == previous)
+        });
+        let find_output = |predicate: fn(&str) -> bool| {
+            units
+                .iter()
+                .find_map(|unit| {
+                    fs::read_dir(unit.join("out")).unwrap().find_map(|entry| {
+                        let entry = entry.unwrap();
+                        let name = entry.file_name();
+                        (entry.file_type().unwrap().is_file() && predicate(name.to_str().unwrap()))
+                            .then(|| entry.path())
+                    })
+                })
+                .expect("Cargo artifact")
+        };
+        let binary = find_output(|name| name == "probe");
+        let test = find_output(|name| {
+            name.strip_prefix("generation-")
+                .is_some_and(|hash| hash.len() == 16)
+        });
+        let library = find_output(|name| {
+            name.starts_with("liboutside-")
+                && Path::new(name).extension().is_some_and(|ext| ext == "rlib")
+        });
+        if cfg!(target_os = "macos") {
+            for exe in [&binary, &test] {
+                assert!(exe.with_extension("dSYM").is_dir(), "{exe:?}");
+            }
+        }
+        let generation = [binary, test, library].map(|artifact| {
+            let unit = artifact.parent().unwrap().parent().unwrap().to_path_buf();
+            if i < 3 {
+                let time = old + Duration::from_secs(i * 60);
+                backdate_tree(&unit, time, time);
+            }
+            unit
+        });
+        generations.push(generation);
     }
+
     let session = prepare_with(&held.build_dir, limits()).expect("pre-build session");
+    for output in [
+        build_with_debug_info(&current, &held.build_dir, &[]),
+        cargo_test_build(&current, &held.build_dir),
+    ] {
+        assert!(
+            !text(&output.stderr).contains("Compiling "),
+            "{}",
+            text(&output.stderr)
+        );
+    }
+    for path in &generations[3] {
+        // Keep the current generation observable even when the fixture mount
+        // uses the deterministic atime seam.
+        let primary = fs::read_dir(path.join("fingerprint"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.extension().is_none()
+                    && !path
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("dep-")
+                    && !path
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("output-")
+            })
+            .unwrap();
+        seam::simulate_read(&primary, SystemTime::now());
+    }
     let report = finish_with(&held, store.control(), Some(session), limits());
-    assert_eq!(report.pruned_units, 2);
-    assert!(!generations[0].exists() && !generations[1].exists());
-    assert!(generations[2].exists() && generations[3].exists());
+    assert!(report.pruned_units >= 6, "{report:?}");
+    assert!(generations[..2].iter().flatten().all(|unit| !unit.exists()));
+    assert!(generations[2..].iter().flatten().all(|unit| unit.exists()));
     store.release(held, None).unwrap();
+
+    for (i, features) in [
+        &[][..],
+        &["--features", "unused_variant"][..],
+        &[],
+        &["--features", "unused_variant"],
+        &[],
+        &["--features", "unused_variant"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let held = lease(&store, &key, None).expect("warm lease");
+        let session = prepare_with(&held.build_dir, limits()).expect("pre-build session");
+        let output = build_with_debug_info(&current, &held.build_dir, features);
+        if i == 0 {
+            let harness = cargo_test_build(&current, &held.build_dir);
+            assert!(
+                !text(&harness.stderr).contains("Compiling "),
+                "{}",
+                text(&harness.stderr)
+            );
+        }
+        if i != 1 {
+            assert!(
+                !text(&output.stderr).contains("Compiling "),
+                "{}",
+                text(&output.stderr)
+            );
+        }
+        let _ = finish_with(&held, store.control(), Some(session), limits());
+        store.release(held, None).unwrap();
+    }
     fs::remove_dir_all(root).unwrap();
 }
 

@@ -1282,46 +1282,49 @@ unit directories while still holding the slot's exclusive Barge hold and before
 taking the pool or admission lock for release:
 
 - **Filesystem observation:** before Cargo starts on a warm slot, Oxide checks
-  that the slot's mount does not set `noatime` and runs a single-file
-  `futimens` + `pread` probe to confirm that reading a file with `atime < mtime`
-  updates `atime`. Where confirmed, primary `fingerprint/` files with
-  `atime >= mtime` are armed with `atime = mtime - 1 s` (`UTIME_OMIT` for
-  `mtime`, never altering `mtime`). If `atime` is unavailable or unconfirmed,
-  pruning is skipped.
-- **Keep rule:** any unit whose `fingerprint/` or subtree timestamps show it
-  was written or read during the build (`mtime` or `atime` at or after the
-  pre-Cargo start minus 1 s) is never deleted, and its recorded activity in
-  `<pool>/oxide-managed/units/<slot_id>.json` advances to now. Units used within
-  the 7-day staleness window (`STALE_UNIT_MAX_AGE`) are also kept, and cold
-  slots never delete anything on their initial build.
-- **Superseded executables:** for unambiguous executable or test-harness
-  outputs, Oxide keeps the two newest generations per profile, package and
-  target stem. Older generations may be pruned before seven days, but units
-  touched during the build and build-script run units remain protected.
-- **Conservative shape & boundary checks:** layout v1 members (holding `deps/`
-  or `.fingerprint/`, or lacking v2 units), `<16-hex>` directories missing
-  `fingerprint/` or holding entries outside `{fingerprint, out, run}`, symlinks,
-  foreign-owned entries and cross-mount entries are left completely untouched.
-  A stale unit is unlinked bottom-up descriptor-relative (`openat` with
-  `O_NOFOLLOW`, `fstatat` with `AT_SYMLINK_NOFOLLOW`, `unlinkat`) only after its
-  entire subtree passes verification; an empty `<pkg>` parent directory is
-  removed only if `unlinkat(..., AT_REMOVEDIR)` succeeds.
-- **Bounds:** pre-Cargo arming is capped at 200 ms; post-build pruning is capped
-  at 500 ms (both clamped to any remaining command budget), 16 profile members,
-  4,096 packages per profile, 16,384 units, 50,000 walked entries, depth 32, and
-  at most 256 deleted unit directories per release. Any bound reached stops the
-  pass cleanly without stalling slot release. On warm check-only commands
-  (`check` and `clippy`, which do not produce executables), Oxide skips pre- and
-  post-build pruning walks when `<pool>/oxide-managed/units/<slot_id>.json`
-  (kept at version 1) and its matching sibling `<slot_id>.complete` stamp
-  record a complete pass for the current store, slot and incarnation within
-  one hour and no recorded unit has reached `STALE_UNIT_MAX_AGE`. When a later
-  full pass prepares to re-arm fingerprints, it persists any newer pre-arm
-  `atime` readings into `<pool>/oxide-managed/units/<slot_id>.json` (without
-  advancing `updated_ms` or writing `<slot_id>.complete`) before resetting
-  `atime` to `mtime - 1 s`, so units read only by skipped commands keep their
-  observed use time even if that full pass fails, is interrupted or stops on a
-  budget.
+  the mount's `noatime` flag and uses a `futimens` + `pread` probe to confirm
+  that a read updates `atime` when `atime < mtime`. It arms the regular files
+  under a verified unit's `fingerprint/`, `out/` and `run/` by setting
+  `atime = mtime - 1 s` where necessary, preserving `mtime` with `UTIME_OMIT`.
+  Units that cannot be fully armed stay in place.
+- **Keep rule:** any unit whose subtree timestamps show it was written or read
+  at or after the build start minus one second stays in place. Units used in
+  the last seven days also stay unless superseded. The cold pass only records
+  activity and prepares the primary fingerprints for observation.
+- **Superseded compile units:** within a profile member and package directory,
+  Oxide groups recognized units by Cargo's fingerprint filename, target,
+  profile, enabled and declared features, compile kind, compiler, flags and
+  config. The path and dependency hashes may differ across worktrees. Cargo
+  executable outputs may have plain or unit-hashed names, with a matching
+  macOS `.dSYM` bundle. Oxide keeps the two most recently active generations
+  in each group, using modification time and unit name to break ties. Every
+  unit used in the current build stays, even when more than two share an
+  identity. Recent reads count toward the next release's ranking, so recently
+  alternated units can both stay warm. Ambiguous output shapes and build-script
+  run units are ineligible for superseded pruning.
+- **Conservative shape & boundary checks:** layout v1 members (those holding
+  `deps/` or `.fingerprint/`), units missing `fingerprint/` or holding entries
+  outside `{fingerprint, out, run}`, symlinks, foreign-owned entries and
+  cross-mount entries stay untouched. Oxide checks the whole subtree and its
+  timestamps before unlinking a unit bottom-up via directory descriptors.
+  It removes the package directory only if empty. Profile-level incremental
+  data is outside the unit walk.
+- **Bounds and continuation:** the arming deadline is 200 ms and the
+  closeout deadline is 500 ms, clamped to command budget. Walks are capped
+  at 16 profile members, 4,096 packages per member, 16,384 units,
+  50,000 entries and depth 32. Closeout deletes at most 256 units.
+  A bounded release records its position in sorted profile, package and unit
+  order and the next warm release resumes there before wrapping to the
+  beginning. A directory exceeding its listing cap is skipped. Partial scans
+  can trim against two newer known generations whose identities still match.
+- **Activity:** the version 1 record
+  `<pool>/oxide-managed/units/<slot_id>.json` is bound to the current store,
+  slot and incarnation. Before resetting access times, Oxide persists newer
+  pre-arm observations so failed or interrupted builds preserve earlier
+  reads. Check-only commands (`check` and `clippy`) can skip the walks for
+  one hour after an uninterrupted full scan with a matching
+  `<slot_id>.complete` stamp, while all recorded units are younger than seven
+  days.
 - **Unit-record cleanup.** Slot IDs are allocated in order from the ledger's
   `next_slot` and are never reused, so `units/<slot_id>.json` and
   `units/<slot_id>.complete` belong to one slot for ever. Oxide removes both

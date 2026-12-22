@@ -349,15 +349,16 @@ Barge validates and holds the root. Cargo's and Oxide's freshness checks decide
 reuse correctness, and a cache hit is never test success. The admission rule is
 owned by [warm-reuse admission](warm-reuse-admission.md).
 
-Under Cargo layout v2, long-lived warm slots prune stale unused unit
+Under Cargo layout v2, long-lived warm slots prune stale and superseded unit
 directories (`<profile>/build/<pkg>/<16-hex>/`) once per clean release while
 holding the exclusive Barge hold (before the pool lock is taken for release).
 Pruning never runs without the exclusive hold, never alters `mtime`, never
 follows symlinks or crosses mount boundaries, skips `noatime` filesystems, leaves
 layout v1 slots and unrecognized entries untouched, and caps each pass at 500 ms,
-16,384 units, 50,000 entries, depth 32 and 256 deletions per release (7-day
-staleness threshold, tracked per slot generation in
-`oxide-managed/units/<slot_id>.json`). See [workflow](workflow.md#stale-unit-pruning-layout-v2).
+16,384 units, 50,000 entries, depth 32 and 256 deletions per release.
+The slot generation's activity record in `oxide-managed/units/<slot_id>.json`
+tracks recent use and where bounded walks resume. See
+[workflow](workflow.md#stale-unit-pruning-layout-v2).
 
 ## Ledger-only views and passive reads
 

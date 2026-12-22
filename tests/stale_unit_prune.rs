@@ -21,8 +21,8 @@ use std::ffi::CString;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static OXIDE: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| common::bin_exe("oxide"));
 const TOOLCHAIN: &str = "1.100.0";
@@ -79,7 +79,7 @@ fn backdate_tree(path: &Path, atime: SystemTime, mtime: SystemTime) {
     set_times(path, atime, mtime);
 }
 
-fn run_oxide(scratch: &Path, checkout: &Path, pool: &Path, args: &[&str]) -> Output {
+fn oxide_command(scratch: &Path, checkout: &Path, pool: &Path, args: &[&str]) -> Command {
     let home = scratch.join("home");
     fs::create_dir_all(&home).unwrap();
     let mut command = Command::new(OXIDE.as_path());
@@ -116,7 +116,13 @@ fn run_oxide(scratch: &Path, checkout: &Path, pool: &Path, args: &[&str]) -> Out
             command.env(name, value);
         }
     }
-    command.output().expect("run oxide")
+    command
+}
+
+fn run_oxide(scratch: &Path, checkout: &Path, pool: &Path, args: &[&str]) -> Output {
+    oxide_command(scratch, checkout, pool, args)
+        .output()
+        .expect("run oxide")
 }
 
 fn find_slot_build_dir(pool: &Path) -> PathBuf {
@@ -360,4 +366,83 @@ fn oxide_cli_warm_pass_closes_out_and_keeps_active_units_warm() {
     assert!(out4.status.success(), "{stderr4}");
     assert!(stderr4.contains("Fresh probe"), "{stderr4}");
     assert!(!stderr4.contains("Compiling probe"), "{stderr4}");
+}
+
+#[test]
+fn pruning_waits_for_a_lingering_cargo_child() {
+    if !toolchain_installed() {
+        eprintln!("skipped: Cargo {TOOLCHAIN} is not installed");
+        return;
+    }
+    let scratch = Scratch::new("prune-writer-closure");
+    let pool = scratch.path().join("pool");
+    let checkout = scratch.path().join("checkout");
+    fs::create_dir_all(checkout.join("src")).unwrap();
+    fs::write(
+        checkout.join("Cargo.toml"),
+        "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[features]\nunused = []\n",
+    ).unwrap();
+    fs::write(checkout.join("src/lib.rs"), "pub fn probe() {}\n").unwrap();
+    fs::write(checkout.join("build.rs"), r##"
+fn main() {
+    println!("cargo:rerun-if-env-changed=OXIDE_PRUNE_RELEASE_GATE");
+    if let Some(gate) = std::env::var_os("OXIDE_PRUNE_RELEASE_GATE") {
+        let _child = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"i=0; while [ "$i" -lt 300 ]; do [ ! -f "$1" ] || exit 0; sleep 0.1; i=$((i+1)); done"#, "probe"])
+            .arg(gate)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn().unwrap();
+    }
+}
+"##).unwrap();
+    let seeded = run_oxide(
+        scratch.path(),
+        &checkout,
+        &pool,
+        &["build", "--offline", "--features", "unused"],
+    );
+    assert!(
+        seeded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&seeded.stderr)
+    );
+    let stale: Vec<_> = probe_units(&find_slot_build_dir(&pool))
+        .into_iter()
+        .filter(|unit| unit.join("fingerprint/lib-probe").is_file())
+        .collect();
+    assert_eq!(stale.len(), 1);
+    let old = SystemTime::now() - Duration::from_hours(720);
+    backdate_tree(&stale[0], old, old);
+
+    let gate = scratch.path().join("exit-child");
+    let log = scratch.path().join("release.log");
+    let mut child = oxide_command(scratch.path(), &checkout, &pool, &["build", "--offline"])
+        .env("OXIDE_PRUNE_RELEASE_GATE", &gate)
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut before = String::new();
+    while Instant::now() < deadline {
+        before = fs::read_to_string(&log).unwrap();
+        if before.contains("cargo group closure started") || child.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let stale_while_held = stale[0].exists();
+    fs::write(gate, b"exit").unwrap();
+    let status = child.wait().unwrap();
+    let after = fs::read_to_string(&log).unwrap();
+    assert!(status.success(), "{after}");
+    assert!(before.contains("cargo group closure started"), "{before}");
+    assert!(!before.contains("cargo group closure finished"), "{before}");
+    assert!(!before.contains("stale unit pruning started"), "{before}");
+    assert!(stale_while_held);
+    let closed = after.find("cargo group closure finished").unwrap();
+    let pruning = after.find("stale unit pruning started").unwrap();
+    assert!(closed < pruning, "{after}");
 }

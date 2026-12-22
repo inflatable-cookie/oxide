@@ -22,6 +22,8 @@
 //! - Bounds both elapsed time and walked/deleted entry counts so slot release
 //!   never stalls.
 
+mod retention;
+
 use crate::process;
 use crate::store::Lease;
 use serde::{Deserialize, Serialize};
@@ -58,8 +60,11 @@ const PRUNE_MAX_ENTRIES: usize = 50_000;
 const PRUNE_MAX_DEPTH: usize = 32;
 /// Maximum stale unit directories deleted in one closeout pass.
 const PRUNE_MAX_DELETIONS: usize = 256;
-/// Retain the two newest executable generations per target.
-const SUPERSEDED_EXE_KEEP: usize = 2;
+/// Retain the two most recently active generations of each compile unit.
+const GENERATIONS_TO_KEEP: usize = 2;
+/// Settle retention in small batches so a large package cannot consume the
+/// entire pass before its first deletion.
+const UNIT_BATCH_SIZE: usize = 16;
 /// Maximum direct entries in a recognized `<meta>` directory or `fingerprint/`.
 const MAX_UNIT_META_ENTRIES: usize = 16;
 const MAX_FINGERPRINT_ENTRIES: usize = 64;
@@ -79,6 +84,7 @@ pub(crate) struct Session {
     pub(crate) build_started: SystemTime,
     pub(crate) armed_units: BTreeSet<String>,
     pub(crate) pre_arm_atime_ms: BTreeMap<String, u64>,
+    prepared: ScanProgress,
 }
 
 /// Summary of one post-build pruning pass.
@@ -164,7 +170,8 @@ fn can_skip_recent_check_prune(lease: &Lease, control_dir: &Path) -> bool {
     let Some(doc) = read_activity_file(&units_dir, lease, euid) else {
         return false;
     };
-    if !has_matching_complete_stamp(&units_dir, lease, doc.updated_ms, euid) {
+    if doc.cursor.is_some() || !has_matching_complete_stamp(&units_dir, lease, doc.updated_ms, euid)
+    {
         return false;
     }
     let recheck_ms = u64::try_from(PRUNE_RECHECK_INTERVAL.as_millis()).unwrap_or(u64::MAX);
@@ -184,13 +191,16 @@ pub(crate) fn prepare_with(build_dir: &Path, limits: Limits) -> Option<Session> 
 }
 
 struct PendingArm {
-    member_rel: String,
-    pkg_cstr: CString,
-    meta_cstr: CString,
-    unit_key: String,
+    position: Position,
     observed_mtime_ms: u64,
     observed_atime_ms: u64,
-    targets: Vec<(CString, SystemTime)>,
+    targets: Vec<ArmTarget>,
+}
+
+struct ArmTarget {
+    parent: PathBuf,
+    name: CString,
+    mtime: SystemTime,
 }
 
 fn prepare_inner(
@@ -202,157 +212,145 @@ fn prepare_inner(
     if !supports_atime(slot_dir) {
         return None;
     }
+    let started = Instant::now();
     let build_started = SystemTime::now();
-    let mut armed_units = BTreeSet::new();
-    let mut pre_arm_atime_ms = BTreeMap::new();
     let euid = crate::process::effective_uid();
-    let Some((build_fd, build_dev)) = open_verified_dir(build_dir, euid) else {
-        return Some(Session {
-            build_started,
-            armed_units,
-            pre_arm_atime_ms,
-        });
+    let (build_fd, build_dev) = open_verified_dir(build_dir, euid)?;
+    let prior = persist_to
+        .and_then(|(lease, control)| read_activity_file(&control.join(UNITS_DIR), lease, euid));
+    let after = prior.as_ref().and_then(|doc| doc.cursor.as_ref());
+    // Leave some of the same arming deadline for persisting observations and
+    // applying the timestamp changes after the read-only walk.
+    let mut budget = WalkBudget::new(Limits {
+        max_elapsed: (limits.max_elapsed / 2).saturating_sub(started.elapsed()),
+        ..limits
+    });
+    let mut session = Session {
+        build_started,
+        armed_units: BTreeSet::new(),
+        pre_arm_atime_ms: BTreeMap::new(),
+        prepared: ScanProgress::default(),
     };
-    let mut pending_arms = Vec::new();
-    let mut budget = WalkBudget::new(limits);
-    for (member_rel, member_build_fd) in
-        profile_v2_build_dirs(build_dir, &build_fd, build_dev, euid, &mut budget)
-    {
-        if budget.exhausted() {
-            break;
-        }
-        let Ok(packages) = member_build_fd.names(limits.max_packages) else {
-            continue;
-        };
-        for pkg_cstr in packages {
-            if budget.exhausted() {
-                break;
-            }
-            let Ok(pkg_str) = pkg_cstr.to_str() else {
-                continue;
-            };
-            if !is_valid_package_name(pkg_str) {
-                continue;
-            }
-            let Some(pkg_fd) =
-                open_child_verified_dir(&member_build_fd, &pkg_cstr, build_dev, euid)
-            else {
-                continue;
-            };
-            let Ok(units) = pkg_fd.names(limits.max_units) else {
-                continue;
-            };
-            for meta_cstr in units {
-                if !budget.take_unit() || budget.exhausted() {
+    let mut pending = Vec::new();
+    session.prepared = walk_packages(
+        build_dir,
+        &build_fd,
+        build_dev,
+        euid,
+        after,
+        &mut budget,
+        |package, budget, progress| {
+            for name in &package.units {
+                if !budget.take_unit() {
                     break;
                 }
-                let Ok(meta_str) = meta_cstr.to_str() else {
-                    continue;
-                };
-                if !is_unit_hash(meta_str) {
-                    continue;
-                }
-                let Some(inspected) = inspect_v2_unit(
-                    &pkg_fd,
-                    &meta_cstr,
+                let position = package.position(name);
+                progress.position = Some(position.clone());
+                let Some(mut unit) = inspect_v2_unit(
+                    &package.fd,
+                    name,
                     build_dev,
                     euid,
-                    &mut budget,
-                    false,
+                    budget,
                     SystemTime::UNIX_EPOCH,
                 ) else {
                     continue;
                 };
-                let unit_key = format!("{member_rel}/{pkg_str}/{meta_str}");
-                let observed_mtime_ms = system_time_ms(inspected.max_mtime);
-                let latest_access_ms = system_time_ms(inspected.max_atime);
-                if latest_access_ms > 0 {
-                    pre_arm_atime_ms.insert(unit_key.clone(), latest_access_ms);
-                }
-                if !inspected.all_primary_armed {
+                if unit.arm_targets.is_empty() {
                     continue;
                 }
-                if inspected.unarmed_targets.is_empty() {
-                    armed_units.insert(unit_key);
+                let Some(arm) = observe_outputs(position, &mut unit, build_dev, euid, budget)
+                else {
+                    continue;
+                };
+                let key = arm.position.key();
+                session
+                    .pre_arm_atime_ms
+                    .insert(key.clone(), arm.observed_atime_ms);
+                if arm.targets.is_empty() {
+                    session.armed_units.insert(key);
                 } else {
-                    pending_arms.push(PendingArm {
-                        member_rel: member_rel.clone(),
-                        pkg_cstr: pkg_cstr.clone(),
-                        meta_cstr,
-                        unit_key,
-                        observed_mtime_ms,
-                        observed_atime_ms: latest_access_ms,
-                        targets: inspected.unarmed_targets,
-                    });
+                    pending.push(arm);
                 }
+            }
+        },
+    );
+    if pending.is_empty() || started.elapsed() >= limits.max_elapsed {
+        return Some(session);
+    }
+    // Preserve reads from earlier commands before resetting their access times.
+    let persisted = persist_to.is_none_or(|(lease, control_dir)| {
+        persist_pre_arm_activity(lease, control_dir, &pending, euid).is_ok()
+    });
+    if persisted {
+        for arm in pending {
+            if started.elapsed() >= limits.max_elapsed {
+                break;
+            }
+            if apply_arm(
+                &build_fd,
+                &arm,
+                build_dev,
+                euid,
+                started,
+                limits.max_elapsed,
+            ) {
+                session.armed_units.insert(arm.position.key());
             }
         }
     }
-    if !pending_arms.is_empty() {
-        // Persist any newer pre-arm `atime` readings to `units/<slot_id>.json`
-        // BEFORE resetting `atime` to `mtime - 1 s`, so a failed, interrupted
-        // or budgeted build cannot destroy use evidence left by earlier skipped
-        // commands. If persisting fails, leave those fingerprints unarmed.
-        let persisted = match persist_to {
-            Some((lease, control_dir)) => {
-                persist_pre_arm_activity(lease, control_dir, &pending_arms, euid).is_ok()
-            }
-            None => true,
+    Some(session)
+}
+
+fn apply_arm(
+    build_fd: &SafeDir,
+    arm: &PendingArm,
+    dev: u64,
+    euid: u32,
+    started: Instant,
+    max_elapsed: Duration,
+) -> bool {
+    let Some(member) =
+        open_relative_verified_dir(build_fd, Path::new(&arm.position.member), dev, euid)
+    else {
+        return false;
+    };
+    let Some(build) = open_child_verified_dir(&member, c"build", dev, euid) else {
+        return false;
+    };
+    let Some(unit) = open_relative_verified_dir(
+        &build,
+        &Path::new(&arm.position.package).join(&arm.position.unit),
+        dev,
+        euid,
+    ) else {
+        return false;
+    };
+    let mut last_parent = None;
+    for target in &arm.targets {
+        if started.elapsed() >= max_elapsed {
+            return false;
+        }
+        if last_parent
+            .as_ref()
+            .is_none_or(|(path, _)| *path != &target.parent)
+        {
+            let Some(parent) = open_relative_verified_dir(&unit, &target.parent, dev, euid) else {
+                return false;
+            };
+            last_parent = Some((&target.parent, parent));
+        }
+        let Some((_, parent)) = &last_parent else {
+            return false;
         };
-        if persisted {
-            // Re-arm only the exact targets that had `atime >= mtime`, without
-            // re-inspecting unit trees, re-charging the entry budget, or
-            // letting the persist write eat into the arming time budget.
-            let arm_started = Instant::now();
-            for pending in pending_arms {
-                if arm_started.elapsed() >= limits.max_elapsed {
-                    break;
-                }
-                let Some(member_fd) = open_relative_verified_dir(
-                    &build_fd,
-                    Path::new(&pending.member_rel),
-                    build_dev,
-                    euid,
-                ) else {
-                    continue;
-                };
-                let Some(member_build_fd) =
-                    open_child_verified_dir(&member_fd, c"build", build_dev, euid)
-                else {
-                    continue;
-                };
-                let Some(pkg_fd) =
-                    open_child_verified_dir(&member_build_fd, &pending.pkg_cstr, build_dev, euid)
-                else {
-                    continue;
-                };
-                let Some(meta_fd) =
-                    open_child_verified_dir(&pkg_fd, &pending.meta_cstr, build_dev, euid)
-                else {
-                    continue;
-                };
-                let Some(fp_fd) =
-                    open_child_verified_dir(&meta_fd, c"fingerprint", build_dev, euid)
-                else {
-                    continue;
-                };
-                let mut ok = true;
-                for (name, mtime) in pending.targets {
-                    if !arm_one_file(&fp_fd, &name, mtime) {
-                        ok = false;
-                    }
-                }
-                if ok {
-                    armed_units.insert(pending.unit_key);
-                }
-            }
+        if !parent.entry_stat(&target.name).is_ok_and(|st| {
+            is_owned_regular(&st, dev, euid) && stat_mtime(&st) == Some(target.mtime)
+        }) || !arm_one_file(parent, &target.name, target.mtime)
+        {
+            return false;
         }
     }
-    Some(Session {
-        build_started,
-        armed_units,
-        pre_arm_atime_ms,
-    })
+    true
 }
 
 /// Merge pre-arm `atime` observations into `units/<slot_id>.json` before
@@ -371,6 +369,7 @@ fn persist_pre_arm_activity(
         slot_id: lease.slot_id.clone(),
         incarnation: lease.incarnation.clone(),
         updated_ms: 0,
+        cursor: None,
         units: BTreeMap::new(),
     });
     let mut changed = false;
@@ -378,7 +377,8 @@ fn persist_pre_arm_activity(
         if item.observed_atime_ms == 0 {
             continue;
         }
-        match doc.units.get_mut(&item.unit_key) {
+        let key = item.position.key();
+        match doc.units.get_mut(&key) {
             Some(entry) if item.observed_mtime_ms >= entry.observed_mtime_ms => {
                 let merged = entry
                     .last_active_ms
@@ -393,10 +393,11 @@ fn persist_pre_arm_activity(
             }
             _ if item.observed_atime_ms > item.observed_mtime_ms => {
                 doc.units.insert(
-                    item.unit_key.clone(),
+                    key,
                     UnitActivityEntry {
                         last_active_ms: item.observed_atime_ms,
                         observed_mtime_ms: item.observed_mtime_ms,
+                        identity: None,
                     },
                 );
                 changed = true;
@@ -407,17 +408,7 @@ fn persist_pre_arm_activity(
     if !changed {
         return Ok(());
     }
-    while doc.units.len() > MAX_UNIT_RECORDS_PER_SLOT {
-        let Some(oldest_key) = doc
-            .units
-            .iter()
-            .min_by_key(|(_, entry)| entry.last_active_ms)
-            .map(|(key, _)| key.clone())
-        else {
-            break;
-        };
-        doc.units.remove(&oldest_key);
-    }
+    cap_activity(&mut doc.units);
     write_activity_file(&units_dir, lease, &doc)
 }
 
@@ -462,301 +453,360 @@ pub(crate) fn finish_with(
     if !lease.has_exclusive_hold() {
         return PruneReport::default();
     }
-    // Warm builds require a pre-Cargo session proving `atime` works on this
-    // mount. Cold builds never delete anything and only record/arm units when
-    // `atime` is supported on the slot's filesystem.
-    let (build_started, armed_units, pre_arm_atime_ms, allow_delete) = match (lease.reused, session)
-    {
-        (true, Some(session)) => (
-            session.build_started,
-            session.armed_units,
-            session.pre_arm_atime_ms,
-            true,
-        ),
+    let mut budget = WalkBudget::new(limits);
+    let session = match (lease.reused, session) {
+        (true, Some(session)) => session,
         (true, None) => return PruneReport::default(),
         (false, _) => {
-            let Some(slot_dir) = lease.build_dir.parent() else {
-                return PruneReport::default();
-            };
-            if !supports_atime(slot_dir) {
+            if !lease.build_dir.parent().is_some_and(supports_atime) {
                 return PruneReport::default();
             }
-            (SystemTime::now(), BTreeSet::new(), BTreeMap::new(), false)
+            Session {
+                build_started: SystemTime::now(),
+                armed_units: BTreeSet::new(),
+                pre_arm_atime_ms: BTreeMap::new(),
+                prepared: ScanProgress::default(),
+            }
         }
     };
     let euid = crate::process::effective_uid();
     let Some((build_fd, build_dev)) = open_verified_dir(&lease.build_dir, euid) else {
         return PruneReport::default();
     };
-
-    let now = SystemTime::now();
-    let now_ms = system_time_ms(now);
-    let touch_cutoff = build_started
-        .checked_sub(Duration::from_secs(1))
-        .unwrap_or(build_started);
-    let max_age_ms = u64::try_from(limits.max_age.as_millis()).unwrap_or(u64::MAX);
-
     let units_dir = control_dir.join(UNITS_DIR);
     let prior = read_activity_file(&units_dir, lease, euid);
-    let mut updated: BTreeMap<String, UnitActivityEntry> =
-        prior.as_ref().map_or_default(|doc| doc.units.clone());
+    let after = prior.as_ref().and_then(|doc| doc.cursor.as_ref());
+    let now = SystemTime::now();
+    let mut closeout = Closeout {
+        dev: build_dev,
+        euid,
+        now_ms: system_time_ms(now),
+        cutoff: session
+            .build_started
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or(session.build_started),
+        max_age_ms: u64::try_from(limits.max_age.as_millis()).unwrap_or(u64::MAX),
+        max_deletions: limits.max_deletions,
+        reused: lease.reused,
+        session,
+        activity: prior.as_ref().map_or_default(|doc| doc.units.clone()),
+        observed_keys: BTreeSet::new(),
+        report: PruneReport::default(),
+    };
+    let progress = walk_packages(
+        &lease.build_dir,
+        &build_fd,
+        build_dev,
+        euid,
+        after,
+        &mut budget,
+        |package, budget, progress| closeout.visit_package(package, budget, progress),
+    );
+    closeout.report.stopped_by_bound |= progress.bounded || progress.listing_truncated;
 
-    let mut budget = WalkBudget::new(limits);
-    let mut report = PruneReport::default();
-    let mut observed_keys = BTreeSet::new();
-
-    for (member_rel, member_build_fd) in
-        profile_v2_build_dirs(&lease.build_dir, &build_fd, build_dev, euid, &mut budget)
+    // Only a single walk from the beginning can drop all unobserved keys and
+    // allow the warm check shortcut. A resumed walk only owns its own interval.
+    let complete = after.is_none() && !closeout.report.stopped_by_bound;
+    if complete {
+        closeout
+            .activity
+            .retain(|key, _| closeout.observed_keys.contains(key));
+    }
+    if !closeout.activity.is_empty()
+        || prior.is_some()
+        || progress.position.is_some() && progress.bounded
     {
-        if budget.exhausted() {
-            report.stopped_by_bound = true;
-            break;
-        }
-        let Ok(packages) = member_build_fd.names(limits.max_packages) else {
-            continue;
-        };
-        for pkg_cstr in packages {
-            if budget.exhausted() {
-                report.stopped_by_bound = true;
-                break;
-            }
-            let Ok(pkg_str) = pkg_cstr.to_str() else {
-                continue;
-            };
-            if !is_valid_package_name(pkg_str) {
-                continue;
-            }
-            let Some(pkg_fd) =
-                open_child_verified_dir(&member_build_fd, &pkg_cstr, build_dev, euid)
-            else {
-                continue;
-            };
-            let Ok(units) = pkg_fd.names(limits.max_units.saturating_add(1)) else {
-                continue;
-            };
-            if units.len() > limits.max_units {
-                report.stopped_by_bound = true;
-                break;
-            }
-            let mut candidates: BTreeMap<String, Vec<ExeCandidate>> = BTreeMap::new();
-            let mut pruned_in_pkg = false;
-            for meta_cstr in units {
-                if budget.exhausted() {
-                    report.stopped_by_bound = true;
-                    break;
-                }
-                if !budget.take_unit() {
-                    report.stopped_by_bound = true;
-                    break;
-                }
-                let Ok(meta_str) = meta_cstr.to_str() else {
-                    continue;
-                };
-                if !is_unit_hash(meta_str) {
-                    continue;
-                }
-                let unit_key = format!("{member_rel}/{pkg_str}/{meta_str}");
-                let Some(inspected) = inspect_v2_unit(
-                    &pkg_fd,
-                    &meta_cstr,
-                    build_dev,
-                    euid,
-                    &mut budget,
-                    false,
-                    touch_cutoff,
-                ) else {
-                    continue;
-                };
-
-                let candidate =
-                    executable_target(&inspected, build_dev, euid, &mut budget, touch_cutoff).map(
-                        |(stem, mtime, output_touched)| {
-                            (
-                                stem,
-                                ExeCandidate {
-                                    name: meta_cstr.clone(),
-                                    key: unit_key.clone(),
-                                    mtime,
-                                    eligible: allow_delete
-                                        && armed_units.contains(&unit_key)
-                                        && !inspected.touched_since_cutoff
-                                        && !output_touched,
-                                },
-                            )
-                        },
-                    );
-
-                let observed_mtime_ms = system_time_ms(inspected.max_mtime);
-                let latest_access_ms = system_time_ms(inspected.max_atime);
-                let pre_arm_ms = pre_arm_atime_ms.get(&unit_key).copied().unwrap_or(0);
-                let disk_latest_ms = observed_mtime_ms.max(latest_access_ms).max(pre_arm_ms);
-
-                if !allow_delete || inspected.touched_since_cutoff {
-                    if let Some((stem, candidate)) = candidate {
-                        candidates.entry(stem).or_default().push(candidate);
-                    }
-                    let active_ms = if allow_delete || !lease.reused {
-                        now_ms
-                    } else {
-                        disk_latest_ms
-                    };
-                    observed_keys.insert(unit_key.clone());
-                    updated.insert(
-                        unit_key,
-                        UnitActivityEntry {
-                            last_active_ms: active_ms,
-                            observed_mtime_ms,
-                        },
-                    );
-                    arm_unit_fingerprints(&inspected.fp_fd, &inspected.arm_targets);
-                    continue;
-                }
-
-                let prev = prior.as_ref().and_then(|doc| doc.units.get(&unit_key));
-                let effective_last_active_ms = match prev {
-                    Some(entry) if observed_mtime_ms >= entry.observed_mtime_ms => {
-                        entry.last_active_ms.max(disk_latest_ms)
-                    }
-                    _ => disk_latest_ms,
-                };
-                let age_ms = now_ms.saturating_sub(effective_last_active_ms);
-                let was_armed = armed_units.contains(&unit_key);
-
-                if was_armed && age_ms >= max_age_ms && report.pruned_units < limits.max_deletions {
-                    match delete_verified_unit(
-                        &pkg_fd,
-                        &meta_cstr,
-                        &inspected,
-                        build_dev,
-                        euid,
-                        &mut budget,
-                        None,
-                    ) {
-                        Ok(Some(bytes)) => {
-                            report.pruned_units += 1;
-                            report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(bytes);
-                            updated.remove(&unit_key);
-                            pruned_in_pkg = true;
-                            continue;
-                        }
-                        Ok(None) => {
-                            if budget.exhausted() {
-                                report.stopped_by_bound = true;
-                            }
-                        }
-                        Err(()) => {}
-                    }
-                } else if was_armed && age_ms >= max_age_ms {
-                    report.stopped_by_bound = true;
-                }
-
-                if let Some((stem, candidate)) = candidate {
-                    candidates.entry(stem).or_default().push(candidate);
-                }
-                observed_keys.insert(unit_key.clone());
-                updated.insert(
-                    unit_key,
-                    UnitActivityEntry {
-                        last_active_ms: effective_last_active_ms,
-                        observed_mtime_ms,
-                    },
-                );
-                arm_unit_fingerprints(&inspected.fp_fd, &inspected.arm_targets);
-            }
-            // Retention is meaningful only after the whole package was scanned.
-            if !budget.exhausted() && !report.stopped_by_bound {
-                for generations in candidates.values_mut() {
-                    generations
-                        .sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| a.name.cmp(&b.name)));
-                    for candidate in generations.iter().skip(SUPERSEDED_EXE_KEEP) {
-                        if !candidate.eligible {
-                            continue;
-                        }
-                        if report.pruned_units >= limits.max_deletions || budget.exhausted() {
-                            report.stopped_by_bound = true;
-                            break;
-                        }
-                        let Some(inspected) = inspect_v2_unit(
-                            &pkg_fd,
-                            &candidate.name,
-                            build_dev,
-                            euid,
-                            &mut budget,
-                            false,
-                            touch_cutoff,
-                        ) else {
-                            continue;
-                        };
-                        if inspected.touched_since_cutoff {
-                            continue;
-                        }
-                        if let Ok(Some(bytes)) = delete_verified_unit(
-                            &pkg_fd,
-                            &candidate.name,
-                            &inspected,
-                            build_dev,
-                            euid,
-                            &mut budget,
-                            Some(touch_cutoff),
-                        ) {
-                            report.pruned_units += 1;
-                            report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(bytes);
-                            updated.remove(&candidate.key);
-                            observed_keys.remove(&candidate.key);
-                            pruned_in_pkg = true;
-                        }
-                    }
-                }
-            }
-            if pruned_in_pkg {
-                let _ = member_build_fd.unlink(&pkg_cstr, true);
-            }
-        }
-    }
-
-    if budget.exhausted() {
-        report.stopped_by_bound = true;
-    }
-
-    if !report.stopped_by_bound {
-        updated.retain(|key, _| observed_keys.contains(key));
-    }
-
-    if !updated.is_empty() || prior.is_some() {
-        while updated.len() > MAX_UNIT_RECORDS_PER_SLOT {
-            let Some(oldest_key) = updated
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_active_ms)
-                .map(|(key, _)| key.clone())
-            else {
-                break;
-            };
-            updated.remove(&oldest_key);
-        }
+        cap_activity(&mut closeout.activity);
         let doc = UnitActivityFile {
             version: UNIT_RECORD_VERSION,
             store_id: lease.store_id.clone(),
             slot_id: lease.slot_id.clone(),
             incarnation: lease.incarnation.clone(),
-            updated_ms: now_ms,
-            units: updated,
+            updated_ms: closeout.now_ms,
+            cursor: if progress.bounded {
+                progress.position.or_else(|| after.cloned())
+            } else {
+                None
+            },
+            units: closeout.activity,
         };
         if write_activity_file(&units_dir, lease, &doc).is_ok() {
-            if report.stopped_by_bound {
-                remove_complete_stamp(&units_dir, lease);
+            if complete {
+                let _ = write_complete_stamp(&units_dir, lease, closeout.now_ms);
             } else {
-                let _ = write_complete_stamp(&units_dir, lease, now_ms);
+                remove_complete_stamp(&units_dir, lease);
             }
         }
     }
 
-    report
+    closeout.report
+}
+
+struct Closeout {
+    dev: u64,
+    euid: u32,
+    now_ms: u64,
+    cutoff: SystemTime,
+    max_age_ms: u64,
+    max_deletions: usize,
+    reused: bool,
+    session: Session,
+    activity: BTreeMap<String, UnitActivityEntry>,
+    observed_keys: BTreeSet<String>,
+    report: PruneReport,
+}
+
+impl Closeout {
+    fn visit_package(
+        &mut self,
+        package: &Package,
+        budget: &mut WalkBudget,
+        progress: &mut ScanProgress,
+    ) {
+        let mut pruned = false;
+        for batch in package.units.chunks(UNIT_BATCH_SIZE) {
+            let mut eligible = Vec::new();
+            for name in batch {
+                let position = package.position(name);
+                // Advance only through entries the corresponding pre-Cargo
+                // walk had a chance to arm, even if closeout can walk faster.
+                if self.session.prepared.bounded
+                    && self
+                        .session
+                        .prepared
+                        .position
+                        .as_ref()
+                        .is_none_or(|end| &position > end)
+                {
+                    progress.bounded = true;
+                    break;
+                }
+                if !budget.take_unit() {
+                    break;
+                }
+                progress.position = Some(position.clone());
+                pruned |= self.observe(package, name, &position, budget, &mut eligible);
+            }
+            pruned |= self.trim_generations(package, &eligible, budget);
+            progress.bounded |= self.report.stopped_by_bound;
+            if progress.bounded || budget.exhausted() {
+                break;
+            }
+        }
+        if pruned {
+            let _ = package.parent.unlink(&package.name, true);
+        }
+    }
+
+    fn observe(
+        &mut self,
+        package: &Package,
+        name: &CStr,
+        position: &Position,
+        budget: &mut WalkBudget,
+        eligible: &mut Vec<Generation>,
+    ) -> bool {
+        let Some(unit) = self.inspect(package, name, budget) else {
+            return false;
+        };
+        let key = position.key();
+        let mtime = system_time_ms(unit.max_mtime);
+        let atime = system_time_ms(unit.max_atime).max(
+            self.session
+                .pre_arm_atime_ms
+                .get(&key)
+                .copied()
+                .unwrap_or_default(),
+        );
+        let active = if !self.reused || unit.touched_since_cutoff {
+            self.now_ms
+        } else {
+            let prior = self
+                .activity
+                .get(&key)
+                .filter(|entry| mtime >= entry.observed_mtime_ms)
+                .map_or(0, |entry| entry.last_active_ms);
+            mtime.max(atime).max(prior)
+        };
+
+        let armed =
+            self.reused && !unit.touched_since_cutoff && self.session.armed_units.contains(&key);
+        if armed
+            && self.now_ms.saturating_sub(active) >= self.max_age_ms
+            && self.delete(package, name, &unit, budget)
+        {
+            self.activity.remove(&key);
+            return true;
+        }
+        let identity = if self.reused {
+            retention::identity(&unit, &position.unit, self.dev, self.euid, budget)
+        } else {
+            None
+        };
+        if let Some(identity) = identity.as_ref().filter(|_| armed) {
+            eligible.push(Generation {
+                key: key.clone(),
+                name: name.to_owned(),
+                identity: identity.clone(),
+                rank: (active, mtime),
+            });
+        }
+        self.observed_keys.insert(key.clone());
+        self.activity.insert(
+            key,
+            UnitActivityEntry {
+                last_active_ms: active,
+                observed_mtime_ms: mtime,
+                identity,
+            },
+        );
+        if !self.reused || unit.touched_since_cutoff {
+            arm_unit_fingerprints(&unit.fp_fd, &unit.arm_targets, budget);
+        }
+        false
+    }
+
+    fn trim_generations(
+        &mut self,
+        package: &Package,
+        eligible: &[Generation],
+        budget: &mut WalkBudget,
+    ) -> bool {
+        let mut pruned = false;
+        let mut witnesses = BTreeMap::new();
+        for candidate in eligible {
+            if budget.exhausted() {
+                break;
+            }
+            let newer = witnesses
+                .entry(&candidate.identity)
+                .or_insert_with(|| self.newest_generations(package, &candidate.identity, budget));
+            if newer.len() < GENERATIONS_TO_KEEP
+                || newer
+                    .iter()
+                    .any(|(rank, key)| (*rank, key) <= (candidate.rank, &candidate.key))
+            {
+                continue;
+            }
+            if self.report.pruned_units >= self.max_deletions {
+                self.report.stopped_by_bound = true;
+                break;
+            }
+            let Some(unit) = self.inspect(package, &candidate.name, budget) else {
+                continue;
+            };
+            if !unit.touched_since_cutoff && self.delete(package, &candidate.name, &unit, budget) {
+                self.activity.remove(&candidate.key);
+                self.observed_keys.remove(&candidate.key);
+                pruned = true;
+            }
+        }
+        pruned
+    }
+
+    fn newest_generations(
+        &self,
+        package: &Package,
+        identity: &str,
+        budget: &mut WalkBudget,
+    ) -> Vec<((u64, u64), String)> {
+        let prefix = format!("{}/{}/", package.member, package.label);
+        let mut matching: Vec<_> = self
+            .activity
+            .range(prefix.clone()..)
+            .take_while(|(key, _)| key.starts_with(&prefix))
+            .filter(|(_, entry)| entry.identity.as_deref() == Some(identity))
+            .map(|(key, entry)| ((entry.last_active_ms, entry.observed_mtime_ms), key))
+            .collect();
+        matching.sort_unstable_by(|a, b| b.cmp(a));
+        matching
+            .into_iter()
+            .filter(|(rank, key)| {
+                if self.observed_keys.contains(*key) {
+                    return true;
+                }
+                // A cached observation is a hint. Confirm the unit still exists
+                // here and has the same identity before counting it as a keeper.
+                let hash = &key[prefix.len()..];
+                is_unit_hash(hash)
+                    && CString::new(hash)
+                        .ok()
+                        .and_then(|name| self.inspect(package, &name, budget))
+                        .filter(|unit| system_time_ms(unit.max_mtime) >= rank.1)
+                        .and_then(|unit| {
+                            retention::identity(&unit, hash, self.dev, self.euid, budget)
+                        })
+                        .as_deref()
+                        == Some(identity)
+            })
+            .take(GENERATIONS_TO_KEEP)
+            .map(|(rank, key)| (rank, key.clone()))
+            .collect()
+    }
+
+    fn inspect(
+        &self,
+        package: &Package,
+        name: &CStr,
+        budget: &mut WalkBudget,
+    ) -> Option<UnitInspect> {
+        inspect_v2_unit(&package.fd, name, self.dev, self.euid, budget, self.cutoff)
+    }
+
+    fn delete(
+        &mut self,
+        package: &Package,
+        name: &CStr,
+        unit: &UnitInspect,
+        budget: &mut WalkBudget,
+    ) -> bool {
+        if self.report.pruned_units >= self.max_deletions {
+            self.report.stopped_by_bound = true;
+            return false;
+        }
+        let Ok(Some(bytes)) = delete_verified_unit(
+            &package.fd,
+            name,
+            unit,
+            self.dev,
+            self.euid,
+            budget,
+            self.cutoff,
+        ) else {
+            return false;
+        };
+        self.report.pruned_units += 1;
+        self.report.reclaimed_bytes = self.report.reclaimed_bytes.saturating_add(bytes);
+        true
+    }
+}
+
+struct Generation {
+    key: String,
+    name: CString,
+    identity: String,
+    rank: (u64, u64),
+}
+
+fn cap_activity(units: &mut BTreeMap<String, UnitActivityEntry>) {
+    let excess = units.len().saturating_sub(MAX_UNIT_RECORDS_PER_SLOT);
+    if excess > 0 {
+        let mut by_activity: Vec<_> = units
+            .iter()
+            .map(|(key, entry)| (entry.last_active_ms, key.clone()))
+            .collect();
+        by_activity.sort_unstable();
+        for (_, key) in by_activity.into_iter().take(excess) {
+            units.remove(&key);
+        }
+    }
 }
 
 struct WalkBudget {
     started: Instant,
     max_elapsed: Duration,
     max_profiles: usize,
+    max_packages: usize,
     max_entries: usize,
     max_units: usize,
     max_depth: usize,
@@ -771,6 +821,7 @@ impl WalkBudget {
             started: Instant::now(),
             max_elapsed: limits.max_elapsed,
             max_profiles: limits.max_profiles,
+            max_packages: limits.max_packages,
             max_entries: limits.max_entries,
             max_units: limits.max_units,
             max_depth: limits.max_depth,
@@ -806,45 +857,159 @@ impl WalkBudget {
     }
 }
 
-/// Discover profile members under `build_dir` that hold layout v2 units and no
-/// layout v1 directories (`deps/`, `.fingerprint/`).
-fn profile_v2_build_dirs(
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+struct Position {
+    member: String,
+    package: String,
+    unit: String,
+}
+
+impl Position {
+    fn key(&self) -> String {
+        format!("{}/{}/{}", self.member, self.package, self.unit)
+    }
+}
+
+#[derive(Default)]
+struct ScanProgress {
+    position: Option<Position>,
+    bounded: bool,
+    listing_truncated: bool,
+}
+
+struct Package<'a> {
+    member: &'a str,
+    label: &'a str,
+    name: CString,
+    parent: &'a SafeDir,
+    fd: SafeDir,
+    units: Vec<CString>,
+}
+
+impl Package<'_> {
+    fn position(&self, name: &CStr) -> Position {
+        Position {
+            member: self.member.to_owned(),
+            package: self.label.to_owned(),
+            unit: name.to_string_lossy().into_owned(),
+        }
+    }
+}
+
+fn walk_packages(
     build_dir: &Path,
     build_fd: &SafeDir,
-    build_dev: u64,
+    dev: u64,
     euid: u32,
+    after: Option<&Position>,
     budget: &mut WalkBudget,
-) -> Vec<(String, SafeDir)> {
-    let mut found = Vec::new();
-    for member in crate::cargo_layout::profile_members(build_dir)
-        .into_iter()
-        .take(budget.max_profiles)
-    {
+    mut visit: impl FnMut(&Package<'_>, &mut WalkBudget, &mut ScanProgress),
+) -> ScanProgress {
+    let mut progress = ScanProgress::default();
+    let mut members = crate::cargo_layout::profile_members(build_dir);
+    members.sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
+    let mut profiles = 0;
+    for member in members {
+        let Some(relative) = member.strip_prefix(build_dir).ok().and_then(Path::to_str) else {
+            continue;
+        };
+        if after.is_some_and(|after| {
+            relative < after.member.as_str() || relative == after.member && after.package == "~"
+        }) {
+            continue;
+        }
         if budget.exhausted() {
             break;
         }
-        let Ok(rel) = member.strip_prefix(build_dir) else {
-            continue;
-        };
-        let Some(rel_str) = rel.to_str() else {
-            continue;
-        };
-        let Some(member_fd) = open_relative_verified_dir(build_fd, rel, build_dev, euid) else {
-            continue;
-        };
-        if has_layout_v1_dirs(&member_fd) {
-            continue;
-        }
-        if !crate::cargo_layout::holds_v2_build(&member) {
-            continue;
-        }
-        let Some(member_build_fd) = open_child_verified_dir(&member_fd, c"build", build_dev, euid)
+        let Some(member_fd) = open_relative_verified_dir(build_fd, Path::new(relative), dev, euid)
         else {
             continue;
         };
-        found.push((rel_str.to_owned(), member_build_fd));
+        // Layout v1 and mixed members must stay untouched. The package/unit
+        // walk recognizes v2 only when it finds an owned unit fingerprint.
+        if has_layout_v1_dirs(&member_fd) {
+            continue;
+        }
+        let Some(parent) = open_child_verified_dir(&member_fd, c"build", dev, euid) else {
+            continue;
+        };
+        if profiles == budget.max_profiles {
+            progress.bounded = true;
+            break;
+        }
+        profiles += 1;
+        let Ok(mut packages) = parent.names(budget.max_packages + 1) else {
+            continue;
+        };
+        if packages.len() > budget.max_packages {
+            progress.listing_truncated = true;
+            continue;
+        }
+        packages.sort_unstable();
+        for name in packages {
+            let Ok(package) = name.to_str() else {
+                continue;
+            };
+            if !is_valid_package_name(package)
+                || after.is_some_and(|after| {
+                    relative == after.member && package < after.package.as_str()
+                })
+            {
+                continue;
+            }
+            if budget.exhausted() {
+                break;
+            }
+            let Some(fd) = open_child_verified_dir(&parent, &name, dev, euid) else {
+                continue;
+            };
+            let Ok(mut units) = fd.names(PRUNE_MAX_UNITS + 1) else {
+                continue;
+            };
+            if units.len() > PRUNE_MAX_UNITS {
+                progress.listing_truncated = true;
+                continue;
+            }
+            units.retain(|unit| {
+                unit.to_str().is_ok_and(|unit| {
+                    is_unit_hash(unit)
+                        && after.is_none_or(|after| {
+                            relative != after.member
+                                || package != after.package
+                                || unit > after.unit.as_str()
+                        })
+                })
+            });
+            units.sort_unstable();
+            visit(
+                &Package {
+                    member: relative,
+                    label: package,
+                    name: name.clone(),
+                    parent: &parent,
+                    fd,
+                    units,
+                },
+                budget,
+                &mut progress,
+            );
+            if progress.bounded || budget.exhausted() {
+                break;
+            }
+        }
+        if progress.bounded || budget.exhausted() {
+            break;
+        }
+        // Mark fully scanned profiles too, including ones with no v2 units,
+        // so a profile bound can resume even after an empty profile.
+        progress.position = Some(Position {
+            member: relative.to_owned(),
+            package: "~".to_owned(),
+            unit: String::new(),
+        });
     }
-    found
+    progress.bounded |= budget.exhausted();
+    progress
 }
 
 /// Whether a profile member directory holds any `deps` or `.fingerprint` entry
@@ -867,94 +1032,20 @@ struct UnitInspect {
     fp_fd: SafeDir,
     subdirs: Vec<CString>,
     arm_targets: Vec<(CString, SystemTime)>,
-    /// Subset of `arm_targets` whose observed `atime >= mtime` and therefore
-    /// actually require an `arm_one_file` call before Cargo starts.
-    unarmed_targets: Vec<(CString, SystemTime)>,
-    all_primary_armed: bool,
+    unarmed_fingerprints: Vec<ArmTarget>,
     max_mtime: SystemTime,
     max_atime: SystemTime,
     touched_since_cutoff: bool,
 }
 
-struct ExeCandidate {
-    name: CString,
-    key: String,
-    mtime: SystemTime,
-    eligible: bool,
-}
-
-// Cargo's codegen objects and depfile must belong to the one executable.
-fn executable_target(
-    unit: &UnitInspect,
-    dev: u64,
-    euid: u32,
-    budget: &mut WalkBudget,
-    cutoff: SystemTime,
-) -> Option<(String, SystemTime, bool)> {
-    if unit.subdirs.iter().any(|name| name.as_c_str() == c"run") {
-        return None;
-    }
-    let out = open_child_verified_dir(&unit.meta_fd, c"out", dev, euid)?;
-    let remaining = budget.max_entries.saturating_sub(budget.entries);
-    let entries = out.names(remaining.saturating_add(1)).ok()?;
-    let mut executable = None;
-    let mut companions = Vec::new();
-    for entry in entries {
-        if !budget.take_entry() {
-            return None;
-        }
-        let name = entry.to_str().ok()?;
-        let st = out.entry_stat(&entry).ok()?;
-        if !is_owned_regular(&st, dev, euid) {
-            return None;
-        }
-        if st.st_mode & 0o111 == 0 {
-            companions.push(name.to_owned());
-            continue;
-        }
-        let (stem, hash) = name.rsplit_once('-')?;
-        if stem.is_empty() || !is_unit_hash(hash) {
-            return None;
-        }
-        let mtime = stat_mtime(&st)?;
-        let atime = stat_atime(&st)?;
-        if executable
-            .replace((
-                name.to_owned(),
-                stem.to_owned(),
-                mtime,
-                mtime >= cutoff || atime >= cutoff,
-            ))
-            .is_some()
-        {
-            return None;
-        }
-    }
-    let (name, stem, mtime, touched) = executable?;
-    let depfile = format!("{name}.d");
-    let object_prefix = format!("{name}.");
-    if companions.iter().any(|entry| {
-        entry != &depfile
-            && entry
-                .strip_prefix(&object_prefix)
-                .and_then(|suffix| suffix.strip_suffix(".rcgu.o"))
-                .is_none_or(str::is_empty)
-    }) {
-        return None;
-    }
-    Some((stem, mtime, touched))
-}
-
 /// Validate a `<meta>` directory as a recognized Cargo layout v2 unit and read
-/// its `fingerprint/` timestamps. Optionally arms primary fingerprint files
-/// (`atime = mtime - 1s`, `mtime` untouched) when `arm_now` is true.
+/// its `fingerprint/` timestamps.
 fn inspect_v2_unit(
     pkg_fd: &SafeDir,
     meta_name: &CStr,
     build_dev: u64,
     euid: u32,
     budget: &mut WalkBudget,
-    arm_now: bool,
     touch_cutoff: SystemTime,
 ) -> Option<UnitInspect> {
     if !budget.take_entry() {
@@ -1019,7 +1110,7 @@ fn inspect_v2_unit(
 
     let mut primary_targets = Vec::new();
     let mut fallback_targets = Vec::new();
-    let mut all_primary_armed = true;
+    let mut unarmed_fingerprints = Vec::new();
 
     for entry in fp_entries {
         if !budget.take_entry() {
@@ -1043,43 +1134,32 @@ fn inspect_v2_unit(
         let Ok(name) = entry.to_str() else {
             return None;
         };
+        if atime >= mtime {
+            unarmed_fingerprints.push(ArmTarget {
+                parent: PathBuf::from("fingerprint"),
+                name: entry.clone(),
+                mtime,
+            });
+        }
         if is_primary_fingerprint_file(name) {
-            primary_targets.push((entry, mtime, atime));
+            primary_targets.push((entry, mtime));
         } else if is_secondary_fingerprint_file(name) {
-            fallback_targets.push((entry, mtime, atime));
+            fallback_targets.push((entry, mtime));
         }
     }
 
-    let targets = if primary_targets.is_empty() {
+    let arm_targets = if primary_targets.is_empty() {
         fallback_targets
     } else {
         primary_targets
     };
-    if targets.is_empty() {
-        all_primary_armed = false;
-    }
-    let mut arm_targets = Vec::with_capacity(targets.len());
-    let mut unarmed_targets = Vec::new();
-    for (name, mtime, atime) in targets {
-        if arm_now {
-            if atime >= mtime && !arm_one_file(&fp_fd, &name, mtime) {
-                all_primary_armed = false;
-            }
-        } else {
-            if atime >= mtime {
-                unarmed_targets.push((name.clone(), mtime));
-            }
-            arm_targets.push((name, mtime));
-        }
-    }
 
     Some(UnitInspect {
         meta_fd,
         fp_fd,
         subdirs,
         arm_targets,
-        unarmed_targets,
-        all_primary_armed,
+        unarmed_fingerprints,
         max_mtime,
         max_atime: latest_access,
         touched_since_cutoff,
@@ -1105,8 +1185,15 @@ fn is_secondary_fingerprint_file(name: &str) -> bool {
     !name.ends_with(".json") && name != "invoked.timestamp"
 }
 
-fn arm_unit_fingerprints(fp_fd: &SafeDir, targets: &[(CString, SystemTime)]) {
+fn arm_unit_fingerprints(
+    fp_fd: &SafeDir,
+    targets: &[(CString, SystemTime)],
+    budget: &mut WalkBudget,
+) {
     for (name, mtime) in targets {
+        if budget.exhausted() {
+            break;
+        }
         let _ = arm_one_file(fp_fd, name, *mtime);
     }
 }
@@ -1125,124 +1212,171 @@ fn arm_one_file(fp_fd: &SafeDir, name: &CStr, mtime: SystemTime) -> bool {
     armed
 }
 
-/// Two-phase verified deletion of one `<meta>` unit directory.
-///
-/// Phase 1 walks every entry inside `{fingerprint,out,run}` descriptor-relative
-/// without following symlinks, verifying ownership, device, entry type, depth
-/// and budget. Only if 100% of the subtree passes verification does Phase 2
-/// unlink files and remove directories bottom-up.
-fn delete_verified_unit(
-    pkg_fd: &SafeDir,
-    meta_name: &CStr,
-    inspected: &UnitInspect,
-    build_dev: u64,
+fn observe_outputs(
+    position: Position,
+    unit: &mut UnitInspect,
+    dev: u64,
+    euid: u32,
+    budget: &mut WalkBudget,
+) -> Option<PendingArm> {
+    let subdirs = unit
+        .subdirs
+        .iter()
+        .filter(|name| name.as_c_str() != c"fingerprint");
+    let outputs = verify_tree(&unit.meta_fd, subdirs, dev, euid, budget, None)?;
+    let mut targets = std::mem::take(&mut unit.unarmed_fingerprints);
+    let mut atime = unit.max_atime;
+    let mut mtime = unit.max_mtime;
+    for dir in outputs {
+        mtime = mtime.max(dir.mtime);
+        for file in dir.files {
+            mtime = mtime.max(file.mtime);
+            atime = atime.max(file.atime);
+            if file.atime >= file.mtime {
+                targets.push(ArmTarget {
+                    parent: dir.path.clone(),
+                    name: file.name,
+                    mtime: file.mtime,
+                });
+            }
+        }
+    }
+    Some(PendingArm {
+        position,
+        observed_mtime_ms: system_time_ms(unit.max_mtime),
+        observed_atime_ms: system_time_ms(atime.max(mtime)),
+        targets,
+    })
+}
+
+struct VerifiedDir {
+    parent_idx: Option<usize>,
+    name: CString,
+    path: PathBuf,
+    fd: SafeDir,
+    mtime: SystemTime,
+    files: Vec<VerifiedFile>,
+    child_dirs: Vec<CString>,
+}
+
+struct VerifiedFile {
+    name: CString,
+    mtime: SystemTime,
+    atime: SystemTime,
+    bytes: u64,
+}
+
+/// Verify the entire requested subtree before touching a file inside it.
+fn verify_tree<'a>(
+    root: &SafeDir,
+    subdirs: impl Iterator<Item = &'a CString>,
+    dev: u64,
     euid: u32,
     budget: &mut WalkBudget,
     untouched_since: Option<SystemTime>,
-) -> Result<Option<u64>, ()> {
-    struct VerifiedDir {
-        parent_idx: Option<usize>,
-        name: CString,
-        fd: SafeDir,
-        files: Vec<CString>,
-        child_dirs: Vec<CString>,
-    }
-
-    let mut verified_dirs: Vec<VerifiedDir> = Vec::new();
-    let mut bytes = 0u64;
-    let max_depth = budget.max_depth;
-
-    // Stack of (parent_verified_idx, parent_fd_cloned_or_borrowed_via_idx, name, depth)
-    let mut stack: Vec<(Option<usize>, CString, usize)> = inspected
-        .subdirs
-        .iter()
-        .map(|name| (None, name.clone(), 1))
-        .collect();
-
+) -> Option<Vec<VerifiedDir>> {
+    let mut verified: Vec<VerifiedDir> = Vec::new();
+    let mut stack: Vec<_> = subdirs.map(|name| (None, name.clone(), 1)).collect();
     while let Some((parent_idx, name, depth)) = stack.pop() {
-        if depth > max_depth || !budget.take_entry() {
-            return Ok(None);
+        if depth > budget.max_depth || !budget.take_entry() {
+            return None;
         }
-        let parent_fd = match parent_idx {
-            Some(idx) => &verified_dirs[idx].fd,
-            None => &inspected.meta_fd,
-        };
-        let Ok(dir_stat) = parent_fd.entry_stat(&name) else {
-            return Ok(None);
-        };
-        if !is_owned_dir(&dir_stat, build_dev, euid)
-            || untouched_since
-                .is_some_and(|cutoff| stat_mtime(&dir_stat).is_none_or(|time| time >= cutoff))
+        let parent = parent_idx.map(|idx: usize| &verified[idx]);
+        let parent_fd = parent.map_or(root, |parent| &parent.fd);
+        let dir_stat = parent_fd.entry_stat(&name).ok()?;
+        let mtime = stat_mtime(&dir_stat)?;
+        if !is_owned_dir(&dir_stat, dev, euid)
+            || untouched_since.is_some_and(|cutoff| mtime >= cutoff)
         {
-            return Ok(None);
+            return None;
         }
-        let Ok(dir_fd) = parent_fd.open_dir(&name) else {
-            return Ok(None);
-        };
-        let Ok(opened_stat) = dir_fd.stat() else {
-            return Ok(None);
-        };
-        if opened_stat.st_dev != dir_stat.st_dev || opened_stat.st_ino != dir_stat.st_ino {
-            return Ok(None);
+        let fd = parent_fd.open_dir(&name).ok()?;
+        let opened = fd.stat().ok()?;
+        if opened.st_dev != dir_stat.st_dev || opened.st_ino != dir_stat.st_ino {
+            return None;
         }
-        let Ok(children) = dir_fd.names(PRUNE_MAX_ENTRIES) else {
-            return Ok(None);
-        };
-        let current_idx = verified_dirs.len();
+        let path = parent
+            .map_or(Path::new(""), |parent| parent.path.as_path())
+            .join(OsStr::from_bytes(name.to_bytes()));
+        let remaining = budget.max_entries.saturating_sub(budget.entries);
+        let children = fd.names(remaining.saturating_add(1)).ok()?;
+        let current_idx = verified.len();
         let mut files = Vec::new();
         let mut child_dirs = Vec::new();
         for child in children {
             if !budget.take_entry() {
-                return Ok(None);
+                return None;
             }
-            let Ok(child_stat) = dir_fd.entry_stat(&child) else {
-                return Ok(None);
-            };
-            if is_owned_regular(&child_stat, build_dev, euid) {
-                if untouched_since.is_some_and(|cutoff| {
-                    stat_mtime(&child_stat).is_none_or(|time| time >= cutoff)
-                        || stat_atime(&child_stat).is_none_or(|time| time >= cutoff)
-                }) {
-                    return Ok(None);
+            let st = fd.entry_stat(&child).ok()?;
+            if is_owned_regular(&st, dev, euid) {
+                let mtime = stat_mtime(&st)?;
+                let atime = stat_atime(&st)?;
+                if untouched_since.is_some_and(|cutoff| mtime >= cutoff || atime >= cutoff) {
+                    return None;
                 }
-                bytes = bytes.saturating_add(u64::try_from(child_stat.st_size).unwrap_or(0));
-                files.push(child);
-            } else if is_owned_dir(&child_stat, build_dev, euid) {
+                files.push(VerifiedFile {
+                    name: child,
+                    mtime,
+                    atime,
+                    bytes: u64::try_from(st.st_size).ok()?,
+                });
+            } else if is_owned_dir(&st, dev, euid) {
                 child_dirs.push(child.clone());
                 stack.push((Some(current_idx), child, depth + 1));
             } else {
-                // Symlink, socket, FIFO, foreign owner or cross-mount entry:
-                // abort deletion and leave the entire unit untouched.
-                return Ok(None);
+                return None;
             }
         }
-        verified_dirs.push(VerifiedDir {
+        verified.push(VerifiedDir {
             parent_idx,
             name,
-            fd: dir_fd,
+            path,
+            fd,
+            mtime,
             files,
             child_dirs,
         });
     }
+    Some(verified)
+}
 
-    // Phase 2: all entries verified; unlink bottom-up (reverse push order removes
-    // deeper directories before their parents).
-    for dir in &verified_dirs {
+/// Unlink verified units bottom-up. No unlink starts unless the entire tree
+/// fits the walk bounds and has remained untouched since Cargo started.
+fn delete_verified_unit(
+    pkg_fd: &SafeDir,
+    meta_name: &CStr,
+    inspected: &UnitInspect,
+    dev: u64,
+    euid: u32,
+    budget: &mut WalkBudget,
+    cutoff: SystemTime,
+) -> Result<Option<u64>, ()> {
+    let Some(dirs) = verify_tree(
+        &inspected.meta_fd,
+        inspected.subdirs.iter(),
+        dev,
+        euid,
+        budget,
+        Some(cutoff),
+    ) else {
+        return Ok(None);
+    };
+    if budget.exhausted() {
+        return Ok(None);
+    }
+    let mut bytes = 0u64;
+    for dir in &dirs {
         for file in &dir.files {
-            if dir.fd.unlink(file, false).is_err() {
-                return Err(());
-            }
+            dir.fd.unlink(&file.name, false).map_err(|_| ())?;
+            bytes = bytes.saturating_add(file.bytes);
         }
     }
-    for idx in (0..verified_dirs.len()).rev() {
-        let dir = &verified_dirs[idx];
+    for dir in dirs.iter().rev() {
         for child in &dir.child_dirs {
-            if dir.fd.unlink(child, true).is_err() {
-                return Err(());
-            }
+            dir.fd.unlink(child, true).map_err(|_| ())?;
         }
-        if dir.parent_idx.is_none() && inspected.meta_fd.unlink(&dir.name, true).is_err() {
-            return Err(());
+        if dir.parent_idx.is_none() {
+            inspected.meta_fd.unlink(&dir.name, true).map_err(|_| ())?;
         }
     }
     pkg_fd.unlink(meta_name, true).map_err(|_| ())?;
@@ -1257,6 +1391,8 @@ struct UnitActivityFile {
     slot_id: String,
     incarnation: String,
     updated_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cursor: Option<Position>,
     units: BTreeMap<String, UnitActivityEntry>,
 }
 
@@ -1328,11 +1464,13 @@ fn remove_complete_stamp(units_dir: &Path, lease: &Lease) {
     let _ = fs::remove_file(complete_stamp_path(units_dir, lease));
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UnitActivityEntry {
     last_active_ms: u64,
     observed_mtime_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<String>,
 }
 
 fn read_activity_file(units_dir: &Path, lease: &Lease, euid: u32) -> Option<UnitActivityFile> {
@@ -1989,6 +2127,31 @@ mod tests {
         set_times(path, atime, mtime);
     }
 
+    const TEST_FINGERPRINT: &[u8] = br#"{
+        "rustc": 1, "target": 2, "profile": 3, "compile_kind": 0,
+        "features": "[]", "declared_features": "[]", "rustflags": [], "config": 4
+    }"#;
+
+    fn replace_with_executable(unit: &Path, stem: &str, hash: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let fingerprint = unit.join("fingerprint");
+        for name in ["lib-pkg", "lib-pkg.json", "dep-lib-pkg"] {
+            fs::remove_file(fingerprint.join(name)).unwrap();
+        }
+        fs::write(fingerprint.join(format!("bin-{stem}")), b"fp").unwrap();
+        fs::write(
+            fingerprint.join(format!("bin-{stem}.json")),
+            TEST_FINGERPRINT,
+        )
+        .unwrap();
+        let out = unit.join("out");
+        fs::remove_file(out.join(format!("libpkg-{hash}.rmeta"))).unwrap();
+        let exe = out.join(format!("{stem}-{hash}"));
+        fs::write(&exe, b"exe").unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(out.join(format!("{stem}-{hash}.d")), b"dep").unwrap();
+    }
+
     fn write_unit(build: &Path, profile: &str, pkg: &str, hash: &str, payload: &[u8]) -> PathBuf {
         let unit = build.join(profile).join("build").join(pkg).join(hash);
         fs::create_dir_all(unit.join("fingerprint")).unwrap();
@@ -2001,7 +2164,7 @@ mod tests {
         .unwrap();
         fs::write(
             unit.join("fingerprint").join(format!("lib-{target}.json")),
-            b"{}",
+            TEST_FINGERPRINT,
         )
         .unwrap();
         fs::write(
@@ -2069,7 +2232,6 @@ mod tests {
 
     #[test]
     fn retains_two_executable_generations_per_target_and_skips_unsafe_units() {
-        use std::os::unix::fs::PermissionsExt;
         let _seam = seam::scope();
         let (root, store, key) = private_lease_fixture();
         let held = warm_lease(&store, &key);
@@ -2079,16 +2241,22 @@ mod tests {
             for i in 0..4 {
                 let hash = format!("{:016x}", i + if stem == "alpha" { 1 } else { 10 });
                 let unit = write_unit(&held.build_dir, "debug", "pkg", &hash, b"x");
-                fs::remove_file(unit.join("out").join(format!("libpkg-{hash}.rmeta"))).unwrap();
-                let exe = unit.join("out").join(format!("{stem}-{hash}"));
-                fs::write(&exe, b"executable").unwrap();
-                fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
-                fs::write(unit.join("out").join(format!("{stem}-{hash}.d")), b"dep").unwrap();
+                replace_with_executable(&unit, stem, &hash);
                 let age = now - Duration::from_secs(3600 + (3 - i) * 60);
                 backdate_tree(&unit, age, age);
                 paths.push(unit);
             }
         }
+        let ambiguous_hash = "0000000000000021";
+        let ambiguous = write_unit(&held.build_dir, "debug", "pkg", ambiguous_hash, b"x");
+        replace_with_executable(&ambiguous, "alpha", ambiguous_hash);
+        fs::copy(
+            ambiguous.join(format!("out/alpha-{ambiguous_hash}")),
+            ambiguous.join("out/unexpected"),
+        )
+        .unwrap();
+        let older = now - Duration::from_secs(7200);
+        backdate_tree(&ambiguous, older, older);
         let library = write_unit(&held.build_dir, "debug", "pkg", "0000000000000020", b"lib");
         backdate_tree(
             &library,
@@ -2103,13 +2271,13 @@ mod tests {
             assert!(group[2].exists() && group[3].exists());
         }
         assert!(library.exists());
+        assert!(ambiguous.exists());
         store.release(held, None).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn superseded_pass_protects_touched_and_run_units_and_obeys_deletion_limit() {
-        use std::os::unix::fs::PermissionsExt;
         let _seam = seam::scope();
         let (root, store, key) = private_lease_fixture();
         let held = warm_lease(&store, &key);
@@ -2118,10 +2286,7 @@ mod tests {
         for i in 0..6 {
             let hash = format!("{i:016x}");
             let unit = write_unit(&held.build_dir, "debug", "pkg", &hash, b"x");
-            fs::remove_file(unit.join("out").join(format!("libpkg-{hash}.rmeta"))).unwrap();
-            let exe = unit.join("out").join(format!("test-{hash}"));
-            fs::write(&exe, b"exe").unwrap();
-            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+            replace_with_executable(&unit, "test", &hash);
             if i == 1 {
                 fs::create_dir(unit.join("run")).unwrap();
             }
@@ -2133,7 +2298,10 @@ mod tests {
             units.push(unit);
         }
         let session = prepare_with(&held.build_dir, test_limits()).unwrap();
-        seam::simulate_read(&units[0].join("fingerprint/lib-pkg"), SystemTime::now());
+        seam::simulate_read(
+            &units[0].join("out/test-0000000000000000"),
+            SystemTime::now(),
+        );
         let mut limits = test_limits();
         limits.max_deletions = 1;
         let report = finish_with(&held, store.control(), Some(session), limits);
@@ -2597,6 +2765,54 @@ mod tests {
     }
 
     #[test]
+    fn bounded_releases_resume_within_a_package_and_reach_later_packages() {
+        let _seam = seam::scope();
+        let (root, store, key) = private_lease_fixture();
+        let held = warm_lease(&store, &key);
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        let mut groups = Vec::new();
+        for package in ["a", "z"] {
+            let units: Vec<_> = (0..9)
+                .map(|i| {
+                    let unit = write_unit(
+                        &held.build_dir,
+                        "debug",
+                        package,
+                        &format!("{i:016x}"),
+                        b"v",
+                    );
+                    let time = old + Duration::from_secs(i);
+                    backdate_tree(&unit, time, time);
+                    unit
+                })
+                .collect();
+            groups.push(units);
+        }
+        store.release(held, None).unwrap();
+        let bounded = Limits {
+            max_units: 2,
+            ..unbounded_walk_limits()
+        };
+        for _ in 0..22 {
+            let held = acquire_slot(&store, &key);
+            let session = prepare_inner(&held.build_dir, Some((&held, store.control())), bounded);
+            let _ = finish_with(&held, store.control(), session, bounded);
+            store.release(held, None).unwrap();
+            if groups
+                .iter()
+                .all(|units| units.iter().filter(|unit| unit.exists()).count() == 2)
+            {
+                break;
+            }
+        }
+        for units in groups {
+            assert!(units[..7].iter().all(|unit| !unit.exists()));
+            assert!(units[7..].iter().all(|unit| unit.exists()));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn bounds_deletion_count_and_entry_walk() {
         let _seam = seam::scope();
         let (root, store, key) = private_lease_fixture();
@@ -2933,11 +3149,11 @@ mod tests {
             let hash = format!("{index:016x}");
             let _ = write_unit(&held.build_dir, "debug", "single_walk", &hash, b"w");
         }
-        // Each unit inspects 1 meta dir + 2 subdirs (fingerprint, out) + 3
-        // fingerprint files = 6 entries (60 total). Cap at 65: enough for one
-        // walk, far below two walks (120).
+        // Each unit inspects the meta directory, two subdirs, three
+        // fingerprints and the output (including opening its directory).
+        // Allow one walk, with too few entries to repeat it.
         let mut tight = test_limits();
-        tight.max_entries = 65;
+        tight.max_entries = 85;
         let session = prepare_inner(&held.build_dir, Some((&held, store.control())), tight)
             .expect("single-walk session");
         assert_eq!(
