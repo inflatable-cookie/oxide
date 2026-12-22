@@ -1626,7 +1626,11 @@ compile. Every other command (`test --no-run`, `bench`, `build --all-targets`,
 - **Receipt.** `<internal pool>/oxide-managed/outputs/<checkout id>.json` is a
   strict, bounded document. It holds the committed selection and generation, a
   bounded history of at most eight roots, or one prepared transition. An unknown
-  version or field refuses.
+  version or field refuses. New profile receipts use `oxide.outputs.transition/4`.
+  Version 3 profile receipts remain readable in their original format. A link
+  commit upgrades them when it can record the workspace directory. Version 2
+  whole-target receipts keep their format through relinks. Explicit detach and
+  adopt switches them to the current profile format.
 - **Git prerequisite.** Before the first link is published, Git must positively
   ignore each member path (`target/debug`, `target/release`, and so on). A rule
   such as `/target`, `target` or `target/` covers them. A tracked or negated path
@@ -1698,10 +1702,10 @@ compile. Every other command (`test --no-run`, `bench`, `build --all-targets`,
   fresh owned root. A restored link at a recorded placement or a non-directory
   `target` must be removed before the replacement can proceed.
 - An older receipt without directory evidence, or an observation without
-  usable inode and creation time, retains the path-based behaviour. The next
-  committed link transition can record the current directory when the
-  receipt lacked evidence. Until then a missing target can still reattach to
-  the old root. Unknown writer custody still refuses all replacement.
+  usable inode and creation time, retains the path-based behaviour. A profile
+  link commit can record the current directory when its receipt lacked
+  evidence. Until then a missing target can still reattach to the old root.
+  Unknown writer custody still refuses all replacement.
 - **Slot keys.** The destination is part of the slot key. A linked member and a
   real member never share a slot. Relinking to the same root keeps the key.
   The first build for a replacement owned root keys directly for that root.
@@ -2296,6 +2300,10 @@ the installed binary, instead of refusing:
   `held-eviction.json` with the current writer first. Convert only a documented pair,
   one file at a time, through an owner-only sibling and an atomic rename. For any
   other pair, stop.
+- **Output receipt version 4.** Older binaries refuse these per-checkout
+  receipts. Keep a version-4-capable binary for checkouts whose receipts were
+  written in version 4. There is no version 4 to version 3 conversion because
+  the older format cannot preserve checkout identity and its root namespace.
 
 ## Validation
 

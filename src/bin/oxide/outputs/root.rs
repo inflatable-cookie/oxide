@@ -321,8 +321,8 @@ pub(in crate::outputs) enum RootSpec {
 }
 
 impl RootSpec {
-    pub(in crate::outputs) fn for_receipt(self, receipt: &Receipt) -> Self {
-        let Some(suffix) = &receipt.root_suffix else {
+    pub(in crate::outputs) fn for_receipt(self, receipt: Option<&Receipt>) -> Self {
+        let Some(suffix) = receipt.and_then(|receipt| receipt.root_suffix.as_deref()) else {
             return self;
         };
         match self {

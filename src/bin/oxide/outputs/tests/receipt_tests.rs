@@ -273,7 +273,7 @@ fn a_profile_receipt_round_trips_in_its_own_version() {
         back.selected_for("debug").map(Selected::root),
         Some(fixture.local().root())
     );
-    // A version-3 receipt without its layout, or with a per-placement
+    // A profile receipt without its layout, or with a per-placement
     // reservation, is refused rather than guessed.
     let mut missing = doc.clone();
     missing.as_object_mut().unwrap().remove("layout");
@@ -288,6 +288,43 @@ fn a_profile_receipt_round_trips_in_its_own_version() {
         "created_ms": 1,
     });
     assert!(serde_json::from_value::<Receipt>(misplaced).is_err());
+}
+
+#[test]
+fn previous_receipt_formats_keep_their_wire_shape() {
+    let fixture = Fixture::new();
+    let mut profile = serde_json::to_value(profile_receipt(&fixture)).unwrap();
+    profile["version"] = PREVIOUS_PROFILE_RECEIPT_VERSION.into();
+    profile
+        .as_object_mut()
+        .unwrap()
+        .remove("checkout_directory");
+    for doc in [serde_json::to_value(fixture.receipt()).unwrap(), profile] {
+        assert!(doc.get("checkout_directory").is_none());
+        assert!(doc.get("root_suffix").is_none());
+        let receipt: Receipt = serde_json::from_value(doc.clone()).unwrap();
+        assert_eq!(serde_json::to_value(receipt).unwrap(), doc);
+        for (field, value) in [
+            (
+                "checkout_directory",
+                serde_json::json!({
+                    "inode": 1, "created_seconds": 1, "created_nanos": 0
+                }),
+            ),
+            (
+                "root_suffix",
+                serde_json::json!("0123456789abcdef0123456789abcdef"),
+            ),
+        ] {
+            let mut mislabeled = doc.clone();
+            mislabeled[field] = value;
+            let refused = serde_json::from_value::<Receipt>(mislabeled).unwrap_err();
+            assert!(
+                refused.to_string().contains("requires a version-4"),
+                "{refused}"
+            );
+        }
+    }
 }
 
 #[test]

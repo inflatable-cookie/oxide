@@ -357,7 +357,7 @@ pub(in crate::outputs) fn adopt_profile_from(
         Start::Any | Start::Adopt => desired_selection(context, &receipt)?,
     };
     let spec = match (start, captured) {
-        (Start::MissingOnly, Some(spec)) => spec.clone().for_receipt(&receipt),
+        (Start::MissingOnly, Some(spec)) => spec.clone().for_receipt(Some(&receipt)),
         (Start::MissingOnly, None) => {
             return Err(
                 "outputs: auto-adopt has no captured root selection; nothing was changed"
@@ -373,7 +373,7 @@ pub(in crate::outputs) fn adopt_profile_from(
                     Ok(registration) => external_spec(registration, &context.workspace),
                     Err(_) => local_spec(&context.workspace),
                 };
-                spec.for_receipt(&receipt)
+                spec.for_receipt(Some(&receipt))
                     .selected(receipt.generation.saturating_add(1))
             };
             spec_for(&desired)
@@ -665,7 +665,7 @@ fn replacement_auto_spec(
         .is_some_and(|root| root.kind == RootKind::Local)
     {
         let local = local_spec(checkout);
-        let destination = local.clone().for_receipt(fresh);
+        let destination = local.clone().for_receipt(Some(fresh));
         let ignored = destination
             .root()
             .strip_prefix(checkout)

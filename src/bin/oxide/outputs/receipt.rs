@@ -13,10 +13,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 pub(in crate::outputs) const RECEIPT_VERSION: &str = "oxide.outputs.transition/2";
-/// The bound successor receipt (oxide#133): `target` stays a real directory
-/// and each positively identified profile member is an owned link. A legacy
-/// receipt is never written in this form without an explicit migration.
-pub(in crate::outputs) const PROFILE_RECEIPT_VERSION: &str = "oxide.outputs.transition/3";
+/// Profile member links without checkout directory evidence (oxide#133).
+pub(in crate::outputs) const PREVIOUS_PROFILE_RECEIPT_VERSION: &str = "oxide.outputs.transition/3";
+/// Profile member links with optional checkout directory evidence and root
+/// namespace. Whole-target receipts continue to use their own format.
+pub(in crate::outputs) const PROFILE_RECEIPT_VERSION: &str = "oxide.outputs.transition/4";
 /// The whole-target receipt oxide#117 published. Prune reads a valid one as
 /// its current in-memory whole-target form (oxide#152) so a legacy root is
 /// not globally unprunable; every other reader still refuses it, and reading
@@ -294,7 +295,9 @@ impl Receipt {
             version: layout.receipt_version().to_owned(),
             checkout: checkout.to_path_buf(),
             checkout_id: checkout_id.to_owned(),
-            checkout_directory: CheckoutDirectory::observe(checkout),
+            checkout_directory: (layout == LayoutKind::Profile)
+                .then(|| CheckoutDirectory::observe(checkout))
+                .flatten(),
             root_suffix: None,
             generation: 0,
             state: ReceiptState::Detached,
@@ -303,6 +306,19 @@ impl Receipt {
             reserved: None,
             roots: Vec::new(),
             updated_ms: process::now_ms(),
+        }
+    }
+
+    /// Upgrade a profile receipt when a link commits and the directory can be
+    /// observed. Ordinary reads and whole-target transitions preserve their
+    /// existing format.
+    pub(in crate::outputs) fn record_checkout_directory(&mut self) {
+        if self.layout != LayoutKind::Profile || self.checkout_directory.is_some() {
+            return;
+        }
+        if let Some(directory) = CheckoutDirectory::observe(&self.checkout) {
+            self.checkout_directory = Some(directory);
+            PROFILE_RECEIPT_VERSION.clone_into(&mut self.version);
         }
     }
 
@@ -447,13 +463,23 @@ impl Receipt {
         let format_ok = matches!(
             (self.version.as_str(), self.layout),
             (RECEIPT_VERSION, LayoutKind::WholeTarget)
-                | (PROFILE_RECEIPT_VERSION, LayoutKind::Profile)
+                | (
+                    PREVIOUS_PROFILE_RECEIPT_VERSION | PROFILE_RECEIPT_VERSION,
+                    LayoutKind::Profile
+                )
         );
         if !format_ok {
             return Err(format!(
                 "the owned-output receipt has an unsupported version {:?}",
                 self.version
             ));
+        }
+        if self.version != PROFILE_RECEIPT_VERSION
+            && (self.checkout_directory.is_some() || self.root_suffix.is_some())
+        {
+            return Err(
+                "checkout directory evidence requires a version-4 output receipt".to_owned(),
+            );
         }
         if self.checkout != checkout || self.checkout_id != checkout_id {
             return Err(format!(
@@ -719,8 +745,12 @@ impl Serialize for Receipt {
             version: &self.version,
             checkout: &self.checkout,
             checkout_id: &self.checkout_id,
-            checkout_directory: self.checkout_directory,
-            root_suffix: self.root_suffix.as_deref(),
+            checkout_directory: (self.version == PROFILE_RECEIPT_VERSION)
+                .then_some(self.checkout_directory)
+                .flatten(),
+            root_suffix: (self.version == PROFILE_RECEIPT_VERSION)
+                .then_some(self.root_suffix.as_deref())
+                .flatten(),
             generation: self.generation,
             state: self.state,
             layout: (!legacy).then_some(self.layout),
@@ -778,6 +808,13 @@ impl<'de> Deserialize<'de> for Receipt {
             pub(in crate::outputs) updated_ms: u64,
         }
         let doc = Doc::deserialize(deserializer)?;
+        if doc.version != PROFILE_RECEIPT_VERSION
+            && (doc.checkout_directory.is_some() || doc.root_suffix.is_some())
+        {
+            return Err(serde::de::Error::custom(
+                "checkout directory evidence requires a version-4 output receipt",
+            ));
+        }
         let legacy_reservations: Vec<Reservation> = doc
             .links
             .iter()
@@ -814,8 +851,6 @@ impl<'de> Deserialize<'de> for Receipt {
                 // is decoded into the current in-memory whole-target form;
                 // reading writes nothing.
                 if doc.layout.is_some()
-                    || doc.checkout_directory.is_some()
-                    || doc.root_suffix.is_some()
                     || !doc.links.is_empty()
                     || !legacy_reservations.is_empty()
                     || doc.reserved.is_some()
@@ -845,17 +880,17 @@ impl<'de> Deserialize<'de> for Receipt {
                     }],
                 )
             }
-            PROFILE_RECEIPT_VERSION => {
+            PREVIOUS_PROFILE_RECEIPT_VERSION | PROFILE_RECEIPT_VERSION => {
                 if doc.selected.is_some() || doc.prepared.is_some() {
                     return Err(serde::de::Error::custom(
-                        "a version-3 receipt carries placements, not top-level references",
+                        "a profile receipt carries placements, not top-level references",
                     ));
                 }
                 let layout = match doc.layout {
                     Some(LayoutKind::Profile) => LayoutKind::Profile,
                     _ => {
                         return Err(serde::de::Error::custom(
-                            "a version-3 receipt must declare its layout",
+                            "a profile receipt must declare its layout",
                         ))
                     }
                 };
@@ -865,7 +900,7 @@ impl<'de> Deserialize<'de> for Receipt {
                     .any(|placement| placement.reserved.is_some())
                 {
                     return Err(serde::de::Error::custom(
-                        "a version-3 reservation is root-level, not per placement",
+                        "a profile reservation is root-level, not per placement",
                     ));
                 }
                 let links = doc
@@ -877,7 +912,7 @@ impl<'de> Deserialize<'de> for Receipt {
                         prepared: placement.prepared,
                     })
                     .collect();
-                (PROFILE_RECEIPT_VERSION.to_owned(), layout, links)
+                (doc.version.clone(), layout, links)
             }
             other => {
                 return Err(serde::de::Error::custom(format!(
