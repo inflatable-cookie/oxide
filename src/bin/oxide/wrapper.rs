@@ -93,6 +93,16 @@ const KACHE_SOCKET_PATH_LIMIT: usize = 100;
 const RUNTIME_LAYOUT: &[u8] = b"runtime-v4";
 /// Bound `kache daemon start` so a hung cache helper cannot block a build.
 const DAEMON_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// Poll interval while waiting for `kache daemon start` or a retry pause.
+const DAEMON_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(5);
+/// Brief pause between a non-zero exit and the single retry, bounded by the
+/// remaining total start timeout.
+const DAEMON_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+/// Brief grace after a failed start exits so reader threads can drain its final
+/// output lines without stalling if a grandchild kept a pipe open.
+const DAEMON_OUTPUT_GRACE: std::time::Duration = std::time::Duration::from_millis(50);
+/// Maximum bytes kept from the tail of each `kache daemon start` output stream.
+const DAEMON_OUTPUT_TAIL_BYTES: usize = 4096;
 /// Defence in depth: a shared daemon exits after this much idle time, so one
 /// left behind by a host that stops building does not live forever. Kache
 /// documents the setting (`[cache] daemon_idle_timeout_secs`, environment
@@ -627,43 +637,119 @@ impl Kache {
 
     /// Ensure the shared Kache daemon is running with the runtime-owned
     /// temporary directory, recreating that directory if `/tmp` cleanup removed
-    /// it. Bounded so a hung helper cannot stall the build.
-    pub fn ensure_daemon(&self) -> Result<(), String> {
+    /// it. Bounded so a hung helper cannot stall the build. A quick non-zero
+    /// exit is retried once within the same total timeout; timeouts, signals
+    /// and admission-deadline expiry are never retried.
+    pub fn ensure_daemon(&self) -> Result<DaemonStart, String> {
+        self.ensure_daemon_with_timeout(DAEMON_START_TIMEOUT)
+    }
+
+    fn ensure_daemon_with_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<DaemonStart, String> {
+        private_dir(&self.daemon_tmp)?;
+        let deadline = std::time::Instant::now() + timeout;
+        let first_failure = match self.run_daemon_attempt(deadline, timeout) {
+            AttemptOutcome::Started => return Ok(DaemonStart::default()),
+            AttemptOutcome::Fatal(reason) => return Err(reason),
+            AttemptOutcome::Failed { reason, summary } => (reason, summary),
+        };
+        let can_retry = wait_for_retry(deadline);
+        if crate::process::received_signal().is_some() || crate::budget::admission_expired() {
+            return Err("Kache daemon start interrupted".into());
+        }
+        if !can_retry {
+            return Err(first_failure.0);
+        }
+        match self.run_daemon_attempt(deadline, timeout) {
+            AttemptOutcome::Started => Ok(DaemonStart {
+                retried_after: Some(first_failure.1),
+            }),
+            AttemptOutcome::Failed { reason, .. } | AttemptOutcome::Fatal(reason) => Err(reason),
+        }
+    }
+
+    fn run_daemon_attempt(
+        &self,
+        deadline: std::time::Instant,
+        timeout: std::time::Duration,
+    ) -> AttemptOutcome {
         use std::os::unix::process::CommandExt;
         use std::process::Stdio;
-        private_dir(&self.daemon_tmp)?;
-        let mut child = self
+        if crate::process::received_signal().is_some() || crate::budget::admission_expired() {
+            return AttemptOutcome::Fatal("Kache daemon start interrupted".into());
+        }
+        if std::time::Instant::now() >= deadline {
+            return AttemptOutcome::Fatal(format!(
+                "Kache daemon did not start within {} s",
+                timeout.as_secs()
+            ));
+        }
+        let mut child = match self
             .daemon_start_command()
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .process_group(0)
             .spawn()
-            .map_err(|error| format!("cannot start Kache daemon: {error}"))?;
-        let deadline = std::time::Instant::now() + DAEMON_START_TIMEOUT;
+        {
+            Ok(child) => child,
+            Err(error) => {
+                return AttemptOutcome::Fatal(format!("cannot start Kache daemon: {error}"));
+            }
+        };
+        let stdout = TailReader::spawn(child.stdout.take());
+        let stderr = TailReader::spawn(child.stderr.take());
         loop {
             if crate::process::received_signal().is_some() || crate::budget::admission_expired() {
                 crate::describe::stop_group_and_reap(&mut child);
-                return Err("Kache daemon start interrupted".into());
+                return AttemptOutcome::Fatal("Kache daemon start interrupted".into());
             }
             match child.try_wait() {
-                Ok(Some(status)) if status.success() => return Ok(()),
+                Ok(Some(status)) if status.success() => return AttemptOutcome::Started,
                 Ok(Some(status)) => {
-                    return Err(format!("Kache daemon failed to start ({status})"));
+                    // Stop any helper that remained in this failed attempt's
+                    // own process group; an existing healthy daemon runs in a
+                    // separate group.
+                    stop_remaining_group(&child);
+                    let grace = deadline.min(std::time::Instant::now() + DAEMON_OUTPUT_GRACE);
+                    let detail = format_daemon_output(&stderr.finish(grace), &stdout.finish(grace));
+                    let (reason, summary) = match detail {
+                        Some(line) => (
+                            format!("Kache daemon failed to start ({status}): {line}"),
+                            format!("{status}: {line}"),
+                        ),
+                        None => (
+                            format!("Kache daemon failed to start ({status})"),
+                            status.to_string(),
+                        ),
+                    };
+                    return if status.code().is_some() {
+                        AttemptOutcome::Failed { reason, summary }
+                    } else {
+                        AttemptOutcome::Fatal(reason)
+                    };
                 }
                 Ok(None) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    std::thread::sleep(DAEMON_POLL_INTERVAL);
                 }
                 Ok(None) => {
                     crate::describe::stop_group_and_reap(&mut child);
-                    return Err(format!(
-                        "Kache daemon did not start within {} s",
-                        DAEMON_START_TIMEOUT.as_secs()
-                    ));
+                    let detail = format_daemon_output(
+                        &stderr.finish(std::time::Instant::now()),
+                        &stdout.finish(std::time::Instant::now()),
+                    );
+                    let base = format!("Kache daemon did not start within {} s", timeout.as_secs());
+                    let reason = match detail {
+                        Some(line) => format!("{base}: {line}"),
+                        None => base,
+                    };
+                    return AttemptOutcome::Fatal(reason);
                 }
                 Err(error) => {
                     crate::describe::stop_group_and_reap(&mut child);
-                    return Err(format!("cannot wait for Kache daemon: {error}"));
+                    return AttemptOutcome::Fatal(format!("cannot wait for Kache daemon: {error}"));
                 }
             }
         }
@@ -692,6 +778,127 @@ impl Kache {
             command.env("KACHE_MAX_SIZE", max_size);
         }
     }
+}
+
+/// Outcome of a successful [`Kache::ensure_daemon`] call.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DaemonStart {
+    /// Short summary of the first failed exit when the single retry succeeded.
+    pub retried_after: Option<String>,
+}
+
+enum AttemptOutcome {
+    Started,
+    /// Normal non-zero exit that may be retried while the total deadline allows.
+    Failed {
+        reason: String,
+        summary: String,
+    },
+    /// Timeout, signal, admission expiry, spawn failure or wait error: never retried.
+    Fatal(String),
+}
+
+#[derive(Default)]
+struct TailBuffer {
+    bytes: std::collections::VecDeque<u8>,
+}
+
+impl TailBuffer {
+    fn push(&mut self, chunk: &[u8]) {
+        if chunk.len() >= DAEMON_OUTPUT_TAIL_BYTES {
+            self.bytes.clear();
+            let start = chunk.len() - DAEMON_OUTPUT_TAIL_BYTES;
+            self.bytes.extend(&chunk[start..]);
+            return;
+        }
+        let overflow = (self.bytes.len() + chunk.len()).saturating_sub(DAEMON_OUTPUT_TAIL_BYTES);
+        if overflow > 0 {
+            self.bytes.drain(..overflow);
+        }
+        self.bytes.extend(chunk);
+    }
+
+    fn snapshot(&self) -> Vec<u8> {
+        self.bytes.iter().copied().collect()
+    }
+}
+
+struct TailReader {
+    buffer: std::sync::Arc<std::sync::Mutex<TailBuffer>>,
+    done: std::sync::mpsc::Receiver<()>,
+}
+
+impl TailReader {
+    fn spawn(pipe: Option<impl std::io::Read + Send + 'static>) -> Self {
+        let buffer = std::sync::Arc::new(std::sync::Mutex::new(TailBuffer::default()));
+        let (tx, done) = std::sync::mpsc::channel();
+        if let Some(mut pipe) = pipe {
+            let shared = std::sync::Arc::clone(&buffer);
+            std::thread::spawn(move || {
+                let mut chunk = [0_u8; 1024];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(count) => {
+                            shared
+                                .lock()
+                                .expect("daemon output buffer lock poisoned")
+                                .push(&chunk[..count]);
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
+                let _ = tx.send(());
+            });
+        } else {
+            let _ = tx.send(());
+        }
+        Self { buffer, done }
+    }
+
+    fn finish(self, grace_deadline: std::time::Instant) -> Vec<u8> {
+        let remaining = grace_deadline.saturating_duration_since(std::time::Instant::now());
+        let _ = self.done.recv_timeout(remaining);
+        self.buffer
+            .lock()
+            .expect("daemon output buffer lock poisoned")
+            .snapshot()
+    }
+}
+
+fn format_daemon_output(stderr: &[u8], stdout: &[u8]) -> Option<String> {
+    useful_line(stderr).or_else(|| useful_line(stdout))
+}
+
+fn useful_line(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let line = text
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    Some(shown(line))
+}
+
+fn stop_remaining_group(child: &std::process::Child) {
+    if let Ok(pid) = i32::try_from(child.id()) {
+        if !crate::process::group_empty(pid) {
+            crate::process::signal_group(pid, libc::SIGKILL);
+        }
+    }
+}
+
+fn wait_for_retry(deadline: std::time::Instant) -> bool {
+    let pause = deadline.min(std::time::Instant::now() + DAEMON_RETRY_DELAY);
+    while std::time::Instant::now() < pause {
+        if crate::process::received_signal().is_some() || crate::budget::admission_expired() {
+            return false;
+        }
+        let left = pause.saturating_duration_since(std::time::Instant::now());
+        std::thread::sleep(left.min(DAEMON_POLL_INTERVAL));
+    }
+    std::time::Instant::now() < deadline
 }
 
 fn write_private_file(path: &Path, text: &[u8], mode: u32) -> Result<(), String> {
@@ -1869,13 +2076,222 @@ mod tests {
             "daemon start must run in the runtime directory"
         );
 
-        std::fs::write(&candidate.program, "#!/bin/sh\nexit 7\n").expect("failing fake kache");
+        std::fs::write(
+            &candidate.program,
+            "#!/bin/sh\necho 'socket busy' >&2\nexit 7\n",
+        )
+        .expect("failing fake kache");
         std::fs::set_permissions(&candidate.program, std::fs::Permissions::from_mode(0o755))
             .expect("chmod failing fake kache");
         let error = candidate
             .ensure_daemon()
             .expect_err("failing daemon start disables kache");
         assert!(error.contains("failed to start"), "{error}");
+        assert!(error.contains("exit status: 7"), "{error}");
+        assert!(error.contains("socket busy"), "{error}");
+    }
+
+    fn write_executable(path: &Path, script: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(path, script).expect("write test executable");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod test executable");
+    }
+
+    #[test]
+    fn ensure_daemon_retries_once_and_records_first_failure() {
+        let root = Fixture::new("ensure-daemon-retry-ok");
+        let candidate = kache_fixture(root.path());
+        candidate.prepare().expect("prepare");
+        let attempts = root.path().join("attempts");
+        write_executable(
+            &candidate.program,
+            &format!(
+                "#!/bin/sh\ncount=$(cat '{0}' 2>/dev/null || echo 0)\ncount=$((count + 1))\nprintf '%s' \"$count\" > '{0}'\nif [ \"$count\" -eq 1 ]; then\n  echo 'stale socket lock' >&2\n  exit 1\nfi\nexit 0\n",
+                attempts.display()
+            ),
+        );
+
+        let start = candidate
+            .ensure_daemon()
+            .expect("second daemon start succeeds");
+        assert_eq!(
+            start.retried_after.as_deref(),
+            Some("exit status: 1: stale socket lock")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&attempts).expect("attempt count"),
+            "2"
+        );
+    }
+
+    #[test]
+    fn ensure_daemon_fails_after_two_exits_and_prefers_stderr_over_stdout() {
+        let root = Fixture::new("ensure-daemon-retry-fail");
+        let candidate = kache_fixture(root.path());
+        candidate.prepare().expect("prepare");
+        let attempts = root.path().join("attempts");
+        write_executable(
+            &candidate.program,
+            &format!(
+                "#!/bin/sh\ncount=$(cat '{0}' 2>/dev/null || echo 0)\ncount=$((count + 1))\nprintf '%s' \"$count\" > '{0}'\necho 'stdout fallback' \necho \"stderr failure $count\" >&2\nexit 1\n",
+                attempts.display()
+            ),
+        );
+
+        let error = candidate
+            .ensure_daemon()
+            .expect_err("two failed starts disable kache");
+        assert_eq!(
+            std::fs::read_to_string(&attempts).expect("attempt count"),
+            "2",
+            "must retry exactly once"
+        );
+        assert!(
+            error.contains("(exit status: 1): stderr failure 2"),
+            "{error}"
+        );
+        assert!(!error.contains("stdout fallback"), "{error}");
+
+        // When stderr is empty, the useful line comes from stdout.
+        write_executable(
+            &candidate.program,
+            "#!/bin/sh\necho 'first stdout line'\necho 'stdout bind failed'\nexit 3\n",
+        );
+        let stdout_error = candidate
+            .ensure_daemon()
+            .expect_err("stdout-only failing start disables kache");
+        assert!(
+            stdout_error.contains("(exit status: 3): stdout bind failed"),
+            "{stdout_error}"
+        );
+    }
+
+    #[test]
+    fn ensure_daemon_bounds_long_and_non_utf8_output_and_keeps_tail() {
+        let root = Fixture::new("ensure-daemon-bounded-output");
+        let candidate = kache_fixture(root.path());
+        candidate.prepare().expect("prepare");
+        let payload = root.path().join("stderr.bin");
+        let mut bytes = vec![b'a'; DAEMON_OUTPUT_TAIL_BYTES * 3];
+        bytes.push(b'\n');
+        bytes.extend_from_slice(b"\xff\xfe\x1b[31m");
+        bytes.extend_from_slice(b"final reason ");
+        bytes.extend(std::iter::repeat_n(b'x', MAX_SHOWN + 50));
+        bytes.extend_from_slice(b"\n   \n");
+        std::fs::write(&payload, bytes).expect("stderr payload");
+        write_executable(
+            &candidate.program,
+            &format!("#!/bin/sh\ncat '{}' >&2\nexit 1\n", payload.display()),
+        );
+
+        let error = candidate
+            .ensure_daemon()
+            .expect_err("failing start with noisy stderr disables kache");
+        let detail = error
+            .strip_prefix("Kache daemon failed to start (exit status: 1): ")
+            .expect("detail suffix");
+        assert!(detail.contains("final reason"), "{detail}");
+        assert!(detail.contains('\u{fffd}'), "{detail}");
+        assert!(detail.contains("\\u{1b}"), "{detail}");
+        assert!(!detail.contains('\x1b'), "{detail}");
+        assert_eq!(detail.chars().count(), MAX_SHOWN + 1, "{detail}");
+        assert!(detail.ends_with('…'), "{detail}");
+
+        // Direct unit check on a single huge line without newlines.
+        let mut single = vec![b'z'; DAEMON_OUTPUT_TAIL_BYTES * 2];
+        single.extend_from_slice(b"\xfftail-end");
+        let formatted = format_daemon_output(&single, &[]).expect("tail line");
+        assert!(formatted.ends_with("…"), "{formatted}");
+        assert_eq!(formatted.chars().count(), MAX_SHOWN + 1, "{formatted}");
+    }
+
+    #[test]
+    fn ensure_daemon_does_not_retry_timeout_or_signal_and_stops_helpers() {
+        assert_eq!(DAEMON_START_TIMEOUT, Duration::from_secs(15));
+        let root = Fixture::new("ensure-daemon-no-retry");
+        let candidate = kache_fixture(root.path());
+        candidate.prepare().expect("prepare");
+
+        // Hung start: stops once at the total timeout without retrying.
+        let attempts = root.path().join("hang-attempts");
+        write_executable(
+            &candidate.program,
+            &format!(
+                "#!/bin/sh\ncount=$(cat '{0}' 2>/dev/null || echo 0)\ncount=$((count + 1))\nprintf '%s' \"$count\" > '{0}'\necho 'still starting' >&2\nsleep 30\n",
+                attempts.display()
+            ),
+        );
+        let timeout = Duration::from_millis(300);
+        let started = Instant::now();
+        let error = candidate
+            .ensure_daemon_with_timeout(timeout)
+            .expect_err("hung start times out");
+        let elapsed = started.elapsed();
+        assert!(
+            error.contains("did not start within") && error.contains("still starting"),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&attempts).expect("hang attempt count"),
+            "1",
+            "timeout must not retry"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "hung start exceeded bound: {elapsed:?}"
+        );
+
+        // Child killed by a signal: must not retry.
+        let signal_attempts = root.path().join("signal-attempts");
+        write_executable(
+            &candidate.program,
+            &format!(
+                "#!/bin/sh\ncount=$(cat '{0}' 2>/dev/null || echo 0)\ncount=$((count + 1))\nprintf '%s' \"$count\" > '{0}'\nkill -TERM $$\n",
+                signal_attempts.display()
+            ),
+        );
+        let signal_error = candidate
+            .ensure_daemon_with_timeout(Duration::from_secs(2))
+            .expect_err("signaled start disables kache");
+        assert!(signal_error.contains("failed to start"), "{signal_error}");
+        assert_eq!(
+            std::fs::read_to_string(&signal_attempts).expect("signal attempt count"),
+            "1",
+            "signal exit must not retry"
+        );
+
+        // Failed start that leaves a helper in its own process group: helper is killed.
+        let pidfile = root.path().join("helper.pid");
+        write_executable(
+            &candidate.program,
+            &format!(
+                "#!/bin/sh\nsleep 30 </dev/null >/dev/null 2>&1 &\necho $! > '{}'\necho 'bind failed' >&2\nexit 1\n",
+                pidfile.display()
+            ),
+        );
+        let helper_error = candidate
+            .ensure_daemon_with_timeout(Duration::from_secs(2))
+            .expect_err("failed start disables kache");
+        assert!(helper_error.contains("bind failed"), "{helper_error}");
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .expect("helper pid")
+            .trim()
+            .parse()
+            .expect("numeric helper pid");
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        let mut gone = false;
+        while Instant::now() < wait_deadline {
+            // SAFETY: signal 0 only checks whether the helper process exists.
+            #[allow(unsafe_code, reason = "Checks helper process exit with signal 0")]
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            if !alive {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(gone, "helper process {pid} survived failed start");
     }
 
     #[test]

@@ -1,0 +1,1 @@
+Retry a quick non-zero `kache daemon start` exit once within the existing 15-second total limit, stop any helper left in the failed attempt's process group, report the retry in `OXIDE_VERBOSE=1` output without warning, and include a bounded, escaped line from stderr (falling back to stdout) when the start still fails.
