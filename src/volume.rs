@@ -12,6 +12,72 @@ use std::time::Duration;
 /// The only parent a registered mount root may have.
 pub const VOLUMES: &str = "/Volumes";
 
+/// The macOS privacy hint for an `EPERM` on a removable volume. It names a
+/// possibility, not a proven cause.
+pub const MACOS_ACCESS_HINT: &str = "macOS may be blocking this process; stop the command and start it again, and if it persists allow Removable Volumes for the launching app in System Settings > Privacy & Security > Files and Folders";
+
+/// The OS failure kind behind a volume observation, kept as a value so callers
+/// do not classify errors by parsing their message text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FailureKind {
+    /// The path or an ancestor does not exist (`ENOENT`).
+    NotFound,
+    /// `EPERM`: the OS refused the operation, for example macOS privacy control.
+    OperationNotPermitted,
+    /// `EACCES`: ordinary file permissions refused the operation.
+    PermissionDenied,
+    /// Any other failure; the message carries the reason.
+    Other,
+}
+
+/// A failed volume observation: its kind as a value and a human reason.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Error {
+    kind: FailureKind,
+    message: String,
+}
+
+impl Error {
+    /// Build an error from an OS failure, classifying its raw error number.
+    pub fn io(context: impl FnOnce(&std::io::Error) -> String, error: &std::io::Error) -> Self {
+        let kind = match error.raw_os_error() {
+            Some(libc::ENOENT) => FailureKind::NotFound,
+            Some(libc::EPERM) => FailureKind::OperationNotPermitted,
+            Some(libc::EACCES) => FailureKind::PermissionDenied,
+            _ => FailureKind::Other,
+        };
+        Self {
+            kind,
+            message: context(error),
+        }
+    }
+
+    /// A non-I/O failure with its reason.
+    pub fn other(message: impl Into<String>) -> Self {
+        Self {
+            kind: FailureKind::Other,
+            message: message.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn kind(&self) -> FailureKind {
+        self.kind
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl From<Error> for String {
+    fn from(error: Error) -> Self {
+        error.message
+    }
+}
+
 /// What the kernel reports about one opened directory.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Facts {
@@ -370,9 +436,9 @@ pub fn writable(path: &Path) -> Result<bool, String> {
 }
 
 /// Facts about the directory `path` names, read through a descriptor.
-pub fn observe_path(path: &Path) -> Result<Facts, String> {
+pub fn observe_path(path: &Path) -> Result<Facts, Error> {
     let fd = open_dir(None, path)?;
-    observe(fd.as_fd())
+    observe(fd.as_fd()).map_err(Error::other)
 }
 
 /// Facts about the directory an already-held descriptor names, read through
@@ -380,8 +446,8 @@ pub fn observe_path(path: &Path) -> Result<Facts, String> {
 /// to: it never reopens a path, so an ancestor is never resolved a second time
 /// and cannot be swapped between the open and the volume reading. Non-macOS
 /// builds stay conservative and report no facts.
-pub fn observe_held(fd: BorrowedFd<'_>) -> Result<Facts, String> {
-    observe(fd)
+pub fn observe_held(fd: BorrowedFd<'_>) -> Result<Facts, Error> {
+    observe(fd).map_err(Error::other)
 }
 
 /// Open `name` under `dir`, optionally creating it owner-only. It must be a
@@ -464,8 +530,8 @@ fn c_path(path: &Path) -> Result<std::ffi::CString, String> {
 }
 
 #[allow(unsafe_code, reason = "Calls libc openat")]
-fn open_dir(dir: Option<BorrowedFd<'_>>, path: &Path) -> Result<OwnedFd, String> {
-    let text = c_path(path)?;
+fn open_dir(dir: Option<BorrowedFd<'_>>, path: &Path) -> Result<OwnedFd, Error> {
+    let text = c_path(path).map_err(Error::other)?;
     let at = dir.map_or(libc::AT_FDCWD, |dir| dir.as_raw_fd());
     // SAFETY: NUL-terminated path; the flags open a directory read-only
     // without following a final symlink.
@@ -477,10 +543,10 @@ fn open_dir(dir: Option<BorrowedFd<'_>>, path: &Path) -> Result<OwnedFd, String>
         )
     };
     if raw < 0 {
-        return Err(format!(
-            "cannot open {}: {}",
-            path.display(),
-            std::io::Error::last_os_error()
+        let error = std::io::Error::last_os_error();
+        return Err(Error::io(
+            |error| format!("cannot open {}: {error}", path.display()),
+            &error,
         ));
     }
     // SAFETY: openat returned a new descriptor this function owns.

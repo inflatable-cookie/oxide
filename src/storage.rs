@@ -163,9 +163,18 @@ impl AreaConfig {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OxideOs;
 
+impl OxideOs {
+    /// Read the volume identity at `mount`, keeping the observation failure
+    /// kind as a value so callers can tell refused access from absence without
+    /// parsing the message.
+    pub fn observed_identity(&self, mount: &Path) -> Result<Option<String>, crate::volume::Error> {
+        identity_kind(mount)
+    }
+}
+
 impl barge::Os for OxideOs {
     fn volume_identity(&self, mount: &Path) -> barge::Result<Option<String>> {
-        identity(mount)
+        identity_kind(mount).map_err(|error| identity_refusal(mount, &error))
     }
 
     fn free_bytes(&self, path: &Path) -> barge::Result<u64> {
@@ -173,12 +182,32 @@ impl barge::Os for OxideOs {
     }
 }
 
+/// The refusal text for a failed volume identity observation. Permission
+/// failures say access was refused; `EPERM` adds the macOS privacy hint as a
+/// possibility, while `EACCES` is ordinary file permissions with no hint.
+fn identity_refusal(mount: &Path, error: &crate::volume::Error) -> barge::Error {
+    let reason = match error.kind() {
+        crate::volume::FailureKind::OperationNotPermitted => format!(
+            "access was refused ({error}); {}",
+            crate::volume::MACOS_ACCESS_HINT
+        ),
+        crate::volume::FailureKind::PermissionDenied => {
+            format!("access was refused ({error})")
+        }
+        _ => error.to_string(),
+    };
+    barge::Error::unknown_state(format!(
+        "cannot read the volume identity at {}: {reason}",
+        mount.display()
+    ))
+}
+
 /// A drive mount is present only at its own mounted root; every other path
 /// answers its containing filesystem's identity.
 #[cfg(target_os = "macos")]
-fn identity(mount: &Path) -> barge::Result<Option<String>> {
+fn identity_kind(mount: &Path) -> Result<Option<String>, crate::volume::Error> {
     if !is_drive_mount_point(mount) {
-        return containing_volume_identity(mount);
+        return containing_volume_identity_kind(mount);
     }
     // A path that does not exist is positively absent; a stale directory (a
     // positive observation that this is not the volume's mount root) is absent
@@ -189,29 +218,22 @@ fn identity(mount: &Path) -> barge::Result<Option<String>> {
     {
         return Ok(None);
     }
-    match crate::volume::observe_path(mount) {
-        Ok(facts) => judge_mount_identity(mount, &facts).map_err(|reason| {
-            barge::Error::unknown_state(format!(
-                "cannot read the volume identity at {}: {reason}",
-                mount.display()
-            ))
-        }),
-        Err(reason) => Err(barge::Error::unknown_state(format!(
-            "cannot read the volume identity at {}: {reason}",
-            mount.display()
-        ))),
-    }
+    let facts = crate::volume::observe_path(mount)?;
+    judge_mount_identity(mount, &facts).map_err(crate::volume::Error::other)
 }
 
 /// Linux directory storage answers the kernel filesystem identity.
 #[cfg(target_os = "linux")]
-fn identity(mount: &Path) -> barge::Result<Option<String>> {
+fn identity_kind(mount: &Path) -> Result<Option<String>, crate::volume::Error> {
     barge::Os::volume_identity(&DirectoryOs, mount)
+        .map_err(|error| crate::volume::Error::other(error.to_string()))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn identity(mount: &Path) -> barge::Result<Option<String>> {
-    barge::os::platform().volume_identity(mount)
+fn identity_kind(mount: &Path) -> Result<Option<String>, crate::volume::Error> {
+    barge::os::platform()
+        .volume_identity(mount)
+        .map_err(|error| crate::volume::Error::other(error.to_string()))
 }
 
 /// The APFS volume UUID of the filesystem that holds `path`, read through a
@@ -222,7 +244,7 @@ fn identity(mount: &Path) -> barge::Result<Option<String>> {
 /// outputs registration keeps matching. A path that does not exist is absent;
 /// any other observation failure is unknown and refuses.
 #[cfg(target_os = "macos")]
-fn containing_volume_identity(path: &Path) -> barge::Result<Option<String>> {
+fn containing_volume_identity_kind(path: &Path) -> Result<Option<String>, crate::volume::Error> {
     use std::os::fd::AsFd;
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -234,19 +256,15 @@ fn containing_volume_identity(path: &Path) -> barge::Result<Option<String>> {
         Ok(directory) => directory,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            return Err(barge::Error::unknown_state(format!(
-                "cannot open the directory at {}: {error}",
-                path.display()
-            )))
+            return Err(crate::volume::Error::io(
+                |error| format!("cannot open the directory at {}: {error}", path.display()),
+                &error,
+            ))
         }
     };
-    let facts = crate::volume::observe_held(directory.as_fd()).map_err(|reason| {
-        barge::Error::unknown_state(format!(
-            "cannot read the volume identity at {}: {reason}",
-            path.display()
-        ))
-    })?;
+    let facts = crate::volume::observe_held(directory.as_fd())?;
     observed_volume_uuid(facts.uuid, path)
+        .map_err(|error| crate::volume::Error::other(error.to_string()))
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -340,7 +358,7 @@ pub fn checkout_volume_uuid(path: &Path) -> Option<String> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        identity(path).ok().flatten()
+        identity_kind(path).ok().flatten()
     }
 }
 
@@ -2782,5 +2800,72 @@ mod identity_tests {
             None,
             "a detached drive is absent, not unknown"
         );
+    }
+
+    #[test]
+    fn volume_observation_keeps_eperm_and_eacces_as_values() {
+        let eperm = crate::volume::Error::io(
+            |error| format!("cannot open /Volumes/Builds: {error}"),
+            &std::io::Error::from_raw_os_error(libc::EPERM),
+        );
+        assert_eq!(
+            eperm.kind(),
+            crate::volume::FailureKind::OperationNotPermitted
+        );
+        let eacces = crate::volume::Error::io(
+            |error| format!("cannot open /Volumes/Builds: {error}"),
+            &std::io::Error::from_raw_os_error(libc::EACCES),
+        );
+        assert_eq!(eacces.kind(), crate::volume::FailureKind::PermissionDenied);
+        let other = crate::volume::Error::io(
+            |error| format!("cannot open /Volumes/Builds: {error}"),
+            &std::io::Error::from_raw_os_error(libc::EIO),
+        );
+        assert_eq!(other.kind(), crate::volume::FailureKind::Other);
+    }
+
+    #[test]
+    fn startup_refusal_says_access_was_refused_and_only_eperm_gets_the_macos_hint() {
+        let mount = Path::new("/Volumes/Builds");
+        let refusal = |raw| {
+            let error = crate::volume::Error::io(
+                |error| format!("cannot open {}: {error}", mount.display()),
+                &std::io::Error::from_raw_os_error(raw),
+            );
+            identity_refusal(mount, &error).to_string()
+        };
+
+        let eperm = refusal(libc::EPERM);
+        assert!(
+            eperm.contains("cannot read the volume identity at /Volumes/Builds"),
+            "{eperm}"
+        );
+        assert!(eperm.contains("access was refused"), "{eperm}");
+        assert!(
+            eperm.contains("macOS may be blocking this process"),
+            "{eperm}"
+        );
+        assert!(eperm.contains("Removable Volumes"), "{eperm}");
+        assert!(
+            eperm.contains("System Settings > Privacy & Security > Files and Folders"),
+            "{eperm}"
+        );
+
+        let eacces = refusal(libc::EACCES);
+        assert!(
+            eacces.contains("cannot read the volume identity at /Volumes/Builds"),
+            "{eacces}"
+        );
+        assert!(eacces.contains("access was refused"), "{eacces}");
+        assert!(!eacces.contains("macOS may be blocking"), "{eacces}");
+        assert!(!eacces.contains("Removable Volumes"), "{eacces}");
+
+        let other = identity_refusal(
+            mount,
+            &crate::volume::Error::other("fstatfs failed: injected"),
+        )
+        .to_string();
+        assert!(other.contains("fstatfs failed: injected"), "{other}");
+        assert!(!other.contains("access was refused"), "{other}");
     }
 }

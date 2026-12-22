@@ -1711,6 +1711,34 @@ mod tests {
         assert!(error.contains("volumes.json"), "{error}");
     }
 
+    #[test]
+    fn startup_refusal_for_eacces_says_access_was_refused_without_the_macos_hint() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = crate::test_fixture::TempDir::new("oxide-removable-eacces").unwrap();
+        let internal = Store::for_tests(&temp.path().join("internal"));
+        let removable = internal.control().join(POOL_DIR);
+        fs::create_dir_all(&removable).unwrap();
+        fs::set_permissions(&removable, fs::Permissions::from_mode(0o700)).unwrap();
+        let mount = temp.path().join("blocked-volume");
+        fs::create_dir(&mount).unwrap();
+        let mut registration = registration(DriveMode::Ephemeral);
+        registration.mount_point = mount.clone();
+        store_registration(
+            internal.control(),
+            &serde_json::to_vec(&registration).unwrap(),
+        );
+        fs::set_permissions(&mount, fs::Permissions::from_mode(0o000)).unwrap();
+        let error = select(internal)
+            .err()
+            .expect("a permission refusal refuses, never falls back");
+        fs::set_permissions(&mount, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(error.contains("access was refused"), "{error}");
+        assert!(!error.contains("macOS may be blocking"), "{error}");
+        assert!(!error.contains("Removable Volumes"), "{error}");
+        assert!(!error.contains("is absent"), "{error}");
+    }
+
     /// A failed registration removes the pool directory and the drive folders
     /// it created, so the next attempt is not blocked by a leftover.
     #[test]
