@@ -144,7 +144,11 @@ fn find_slot_build_dir(pool: &Path) -> PathBuf {
 }
 
 fn probe_units(build_dir: &Path) -> Vec<PathBuf> {
-    let mut units: Vec<PathBuf> = fs::read_dir(build_dir.join("debug/build/probe"))
+    package_units(build_dir, "probe")
+}
+
+fn package_units(build_dir: &Path, name: &str) -> Vec<PathBuf> {
+    let mut units: Vec<PathBuf> = fs::read_dir(build_dir.join("debug/build").join(name))
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .filter(|path| path.join("fingerprint").is_dir())
@@ -375,6 +379,123 @@ fn oxide_cli_warm_pass_closes_out_and_keeps_active_units_warm() {
     assert!(out4.status.success(), "{stderr4}");
     assert!(stderr4.contains("Fresh probe"), "{stderr4}");
     assert!(!stderr4.contains("Compiling probe"), "{stderr4}");
+}
+
+#[test]
+fn worktree_switches_trim_superseded_units_with_real_atime() {
+    if !toolchain_installed() {
+        eprintln!("skipped: Cargo {TOOLCHAIN} is not installed");
+        return;
+    }
+    let scratch = Scratch::new("prune-worktrees");
+    let root = scratch.path();
+    if !host_reports_atime(root) {
+        eprintln!("skipped: the fixture mount does not report access times");
+        return;
+    }
+    let repo = root.join("repo");
+    let pool = root.join("pool");
+    fs::create_dir_all(repo.join("app/src")).unwrap();
+    fs::create_dir_all(repo.join("outside/src")).unwrap();
+    fs::write(
+        repo.join("app/Cargo.toml"),
+        r#"[package]
+name = "probe"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+outside = { path = "../outside" }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("app/src/main.rs"),
+        "fn main() { assert_eq!(outside::value(), 7); }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("outside/Cargo.toml"),
+        "[package]\nname = \"outside\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("outside/src/lib.rs"),
+        "pub fn value() -> u32 { 7 }\n",
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "app", "outside"]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "Initial workspace",
+    ]);
+    let build = |checkout: &Path| {
+        let output = oxide_command(root, checkout, &pool, &["build", "-v", "--offline"])
+            .env("OXIDE_COMPILER_CACHE", "off")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{checkout:?}:\n{stderr}");
+        stderr
+    };
+
+    let mut slot_build = None;
+    let mut first_generation = Vec::new();
+    let mut current = PathBuf::new();
+    for i in 0..7 {
+        let worktree = root.join(format!("worktree-{i}"));
+        git(&["worktree", "add", "--detach", worktree.to_str().unwrap()]);
+        current = worktree.join("app");
+        let stderr = build(&current);
+        assert!(stderr.contains("Compiling outside"), "{stderr}");
+        assert!(stderr.contains("Compiling probe"), "{stderr}");
+        let slot = find_slot_build_dir(&pool);
+        if let Some(previous) = &slot_build {
+            assert_eq!(&slot, previous, "worktree {i} changed slots");
+        } else {
+            first_generation.extend(probe_units(&slot));
+            first_generation.extend(package_units(&slot, "outside"));
+            assert_eq!(first_generation.len(), 2);
+            slot_build = Some(slot);
+        }
+    }
+    let stderr = build(&current);
+    assert!(!stderr.contains("Compiling "), "{stderr}");
+    let slot = find_slot_build_dir(&pool);
+    assert_eq!(Some(&slot), slot_build.as_ref());
+    if ["probe", "outside"]
+        .into_iter()
+        .any(|package| package_units(&slot, package).len() > 2)
+    {
+        // A fast host can finish the last few releases within the pruner's
+        // one-second current-use guard. Let those timestamps clear the guard.
+        std::thread::sleep(Duration::from_secs(1));
+        let stderr = build(&current);
+        assert!(!stderr.contains("Compiling "), "{stderr}");
+    }
+    for package in ["probe", "outside"] {
+        let remaining = package_units(&slot, package);
+        assert_eq!(remaining.len(), 2, "{package}: {remaining:?}");
+    }
+    assert!(first_generation.iter().all(|unit| !unit.exists()));
 }
 
 #[test]

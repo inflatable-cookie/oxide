@@ -62,6 +62,10 @@ const PRUNE_MAX_DEPTH: usize = 32;
 const PRUNE_MAX_DELETIONS: usize = 256;
 /// Retain the two newest evidenced generations of each compile-unit identity.
 const GENERATIONS_TO_KEEP: usize = 2;
+/// A filesystem read can be timestamped shortly after closeout sampled the
+/// clock. Keep that observation in its stamped cohort. Its full time still
+/// counts when protecting the unit against newer cohorts.
+const CLOSEOUT_ATIME_TOLERANCE_MS: u64 = 10;
 /// Settle retention in small batches so a large package cannot consume the
 /// entire pass before its first deletion.
 const UNIT_BATCH_SIZE: usize = 16;
@@ -70,7 +74,7 @@ const MAX_UNIT_META_ENTRIES: usize = 16;
 const MAX_FINGERPRINT_ENTRIES: usize = 64;
 
 pub(crate) const UNITS_DIR: &str = "units";
-const UNIT_RECORD_VERSION: u32 = 3;
+const UNIT_RECORD_VERSION: u32 = 4;
 const MAX_UNIT_RECORD_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_UNIT_RECORDS_PER_SLOT: usize = 16_384;
 const UNIT_TEMP_MAX_AGE: Duration = Duration::from_hours(1);
@@ -531,6 +535,7 @@ pub(crate) fn finish_with(
         dev: build_dev,
         euid,
         now_ms: system_time_ms(now),
+        build_started_ms: system_time_ms(session.build_started),
         tracking_since_ms,
         sequence: closeout_sequence,
         cutoff: session
@@ -600,6 +605,7 @@ struct Closeout {
     dev: u64,
     euid: u32,
     now_ms: u64,
+    build_started_ms: u64,
     tracking_since_ms: Option<u64>,
     sequence: u64,
     cutoff: SystemTime,
@@ -683,13 +689,12 @@ impl Closeout {
         let observed_in_build = !self.reused
             || unit.max_mtime >= self.session.build_started
             || (was_armed && unit.max_atime >= self.session.build_started);
-        let active = if observed_in_build {
-            self.now_ms
-        } else {
-            mtime
-                .max(atime)
-                .max(previous.map_or(0, |entry| entry.last_active_ms))
-        };
+        let mut active = mtime
+            .max(atime)
+            .max(previous.map_or(0, |entry| entry.last_active_ms));
+        if observed_in_build {
+            active = active.max(self.now_ms);
+        }
 
         let armed = self.reused && !unit.touched_since_cutoff && was_armed;
         if armed
@@ -711,20 +716,19 @@ impl Closeout {
             seen_build: if observed_in_build {
                 Some(SeenBuild {
                     sequence: self.sequence,
+                    started_ms: self.build_started_ms,
                     through_ms: self.now_ms.max(atime).max(mtime),
                 })
             } else {
                 previous_build
             },
         };
-        if let (true, Some(identity), Some(cohort)) =
-            (armed, &entry.identity, entry.cohort(self.tracking_since_ms))
-        {
+        if let (true, Some(identity)) = (armed, &entry.identity) {
             eligible.push(Generation {
                 key: key.clone(),
                 name: name.to_owned(),
                 identity: identity.clone(),
-                cohort,
+                last_active_ms: active,
             });
         }
         self.observed_keys.insert(key.clone());
@@ -752,8 +756,8 @@ impl Closeout {
                 .or_insert_with(|| self.newest_generations(package, &candidate.identity, budget));
             if newest.len() < GENERATIONS_TO_KEEP
                 || newest
-                    .last()
-                    .is_some_and(|cohort| *cohort <= candidate.cohort)
+                    .iter()
+                    .any(|cohort| cohort.started_ms() <= candidate.last_active_ms)
             {
                 continue;
             }
@@ -785,19 +789,11 @@ impl Closeout {
             .range(prefix.clone()..)
             .take_while(|(key, _)| key.starts_with(&prefix))
             .filter(|(_, entry)| entry.identity.as_deref() == Some(identity))
-            .filter_map(|(key, entry)| {
-                Some((
-                    (
-                        entry.cohort(self.tracking_since_ms)?,
-                        entry.observed_mtime_ms,
-                    ),
-                    key,
-                ))
-            })
+            .filter_map(|(key, entry)| Some((entry.cohort(self.tracking_since_ms)?, key, entry)))
             .collect();
-        matching.sort_unstable_by(|a, b| b.cmp(a));
+        matching.sort_unstable_by_key(|(cohort, ..)| std::cmp::Reverse(*cohort));
         let mut newest = Vec::with_capacity(GENERATIONS_TO_KEEP);
-        for ((cohort, mtime), key) in matching {
+        for (cohort, key, entry) in matching {
             if budget.exhausted() {
                 break;
             }
@@ -812,7 +808,15 @@ impl Closeout {
                     && CString::new(hash)
                         .ok()
                         .and_then(|name| self.inspect(package, &name, budget))
-                        .filter(|unit| system_time_ms(unit.max_mtime) >= mtime)
+                        .filter(|unit| {
+                            system_time_ms(unit.max_mtime) == entry.observed_mtime_ms
+                                && system_time_ms(unit.max_atime) <= entry.last_active_ms
+                                && self
+                                    .session
+                                    .pre_arm_atime_ms
+                                    .get(key)
+                                    .is_none_or(|atime| *atime <= entry.last_active_ms)
+                        })
                         .and_then(|unit| {
                             retention::identity(&unit, hash, self.dev, self.euid, budget)
                         })
@@ -869,13 +873,22 @@ struct Generation {
     key: String,
     name: CString,
     identity: String,
-    cohort: Cohort,
+    last_active_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum Cohort {
     LegacyWrite(u64),
-    Build(u64),
+    Build { sequence: u64, started_ms: u64 },
+}
+
+impl Cohort {
+    fn started_ms(self) -> u64 {
+        match self {
+            Self::LegacyWrite(mtime) => mtime,
+            Self::Build { started_ms, .. } => started_ms,
+        }
+    }
 }
 
 fn cap_activity(units: &mut BTreeMap<String, UnitActivityEntry>) {
@@ -1576,17 +1589,22 @@ struct UnitActivityEntry {
 #[serde(deny_unknown_fields)]
 struct SeenBuild {
     sequence: u64,
+    #[serde(default)]
+    started_ms: u64,
     through_ms: u64,
 }
 
 impl UnitActivityEntry {
     fn cohort(&self, tracking_since_ms: Option<u64>) -> Option<Cohort> {
         if let Some(build) = self.seen_build {
-            // A later access may come from an unstamped build or closeout
-            // housekeeping. Either way, it cannot split an observed cohort
-            // or serve as evidence that another generation was superseded.
-            return (self.last_active_ms <= build.through_ms)
-                .then_some(Cohort::Build(build.sequence));
+            // An unstamped read protects the unit through its last activity
+            // without becoming a witness that another unit was superseded.
+            return (self.last_active_ms
+                <= build.through_ms.saturating_add(CLOSEOUT_ATIME_TOLERANCE_MS))
+            .then_some(Cohort::Build {
+                sequence: build.sequence,
+                started_ms: build.started_ms,
+            });
         }
         // Older slots have no build sequence. Distinct writes are evidence
         // only for legacy units without an unexplained subsequent read.
@@ -1633,11 +1651,14 @@ fn read_activity_file(units_dir: &Path, lease: &Lease, euid: u32) -> Option<Unit
     {
         return None;
     }
-    if parsed.version < UNIT_RECORD_VERSION {
-        // Previous records supply age observations without cohort evidence.
+    if parsed.version < 3 {
         parsed.cursor = None;
         parsed.tracking_since_ms = None;
         parsed.closeout_sequence = 0;
+    }
+    if parsed.version < UNIT_RECORD_VERSION {
+        // Older cohorts lack start times. Keep the age observations and any
+        // tracking fence so post-fence writes stay out of the legacy fallback.
         for entry in parsed.units.values_mut() {
             entry.identity = None;
             entry.seen_build = None;
@@ -2463,7 +2484,11 @@ mod tests {
         for (name, entry) in &next.units {
             assert_eq!(entry.seen_build.unwrap().sequence, prior.closeout_sequence);
             assert!(entry.last_active_ms > prior.updated_ms, "{name}");
-            assert!(entry.cohort(next.tracking_since_ms).is_none(), "{name}");
+            assert_eq!(
+                entry.cohort(next.tracking_since_ms),
+                prior.units[name].cohort(prior.tracking_since_ms),
+                "{name}"
+            );
         }
         assert!(units.iter().all(|unit| unit.exists()));
         store.release(held, None).unwrap();
@@ -2516,6 +2541,53 @@ mod tests {
                 && entry.last_active_ms >= system_time_ms(read)
         }));
         assert!(units.iter().all(|unit| unit.exists()));
+        store.release(held, None).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn two_later_builds_supersede_unattributed_activity() {
+        let _seam = seam::scope();
+        let (root, store, key) = private_lease_fixture();
+        let held = warm_lease(&store, &key);
+        let limits = unbounded_walk_limits();
+        let old = SystemTime::now() - Duration::from_hours(1);
+        let idle = write_unit(
+            &held.build_dir,
+            "debug",
+            "shared",
+            "0000000000000000",
+            b"old",
+        );
+        backdate_tree(&idle, old, old);
+        let last_read = old + Duration::from_mins(1);
+        seam::simulate_read(&idle.join("fingerprint/lib-shared"), last_read);
+
+        for n in 1..=2 {
+            let mut session =
+                prepare_inner(&held.build_dir, Some((&held, store.control())), limits).unwrap();
+            let start = last_read + Duration::from_secs(10 * n);
+            // Place the builds in order without waiting on the host clock.
+            session.build_started = start;
+            let new = write_unit(
+                &held.build_dir,
+                "debug",
+                "shared",
+                &format!("{n:016x}"),
+                b"new",
+            );
+            backdate_tree(&new, start, start);
+            let report = finish_with(&held, store.control(), Some(session), limits);
+            assert!(new.exists());
+            assert_eq!(report.pruned_units, usize::from(n == 2));
+            if n == 1 {
+                let record = activity_record(&store, &held);
+                let entry = &record.units["debug/shared/0000000000000000"];
+                assert_eq!(entry.last_active_ms, system_time_ms(last_read));
+                assert!(entry.cohort(record.tracking_since_ms).is_none());
+            }
+        }
+        assert!(!idle.exists());
         store.release(held, None).unwrap();
         fs::remove_dir_all(root).unwrap();
     }

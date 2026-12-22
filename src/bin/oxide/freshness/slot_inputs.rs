@@ -17,6 +17,7 @@ use crate::MIB;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
 /// Cargo's encoded dep-info magic header (`01 00 00 00 ff`) and format version
@@ -60,6 +61,7 @@ pub(super) struct PackageMap {
 struct UnitDir {
     pkg_name: String,
     fp_dir: PathBuf,
+    layout_v2: bool,
 }
 
 /// Decoded file entry from Cargo's binary `EncodedDepInfo`.
@@ -135,6 +137,7 @@ pub(super) fn collect_slot_inputs(
             &unit.pkg_name,
             pkg_rel_dir,
             &unit.fp_dir,
+            unit.layout_v2.then_some(build_meta.dev()),
             &mut inputs,
             &mut rerun_paths,
             &mut whole_package_dirs,
@@ -354,6 +357,7 @@ fn collect_v1_units(fp_root: &Path, units: &mut Vec<UnitDir>) -> Result<(), Stri
             UnitDir {
                 pkg_name: pkg_name.to_owned(),
                 fp_dir: path,
+                layout_v2: false,
             },
         )?;
     }
@@ -414,6 +418,7 @@ fn collect_v2_units(build_root: &Path, units: &mut Vec<UnitDir>) -> Result<(), S
                         UnitDir {
                             pkg_name: pkg_name.clone(),
                             fp_dir,
+                            layout_v2: true,
                         },
                     )?;
                 }
@@ -503,6 +508,7 @@ fn inspect_local_unit(
     pkg_name: &str,
     pkg_rel_dir: &str,
     fp_dir: &Path,
+    preserve_on_device: Option<u64>,
     inputs: &mut BTreeSet<String>,
     rerun_paths: &mut BTreeSet<String>,
     whole_package_dirs: &mut BTreeSet<String>,
@@ -534,7 +540,12 @@ fn inspect_local_unit(
             return Err(format!("{} is not a regular file", path.display()));
         }
         json_count += 1;
-        let bytes = read_bounded_file(&path, MAX_FINGERPRINT_JSON_BYTES)?;
+        let bytes = read_bounded_file(
+            &path,
+            &meta,
+            MAX_FINGERPRINT_JSON_BYTES,
+            preserve_on_device == Some(meta.dev()),
+        )?;
         let json: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|error| format!("invalid fingerprint JSON {}: {error}", path.display()))?;
         let locals = json
@@ -549,6 +560,7 @@ fn inspect_local_unit(
                 current_top,
                 pkg_name,
                 pkg_rel_dir,
+                preserve_on_device.map(|dev| (fp_dir, dev)),
                 local,
                 inputs,
                 rerun_paths,
@@ -576,6 +588,7 @@ fn parse_local_fingerprint(
     current_top: &Path,
     pkg_name: &str,
     pkg_rel_dir: &str,
+    preserve_in: Option<(&Path, u64)>,
     local: &serde_json::Value,
     inputs: &mut BTreeSet<String>,
     rerun_paths: &mut BTreeSet<String>,
@@ -595,6 +608,7 @@ fn parse_local_fingerprint(
                 current_top,
                 pkg_name,
                 pkg_rel_dir,
+                preserve_in,
                 value,
                 inputs,
             )?;
@@ -634,6 +648,7 @@ fn parse_check_dep_info(
     current_top: &Path,
     pkg_name: &str,
     pkg_rel_dir: &str,
+    preserve_in: Option<(&Path, u64)>,
     value: &serde_json::Value,
     inputs: &mut BTreeSet<String>,
 ) -> Result<(), String> {
@@ -673,7 +688,9 @@ fn parse_check_dep_info(
             "dep-info for `{pkg_name}` ({dep_rel}) is not a regular file"
         ));
     }
-    let bytes = read_bounded_file(&dep_path, MAX_DEP_INFO_BYTES)?;
+    let preserve_atime = preserve_in
+        .is_some_and(|(fp_dir, dev)| dep_path.parent() == Some(fp_dir) && dep_meta.dev() == dev);
+    let bytes = read_bounded_file(&dep_path, &dep_meta, MAX_DEP_INFO_BYTES, preserve_atime)?;
     let decoded = decode_dep_info(&bytes)
         .map_err(|error| format!("cannot decode dep-info for `{pkg_name}` ({dep_rel}): {error}"))?;
 
@@ -899,13 +916,31 @@ fn read_slice<'a>(bytes: &'a [u8], cursor: &mut usize, len: usize) -> Result<&'a
     Ok(slice)
 }
 
-fn read_bounded_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
-    let file =
-        fs::File::open(path).map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+fn read_bounded_file(
+    path: &Path,
+    before: &fs::Metadata,
+    limit: u64,
+    preserve_atime: bool,
+) -> Result<Vec<u8>, String> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+    let opened = file
+        .metadata()
+        .map_err(|error| format!("cannot stat {}: {error}", path.display()))?;
+    if !opened.is_file() || opened.dev() != before.dev() || opened.ino() != before.ino() {
+        return Err(format!("{} changed during the gate read", path.display()));
+    }
     let mut bytes = Vec::new();
-    file.take(limit + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let read = (&file).take(limit + 1).read_to_end(&mut bytes);
+    // The gate runs under the slot hold. Its own reads must not count as use
+    // by Cargo, including when the fingerprint fails to parse.
+    if preserve_atime && opened.uid() == crate::process::effective_uid() {
+        restore_access_time(&file, &opened);
+    }
+    read.map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     if bytes.len() as u64 > limit {
         return Err(format!(
             "{} exceeds the gate's {limit}-byte limit",
@@ -913,6 +948,19 @@ fn read_bounded_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
         ));
     }
     Ok(bytes)
+}
+
+fn restore_access_time(file: &fs::File, before: &fs::Metadata) {
+    let (Ok(after), Ok(atime), Ok(mtime)) = (file.metadata(), before.accessed(), before.modified())
+    else {
+        return;
+    };
+    if after.modified().is_ok_and(|time| time == mtime)
+        && after.accessed().is_ok_and(|time| time > atime)
+    {
+        // Any unrestored read remains visible to the pruner.
+        let _ = file.set_times(fs::FileTimes::new().set_accessed(atime));
+    }
 }
 
 fn is_safe_relative_subpath(rel: &str) -> bool {

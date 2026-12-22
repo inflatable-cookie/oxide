@@ -1169,9 +1169,9 @@ class PersistedFormatTests(unittest.TestCase):
             ("removable registration", "src/bin/oxide/removable.rs", "REGISTRATION_VERSION", "3",
              "src/bin/oxide/removable.rs", ("Registration",),
              "5419b1f81c9a1d875921543dce341a10fe2d90b39912ff6e988c9e91f0b691c0"),
-            ("unit activity", "src/bin/oxide/cargo_prune.rs", "UNIT_RECORD_VERSION", "3",
+            ("unit activity", "src/bin/oxide/cargo_prune.rs", "UNIT_RECORD_VERSION", "4",
              "src/bin/oxide/cargo_prune.rs", ("UnitActivityFile", "UnitActivityEntry", "Position", "SeenBuild"),
-             "daa0e6c8be38921e6d3fc1c1b231993c28e691e38d11730efaf1cff2043528c5"),
+             "d82be27b69a69dabe75f9cb90229e801a92585645764163e1fc92c3b907e3472"),
         )
         for label, version_path, constant, version, path, names, digest in cases:
             with self.subTest(format=label):
