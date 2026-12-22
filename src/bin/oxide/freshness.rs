@@ -1613,6 +1613,15 @@ fn cross_checkout_files(
     for (name, _) in &graph.foreign {
         known_external.insert(name.clone());
     }
+    // The command's features may leave a registry or Git package inactive that
+    // the slot's build activated (`--all-features`). The lock records them all.
+    let workspace_root = metadata
+        .get("workspace_root")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("Cargo metadata has no workspace root")?;
+    known_external.extend(slot_inputs::lockfile_external_packages(
+        &Path::new(workspace_root).join("Cargo.lock"),
+    )?);
 
     let package_map = slot_inputs::PackageMap {
         local_in_checkout,
@@ -4079,6 +4088,159 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    /// Two clones of a package with two optional dependencies its default
+    /// features leave inactive: `extdep`, a Git dependency (feature `git`),
+    /// and `inactive`, a path dependency outside any workspace (feature
+    /// `path`). Cargo records the first with a source in `Cargo.lock` and the
+    /// second without one.
+    fn inactive_dependency_checkouts(root: &Path) -> (PathBuf, PathBuf) {
+        let ext = root.join("extdep");
+        fs::create_dir_all(ext.join("src")).expect("extdep src");
+        fs::write(
+            ext.join("Cargo.toml"),
+            "[package]\nname = \"extdep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .expect("extdep manifest");
+        fs::write(ext.join("src/lib.rs"), "pub fn ext() {}\n").expect("extdep lib");
+        git_in(&ext, &["init", "-q"]);
+        git_in(&ext, &["add", "-A"]);
+        git_in(&ext, &["commit", "-q", "-m", "extdep"]);
+
+        let origin = root.join("origin");
+        fs::create_dir_all(origin.join("src")).expect("src");
+        fs::create_dir_all(origin.join("inactive/src")).expect("inactive src");
+        fs::write(
+            origin.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"gated\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+                 [dependencies]\nextdep = {{ git = \"file://{}\", optional = true }}\n\
+                 inactive = {{ path = \"inactive\", optional = true }}\n\n\
+                 [features]\ngit = [\"dep:extdep\"]\npath = [\"dep:inactive\"]\n",
+                ext.display()
+            ),
+        )
+        .expect("manifest");
+        fs::write(
+            origin.join("inactive/Cargo.toml"),
+            "[package]\nname = \"inactive\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .expect("inactive manifest");
+        fs::write(origin.join("inactive/src/lib.rs"), "pub fn inactive() {}\n")
+            .expect("inactive lib");
+        fs::write(
+            origin.join("src/lib.rs"),
+            "pub fn val() -> &'static str { \"v1\" }\n",
+        )
+        .expect("lib");
+        fs::write(
+            origin.join("src/main.rs"),
+            "fn main() { println!(\"{}\", gated::val()); }\n",
+        )
+        .expect("main");
+        let lock = Command::new(crate::CARGO)
+            .arg("generate-lockfile")
+            .current_dir(&origin)
+            .status()
+            .expect("cargo generate-lockfile");
+        assert!(lock.success());
+        let lockfile = fs::read_to_string(origin.join("Cargo.lock")).expect("lock file");
+        assert!(lockfile.contains("source = \"git+"), "{lockfile}");
+        git_in(&origin, &["init", "-q"]);
+        git_in(&origin, &["add", "-A"]);
+        git_in(&origin, &["commit", "-q", "-m", "fixture"]);
+        let mut checkouts = Vec::new();
+        for name in ["first", "second"] {
+            let path = root.join(name);
+            let clone = Command::new("git")
+                .args(["clone", "-q"])
+                .arg(&origin)
+                .arg(&path)
+                .status()
+                .expect("git clone");
+            assert!(clone.success());
+            checkouts.push(fs::canonicalize(&path).expect("checkout"));
+        }
+        let second = checkouts.pop().expect("second checkout");
+        let first = checkouts.pop().expect("first checkout");
+        (first, second)
+    }
+
+    fn run_cargo_with(checkout: &Path, slot: &Path, args: &[&str]) -> String {
+        let mut cmd = crate::cargo_layout::support::cargo_1_100(checkout);
+        cmd.args(["run", "-q"])
+            .args(args)
+            .env("CARGO_BUILD_BUILD_DIR", slot)
+            .env("CARGO_TARGET_DIR", checkout.join("target"));
+        let output = cmd.output().expect("cargo run");
+        assert!(
+            output.status.success(),
+            "cargo run failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    /// A slot built with a feature on is reused by a checkout whose command
+    /// leaves it off: the Git package it activated is in `Cargo.lock` with a
+    /// source, so its unit is not this checkout's. A changed source file still
+    /// rebuilds afterwards, and an inactive path dependency still refuses.
+    #[test]
+    fn cross_checkout_reuse_accepts_an_inactive_git_dependency_but_not_a_path_one() {
+        if !crate::cargo_layout::support::toolchain_installed() {
+            eprintln!("skipped: Cargo 1.100.0 is not installed");
+            return;
+        }
+        let root = Fixture::new("inactive-dependencies");
+        let (first, second) = inactive_dependency_checkouts(&root.0);
+
+        let git_slot = root.0.join("git-slot");
+        assert_eq!(
+            run_cargo_with(&first, &git_slot, &["--features", "git"]),
+            "v1"
+        );
+        let origin = record(&first);
+        fs::write(
+            second.join("src/lib.rs"),
+            "pub fn val() -> &'static str { \"v2\" }\n",
+        )
+        .expect("update lib");
+        set_old_mtime(&second.join("src/lib.rs"));
+        set_old_mtime(&second.join("src/main.rs"));
+
+        let gate = prepare(
+            &second,
+            &git_slot,
+            &Prior::Known(Built::Content(origin.clone())),
+            &Resolution::default(),
+        )
+        .expect("an inactive Git package does not refuse the slot");
+        assert!(gate.cross);
+        assert_eq!(
+            run_cargo_with(&second, &git_slot, &[]),
+            "v2",
+            "the changed source file rebuilds after reuse"
+        );
+
+        let path_slot = root.0.join("path-slot");
+        assert_eq!(
+            run_cargo_with(&first, &path_slot, &["--features", "path"]),
+            "v1"
+        );
+        let refusal = prepare(
+            &second,
+            &path_slot,
+            &Prior::Known(Built::Content(origin)),
+            &Resolution::default(),
+        )
+        .err()
+        .expect("an inactive path package still refuses");
+        assert!(
+            matches!(refusal, Refusal::Unvouched(ref msg)
+                if msg.contains("slot unit for package `inactive` is outside this checkout's Cargo metadata")),
+            "{refusal:?}"
+        );
     }
 
     /// Regression (oxide#526): a cross-checkout build on a root Cargo package

@@ -369,7 +369,10 @@ both paths.
    instead of evicting it and rebuilding cold while preserving active checkouts'
    affinity), and below the cap prefers the most-recently-used slot. A per-slot
    freshness refusal unshares that slot and tries remaining compatible idle
-   slots before falling back to a new slot or cap replacement. A freshness
+   slots before falling back to a new slot or cap replacement. Unsharing puts
+   back both the control record's checkout and the pool ledger's recorded
+   workspace, so a refused try never hides a deleted worktree's slot from the
+   orphan-first eviction order. A freshness
    probe whose package-cache lock wait ends at its lock deadline is the
    exception: it ends the command with the lock report (see [Cargo's package-cache lock](#cargos-package-cache-lock)).
 3. For a local `build` or the build phase of `run` publishing the same
@@ -1163,7 +1166,16 @@ recorded origin differs from the current checkout:
    included file changes its referencing input (which is in dep-info), new
    targets have no prior unit in the slot, and `RerunIfChanged` directories or
    `Precalculated` packages expand against the current checkout's Git listing.
-   Registry, Git and outside-checkout path dependencies stay warm. Any metadata
+   Registry, Git and outside-checkout path dependencies stay warm. That
+   includes a registry or Git package the command's features leave inactive: a
+   slot built with more features (for example `--all-features`) holds units for
+   packages `cargo metadata` does not list, so Oxide also reads the workspace
+   `Cargo.lock` and treats every package it records with a source as external.
+   A path package carries no source there, so a unit of an inactive path
+   dependency, or of a package the lock does not list, still refuses (`slot unit
+   for package <name> is outside this checkout's Cargo metadata`). A name that is
+   both local and external still refuses as ambiguous, and so does a lock that
+   cannot be read, parsed or fits within 16 MiB. Any metadata
    failure, oversize output, a local manifest Git cannot see, two packages in
    one directory or sharing a name, or unreadable/corrupt/unmapped/checksum-mode
    slot inputs refuses sharing before touching any file, and the command tries

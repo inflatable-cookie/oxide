@@ -19,7 +19,7 @@ use super::{Gate, Lease, Phase, Record, State, Store};
 use crate::freshness::Built;
 use oxide_storage::lease::admission_cost::front;
 use oxide_storage::lease::managed::{
-    evict_idle_slot, prepare_release, release_prepared, PreparedRelease,
+    evict_idle_slot, prepare_release, release_prepared, release_restoring, PreparedRelease,
 };
 use oxide_storage::lease::LeaseError;
 use oxide_storage::timing;
@@ -268,8 +268,13 @@ impl Store {
             }
             unreachable!("a failed flush always retires the slot");
         }
-        release_prepared(&self.pool, &held.lease_id, size.as_ref())
-            .map_err(|error| lease_error("could not release the slot", &error))?;
+        release_restoring(
+            &self.pool,
+            &held.lease_id,
+            size.as_ref(),
+            held.previous_workspace.as_deref(),
+        )
+        .map_err(|error| lease_error("could not release the slot", &error))?;
         self.publish_idle(
             gate,
             &held,
