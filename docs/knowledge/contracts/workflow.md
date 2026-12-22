@@ -1301,8 +1301,8 @@ taking the pool or admission lock for release:
   macOS `.dSYM` bundle. This includes build-script compile executables.
   Oxide keeps the two newest evidenced generations in each group. Units
   observed in use during the same build share a closeout sequence number and
-  a build start. A closeout accepts access timestamps up to 10 ms after its
-  observation without splitting that generation. A candidate's full last
+  a build start. The end of the walk under the exclusive hold bounds access
+  timestamps attributed to that generation. A candidate's full last
   activity time must precede the start of two later observed generations.
   This also lets older records and units first reached after a bounded walk
   become eligible, even if an earlier read could not be assigned to a build.

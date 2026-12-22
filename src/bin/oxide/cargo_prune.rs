@@ -62,10 +62,6 @@ const PRUNE_MAX_DEPTH: usize = 32;
 const PRUNE_MAX_DELETIONS: usize = 256;
 /// Retain the two newest evidenced generations of each compile-unit identity.
 const GENERATIONS_TO_KEEP: usize = 2;
-/// A filesystem read can be timestamped shortly after closeout sampled the
-/// clock. Keep that observation in its stamped cohort. Its full time still
-/// counts when protecting the unit against newer cohorts.
-const CLOSEOUT_ATIME_TOLERANCE_MS: u64 = 10;
 /// Settle retention in small batches so a large package cannot consume the
 /// entire pass before its first deletion.
 const UNIT_BATCH_SIZE: usize = 16;
@@ -574,12 +570,16 @@ pub(crate) fn finish_with(
         || progress.position.is_some() && progress.bounded
     {
         cap_activity(&mut closeout.activity);
+        // The writer group is closed and the exclusive hold still excludes
+        // another build. Include access times that surfaced during the walk.
+        let ended_ms = system_time_ms(SystemTime::now());
+        seal_build_activity(&mut closeout.activity, closeout_sequence, ended_ms);
         let doc = UnitActivityFile {
             version: UNIT_RECORD_VERSION,
             store_id: lease.store_id.clone(),
             slot_id: lease.slot_id.clone(),
             incarnation: lease.incarnation.clone(),
-            updated_ms: closeout.now_ms,
+            updated_ms: ended_ms,
             tracking_since_ms,
             closeout_sequence,
             cursor: if progress.bounded {
@@ -591,7 +591,7 @@ pub(crate) fn finish_with(
         };
         if write_activity_file(&units_dir, lease, &doc).is_ok() {
             if complete {
-                let _ = write_complete_stamp(&units_dir, lease, closeout.now_ms);
+                let _ = write_complete_stamp(&units_dir, lease, ended_ms);
             } else {
                 remove_complete_stamp(&units_dir, lease);
             }
@@ -717,7 +717,7 @@ impl Closeout {
                 Some(SeenBuild {
                     sequence: self.sequence,
                     started_ms: self.build_started_ms,
-                    through_ms: self.now_ms.max(atime).max(mtime),
+                    through_ms: system_time_ms(SystemTime::now()),
                 })
             } else {
                 previous_build
@@ -901,6 +901,23 @@ fn cap_activity(units: &mut BTreeMap<String, UnitActivityEntry>) {
         by_activity.sort_unstable();
         for (_, key) in by_activity.into_iter().take(excess) {
             units.remove(&key);
+        }
+    }
+}
+
+fn seal_build_activity(
+    units: &mut BTreeMap<String, UnitActivityEntry>,
+    sequence: u64,
+    ended_ms: u64,
+) {
+    for entry in units.values_mut() {
+        if let Some(build) = entry
+            .seen_build
+            .as_mut()
+            .filter(|build| build.sequence == sequence)
+        {
+            build.through_ms = ended_ms;
+            entry.last_active_ms = entry.last_active_ms.max(ended_ms);
         }
     }
 }
@@ -1599,9 +1616,7 @@ impl UnitActivityEntry {
         if let Some(build) = self.seen_build {
             // An unstamped read protects the unit through its last activity
             // without becoming a witness that another unit was superseded.
-            return (self.last_active_ms
-                <= build.through_ms.saturating_add(CLOSEOUT_ATIME_TOLERANCE_MS))
-            .then_some(Cohort::Build {
+            return (self.last_active_ms <= build.through_ms).then_some(Cohort::Build {
                 sequence: build.sequence,
                 started_ms: build.started_ms,
             });
@@ -2446,53 +2461,33 @@ mod tests {
     }
 
     #[test]
-    fn late_access_times_do_not_split_a_build_cohort() {
-        let _seam = seam::scope();
-        let (root, store, key) = private_lease_fixture();
-        let held = warm_lease(&store, &key);
-        let old = SystemTime::now() - Duration::from_hours(1);
-        let mut units = Vec::new();
-        for n in 0..5 {
-            let hash = format!("{n:016x}");
-            let unit = write_unit(&held.build_dir, "debug", "shared", &hash, b"compiled");
-            backdate_tree(&unit, old, old);
-            units.push(unit);
-        }
-        let limits = unbounded_walk_limits();
-        let session =
-            prepare_inner(&held.build_dir, Some((&held, store.control())), limits).unwrap();
-        for unit in &units {
-            seam::simulate_read(&unit.join("fingerprint/lib-shared"), SystemTime::now());
-        }
-        finish_with(&held, store.control(), Some(session), limits);
-        let prior = activity_record(&store, &held);
-        assert_eq!(prior.units.len(), units.len());
-        for (i, unit) in units.iter().enumerate() {
-            let observed = UNIX_EPOCH + Duration::from_millis(prior.updated_ms + 2 + i as u64);
-            let hash = unit.file_name().unwrap().to_str().unwrap();
-            seam::simulate_read(&unit.join(format!("out/libshared-{hash}.rmeta")), observed);
-        }
-        let mut session =
-            prepare_inner(&held.build_dir, Some((&held, store.control())), limits).unwrap();
-        // Make the next build start strictly after all the late accesses
-        // without depending on how fast this test runs.
-        session.build_started = UNIX_EPOCH + Duration::from_millis(prior.updated_ms + 2000);
-        let report = finish_with(&held, store.control(), Some(session), limits);
-        assert_eq!(report.pruned_units, 0);
-        let next = activity_record(&store, &held);
-        assert_eq!(next.units.len(), units.len());
-        for (name, entry) in &next.units {
-            assert_eq!(entry.seen_build.unwrap().sequence, prior.closeout_sequence);
-            assert!(entry.last_active_ms > prior.updated_ms, "{name}");
-            assert_eq!(
-                entry.cohort(next.tracking_since_ms),
-                prior.units[name].cohort(prior.tracking_since_ms),
-                "{name}"
-            );
-        }
-        assert!(units.iter().all(|unit| unit.exists()));
-        store.release(held, None).unwrap();
-        fs::remove_dir_all(root).unwrap();
+    fn access_times_during_closeout_count_in_the_observed_cohort() {
+        let entry = |sequence| UnitActivityEntry {
+            last_active_ms: 1040,
+            observed_mtime_ms: 900,
+            identity: None,
+            seen_build: Some(SeenBuild {
+                sequence,
+                started_ms: 950,
+                through_ms: 1000,
+            }),
+        };
+        let mut units = BTreeMap::from([
+            ("current".to_owned(), entry(2)),
+            ("prior".to_owned(), entry(1)),
+        ]);
+        seal_build_activity(&mut units, 2, 1100);
+
+        let current = units.get_mut("current").unwrap();
+        let cohort = Cohort::Build {
+            sequence: 2,
+            started_ms: 950,
+        };
+        assert_eq!(current.cohort(None), Some(cohort));
+        current.last_active_ms = 1101;
+        assert_eq!(current.cohort(None), None);
+        assert_eq!(units["prior"].seen_build.unwrap().through_ms, 1000);
+        assert_eq!(units["prior"].cohort(None), None);
     }
 
     #[test]

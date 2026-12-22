@@ -383,6 +383,7 @@ fn oxide_cli_warm_pass_closes_out_and_keeps_active_units_warm() {
 
 #[test]
 fn worktree_switches_trim_superseded_units_with_real_atime() {
+    const SHARED_PACKAGES: usize = 72;
     if !toolchain_installed() {
         eprintln!("skipped: Cargo {TOOLCHAIN} is not installed");
         return;
@@ -397,8 +398,7 @@ fn worktree_switches_trim_superseded_units_with_real_atime() {
     let pool = root.join("pool");
     fs::create_dir_all(repo.join("app/src")).unwrap();
     fs::create_dir_all(repo.join("outside/src")).unwrap();
-    fs::write(
-        repo.join("app/Cargo.toml"),
+    let mut manifest = String::from(
         r#"[package]
 name = "probe"
 version = "0.1.0"
@@ -409,8 +409,23 @@ edition = "2021"
 [dependencies]
 outside = { path = "../outside" }
 "#,
-    )
-    .unwrap();
+    );
+    // Generate real Cargo units without depending on a warm registry cache.
+    // These packages live inside the workspace and survive worktree switches
+    // as a common set of units that the closeout must walk every time.
+    for i in 0..SHARED_PACKAGES {
+        let name = format!("shared{i:02}");
+        writeln!(manifest, "{name} = {{ path = \"{name}\" }}").unwrap();
+        let package = repo.join("app").join(&name);
+        fs::create_dir_all(package.join("src")).unwrap();
+        fs::write(
+            package.join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        )
+        .unwrap();
+        fs::write(package.join("src/lib.rs"), "pub fn value() -> u32 { 1 }\n").unwrap();
+    }
+    fs::write(repo.join("app/Cargo.toml"), manifest).unwrap();
     fs::write(
         repo.join("app/src/main.rs"),
         "fn main() { assert_eq!(outside::value(), 7); }\n",
@@ -450,6 +465,7 @@ outside = { path = "../outside" }
     let build = |checkout: &Path| {
         let output = oxide_command(root, checkout, &pool, &["build", "-v", "--offline"])
             .env("OXIDE_COMPILER_CACHE", "off")
+            .env("CARGO_BUILD_JOBS", "2")
             .output()
             .unwrap();
         let stderr = String::from_utf8(output.stderr).unwrap();
@@ -471,6 +487,7 @@ outside = { path = "../outside" }
         if let Some(previous) = &slot_build {
             assert_eq!(&slot, previous, "worktree {i} changed slots");
         } else {
+            assert!(fs::read_dir(slot.join("debug/build")).unwrap().count() >= SHARED_PACKAGES + 2);
             first_generation.extend(probe_units(&slot));
             first_generation.extend(package_units(&slot, "outside"));
             assert_eq!(first_generation.len(), 2);
