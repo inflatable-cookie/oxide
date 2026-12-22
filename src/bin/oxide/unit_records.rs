@@ -30,6 +30,11 @@ use std::time::{Duration, Instant};
 const SWEEP_MAX_SCANNED: usize = 65_536;
 /// Records one sweep deletes.
 const SWEEP_MAX_DELETIONS: usize = 256;
+/// The sweep's resume position, kept beside the records. Its name is not a
+/// record name, so no sweep deletes it.
+const CURSOR_FILE: &str = ".sweep-cursor";
+/// The largest resume position taken at face value.
+const CURSOR_MAX: usize = 1 << 22;
 /// Time one sweep may take.
 const SWEEP_MAX_ELAPSED: Duration = Duration::from_millis(100);
 
@@ -132,32 +137,110 @@ pub(crate) fn sweep_with(
         };
     }
     after_ledger();
-    let Ok(entries) = fs::read_dir(&units) else {
+    let Ok(mut entries) = fs::read_dir(&units) else {
         return 0;
     };
-    let mut deleted = 0;
-    for entry in entries.take(limits.scanned) {
-        if deleted >= limits.deletions || started.elapsed() >= allowed {
+    // Entries the sweep keeps (live records, unknown names, symlinks, IDs not
+    // yet allocated) sit in the same directory order every time, so a sweep
+    // that always started at the front would revisit them and never reach
+    // what lies past them. The cursor counts the entries a previous sweep
+    // passed over and kept; this one skips that many and carries on.
+    let start = read_cursor(&units);
+    let mut retained = start;
+    let mut reached_end = false;
+    for _ in 0..start {
+        if entries.next().is_none() {
+            reached_end = true;
             break;
         }
-        let Ok(entry) = entry else {
-            continue;
+    }
+    let mut scanned = 0;
+    let mut deleted = 0;
+    while !reached_end
+        && scanned < limits.scanned
+        && deleted < limits.deletions
+        && started.elapsed() < allowed
+    {
+        let Some(entry) = entries.next() else {
+            reached_end = true;
+            break;
         };
-        let name = entry.file_name();
-        let Some(id) = name.to_str().and_then(record_slot_id) else {
-            continue;
-        };
-        if id >= snapshot.next_slot || live.contains(&id) {
-            continue;
-        }
-        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
-            continue;
-        }
-        if fs::remove_file(entry.path()).is_ok() {
+        scanned += 1;
+        if stale_record(entry, snapshot.next_slot, &live) {
             deleted += 1;
+        } else {
+            retained += 1;
         }
     }
+    // The end of the directory starts the next sweep from the front again.
+    let next = if reached_end { 0 } else { retained };
+    if next != start {
+        write_cursor(&units, next);
+    }
     deleted
+}
+
+/// Delete one entry when it is a regular record file of a removed slot.
+fn stale_record(entry: io::Result<fs::DirEntry>, next_slot: u64, live: &BTreeSet<u64>) -> bool {
+    let Ok(entry) = entry else {
+        return false;
+    };
+    let name = entry.file_name();
+    let Some(id) = name.to_str().and_then(record_slot_id) else {
+        return false;
+    };
+    if id >= next_slot || live.contains(&id) {
+        return false;
+    }
+    entry.file_type().is_ok_and(|kind| kind.is_file()) && fs::remove_file(entry.path()).is_ok()
+}
+
+/// The sweep's resume position. It is only a hint: a missing, unreadable or
+/// absurd value starts from the front, and a wrong one skips some entries for
+/// one cycle at most.
+fn read_cursor(units: &Path) -> usize {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(units.join(CURSOR_FILE))
+    else {
+        return 0;
+    };
+    let mut text = String::new();
+    if file.take(32).read_to_string(&mut text).is_err() {
+        return 0;
+    }
+    text.trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|cursor| *cursor <= CURSOR_MAX)
+        .unwrap_or(0)
+}
+
+fn write_cursor(units: &Path, cursor: usize) {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let path = units.join(CURSOR_FILE);
+    if cursor == 0 {
+        let _ = fs::remove_file(&path);
+        return;
+    }
+    let written = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)
+        .and_then(|mut file| file.write_all(cursor.to_string().as_bytes()));
+    if written.is_err() {
+        // A cursor that cannot be kept only costs progress past the prefix.
+        let _ = fs::remove_file(&path);
+    }
 }
 
 #[cfg(test)]

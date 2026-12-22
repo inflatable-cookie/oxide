@@ -32,8 +32,12 @@ fn has_records(store: &Store, slot_id: &str) -> [bool; 2] {
     ["json", "complete"].map(|ext| dir.join(format!("{slot_id}.{ext}")).exists())
 }
 
+/// Record files and unfamiliar names, not the sweep's own cursor.
 fn names(store: &Store) -> usize {
-    fs::read_dir(units_dir(store)).unwrap().count()
+    fs::read_dir(units_dir(store))
+        .unwrap()
+        .filter(|entry| entry.as_ref().unwrap().file_name() != ".sweep-cursor")
+        .count()
 }
 
 /// Build a slot for a fresh checkout directory and release it.
@@ -218,5 +222,48 @@ fn an_unreadable_ledger_deletes_nothing() {
         sweep_with(&store.pool, store.control(), limits(100), || {}),
         2
     );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_retained_prefix_longer_than_the_scan_limit_does_not_hide_stale_records() {
+    let (root, store, key) = lease_fixture("unit-records-prefix");
+    let live = build(&store, &key, &root, "a");
+    set_next_slot(&store, 300);
+    write_records(&store, &live);
+    let dir = units_dir(&store);
+    // 200 entries a sweep always keeps, far more than one sweep scans, mixed
+    // into the directory with 100 stale records whatever its order.
+    for n in 0..100 {
+        fs::write(dir.join(format!("unknown-{n}.txt")), b"keep").unwrap();
+        write_records(&store, &(10_000 + n).to_string());
+    }
+    for id in 2..102 {
+        fs::write(dir.join(format!("{id}.json")), b"{}").unwrap();
+    }
+    let limits = Limits {
+        scanned: 40,
+        deletions: 1_000,
+        elapsed: Duration::from_secs(60),
+    };
+    let mut total = 0;
+    let mut passes = 0;
+    while total < 100 {
+        passes += 1;
+        assert!(
+            passes <= 40,
+            "{total} of 100 stale records after {passes} sweeps"
+        );
+        total += sweep_with(&store.pool, store.control(), limits, || {});
+    }
+    assert_eq!(total, 100);
+    assert_eq!(has_records(&store, &live), [true, true]);
+    // 100 unknown names, 200 records of IDs not yet allocated and the live pair.
+    assert_eq!(names(&store), 100 + 200 + 2);
+    // Reaching the end clears the cursor, so the next cycle starts at the front.
+    while sweep_with(&store.pool, store.control(), limits, || {}) == 0
+        && dir.join(".sweep-cursor").exists()
+    {}
+    assert!(!dir.join(".sweep-cursor").exists());
     fs::remove_dir_all(root).unwrap();
 }

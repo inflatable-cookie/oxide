@@ -1337,7 +1337,12 @@ taking the pool or admission lock for release:
   every other name (temporary files, symlinks, unfamiliar names) stays. One
   sweep deletes at most 256 records, scans at most 65,536 entries and takes at
   most 100 ms (clamped to the remaining command budget), so a large directory
-  empties over several commands. `oxide status` never deletes them.
+  empties over several commands. Entries a sweep keeps sit in the same
+  directory order each time, so a sweep that stops at a bound records how many
+  it passed over and kept in `units/.sweep-cursor`; the next sweep skips that
+  many and carries on, and reaching the end of the directory clears the cursor.
+  The cursor is only a hint: a missing or unreadable one starts from the front.
+  `oxide status` never deletes them.
 
 ## Crash recovery
 
