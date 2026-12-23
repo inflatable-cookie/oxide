@@ -1225,13 +1225,16 @@ mod tests {
         let (_holder, holder_pid) = spawn_exclusive_holder(&path, Duration::from_secs(30));
 
         let mut lines = Vec::new();
+        // Sample and heartbeat well inside the deadline: a slow probe
+        // stretches the cadence, and a repeated line must land before the
+        // deadline ends the wait.
         let outcome = wait_before_lease_with(
             &path,
             &mut CacheWait::new(Some(Instant::now() + Duration::from_millis(2400))),
             Pace {
                 poll: Duration::from_millis(100),
-                sample: Duration::from_secs(1),
-                heartbeat: Duration::from_secs(1),
+                sample: Duration::from_millis(200),
+                heartbeat: Duration::from_millis(200),
             },
             || None,
             |line| lines.push(line),
@@ -1372,6 +1375,26 @@ mod tests {
         LockHolder(child)
     }
 
+    /// Start a process that queues for the lock, holds it once for `hold`
+    /// when its turn comes, then exits.
+    fn queued_once(lock: &Path, hold: Duration) -> LockHolder {
+        let child = Command::new("python3")
+            .args([
+                "-c",
+                "import fcntl,sys,time\n\
+                 with open(sys.argv[1],'r+') as f:\n  \
+                 fcntl.flock(f, fcntl.LOCK_EX); time.sleep(float(sys.argv[2]))",
+            ])
+            .arg(lock)
+            .arg(hold.as_secs_f64().to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("fixture queue member");
+        LockHolder(child)
+    }
+
     /// Wait until `count` processes have the lock file open and one holds it.
     fn await_queue(lock: &Path, count: usize) {
         let limit = Instant::now() + Duration::from_secs(10);
@@ -1426,14 +1449,34 @@ mod tests {
     }
 
     /// Short holders in turn, longer together than the no-progress limit.
+    /// The members queue behind a long starter hold, which the wait itself
+    /// ends: their turns start when the wait begins, so probe and start-up
+    /// time before it cannot shorten the measured queue.
     #[test]
     fn a_moving_queue_outlasts_the_no_progress_limit() {
         let (_fixture, path) = lock_file("moving-queue");
-        let _queue: Vec<_> = (0..6).map(|_| queue_holder(&path, 1)).collect();
-        await_queue(&path, 6);
+        let (starter, _pid) = spawn_exclusive_holder(&path, Duration::from_secs(60));
+        let mut starter = Some(starter);
+        let _queue: Vec<_> = (0..4)
+            .map(|_| queued_once(&path, Duration::from_secs(2)))
+            .collect();
+        await_queue(&path, 5);
         let stalled = Duration::from_secs(4);
         let mut wait = CacheWait::with_limits(None, short_limits(stalled));
-        let outcome = wait_before_lease_with(&path, &mut wait, QUICK, || None, |_| {});
+        let outcome = wait_before_lease_with(
+            &path,
+            &mut wait,
+            QUICK,
+            || {
+                if starter.is_some() {
+                    // The wait has begun and queued for its turn behind the
+                    // members. Ending the starter lets them take their turns.
+                    drop(starter.take());
+                }
+                None
+            },
+            |_| {},
+        );
         assert_eq!(outcome, PreLeaseOutcome::Clear);
         let waited = wait.waited(Instant::now());
         assert!(waited > stalled, "waited only {waited:?}");

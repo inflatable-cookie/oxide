@@ -1,0 +1,1 @@
+Fix the moving-queue package-cache lock test failing on slow machines: its queue members now take their turns only after the wait under test begins, so `lsof`/`ps` and process start-up time beforehand cannot shorten the measured wait.
