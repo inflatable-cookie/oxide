@@ -905,14 +905,7 @@ impl Pool {
             .slots
             .iter()
             .filter(|slot| slot.is_idle() && slot.owned && slot.root.is_some() && eligible(slot.id))
-            .map(|slot| {
-                let orphan = self.orphaned_checkouts.contains(&(
-                    slot.id,
-                    slot.incarnation,
-                    slot.workspace.clone(),
-                ));
-                (!orphan, slot.rank, slot.id)
-            })
+            .map(|slot| self.eviction_order.key(slot))
             .collect();
         candidates.sort_unstable();
         candidates

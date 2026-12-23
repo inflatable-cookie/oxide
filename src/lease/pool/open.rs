@@ -536,7 +536,7 @@ impl Pool {
             admission_note: None,
             eviction_notes: Vec::new(),
             reconciliation_blocked: false,
-            orphaned_checkouts: std::collections::BTreeSet::new(),
+            eviction_order: super::prelock::EvictionOrder::default(),
         };
         if let Some(intent) = pending {
             if full_reconcile || intent.applies_to_release(releasing) {
@@ -653,7 +653,7 @@ impl Pool {
             admission_note: None,
             eviction_notes: Vec::new(),
             reconciliation_blocked: false,
-            orphaned_checkouts: std::collections::BTreeSet::new(),
+            eviction_order: super::prelock::EvictionOrder::default(),
         })
     }
 }

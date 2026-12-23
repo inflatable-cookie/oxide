@@ -144,7 +144,21 @@ candidates by ID and reread free space after each eviction. The warm root being
 granted is excluded from that candidate set. Low space never silently selects
 another volume.
 
-For budget and slot-ceiling eviction, idle slots whose recorded checkout is positively absent are preferred, with least-recently-used order within the orphaned and remaining tiers. Checkout probes are bounded and run before the pool lock; missing observations and errors other than not-found remain in the latter tier. These observations are advisory and do not change eviction eligibility.
+For pool-wide eviction, Oxide ranks eligible idle slots in this order, least
+recently used within each tier:
+
+1. A positively absent checkout whose pool control record matches the slot's
+   affinity and workspace, when every non-retired record with that repository
+   identity has a recorded checkout and every one returns not-found. This uses
+   the same repository identity as cross-checkout reuse.
+2. Other positively absent checkouts, including those without conclusive
+   project evidence or without a matching control record.
+3. The remaining checkouts, including those with a missing or inconclusive
+   workspace observation.
+
+Checkout probes are bounded metadata lookups made before the pool and
+admission locks. The observations only affect ordering. The front door's
+[per-project cap](workflow.md#slots-and-admission) has its own order.
 
 Eviction takes an exclusive non-blocking hold, rechecks the durable pin under the
 area lock, and renames into Barge trash. Deletion needs the matching marker,

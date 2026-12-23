@@ -463,7 +463,7 @@ pub(super) struct Pool {
     /// so it kept that object out of service instead of refusing every
     /// command. [`LedgerView::reconciliation_blocked`] reports it.
     reconciliation_blocked: bool,
-    orphaned_checkouts: std::collections::BTreeSet<(u64, u64, PathBuf)>,
+    eviction_order: prelock::EvictionOrder,
 }
 
 impl Drop for Pool {
@@ -492,9 +492,9 @@ impl Drop for Pool {
 
 #[cfg(test)]
 pub(super) fn reject_mismatched_warm_after_retries(request: &LeaseRequest) {
-    use prelock::{prepare_lease, prepare_open, LockedOutcome, PreLease};
+    use prelock::{prepare_lease, prepare_open, EvictionOrder, LockedOutcome, PreLease};
     let pre_open = prepare_open(&request.pool, None).unwrap();
-    let mut prepared = prepare_lease(request, &pre_open, false).unwrap();
+    let mut prepared = prepare_lease(request, &pre_open, false, &EvictionOrder::default()).unwrap();
     match &mut prepared {
         PreLease::Warm { incarnation, .. } => *incarnation += 1,
         _ => panic!("expected a warm hold"),
