@@ -362,7 +362,15 @@ pub(crate) const KACHE_INCOMPLETE_HINT: &str = "the compiler cache daemon droppe
 /// the previous version's content (oxide#494, oxide#531, oxide#532,
 /// oxide#536). Old shims are left for any running previous-version build;
 /// they claim nothing new.
-const SHIM_VERSION: &str = "6";
+const SHIM_VERSION: &str = "7";
+/// The file in the runtime directory that says a daemon is changing over to a
+/// new size limit. Its presence holds back new compiler invocations (see
+/// [`Kache::shim_text`]); it is removed once the daemon has been replaced.
+const CHANGEOVER_MARKER: &str = ".oxide-changeover";
+/// The longest, in seconds, one compiler invocation waits for the daemon to
+/// be replaced. A compile that runs longer than this keeps the old daemon
+/// alive past the wait, and the invocation then goes ahead.
+const CHANGEOVER_WAIT_SECS: u32 = 600;
 
 fn candidate_for(
     program: PathBuf,
@@ -610,9 +618,21 @@ impl Kache {
         if let Some(size) = self.pinned_size() {
             let _ = write!(daemon_args, " KACHE_MAX_SIZE={size}");
         }
+        // A changed size limit is applied by Kache's own config reload, which
+        // only fires once the daemon has no request running. While builds keep
+        // it busy that never happens, and the old daemon keeps sweeping to the
+        // old limit. So `prepare` leaves a marker when it changes the limit
+        // under a running daemon, and an invocation that finds it waits, here,
+        // until that daemon is gone or replaced: the compiles already running
+        // finish, the daemon goes quiet and reloads, and nothing is cut short.
+        // The wait is bounded, and a replaced daemon (a socket newer than the
+        // marker) or a missing one ends it at once. The loop also starts the
+        // daemon, so a stale socket after a crash is replaced rather than
+        // waited on.
+        let marker = quote(&self.runtime.join(CHANGEOVER_MARKER))?;
         let _ = writeln!(
             script,
-            "mkdir -m 700 {daemon_tmp} 2>/dev/null || true\n(cd -- {runtime} 2>/dev/null; {daemon_env}\nexec env -i \"$@\" {daemon_args} {program} daemon start >/dev/null 2>&1) || true"
+            "start_daemon() {{\nmkdir -m 700 {daemon_tmp} 2>/dev/null || true\n(cd -- {runtime} 2>/dev/null; {daemon_env}\nexec env -i \"$@\" {daemon_args} {program} daemon start >/dev/null 2>&1) || true\n}}\nif [ -e {marker} ]; then\nwaited=0\nwhile [ -e {marker} ] && [ -S {socket} ] && [ ! {socket} -nt {marker} ] && [ \"$waited\" -lt {CHANGEOVER_WAIT_SECS} ]; do\nstart_daemon\nwaited=$((waited + 1))\nsleep 1\ndone\nrm -f {marker}\nfi\nstart_daemon"
         );
         // oxide#494: when Oxide names a per-command sentinel file, tap the
         // wrapped compiler's stderr through a temp file: forward it unchanged
@@ -736,9 +756,32 @@ impl Kache {
         private_cache_dir(&self.cache)?;
         private_runtime_dir(&self.runtime)?;
         private_dir(&self.daemon_tmp)?;
-        write_config(&self.config, self.config_text()?.as_bytes())?;
+        let replaced = write_config(&self.config, self.config_text()?.as_bytes())?;
         write_private_file(&self.shim, self.shim_text()?.as_bytes(), 0o700)?;
+        if replaced {
+            self.mark_changeover();
+        }
         Ok(())
+    }
+
+    /// Say that a running daemon is to be replaced because the limit changed,
+    /// so compiler invocations wait for that (see [`Kache::shim_text`]). The
+    /// marker is made after the config is replaced and is newer than the
+    /// running daemon's socket. With no daemon there is nothing to wait for.
+    /// A marker that cannot be made leaves the change-over to Kache's own
+    /// reload, which waits for a quiet moment.
+    fn mark_changeover(&self) {
+        use std::os::unix::fs::OpenOptionsExt;
+        if std::fs::symlink_metadata(&self.socket).is_err() {
+            return;
+        }
+        let marker = self.runtime.join(CHANGEOVER_MARKER);
+        let _ = std::fs::remove_file(&marker);
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(marker);
     }
 
     /// Build the `kache daemon start` command with an empty environment plus
@@ -1109,16 +1152,17 @@ fn verify_config(path: &Path, text: &[u8]) -> Result<(), String> {
 }
 
 /// Write the private config. One that differs only in its size limit is
-/// replaced by a rename, so a reader never sees a partial file.
-fn write_config(path: &Path, text: &[u8]) -> Result<(), String> {
+/// replaced by a rename, so a reader never sees a partial file. True when an
+/// existing config was replaced.
+fn write_config(path: &Path, text: &[u8]) -> Result<bool, String> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     if !path.exists() {
-        return write_private_file(path, text, 0o600);
+        return write_private_file(path, text, 0o600).map(|()| false);
     }
     let existing = read_owned_file(path, 0o600)?;
     if existing == text {
-        return Ok(());
+        return Ok(false);
     }
     if without_limit(&existing) != without_limit(text) {
         return Err(format!(
@@ -1150,7 +1194,7 @@ fn write_config(path: &Path, text: &[u8]) -> Result<(), String> {
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
-    result
+    result.map(|()| true)
 }
 
 /// The content of a regular file this user owns with exactly `mode`.
@@ -3058,9 +3102,14 @@ mod tests {
         }
 
         fn daemon_pid(&self) -> i32 {
-            let state = std::fs::read(self.kache.runtime.join("k.state.json")).expect("state");
-            let state: serde_json::Value = serde_json::from_slice(&state).expect("state JSON");
-            i32::try_from(state["pid"].as_u64().expect("daemon pid")).expect("pid fits")
+            self.daemon_pid_now().expect("a daemon state file")
+        }
+
+        /// The recorded daemon pid, none while a daemon is being replaced.
+        fn daemon_pid_now(&self) -> Option<i32> {
+            let state = std::fs::read(self.kache.runtime.join("k.state.json")).ok()?;
+            let state: serde_json::Value = serde_json::from_slice(&state).ok()?;
+            i32::try_from(state["pid"].as_u64()?).ok()
         }
 
         fn signal_daemon(&self, signal: i32) -> bool {
@@ -3329,6 +3378,144 @@ mod tests {
         assert_eq!(read(&candidate), tampered);
     }
 
+    #[test]
+    fn a_changed_limit_marks_the_change_over_only_under_a_running_daemon() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = Fixture::new("changeover-marker");
+        let mut candidate = kache_fixture(root.path());
+        let marker = candidate.runtime.join(CHANGEOVER_MARKER);
+        candidate.max_size = Some(StoreLimit::from_config(100 * GIB));
+        candidate.prepare().expect("first setup");
+        assert!(!marker.exists(), "a first setup has nothing to change over");
+        candidate.prepare().expect("same limit");
+        assert!(!marker.exists(), "an unchanged limit changes nothing over");
+
+        // A limit that changes with no daemon needs no waiting either.
+        candidate.max_size = Some(StoreLimit::from_config(200 * GIB));
+        candidate.prepare().expect("changed, no daemon");
+        assert!(!marker.exists());
+
+        // With a daemon's socket there, the marker follows the new config
+        // and is newer than the socket.
+        std::fs::write(&candidate.socket, b"").expect("socket stand-in");
+        std::thread::sleep(Duration::from_millis(20));
+        candidate.max_size = Some(StoreLimit::from_config(300 * GIB));
+        candidate.prepare().expect("changed, daemon running");
+        assert!(marker.exists());
+        let modified = |path: &Path| std::fs::metadata(path).unwrap().modified().unwrap();
+        assert!(modified(&marker) > modified(&candidate.socket));
+        assert_eq!(
+            std::fs::metadata(&marker).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Removing the setting changes the file too.
+        std::fs::remove_file(&marker).unwrap();
+        candidate.max_size = None;
+        candidate.prepare().expect("setting removed");
+        assert!(marker.exists());
+    }
+
+    /// The shim's wait, run for real with a stand-in `kache` that records its
+    /// invocations: an invocation holds while the marker is newer than a live
+    /// daemon's socket, and goes ahead once the socket is replaced, the
+    /// marker goes, or there is no daemon.
+    #[test]
+    fn the_shim_waits_for_a_changing_daemon_and_then_goes_ahead() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = Fixture(short_fixture("w"));
+        let candidate = kache_fixture(root.path());
+        std::fs::create_dir_all(&candidate.runtime).unwrap();
+        let log = root.path().join("log");
+        std::fs::write(
+            &candidate.program,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = daemon ]; then echo start >> '{}'; exit 0; fi\necho compile >> '{}'\n",
+                log.display(),
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&candidate.program, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        std::fs::write(&candidate.shim, candidate.shim_text().unwrap()).unwrap();
+        std::fs::set_permissions(&candidate.shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let marker = candidate.runtime.join(CHANGEOVER_MARKER);
+        // A socket file the way a daemon leaves one: bound, then closed.
+        let bind = || {
+            let _ = std::fs::remove_file(&candidate.socket);
+            drop(std::os::unix::net::UnixListener::bind(&candidate.socket).unwrap());
+        };
+        let spawn = || {
+            Command::new(&candidate.shim)
+                .arg("rustc")
+                .env_remove(KACHE_HINT_ENV)
+                .spawn()
+                .expect("run shim")
+        };
+        let compiles = || {
+            std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .lines()
+                .filter(|line| *line == "compile")
+                .count()
+        };
+        let wait = |child: &mut std::process::Child, limit: Duration| {
+            let deadline = Instant::now() + limit;
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    return Some(status);
+                }
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        // No marker: straight through.
+        let mut child = spawn();
+        assert!(wait(&mut child, Duration::from_secs(5)).unwrap().success());
+        assert_eq!(compiles(), 1);
+
+        // No daemon (no socket): the marker does not hold anything, and goes.
+        std::fs::write(&marker, b"").unwrap();
+        let mut child = spawn();
+        assert!(wait(&mut child, Duration::from_secs(5)).unwrap().success());
+        assert_eq!(compiles(), 2);
+        assert!(!marker.exists());
+
+        // A daemon older than the marker holds the invocation back.
+        bind();
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&marker, b"").unwrap();
+        let mut child = spawn();
+        assert!(wait(&mut child, Duration::from_millis(2500)).is_none());
+        assert_eq!(compiles(), 2, "the held invocation has not compiled");
+        // The daemon is replaced: a socket newer than the marker.
+        std::thread::sleep(Duration::from_millis(20));
+        bind();
+        assert!(wait(&mut child, Duration::from_secs(5)).unwrap().success());
+        assert_eq!(compiles(), 3);
+        assert!(!marker.exists(), "the marker goes once the daemon is new");
+
+        // Removing the marker lets a held invocation through as well.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&marker, b"").unwrap();
+        let mut child = spawn();
+        assert!(wait(&mut child, Duration::from_millis(1500)).is_none());
+        std::fs::remove_file(&marker).unwrap();
+        assert!(wait(&mut child, Duration::from_secs(5)).unwrap().success());
+        assert_eq!(compiles(), 4);
+        assert!(
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .lines()
+                .any(|line| line == "start"),
+            "the daemon is still started before every invocation"
+        );
+    }
+
     /// The change-over the contract describes, with real Kache on a private
     /// store: one daemon per store follows a changed limit, builds keep
     /// working while it does, and a build that started before the change
@@ -3472,14 +3659,25 @@ mod tests {
         (script, started, release)
     }
 
-    /// The change-over under load, with real Kache on a private store:
-    /// compiles that are running when the size changes, and ones that start
-    /// after it, all finish with the right output; the daemon that was
-    /// started with the old size never trims to it once the file says
-    /// otherwise, however long the builds keep it busy; and once they end
-    /// the daemon reloads and reports the new size.
+    /// Sets its flag when dropped, so a failing test ends the builds it queued.
+    struct StopWhenDone<'a>(&'a std::sync::atomic::AtomicBool);
+
+    impl Drop for StopWhenDone<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// The change-over under load, with real Kache on a private store: two
+    /// compiles are running when the size changes, and new builds keep
+    /// arriving without a pause. The running compiles finish with the right
+    /// output; the new ones wait at the shim, so the daemon goes quiet as soon
+    /// as the running ones end and reloads, however much work is queued; and
+    /// the old size sweeps nothing again after the one sweep that the compile
+    /// which began under it asks for.
     #[test]
-    fn real_kache_builds_held_across_a_changed_size_finish_and_the_old_size_stops_trimming() {
+    fn real_kache_builds_held_across_a_changed_size_finish_and_the_daemon_still_reloads() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let Some(program) = executable_on_path("kache") else {
             eprintln!("skipping real Kache test: kache not on PATH");
             return;
@@ -3545,12 +3743,18 @@ mod tests {
         );
         clear();
 
+        let streamed = AtomicUsize::new(0);
+        let stop = AtomicBool::new(false);
         let (first, second) = std::thread::scope(|scope| {
-            // A build is running when the user changes the size.
+            // Two builds are running when the user changes the size.
             let first = scope.spawn(|| run.compile(&slow_one, &held_one, "h1"));
+            let second = scope.spawn(|| run.compile(&slow_two, &held_two, "h2"));
             assert!(
-                wait_for(&|| started_one.exists(), Duration::from_secs(20)),
-                "the first build is in flight"
+                wait_for(
+                    &|| started_one.exists() && started_two.exists(),
+                    Duration::from_secs(20)
+                ),
+                "both builds are in flight"
             );
             let changed = candidate_at(
                 program.clone(),
@@ -3559,53 +3763,53 @@ mod tests {
                 runtime.clone(),
             );
             changed.prepare().expect("the changed limit is written");
-
-            // Builds keep arriving, each starting before the one before it
-            // ends, so the daemon is never without work for the whole of
-            // Kache's reload check (every 15 s, which this outlasts). Their
-            // wrappers read the new size: none asks the old daemon to
-            // sweep, and the store stays over the old trigger.
-            let second = scope.spawn(|| run.compile(&slow_two, &held_two, "h2"));
             assert!(
-                wait_for(&|| started_two.exists(), Duration::from_secs(20)),
-                "the second build is in flight"
+                runtime.join(CHANGEOVER_MARKER).exists(),
+                "a running daemon is to be replaced"
             );
+
+            let stop_when_done = StopWhenDone(&stop);
+
+            // New builds arrive without a pause from here on. Each waits for
+            // the daemon to be replaced instead of keeping it busy.
+            let stream = scope.spawn(|| {
+                let mut count = 0;
+                while !stop.load(Ordering::SeqCst) {
+                    count += 1;
+                    let output = run.compile(&rustc, &one, &format!("s{count}"));
+                    assert_eq!(output, built, "a build queued for the change-over is right");
+                    streamed.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            std::thread::sleep(Duration::from_secs(3));
+            assert_eq!(streamed.load(Ordering::SeqCst), 0, "new builds wait");
+
+            // The first running build ends; the second still keeps the
+            // daemon busy for longer than Kache's reload check (15 s), so
+            // the daemon neither reloads nor lets new builds through.
             std::fs::write(&release_one, b"").expect("release the first build");
             let first = first.join().expect("first build thread");
             assert!(!first.is_empty(), "the build held across the change builds");
-
-            // The one thing still pointing at the old size is that build's
-            // own wrapper, which read the file before the change: it asks
-            // for a sweep when it stores, and the daemon, still the old one,
-            // makes it. That is the whole of it, so it is cleared here.
+            // The one thing still holding the old size is that build's own
+            // wrapper, which read the file before the change: it asks for a
+            // sweep when it stores, and the daemon, still the old one, makes
+            // it. That is the whole of it.
             assert!(
                 wait_for(&|| marker.exists(), Duration::from_secs(20)),
                 "the build that began under the old size asks for its sweep"
             );
             clear();
-
-            let overlap = Instant::now() + Duration::from_secs(20);
-            let mut grown = 0;
-            while Instant::now() < overlap {
-                grown += 1;
-                assert_eq!(
-                    run.compile(&rustc, &one, &format!("r1-{grown}")),
-                    built,
-                    "restored"
-                );
-                assert_ne!(run.compile(&rustc, &two, &format!("r2-{grown}")), built);
-                assert!(
-                    !marker.exists(),
-                    "the old size trimmed the store again (pass {grown})"
-                );
-                assert!(!second.is_finished(), "the second build is still held");
-            }
+            std::thread::sleep(Duration::from_secs(18));
             assert_eq!(
-                run.daemon_pid(),
-                first_daemon,
-                "the busy daemon is the one that started with the old size"
+                run.daemon_pid_now(),
+                Some(first_daemon),
+                "still the old daemon"
             );
+            assert_eq!(streamed.load(Ordering::SeqCst), 0, "new builds still wait");
+            assert!(!marker.exists(), "the old size trimmed the store again");
 
+            // Nothing is running any more once the second build ends: the
+            // daemon reloads and the queued builds go through on the new one.
             std::fs::write(&release_two, b"").expect("release the second build");
             let second = second.join().expect("second build thread");
             assert!(
@@ -3613,25 +3817,29 @@ mod tests {
                 "the build held through the change builds"
             );
             assert_ne!(first, second);
+            assert!(
+                wait_for(
+                    &|| {
+                        run.daemon_pid_now().is_some_and(|pid| pid != first_daemon)
+                            && streamed.load(Ordering::SeqCst) > 2
+                    },
+                    Duration::from_secs(90)
+                ),
+                "the daemon reloads and the queued builds finish"
+            );
+            drop(stop_when_done);
+            stream.join().expect("queued builds");
             (first, second)
         });
 
-        // With the builds over, the daemon reloads and reports the new size,
-        // and what the held builds stored is served back.
-        let deadline = Instant::now() + Duration::from_secs(90);
-        let mut settled = 0;
-        loop {
-            assert!(Instant::now() < deadline, "the daemon never reloaded");
-            settled += 1;
-            run.compile(&rustc, &one, &format!("z{settled}"));
-            if run.daemon_pid() != first_daemon && run.signal_daemon(0) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(500));
-        }
+        assert!(run.signal_daemon(0), "the new daemon is running");
         assert_eq!(run.reported_limit(), new_limit);
+        assert!(
+            !runtime.join(CHANGEOVER_MARKER).exists(),
+            "the change-over marker is gone"
+        );
         clear();
-        assert_eq!(run.compile(&rustc, &one, "y"), built);
+        assert_ne!(run.compile(&rustc, &two, "y"), built);
         assert!(
             !wait_for(&|| marker.exists(), Duration::from_secs(3)),
             "no sweep to the old limit after the reload"
