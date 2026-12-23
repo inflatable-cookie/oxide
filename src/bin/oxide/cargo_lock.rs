@@ -1376,16 +1376,20 @@ mod tests {
     }
 
     /// Start a process that queues for the lock, holds it once for `hold`
-    /// when its turn comes, then exits.
-    fn queued_once(lock: &Path, hold: Duration) -> LockHolder {
+    /// when its turn comes, then exits. It writes `ready` as its last step
+    /// before the blocking `flock`, so the file's appearance means the
+    /// process is entering the kernel queue, not merely holding the file open.
+    fn queued_once(lock: &Path, ready: &Path, hold: Duration) -> LockHolder {
         let child = Command::new("python3")
             .args([
                 "-c",
                 "import fcntl,sys,time\n\
-                 with open(sys.argv[1],'r+') as f:\n  \
-                 fcntl.flock(f, fcntl.LOCK_EX); time.sleep(float(sys.argv[2]))",
+                 f=open(sys.argv[1],'r+')\n\
+                 open(sys.argv[2],'w').write('x')\n\
+                 fcntl.flock(f, fcntl.LOCK_EX); time.sleep(float(sys.argv[3]))",
             ])
             .arg(lock)
+            .arg(ready)
             .arg(hold.as_secs_f64().to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1393,6 +1397,15 @@ mod tests {
             .spawn()
             .expect("fixture queue member");
         LockHolder(child)
+    }
+
+    /// Wait until a fixture process writes its ready file.
+    fn await_ready(ready: &Path) {
+        let limit = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() {
+            assert!(Instant::now() < limit, "fixture member never queued");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Wait until `count` processes have the lock file open and one holds it.
@@ -1449,33 +1462,39 @@ mod tests {
     }
 
     /// Short holders in turn, longer together than the no-progress limit.
-    /// The members queue behind a long starter hold, which the wait itself
-    /// ends: their turns start when the wait begins, so probe and start-up
-    /// time before it cannot shorten the measured queue.
+    /// Members queue behind a long starter hold; each writes a ready file as
+    /// its last step before blocking in `flock`, and the starter is ended at
+    /// the wait's first sampled line. Their turns therefore start queued
+    /// ahead of the wait's own turn, and probe/start-up time before the wait
+    /// cannot shorten the measured queue.
     #[test]
     fn a_moving_queue_outlasts_the_no_progress_limit() {
         let (_fixture, path) = lock_file("moving-queue");
         let (starter, _pid) = spawn_exclusive_holder(&path, Duration::from_secs(60));
         let mut starter = Some(starter);
-        let _queue: Vec<_> = (0..4)
-            .map(|_| queued_once(&path, Duration::from_secs(2)))
+        let _queue: Vec<_> = (0..5)
+            .map(|i| {
+                let ready = path.with_file_name(format!("member-{i}.ready"));
+                let holder = queued_once(&path, &ready, Duration::from_secs(2));
+                await_ready(&ready);
+                holder
+            })
             .collect();
-        await_queue(&path, 5);
         let stalled = Duration::from_secs(4);
         let mut wait = CacheWait::with_limits(None, short_limits(stalled));
         let outcome = wait_before_lease_with(
             &path,
             &mut wait,
             QUICK,
-            || {
+            || None,
+            |_line| {
                 if starter.is_some() {
-                    // The wait has begun and queued for its turn behind the
-                    // members. Ending the starter lets them take their turns.
+                    // The first line follows the wait's first sample: every
+                    // member signalled before its blocking flock, a sample
+                    // cycle ago. Ending the starter lets their turns run.
                     drop(starter.take());
                 }
-                None
             },
-            |_| {},
         );
         assert_eq!(outcome, PreLeaseOutcome::Clear);
         let waited = wait.waited(Instant::now());
