@@ -1514,7 +1514,7 @@ explicit recovery.
 
 ## Inherited rustc wrapper
 
-**Rustc wrapper.** For local leased commands, Oxide uses Kache found on `PATH` when `[compiler_cache] mode` (or `OXIDE_COMPILER_CACHE`) is `auto` and private setup succeeds. It creates a private same-volume store and a private local-only config, runtime, daemon temporary directory (`tmp/`) and socket. The runtime directory, config and socket live under one machine-wide short root — `/private/tmp` on macOS, `/tmp` elsewhere — in an owner-only `ok-<uid>-<store-hash>` directory keyed by the store, a Barge run's fixed size cap, the runtime layout version (`runtime-v4`) and the effective uid, never by `TMPDIR`, the checkout or the working directory. Every local build on the host that uses one store therefore reaches one runtime and one `kache-engine daemon`, so the daemon count stays bounded however many scratch or temporary directories run builds, and no daemon writes into per-run scratch. Because the runtime layout version changed for `runtime-v4`, upgrading moves new builds to a fresh runtime and daemon while reusing the existing store and leaving any pre-upgrade daemon untouched until its idle timeout expires — including a daemon that inherited a deleted per-command temporary directory (oxide#531), a per-task working directory (oxide#532) or the caller's whole environment (oxide#536). A runtime directory or `tmp/` subdirectory with a foreign owner, a mode other than `0700`, or a non-directory entry is refused like the other private state. macOS's periodic `/tmp` cleaner can remove the runtime's `.oxide-kache-v1` marker, `tmp/`, config and socket after about three days untouched while the owner-only directory survives; setup then marks that verified directory again under the setup lock, recreates `tmp/` with mode `0700`, and rewrites the config and shim as usual. Both daemon start paths — the `kache daemon start` Oxide runs before launching Cargo (or a Barge in-slot command), bounded to 15 seconds total and interrupted by signals or admission-deadline expiry, and the one inside the private shim (`shim-v7`) before every compiler invocation — start from an empty environment with the same explicit allowlist: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_ALL`, `LC_CTYPE`, `LC_MESSAGES`, `SDKROOT`, `DEVELOPER_DIR`, `CARGO_HOME`, `RUSTUP_HOME`, `XDG_CONFIG_HOME` and `XDG_CACHE_HOME` when set, plus `TMPDIR`, `TMP` and `TEMP` pointing at `<runtime>/tmp`, `KACHE_CONFIG`, `KACHE_HOST_CONFIG=""`, `KACHE_CACHE_DIR`, `KACHE_RUNTIME_DIR`, `KACHE_SOCKET_PATH`, the seven maintenance/seeding switches at `0` and `KACHE_MAX_SIZE` when a Barge run caps it. `KACHE_LOCAL_ONLY` is omitted because `local_only = true` is already in `kache.toml` and passing it triggers a remote-in-env warning. The switches are `0` on both paths because they match the private config and keep target-directory maintenance and seeding disabled. Oxide's two explicit start paths therefore keep caller markers, project secrets and foreign `KACHE_*` values out of the shared daemon, while compilers, build scripts and tests keep the caller's full environment and working directory. The Barge in-slot path gives the daemon the shared `CARGO_HOME` the Cargo child sees. The daemon also starts in the runtime directory, so it starts off per-command temporary directories and checkouts: it outlives the first command, whose checkout may be deleted (trashed) or sit on a removable volume while the daemon lives on (oxide#532). Kache 2.5.0 computes keys from the client invocation's environment snapshot and reads its private config explicitly, so the allowlist keeps cache keys and restores unchanged; the daemon's own startup environment only supplies its config, tool/log paths and runtime temp directory. For the pre-Cargo (and Barge in-slot) `kache daemon start`, Oxide captures a bounded 4 KiB tail of stderr and stdout (preferring stderr, falling back to stdout) and stops any helper left in that failed attempt's process group. After a normal non-zero exit it retries once within the same 15-second total limit (after a brief 50 ms pause when time remains); timeouts, children killed by a signal, Oxide signals and admission-deadline expiry are not retried. If the retry succeeds, Kache stays active with no warning and the `OXIDE_VERBOSE=1` `cache:` detail line records the first exit summary. If the start still fails, Oxide disables Kache for that command, prints the warning including the last non-empty line (escaped and bounded to 160 characters plus `…`, without printing secrets or the environment), and sets `RUSTC_WRAPPER=""` rather than letting the compiler invocation auto-start a daemon with a per-command temporary directory. The shim also recreates `<runtime>/tmp` (`mkdir -m 700`) and runs the env-cleared `kache daemon start` in a subshell `cd`ed to the runtime directory before every compiler invocation — covering both idle exit (missing socket) and crash/`SIGKILL` (stale socket), without changing the caller's working directory, `TMPDIR`, `TMP`, `TEMP` or `KACHE_LOCAL_ONLY=1` for the compiler invocation. A healthy daemon responds in roughly 7 ms. While a changed size limit is being applied the shim also holds each invocation until the daemon is replaced, bounded at 10 minutes (see [Compiler cache size limit](#compiler-cache-size-limit)). Known remaining gaps: the shim's `daemon start` call has no portable shell timeout, its `|| true` avoids breaking builds if the helper exits non-zero, the runtime key does not include the Kache binary (an in-place Kache upgrade's internal daemon-replacement path is unverified), and a daemon that Kache itself auto-starts — after a failed shim start or if the daemon dies between the shim's start and a compiler invocation connecting — inherits that compiler invocation's full environment (including caller markers and secrets) and working directory; the shim's pre-invocation start makes that window a narrow race rather than the normal cold-start path. A present but wrong marker, a wrong mode or owner, and a store without its marker still refuse. A disabled compiler cache for any reason other than configuration, environment or a missing Kache is named once in the post-build summary. The daemon also exits after 30 minutes idle (`[cache] daemon_idle_timeout_secs`, [Kache's idle shutdown](https://github.com/kunobi-ninja/kache/blob/main/docs/daemon/lifecycle.mdx#idle-shutdown)); the next build restarts it. A private wrapper restores those settings after Cargo applies its environment configuration and disables target-directory maintenance. Ambient Kache settings or a host config cause a fail-closed bypass, as does unverified private state. Nested Oxide commands recognize the complete, verified Oxide-managed environment; foreign settings still bypass Kache. Concurrent first setup publishes complete private files and serializes directory ownership marking. Status reports the decision. [Barge in-slot commands](#barge-in-slot-execution) use their shared cache directory and, on Linux, a runtime per run.
+**Rustc wrapper.** For local leased commands, Oxide uses Kache found on `PATH` when `[compiler_cache] mode` (or `OXIDE_COMPILER_CACHE`) is `auto` and private setup succeeds. It creates a private same-volume store and a private local-only config, runtime, daemon temporary directory (`tmp/`) and socket. The runtime directory, config and socket live under one machine-wide short root — `/private/tmp` on macOS, `/tmp` elsewhere — in an owner-only `ok-<uid>-<store-hash>` directory keyed by the store, a Barge run's fixed size cap, the runtime layout version (`runtime-v4`) and the effective uid, never by `TMPDIR`, the checkout or the working directory. Every local build on the host that uses one store therefore reaches one runtime and one `kache-engine daemon`, so the daemon count stays bounded however many scratch or temporary directories run builds, and no daemon writes into per-run scratch. Because the runtime layout version changed for `runtime-v4`, upgrading moves new builds to a fresh runtime and daemon while reusing the existing store and leaving any pre-upgrade daemon untouched until its idle timeout expires — including a daemon that inherited a deleted per-command temporary directory (oxide#531), a per-task working directory (oxide#532) or the caller's whole environment (oxide#536). A runtime directory or `tmp/` subdirectory with a foreign owner, a mode other than `0700`, or a non-directory entry is refused like the other private state. macOS's periodic `/tmp` cleaner can remove the runtime's `.oxide-kache-v1` marker, `tmp/`, config and socket after about three days untouched while the owner-only directory survives; setup then marks that verified directory again under the setup lock, recreates `tmp/` with mode `0700`, and rewrites the config and shim as usual. Both daemon start paths — the `kache daemon start` Oxide runs before launching Cargo (or a Barge in-slot command), bounded to 15 seconds total and interrupted by signals or admission-deadline expiry, and the one inside the private shim (`shim-v7`) before every compiler invocation — start from an empty environment with the same explicit allowlist: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_ALL`, `LC_CTYPE`, `LC_MESSAGES`, `SDKROOT`, `DEVELOPER_DIR`, `CARGO_HOME`, `RUSTUP_HOME`, `XDG_CONFIG_HOME` and `XDG_CACHE_HOME` when set, plus `TMPDIR`, `TMP` and `TEMP` pointing at `<runtime>/tmp`, `KACHE_CONFIG`, `KACHE_HOST_CONFIG=""`, `KACHE_CACHE_DIR`, `KACHE_RUNTIME_DIR`, `KACHE_SOCKET_PATH`, the seven maintenance/seeding switches at `0` and `KACHE_MAX_SIZE` when a Barge run caps it. `KACHE_LOCAL_ONLY` is omitted because `local_only = true` is already in `kache.toml` and passing it triggers a remote-in-env warning. The switches are `0` on both paths because they match the private config and keep target-directory maintenance and seeding disabled. Oxide's two explicit start paths therefore keep caller markers, project secrets and foreign `KACHE_*` values out of the shared daemon, while compilers, build scripts and tests keep the caller's full environment and working directory. The Barge in-slot path gives the daemon the shared `CARGO_HOME` the Cargo child sees. The daemon also starts in the runtime directory, so it starts off per-command temporary directories and checkouts: it outlives the first command, whose checkout may be deleted (trashed) or sit on a removable volume while the daemon lives on (oxide#532). Kache 2.5.0 computes keys from the client invocation's environment snapshot and reads its private config explicitly, so the allowlist keeps cache keys and restores unchanged; the daemon's own startup environment only supplies its config, tool/log paths and runtime temp directory. For the pre-Cargo (and Barge in-slot) `kache daemon start`, Oxide captures a bounded 4 KiB tail of stderr and stdout (preferring stderr, falling back to stdout) and stops any helper left in that failed attempt's process group. After a normal non-zero exit it retries once within the same 15-second total limit (after a brief 50 ms pause when time remains); timeouts, children killed by a signal, Oxide signals and admission-deadline expiry are not retried. If the retry succeeds, Kache stays active with no warning and the `OXIDE_VERBOSE=1` `cache:` detail line records the first exit summary. If the start still fails, Oxide disables Kache for that command, prints the warning including the last non-empty line (escaped and bounded to 160 characters plus `…`, without printing secrets or the environment), and sets `RUSTC_WRAPPER=""` rather than letting the compiler invocation auto-start a daemon with a per-command temporary directory. The shim also recreates `<runtime>/tmp` (`mkdir -m 700`) and runs the env-cleared `kache daemon start` in a subshell `cd`ed to the runtime directory before every compiler invocation — covering both idle exit (missing socket) and crash/`SIGKILL` (stale socket), without changing the caller's working directory, `TMPDIR`, `TMP`, `TEMP` or `KACHE_LOCAL_ONLY=1` for the compiler invocation. A healthy daemon responds in roughly 7 ms. While a changed size limit is being applied the shim also holds each invocation until the daemon is replaced, for at most 10 minutes, and after that runs it uncached (see [Compiler cache size limit](#compiler-cache-size-limit)). Known remaining gaps: the shim's `daemon start` call has no portable shell timeout, its `|| true` avoids breaking builds if the helper exits non-zero, the runtime key does not include the Kache binary (an in-place Kache upgrade's internal daemon-replacement path is unverified), and a daemon that Kache itself auto-starts — after a failed shim start or if the daemon dies between the shim's start and a compiler invocation connecting — inherits that compiler invocation's full environment (including caller markers and secrets) and working directory; the shim's pre-invocation start makes that window a narrow race rather than the normal cold-start path. A present but wrong marker, a wrong mode or owner, and a store without its marker still refuse. A disabled compiler cache for any reason other than configuration, environment or a missing Kache is named once in the post-build summary. The daemon also exits after 30 minutes idle (`[cache] daemon_idle_timeout_secs`, [Kache's idle shutdown](https://github.com/kunobi-ninja/kache/blob/main/docs/daemon/lifecycle.mdx#idle-shutdown)); the next build restarts it. A private wrapper restores those settings after Cargo applies its environment configuration and disables target-directory maintenance. Ambient Kache settings or a host config cause a fail-closed bypass, as does unverified private state. Nested Oxide commands recognize the complete, verified Oxide-managed environment; foreign settings still bypass Kache. Concurrent first setup publishes complete private files and serializes directory ownership marking. Status reports the decision. [Barge in-slot commands](#barge-in-slot-execution) use their shared cache directory and, on Linux, a runtime per run.
 
 Otherwise Oxide sets `RUSTC_WRAPPER=""`, bypassing inherited wrappers such as sccache. The override beats Cargo config and child Cargo calls inherit it. Plain Cargo is untouched. `RUSTC_WORKSPACE_WRAPPER` and the clippy driver are untouched. `OXIDE_ALLOW_RUSTC_WRAPPER=1` keeps the inherited wrapper instead; interruption and toolchain identity for that path remain unqualified.
 
@@ -1583,12 +1583,12 @@ can cut a compile short. So Oxide makes the quiet moment instead of waiting for
 one:
 
 - When `prepare` replaces a config under a running daemon (a socket is there),
-  it also leaves a marker, `.oxide-changeover`, in the runtime directory. The
-  shim checks for it before every compiler invocation. An invocation that finds
-  it waits, restarting the daemon as it always does, until the daemon is
-  replaced (a socket newer than the marker), gone (no socket) or the marker is
-  removed, and then goes ahead and removes the marker. The wait is bounded at
-  10 minutes.
+  it also leaves a marker, `.oxide-changeover`, in the runtime directory. It
+  holds the time the wait ends, ten minutes ahead. The shim checks for the
+  marker before every compiler invocation. An invocation that finds it waits,
+  restarting the daemon as it always does, until the daemon is replaced (a
+  socket newer than the marker, compared in whole seconds), gone (no socket) or
+  the marker is removed, and then goes ahead and removes the marker.
 - Compiles that are already running are not touched: they finish, with the
   output they would have had. Once they have, no new request arrives, so the
   daemon is quiet at its next check, reloads, and the waiting invocations start
@@ -1596,13 +1596,25 @@ one:
   compile that was running at the change plus up to 15 seconds, and a limit
   change on an idle host costs the next build up to 15 seconds. Nothing is
   cancelled, retried or compiled twice.
-- A compile that runs for more than 10 minutes outlasts the wait: the waiting
-  invocations go ahead and the daemon keeps the old limit until its next quiet
-  moment, as it did before the marker. That is the one case where Kache's plain
-  reload is all there is. A marker that cannot be written has the same effect.
-- Builds that started before the change use the same daemon and the same shim
-  file, which pins no size, so they follow the file too. No build keeps a
-  daemon with the old limit alive, and nothing restarts one with it.
+- A compile that runs longer than the ten minutes outlasts the wait. The daemon
+  is then still the old one, and letting new work through to it would keep it
+  busy for as long as the work lasts. So from then on an invocation does not
+  wait and does not use the cache: it runs its compiler directly, with the
+  same output, and does not talk to the daemon (one in eight still starts it, in
+  case it died). Those compiles are not stored. The running compile is
+  untouched, the daemon goes quiet as soon as it ends, and the first invocation
+  after the daemon is replaced removes the marker and uses the cache again.
+- Builds of an earlier Oxide that are still running when the limit changes
+  invoke the earlier shim file (`shim-v6`), which knows nothing of the marker.
+  When it makes the marker, `prepare` first replaces each earlier shim in that
+  runtime, for the same cache program, with a two-line script that runs the
+  current shim (a rename, so a running invocation is not cut off), so those
+  builds wait and fall back like the rest. Files of another owner, mode or
+  program are left alone. An older Oxide that later finds its own shim replaced
+  this way fails its private-state check, as it does for any unexpected shim
+  content, and builds without Kache; deleting the runtime directory
+  (`ok-<uid>-…` under the machine-wide short root) while no build runs puts it
+  right. That follows from the verification code and has not been tried.
 - Until the daemon is replaced it holds the old limit, and the only things that
   can make it sweep to it are bounded. A compile that began before the change
   read the old size when it started, and when it stores an entry it may ask for
@@ -1610,10 +1622,13 @@ one:
   of the old size); every invocation that starts after the change reads the new
   file and asks for nothing of the kind, so this lasts as long as the compiles
   that were running at the change. The daemon's six-hour timer is the only
-  other starter of a sweep a local daemon has; it can fire in the wait only if
+  other starter of a sweep a local daemon has; it can fire in that time only if
   its six hours fall inside it. A sweep ends at 90% of the old size and nothing
   sweeps again until the store has grown past 110% of it, and the replaced
   daemon sweeps to the new limit only.
+- Builds that started before the change use the same daemon, and the shim they
+  run pins no size, so they follow the file too. No build keeps a daemon with
+  the old limit alive, and nothing restarts one with it.
 - A sweep removes entries only once the store passes 110% of the limit (down
   to 90%), and only when a build stores an entry or on the daemon's six-hour
   timer, which also fires once at start. `gc.lock` allows one sweep at a time
@@ -1622,20 +1637,27 @@ one:
   limit makes the restarted daemon sweep down to 90% of the new size soon after
   it starts, in the background; until it restarts, the old, larger limit trims
   less than the new one will.
-- Tested with real Kache on a private store, in three parts. A daemon at 1 MiB
+- Tested with real Kache on a private store, in four parts. A daemon at 1 MiB
   sweeps once the store passes 110% of it; after the config is changed to 1 GiB
   the same daemon reloads while builds through the shim keep succeeding with the
   same output, and a build through the pre-change shim that then stores another
   entry triggers no sweep. Two compiles are held in flight across the change
-  while new builds keep arriving without a pause: the new builds wait, the
-  daemon stays the old one for as long as either held compile runs (well past
-  Kache's 15-second check), the compile that began under the old size causes the
-  one sweep described above and nothing else sweeps to it, both held builds
-  finish with the right output, and after they end the daemon reloads, reports
-  the new size, serves the queued builds and still has the held builds' entries.
-  The shim's wait is also run on its own against a stand-in `kache`: it holds
-  while the marker is newer than a live daemon's socket and goes ahead when the
-  socket is replaced, the marker is removed or there is no daemon.
+  while new builds keep arriving without a pause, some through a copy of the
+  previous version's shim: the new builds wait, the daemon stays the old one for
+  as long as either held compile runs (well past Kache's 15-second check), the
+  compile that began under the old size causes the one sweep described above and
+  nothing else sweeps to it, both held builds finish with the right output, and
+  after they end the daemon reloads, reports the new size, serves the queued
+  builds and still has the held builds' entries. (Without the forwarding, the
+  previous version's builds went straight on, 32 of them in the time the new
+  ones waited.) With a wait of four seconds and a held compile that outlasts it,
+  builds go on uncached and correct, the daemon stays the old one and nothing
+  sweeps to the old size, then the daemon reloads once the compile ends and the
+  marker goes. The shim's wait is also run on its own against a stand-in
+  `kache`: it holds while the marker is newer than a live daemon's socket, goes
+  ahead when the socket is replaced, the marker is removed or there is no
+  daemon, and runs the compiler directly, leaving the marker, once the marker's
+  time has passed.
 
 Two Oxide invocations that keep disagreeing about the size over one pool (for
 example two `OXIDE_CONFIG` files) take turns rewriting the one config at every
