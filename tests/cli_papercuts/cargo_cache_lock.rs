@@ -178,6 +178,26 @@ fn pre_lease_wait_budget_timeout_fails_with_holder_report_without_leasing() {
     let pool = root.join("pool");
     let cargo_home = root.join("cargo-home");
 
+    // Create the pool and its first slot outside the budgeted command
+    // (oxide#557): pool creation and first-run preparation count against the
+    // admission budget, and on a slow or loaded machine they can consume it
+    // before the pre-lease wait starts, which ends with the generic budget
+    // stop instead of the holder report under test.
+    let warm = private_env(root, &bin, &pool)
+        .current_dir(&app)
+        .env("OXIDE_TASK_SCRATCH_ROOT", root)
+        .env("OXIDE_POOL_CREATE", "1")
+        .arg("check")
+        .output()
+        .unwrap();
+    assert!(
+        warm.status.success(),
+        "{}",
+        String::from_utf8_lossy(&warm.stderr)
+    );
+    assert_eq!(pool_slot_count(root, &bin, &pool, &app), 1);
+    let cargo_before = fs::read_to_string(&log).unwrap();
+
     let (_holder, lock, holder_pid) = hold_package_cache_exclusively(&cargo_home);
 
     let (mut reader, writer) = std::io::pipe().unwrap();
@@ -188,14 +208,21 @@ fn pre_lease_wait_budget_timeout_fails_with_holder_report_without_leasing() {
         0
     );
 
+    // Warm preparation reaches the wait in about 0.5s locally (cold pool:
+    // about 1.7s, against the 2s budget that failed on loaded runners). The
+    // budget below leaves a wide margin over warm preparation, and the poll
+    // for the wait announcement proves the wait began before it expires.
+    let wait_log = root.join("budget-wait.stderr");
     let mut command = private_env(root, &bin, &pool);
     command
         .current_dir(&app)
         .env("OXIDE_TASK_SCRATCH_ROOT", root)
         .env("OXIDE_POOL_CREATE", "1")
-        .args(["check", "--admission-budget", "2s", "--budget-events"])
+        .args(["check", "--admission-budget", "10s", "--budget-events"])
         .arg(fd.to_string())
-        .stdin(Stdio::null());
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(fs::File::create(&wait_log).unwrap()));
     // SAFETY: only fcntl is called in the child and `writer` stays alive until spawn.
     unsafe {
         command.pre_exec(move || {
@@ -205,12 +232,31 @@ fn pre_lease_wait_budget_timeout_fails_with_holder_report_without_leasing() {
             Ok(())
         });
     }
-    let output = command.output().unwrap();
+    let mut child = command.spawn().unwrap();
     drop(command);
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let stderr = fs::read_to_string(&wait_log).unwrap_or_default();
+        if stderr.contains("waiting before leasing a slot") {
+            break;
+        }
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "oxide exited before the pre-lease wait began: {stderr}"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "oxide never announced the pre-lease wait: {stderr}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let output = child.wait_with_output().unwrap();
 
     let mut events = String::new();
     reader.read_to_string(&mut events).unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = fs::read_to_string(&wait_log).unwrap();
     assert_eq!(output.status.code(), Some(124), "{stderr}");
     assert!(stderr.contains(&lock.display().to_string()), "{stderr}");
     assert!(stderr.contains("stayed held exclusively"), "{stderr}");
@@ -235,11 +281,18 @@ fn pre_lease_wait_budget_timeout_fails_with_holder_report_without_leasing() {
     assert_eq!(finished["lease"], "released", "{finished}");
     assert_eq!(finished["exit_code"], 124, "{finished}");
 
-    // No slot was leased and cargo check never ran.
-    assert_eq!(pool_slot_count(root, &bin, &pool, &app), 0);
+    // The budgeted command leased no slot (the warm-up slot is still the
+    // only one) and ran no cargo check beyond the warm-up's.
+    assert_eq!(pool_slot_count(root, &bin, &pool, &app), 1);
     let cargo_calls = fs::read_to_string(&log).unwrap_or_default();
-    assert!(
-        !cargo_calls.lines().any(|line| line.starts_with("check")),
+    let checks = |text: &str| {
+        text.lines()
+            .filter(|line| line.starts_with("check"))
+            .count()
+    };
+    assert_eq!(
+        checks(&cargo_calls),
+        checks(&cargo_before),
         "cargo check should not run after budget timeout: {cargo_calls}"
     );
 }
@@ -469,7 +522,10 @@ fn a_deadline_or_signal_ends_a_wait_that_began_in_the_slot() {
         let mut command = oxide_command(root, &second);
         command.arg("check");
         if budgeted {
-            command.args(["--admission-budget", "6s"]);
+            // The fixture is already warm; 10s leaves preparation and the
+            // probe's start a wide margin (oxide#557). The poll below proves
+            // the wait began before the deadline ends it.
+            command.args(["--admission-budget", "10s"]);
         }
         command.arg("--offline");
         let started = Instant::now();
@@ -480,6 +536,7 @@ fn a_deadline_or_signal_ends_a_wait_that_began_in_the_slot() {
             .spawn()
             .unwrap();
         let expected = if budgeted {
+            wait_for_text(&mut child, &log, "the freshness check is waiting");
             124
         } else {
             wait_for_text(&mut child, &log, "the freshness check is waiting");
