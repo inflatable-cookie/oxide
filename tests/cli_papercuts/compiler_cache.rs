@@ -313,7 +313,7 @@ fn handed(root: &Path, daemon_record: &Path) -> Handed {
 }
 
 #[test]
-fn a_configured_cache_size_reaches_the_config_the_shim_and_the_daemon_alike() {
+fn a_configured_cache_size_reaches_every_daemon_and_shim_through_the_config() {
     let scratch = Scratch::new("cli-papercuts");
     let root = scratch.path();
     fixture(root);
@@ -323,57 +323,55 @@ fn a_configured_cache_size_reaches_the_config_the_shim_and_the_daemon_alike() {
     assert!(!unset.env.contains_key("KACHE_MAX_SIZE"));
     assert!(!unset.daemon.contains_key("KACHE_MAX_SIZE"));
     assert!(!unset.config.contains("local_max_size"), "{}", unset.config);
-    assert!(!unset.shim.contains("KACHE_MAX_SIZE"), "{}", unset.shim);
 
     set_max_size(root, "\"300GiB\"");
     let set = handed(root, &daemon_record);
-    assert_eq!(set.env["KACHE_MAX_SIZE"], "300GiB");
-    assert_eq!(set.daemon["KACHE_MAX_SIZE"], "300GiB");
     assert!(
         set.config.contains("local_max_size = \"300GiB\"\n"),
         "{}",
         set.config
     );
-    // The shim exports it for the compiler and passes it on its own daemon
-    // start, so every path that can start a daemon agrees.
-    assert!(
-        set.shim
-            .contains("KACHE_MAX_SIZE=300GiB; export KACHE_MAX_SIZE"),
-        "{}",
-        set.shim
-    );
-    assert!(set.shim.contains(" KACHE_MAX_SIZE=300GiB "), "{}", set.shim);
-    // A different size is a different private runtime, so a build that still
-    // uses the old size keeps its own daemon, config and shim untouched.
-    assert_ne!(set.env["KACHE_RUNTIME_DIR"], unset.env["KACHE_RUNTIME_DIR"]);
-    assert_ne!(set.env["KACHE_CONFIG"], unset.env["KACHE_CONFIG"]);
+    // Nothing pins the size in an environment: a daemon or build that started
+    // under an earlier value follows the file when it changes. The shim, the
+    // daemon start and the Cargo child all read that one file.
+    assert!(!set.env.contains_key("KACHE_MAX_SIZE"));
+    assert!(!set.daemon.contains_key("KACHE_MAX_SIZE"));
+    assert!(!set.shim.contains("KACHE_MAX_SIZE"), "{}", set.shim);
+    assert_eq!(set.daemon["KACHE_CONFIG"], set.env["KACHE_CONFIG"]);
+    assert_eq!(set.shim, unset.shim, "one shim, with or without a size");
+    // Same private runtime and config path: one daemon per store, and the
+    // config is replaced in place when the size changes.
+    assert_eq!(set.env["KACHE_RUNTIME_DIR"], unset.env["KACHE_RUNTIME_DIR"]);
+    assert_eq!(set.env["KACHE_CONFIG"], unset.env["KACHE_CONFIG"]);
     assert_eq!(set.env["KACHE_CACHE_DIR"], unset.env["KACHE_CACHE_DIR"]);
 
-    // One size has one spelling: exact bytes and a decimal-unit size that is
-    // not whole GiB are passed as exact bytes, and the same bytes share the
-    // runtime however the user wrote them.
+    // One size has one spelling in the config.
     set_max_size(root, "322122547200");
-    let bytes = handed(root, &daemon_record);
-    assert_eq!(bytes.env["KACHE_MAX_SIZE"], "300GiB");
-    assert_eq!(bytes.env["KACHE_RUNTIME_DIR"], set.env["KACHE_RUNTIME_DIR"]);
+    assert!(handed(root, &daemon_record)
+        .config
+        .contains("local_max_size = \"300GiB\"\n"));
     set_max_size(root, "\"300GB\"");
     let decimal = handed(root, &daemon_record);
-    assert_eq!(decimal.env["KACHE_MAX_SIZE"], "300000000000");
-    assert_eq!(decimal.daemon["KACHE_MAX_SIZE"], "300000000000");
-    assert_ne!(
+    assert!(
+        decimal
+            .config
+            .contains("local_max_size = \"300000000000\"\n"),
+        "{}",
+        decimal.config
+    );
+    assert_eq!(
         decimal.env["KACHE_RUNTIME_DIR"],
-        set.env["KACHE_RUNTIME_DIR"]
+        unset.env["KACHE_RUNTIME_DIR"]
     );
 
-    // Removing the setting returns to the original runtime: nothing about an
-    // earlier size lingers in it.
+    // Removing the setting removes the line; nothing of an earlier size lingers.
     fs::remove_file(root.join("config.toml")).unwrap();
     let again = handed(root, &daemon_record);
+    assert!(!again.config.contains("local_max_size"), "{}", again.config);
     assert_eq!(
         again.env["KACHE_RUNTIME_DIR"],
         unset.env["KACHE_RUNTIME_DIR"]
     );
-    assert!(!again.env.contains_key("KACHE_MAX_SIZE"));
 }
 
 #[test]
