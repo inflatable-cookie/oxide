@@ -2448,6 +2448,7 @@ struct LeaseGrants {
     /// The wait for Cargo's package-cache lock, before leasing and in the
     /// freshness probe together.
     cache_wait: CacheWait,
+    metadata_probe: freshness::MetadataProbe,
 }
 
 impl LeaseGrants {
@@ -2461,6 +2462,7 @@ impl LeaseGrants {
             excluded_shared: std::collections::BTreeSet::new(),
             reserved: None,
             cache_wait: CacheWait::new(budget::admission_deadline()),
+            metadata_probe: freshness::MetadataProbe::default(),
         }
     }
 
@@ -2558,6 +2560,7 @@ fn lease_with_gate(
                 &held.prior,
                 request.resolution,
                 &mut grants.cache_wait,
+                &mut grants.metadata_probe,
             )
         });
         // Taken just now, or left on this checkout's record by a command

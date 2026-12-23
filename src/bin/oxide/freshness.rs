@@ -19,6 +19,7 @@
 //! Only a [verified Cargo release](VERIFIED_CARGO) shares a slot; any other
 //! keeps it with one checkout.
 
+mod metadata_inputs;
 mod slot_inputs;
 
 use crate::cache_wait::{CacheWait, Expiry};
@@ -344,6 +345,7 @@ pub fn prepare(
     prior: &Prior,
     request: &Resolution,
     wait: &mut CacheWait,
+    metadata_probe: &mut MetadataProbe,
 ) -> Result<Gate, Refusal> {
     match prior {
         Prior::Unknown => Err(Refusal::Unvouched(
@@ -388,13 +390,11 @@ pub fn prepare(
                 }
             }
             // Refreshing relies on Cargo's rules; an unchanged repeat does not.
-            if cross || !changed.is_empty() {
-                verified_cargo()?;
-            }
             let (packages, refreshed) = if cross {
-                let metadata = cargo_metadata(checkout, request, wait)?;
+                let cargo_version = verified_cargo()?;
+                let metadata = metadata_probe.read(checkout, request, wait, &cargo_version)?;
                 let (count, files) = cross_checkout_files(
-                    &mut git, &current, checkout, build_dir, origin, &changed, &metadata,
+                    &mut git, &current, checkout, build_dir, origin, &changed, metadata,
                 )?;
                 let refreshed = refresh(
                     &current.top,
@@ -404,6 +404,9 @@ pub fn prepare(
                 )?;
                 (count, refreshed)
             } else {
+                if !changed.is_empty() {
+                    verified_cargo()?;
+                }
                 // A changed gitlink is a directory: its path is skipped below,
                 // and an initialized child's own tracked files carry the change.
                 let mut refresh_paths = changed.clone();
@@ -1718,6 +1721,43 @@ fn probe_args(request: &Resolution) -> Vec<OsString> {
     args
 }
 
+/// Successful metadata can outlive a slot refusal, but only inside this
+/// command. Observe inputs before the probe so changes during the call also
+/// invalidate its result on the next attempt.
+#[derive(Default)]
+pub struct MetadataProbe {
+    previous: Option<MetadataRead>,
+}
+
+struct MetadataRead {
+    inputs: Option<metadata_inputs::Inputs>,
+    value: serde_json::Value,
+}
+
+impl MetadataProbe {
+    fn read(
+        &mut self,
+        checkout: &Path,
+        request: &Resolution,
+        wait: &mut CacheWait,
+        cargo_version: &str,
+    ) -> Result<&serde_json::Value, Refusal> {
+        let inputs = metadata_inputs::Inputs::observe(checkout, request, cargo_version);
+        let result = if let Some(previous) = self
+            .previous
+            .take()
+            .filter(|previous| inputs.is_some() && previous.inputs == inputs)
+        {
+            previous
+        } else {
+            let value = cargo_metadata(checkout, request, wait)?;
+            let inputs = inputs.filter(|inputs| inputs.covers(checkout, &value));
+            MetadataRead { inputs, value }
+        };
+        Ok(&self.previous.insert(result).value)
+    }
+}
+
 /// The workspace graph from `cargo metadata`. The call itself has no
 /// effects. When Cargo refuses because the lock file is missing or stale:
 /// - a help request resolves nothing, so the slot is only refused;
@@ -2339,6 +2379,7 @@ mod tests {
             prior,
             request,
             &mut CacheWait::new(None),
+            &mut MetadataProbe::default(),
         )
     }
 
