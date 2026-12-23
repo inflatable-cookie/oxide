@@ -1225,13 +1225,16 @@ mod tests {
         let (_holder, holder_pid) = spawn_exclusive_holder(&path, Duration::from_secs(30));
 
         let mut lines = Vec::new();
+        // Sample and heartbeat well inside the deadline: a slow probe
+        // stretches the cadence, and a repeated line must land before the
+        // deadline ends the wait.
         let outcome = wait_before_lease_with(
             &path,
             &mut CacheWait::new(Some(Instant::now() + Duration::from_millis(2400))),
             Pace {
                 poll: Duration::from_millis(100),
-                sample: Duration::from_secs(1),
-                heartbeat: Duration::from_secs(1),
+                sample: Duration::from_millis(200),
+                heartbeat: Duration::from_millis(200),
             },
             || None,
             |line| lines.push(line),
@@ -1372,6 +1375,39 @@ mod tests {
         LockHolder(child)
     }
 
+    /// Start a process that queues for the lock, holds it once for `hold`
+    /// when its turn comes, then exits. It writes `ready` as its last step
+    /// before the blocking `flock`, so the file's appearance means the
+    /// process is entering the kernel queue, not merely holding the file open.
+    fn queued_once(lock: &Path, ready: &Path, hold: Duration) -> LockHolder {
+        let child = Command::new("python3")
+            .args([
+                "-c",
+                "import fcntl,sys,time\n\
+                 f=open(sys.argv[1],'r+')\n\
+                 open(sys.argv[2],'w').write('x')\n\
+                 fcntl.flock(f, fcntl.LOCK_EX); time.sleep(float(sys.argv[3]))",
+            ])
+            .arg(lock)
+            .arg(ready)
+            .arg(hold.as_secs_f64().to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("fixture queue member");
+        LockHolder(child)
+    }
+
+    /// Wait until a fixture process writes its ready file.
+    fn await_ready(ready: &Path) {
+        let limit = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() {
+            assert!(Instant::now() < limit, "fixture member never queued");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// Wait until `count` processes have the lock file open and one holds it.
     fn await_queue(lock: &Path, count: usize) {
         let limit = Instant::now() + Duration::from_secs(10);
@@ -1426,14 +1462,40 @@ mod tests {
     }
 
     /// Short holders in turn, longer together than the no-progress limit.
+    /// Members queue behind a long starter hold; each writes a ready file as
+    /// its last step before blocking in `flock`, and the starter is ended at
+    /// the wait's first sampled line. Their turns therefore start queued
+    /// ahead of the wait's own turn, and probe/start-up time before the wait
+    /// cannot shorten the measured queue.
     #[test]
     fn a_moving_queue_outlasts_the_no_progress_limit() {
         let (_fixture, path) = lock_file("moving-queue");
-        let _queue: Vec<_> = (0..6).map(|_| queue_holder(&path, 1)).collect();
-        await_queue(&path, 6);
+        let (starter, _pid) = spawn_exclusive_holder(&path, Duration::from_secs(60));
+        let mut starter = Some(starter);
+        let _queue: Vec<_> = (0..5)
+            .map(|i| {
+                let ready = path.with_file_name(format!("member-{i}.ready"));
+                let holder = queued_once(&path, &ready, Duration::from_secs(2));
+                await_ready(&ready);
+                holder
+            })
+            .collect();
         let stalled = Duration::from_secs(4);
         let mut wait = CacheWait::with_limits(None, short_limits(stalled));
-        let outcome = wait_before_lease_with(&path, &mut wait, QUICK, || None, |_| {});
+        let outcome = wait_before_lease_with(
+            &path,
+            &mut wait,
+            QUICK,
+            || None,
+            |_line| {
+                if starter.is_some() {
+                    // The first line follows the wait's first sample: every
+                    // member signalled before its blocking flock, a sample
+                    // cycle ago. Ending the starter lets their turns run.
+                    drop(starter.take());
+                }
+            },
+        );
         assert_eq!(outcome, PreLeaseOutcome::Clear);
         let waited = wait.waited(Instant::now());
         assert!(waited > stalled, "waited only {waited:?}");

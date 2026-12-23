@@ -2141,8 +2141,10 @@ probe is waiting, so it counts the time as waiting, not as the probe's 60 s of w
 Before leasing, Oxide also queues for the lock as Cargo does: a thread blocks in
 `flock` for a shared lock and drops it at once. Checking alone is not enough: a
 waiting Cargo takes a released lock almost at once, so a check sees it free only when
-nobody is queued. Oxide never holds a slot or the admission lock during this
-wait.
+nobody is queued. The shared request is granted only after exclusive waiters
+already queued ahead of it (`flock` grants queued requests in order; checked on
+macOS), so a turn means those ahead have had theirs. Oxide never holds a slot or
+the admission lock during this wait.
 
 If the probe has to wait, its slot depends on the holder:
 
