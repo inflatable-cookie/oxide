@@ -1138,7 +1138,7 @@ Cargo 1.97.1 and 1.100.0 fingerprint local units by relative path and file mtime
 an input whose `path_mtime <= reference_mtime` as fresh, and it embeds the
 checkout path in some dep-info. Without a gate, a slot reused from another
 checkout can keep stale units. The gate runs before Cargo whenever a slot's
-recorded origin differs from the current checkout:
+recorded content needs to be reconciled with the current checkout:
 
 1. After each leased command whose Cargo ran, the slot records its compile
    origin: the canonical checkout path, the `HEAD` tree, the Git blob digest of
@@ -1245,12 +1245,20 @@ resolves outside the checkout refuses.
 A tracked symlink that has become a real directory refuses with
 `<path> is tracked as a symlink but is a directory here`. Submodules are unchanged.
 
-Trust: an origin is trusted only while the slot's use counter still equals the
-value stamped when it was written. A command that dies after Cargo starts, a
-failed snapshot, a crash between re-stamp and state change, or a legacy slot makes
-the slot untrusted. The next lease then releases and evicts it whole and builds
-cold. A checkout without Git content records an affine build, which only that
-checkout reuses.
+An origin is trusted only while the slot's use counter equals the value stamped
+when it was written. A command that dies after Cargo starts, a failed post-build
+snapshot, a crash between re-stamp and state change, or a slot with no origin
+record makes the slot untrusted. The next lease releases and evicts it whole and
+builds cold.
+
+If the initial snapshot of a new slot fails or Cargo is unverified, Oxide warns
+before running Cargo, gives the reason and recovery steps, and records an affine
+build. Unignored generated files under `target` can consume the snapshot budget.
+Only the owning checkout can reuse an affine build, and Cargo's timestamps decide
+freshness there. A warm affine slot with no notice record also warns on first use.
+Oxide remembers the notice for that slot and checkout directory, so it warns
+again if it detects the directory was replaced at the same path. To restore the
+gate, resolve the reported cause, then run `oxide clean --slots` and build again.
 
 Limits: inputs outside Git or ignored by it are not checked, and files a directory
 link reaches are checked only when Git lists them. The summary says so

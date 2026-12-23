@@ -192,6 +192,11 @@ impl CheckoutDirectory {
     }
 }
 
+/// Reuse the receipt's checkout identity in an advisory record.
+pub(crate) fn checkout_directory_evidence(path: &Path) -> impl Serialize {
+    CheckoutDirectory::observe(path)
+}
+
 /// The checkout's owned-output receipt, keyed by canonical checkout.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Receipt {
