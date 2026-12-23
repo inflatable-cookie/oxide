@@ -71,10 +71,6 @@ pub(crate) fn run(args: &[OsString]) -> Result<u8, String> {
         .ok()
         .and_then(|store| store.as_ref())
         .map(|internal| removable::status(internal, mode == StatusMode::Measure));
-    if json {
-        return print_json(&settings.pool, recorded, removable);
-    }
-    print_settings(&settings, &scratch_status);
     let pool = removable
         .as_ref()
         .and_then(|result| result.as_ref().ok())
@@ -82,23 +78,25 @@ pub(crate) fn run(args: &[OsString]) -> Result<u8, String> {
         .filter(|status| status.present)
         .and_then(|status| status.recorded.as_ref().ok())
         .map_or_else(|| settings.pool.clone(), |store| store.payload.clone());
+    let cache = compiler_cache_report(&settings, &pool);
+    if json {
+        return print_json(&settings.pool, recorded, removable, &cache);
+    }
+    print_settings(&settings, &scratch_status);
     let policy = wrapper::Policy::from_env();
     if policy != wrapper::Policy::Keep {
-        match wrapper::kache_candidate(settings.compiler_cache, &pool) {
-            Ok(kache) => match kache.inspect() {
-                Ok(()) => {
-                    println!(
-                        "compiler cache: kache ({}, store {})",
-                        kache.program.display(),
-                        kache.cache.display()
-                    );
-                    println!(
-                        "  store size limit: {}; files shared with slots free nothing when evicted, so disk use can stay above it",
-                        kache.limit_text()
-                    );
-                }
-                Err(reason) => println!("compiler cache: disabled ({reason})"),
-            },
+        match &cache.kache {
+            Ok(kache) => {
+                println!(
+                    "compiler cache: kache ({}, store {})",
+                    kache.program.display(),
+                    kache.cache.display()
+                );
+                println!(
+                    "  store size limit: {}; files shared with slots free nothing when evicted, so disk use can stay above it",
+                    kache.limit_text(&settings.file.path)
+                );
+            }
             Err(reason) => println!("compiler cache: {reason}"),
         }
     }
@@ -130,10 +128,69 @@ pub(crate) fn run(args: &[OsString]) -> Result<u8, String> {
     Ok(0)
 }
 
+/// The compiler cache as `status` shows it, text and JSON alike.
+struct CacheReport {
+    mode: config::CompilerCacheMode,
+    /// The Kache Oxide would use, or why it would not use one. Reads and
+    /// inspects state, creates nothing.
+    kache: Result<wrapper::Kache, String>,
+}
+
+fn compiler_cache_report(settings: &config::Settings, pool: &Path) -> CacheReport {
+    let kache = wrapper::kache_candidate(
+        settings.compiler_cache,
+        settings.compiler_cache_max_size,
+        pool,
+    )
+    .and_then(|kache| match kache.inspect() {
+        Ok(()) => Ok(kache),
+        Err(reason) => Err(format!("disabled ({reason})")),
+    });
+    CacheReport {
+        mode: settings.compiler_cache,
+        kache,
+    }
+}
+
+impl CacheReport {
+    /// The `compiler_cache` object of `status --json`. `limit` is present only
+    /// while Kache is the cache in use: `bytes` is `null` and `source` is
+    /// `"kache-default"` when Oxide sets no size and Kache applies its own.
+    fn json(&self) -> serde_json::Value {
+        use serde_json::json;
+        let mode = match self.mode {
+            config::CompilerCacheMode::Auto => "auto",
+            config::CompilerCacheMode::Off => "off",
+        };
+        match &self.kache {
+            Ok(kache) => {
+                let limit = match kache.limit() {
+                    Some(limit) => json!({
+                        "bytes": limit.bytes(),
+                        "source": match limit.source() {
+                            wrapper::LimitSource::Config => "config",
+                            wrapper::LimitSource::Barge => "barge",
+                        },
+                    }),
+                    None => json!({"bytes": null, "source": "kache-default"}),
+                };
+                json!({
+                    "mode": mode,
+                    "state": "kache",
+                    "store": kache.cache.to_string_lossy(),
+                    "limit": limit,
+                })
+            }
+            Err(reason) => json!({"mode": mode, "state": reason, "store": null, "limit": null}),
+        }
+    }
+}
+
 fn print_json(
     internal_path: &Path,
     internal: Result<Option<Store>, String>,
     removable: Option<Result<Option<removable::RemovableStatus>, String>>,
+    cache: &CacheReport,
 ) -> Result<u8, String> {
     use serde_json::json;
 
@@ -154,6 +211,7 @@ fn print_json(
         "schema": "oxide.status/1",
         "internal": internal,
         "removable": removable,
+        "compiler_cache": cache.json(),
     });
     let text = serde_json::to_string_pretty(&document).map_err(|error| error.to_string())?;
     println!("{text}");

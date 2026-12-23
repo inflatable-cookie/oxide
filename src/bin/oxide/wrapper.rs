@@ -78,13 +78,72 @@ pub struct Kache {
     config: PathBuf,
     socket: PathBuf,
     shim: PathBuf,
-    max_size: Option<&'static str>,
+    max_size: Option<StoreLimit>,
 }
 
+/// Where a store limit Oxide passes to Kache comes from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LimitSource {
+    /// `[compiler_cache] max_size` in the user config.
+    Config,
+    /// The fixed limit of a Barge in-slot run.
+    Barge,
+}
+
+/// The size limit Oxide gives Kache for one store (`KACHE_MAX_SIZE` and
+/// `[cache] local_max_size` in the private config).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StoreLimit {
+    bytes: u64,
+    source: LimitSource,
+}
+
+const GIB: u64 = 1 << 30;
+const BARGE_KACHE_MAX_BYTES: u64 = 12 * GIB;
+/// What the Barge limit renders as; kept for tests that compare the text.
+#[cfg(test)]
 const BARGE_KACHE_MAX_SIZE: &str = "12GiB";
 /// What Kache limits its store to when Oxide passes no size (`KACHE_MAX_SIZE`
 /// unset): Kache's own default, not an Oxide setting.
 const KACHE_DEFAULT_LIMIT: &str = "Kache's default of 5% of the volume holding the store, between 5 GiB and 100 GiB (Oxide sets no size)";
+
+impl StoreLimit {
+    /// The user's `[compiler_cache] max_size`.
+    pub fn from_config(bytes: u64) -> Self {
+        Self {
+            bytes,
+            source: LimitSource::Config,
+        }
+    }
+
+    /// The fixed limit of a Barge in-slot run, whatever the user config says.
+    fn barge() -> Self {
+        Self {
+            bytes: BARGE_KACHE_MAX_BYTES,
+            source: LimitSource::Barge,
+        }
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    pub fn source(&self) -> LimitSource {
+        self.source
+    }
+
+    /// The one text Kache, the private config, the shim and the runtime key
+    /// all see: whole GiB as `<n>GiB`, anything else as exact bytes. Both
+    /// spellings are exact binary sizes Kache parses without rounding, and one
+    /// size never has two spellings, so equal limits share one runtime.
+    fn arg(&self) -> String {
+        if self.bytes.is_multiple_of(GIB) {
+            format!("{}GiB", self.bytes / GIB)
+        } else {
+            self.bytes.to_string()
+        }
+    }
+}
 /// Keep Unix-domain socket paths below the supported 100-byte limit.
 const KACHE_SOCKET_PATH_LIMIT: usize = 100;
 const SOCKET_NAME: &str = "k.sock";
@@ -174,6 +233,7 @@ fn daemon_inherited_env(name: &str) -> Option<OsString> {
 /// Select a candidate without writing anything. Status uses this too.
 pub fn kache_candidate(
     mode: crate::config::CompilerCacheMode,
+    max_size: Option<u64>,
     pool: &Path,
 ) -> Result<Kache, String> {
     if mode == crate::config::CompilerCacheMode::Off {
@@ -188,7 +248,8 @@ pub fn kache_candidate(
     let parent = pool.parent().ok_or("disabled (pool has no parent)")?;
     let cache = parent.join("oxide-kache-cache-v1");
     let root = kache_runtime_root()?;
-    let candidate = candidate_for(kache_program()?, cache, None, &root)?;
+    let limit = max_size.map(StoreLimit::from_config);
+    let candidate = candidate_for(kache_program()?, cache, limit, &root)?;
     candidate.check_inherited()?;
     Ok(candidate)
 }
@@ -217,7 +278,7 @@ pub fn kache_barge_candidate(mode: crate::config::CompilerCacheMode) -> Result<K
         .map_err(|error| format!("disabled (cannot resolve BARGE_SHARED_CACHE_DIR: {error})"))?;
     let program = kache_program()?;
     let store = shared.join("kache");
-    let max_size = Some(BARGE_KACHE_MAX_SIZE);
+    let max_size = Some(StoreLimit::barge());
     let scratch = std::env::var_os("BARGE_SCRATCH_DIR");
     let candidate = match run_runtime_dir(cfg!(target_os = "linux"), scratch.as_deref()) {
         Some(runtime) => candidate_at(program, store, max_size, runtime),
@@ -293,13 +354,13 @@ const SHIM_VERSION: &str = "6";
 fn candidate_for(
     program: PathBuf,
     cache: PathBuf,
-    max_size: Option<&'static str>,
+    max_size: Option<StoreLimit>,
     root: &RuntimeRoot,
 ) -> Result<Kache, String> {
     let runtime = root.path.join(runtime_dir_name(
         crate::process::effective_uid(),
         &cache,
-        max_size,
+        max_size.as_ref().map(StoreLimit::arg).as_deref(),
     ));
     let candidate = candidate_at(program, cache, max_size, runtime);
     if (!candidate.runtime.is_absolute() && !root.relative) || !socket_path_fits(&candidate.socket)
@@ -317,7 +378,7 @@ fn socket_path_fits(socket: &Path) -> bool {
 fn candidate_at(
     program: PathBuf,
     cache: PathBuf,
-    max_size: Option<&'static str>,
+    max_size: Option<StoreLimit>,
     runtime: PathBuf,
 ) -> Kache {
     use std::os::unix::ffi::OsStrExt;
@@ -438,12 +499,24 @@ fn check_host_config(path: &Path) -> Result<(), String> {
 }
 
 impl Kache {
+    /// The limit Oxide passes, or `None` when Kache applies its own default.
+    pub fn limit(&self) -> Option<&StoreLimit> {
+        self.max_size.as_ref()
+    }
+
     /// The store's size limit and where it comes from, for `status`. Reads
     /// no store, runs no `kache` command and scans nothing.
-    pub fn limit_text(&self) -> String {
-        self.max_size.map_or_else(
+    pub fn limit_text(&self, config: &Path) -> String {
+        self.max_size.as_ref().map_or_else(
             || KACHE_DEFAULT_LIMIT.to_owned(),
-            |size| format!("{size} (set by Oxide)"),
+            |limit| match limit.source {
+                LimitSource::Config => format!(
+                    "{} (from [compiler_cache] max_size in {})",
+                    limit.arg(),
+                    config.display()
+                ),
+                LimitSource::Barge => format!("{} (fixed for Barge runs)", limit.arg()),
+            },
         )
     }
 
@@ -454,7 +527,8 @@ impl Kache {
         };
         let max_size = self
             .max_size
-            .map_or_default(|size| format!("local_max_size = {size:?}\n"));
+            .as_ref()
+            .map_or_default(|limit| format!("local_max_size = {:?}\n", limit.arg()));
         Ok(format!("[cache]\nlocal_store = {}\n{max_size}runtime_dir = {}\nlocal_only = true\nignore_env = false\ndaemon_idle_timeout_secs = {DAEMON_IDLE_TIMEOUT_SECS}\nauto_clean_orphaned_targets = false\nauto_share_target_files = false\nauto_clean_unused_units_days = 0\nauto_clean_outdated_units = false\nauto_clean_idle_targets_days = 0\nauto_recover_targets = false\nseed_new_targets = false\n", path(&self.cache)?, path(&self.runtime)?))
     }
 
@@ -467,8 +541,12 @@ impl Kache {
         for name in MUTATORS {
             let _ = writeln!(script, "{name}=0; export {name}");
         }
-        if let Some(max_size) = self.max_size {
-            let _ = writeln!(script, "KACHE_MAX_SIZE={max_size}; export KACHE_MAX_SIZE");
+        if let Some(limit) = &self.max_size {
+            let _ = writeln!(
+                script,
+                "KACHE_MAX_SIZE={}; export KACHE_MAX_SIZE",
+                limit.arg()
+            );
         }
         // oxide#531: ensure the shared daemon is running with the
         // runtime-owned temp directory before every compiler invocation.
@@ -511,8 +589,8 @@ impl Kache {
         for name in MUTATORS {
             let _ = write!(daemon_args, " {name}=0");
         }
-        if let Some(max_size) = self.max_size {
-            let _ = write!(daemon_args, " KACHE_MAX_SIZE={max_size}");
+        if let Some(limit) = &self.max_size {
+            let _ = write!(daemon_args, " KACHE_MAX_SIZE={}", limit.arg());
         }
         let _ = writeln!(
             script,
@@ -601,8 +679,12 @@ impl Kache {
         for name in MUTATORS {
             expected.push((name, OsStr::new("0")));
         }
-        if let Some(size) = self.max_size {
-            expected.push(("KACHE_MAX_SIZE", OsStr::new(size)));
+        let size = self
+            .max_size
+            .as_ref()
+            .map(|limit| OsString::from(limit.arg()));
+        if let Some(size) = &size {
+            expected.push(("KACHE_MAX_SIZE", size.as_os_str()));
         }
         if inherited.len() != expected.len()
             || expected
@@ -668,8 +750,8 @@ impl Kache {
         for name in MUTATORS {
             command.env(name, "0");
         }
-        if let Some(max_size) = self.max_size {
-            command.env("KACHE_MAX_SIZE", max_size);
+        if let Some(limit) = &self.max_size {
+            command.env("KACHE_MAX_SIZE", limit.arg());
         }
         command
     }
@@ -813,8 +895,8 @@ impl Kache {
         for name in MUTATORS {
             command.env(name, "0");
         }
-        if let Some(max_size) = self.max_size {
-            command.env("KACHE_MAX_SIZE", max_size);
+        if let Some(limit) = &self.max_size {
+            command.env("KACHE_MAX_SIZE", limit.arg());
         }
     }
 }
@@ -1620,7 +1702,7 @@ mod tests {
         let other = candidate(Path::new("/builds/oxide/other-kache-cache-v1"), None);
         assert_ne!(one.runtime, other.runtime);
         assert_ne!(one.socket, other.socket);
-        let barge = candidate(store, Some(BARGE_KACHE_MAX_SIZE));
+        let barge = candidate(store, Some(StoreLimit::barge()));
         assert_ne!(one.runtime, barge.runtime);
         assert_eq!(
             one.runtime.file_name(),
@@ -1762,7 +1844,7 @@ mod tests {
         );
 
         let mut capped = candidate;
-        capped.max_size = Some(BARGE_KACHE_MAX_SIZE);
+        capped.max_size = Some(StoreLimit::barge());
         let capped_envs: std::collections::BTreeMap<OsString, Option<OsString>> = capped
             .daemon_start_command()
             .get_envs()
@@ -1923,7 +2005,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let root = Fixture::new("daemon-env");
         let mut candidate = kache_fixture(root.path());
-        candidate.max_size = Some(BARGE_KACHE_MAX_SIZE);
+        candidate.max_size = Some(StoreLimit::barge());
         candidate.prepare().expect("prepare");
         let marker_name = "OXIDE_TEST_DAEMON_MARKER";
         let secret_name = "OXIDE_TEST_FAKE_SECRET";
@@ -2029,7 +2111,7 @@ mod tests {
         if std::env::var_os(CHILD).is_some() {
             let root = PathBuf::from(std::env::var_os(ROOT).expect("child root"));
             let mut candidate = kache_fixture(&root);
-            candidate.max_size = Some(BARGE_KACHE_MAX_SIZE);
+            candidate.max_size = Some(StoreLimit::barge());
             candidate.prepare().expect("prepare");
             let shared = PathBuf::from(
                 std::env::var_os("BARGE_SHARED_CACHE_DIR").expect("shared cache dir"),
@@ -2824,16 +2906,48 @@ mod tests {
         fn start(program: &Path, store: &Path, scratch: PathBuf) -> Option<Self> {
             owner_only_dir(&scratch, 0o700);
             let runtime = run_runtime_dir(true, Some(scratch.as_os_str()))?;
+            Some(Self::launch(
+                program,
+                store,
+                scratch,
+                StoreLimit::barge(),
+                runtime,
+            ))
+        }
+
+        /// A private Kache with `limit` over `store`, its daemon running.
+        fn launch(
+            program: &Path,
+            store: &Path,
+            scratch: PathBuf,
+            limit: StoreLimit,
+            runtime: PathBuf,
+        ) -> Self {
             let kache = candidate_at(
                 program.to_path_buf(),
                 store.to_path_buf(),
-                Some(BARGE_KACHE_MAX_SIZE),
+                Some(limit),
                 runtime,
             );
             let run = Self { kache, scratch };
             run.kache.prepare().expect("prepare");
             run.kache.ensure_daemon().expect("daemon starts");
-            Some(run)
+            run
+        }
+
+        /// The store limit `kache stats` reports for this run's daemon.
+        fn reported_limit(&self) -> u64 {
+            let mut stats = Command::new(&self.kache.program);
+            self.kache.apply(&mut stats);
+            let output = stats
+                .args(["stats", "--json"])
+                .output()
+                .expect("kache stats");
+            let stats: serde_json::Value =
+                serde_json::from_slice(&output.stdout).expect("stats JSON");
+            stats["disk"]["store_limit_bytes"]
+                .as_u64()
+                .expect("store limit in stats")
         }
 
         fn daemon_pid(&self) -> i32 {
@@ -2961,6 +3075,199 @@ mod tests {
         assert!(!crashed.signal_daemon(0));
         assert_eq!(crashed.compile(&rustc, &one, "a"), built);
         assert!(crashed.signal_daemon(0), "its daemon restarted");
+    }
+
+    #[test]
+    fn a_changed_size_selects_another_runtime_and_equal_sizes_share_one() {
+        let root = machine_runtime_root();
+        let store = Path::new("/builds/oxide/oxide-kache-cache-v1");
+        let runtime = |bytes: Option<u64>| {
+            candidate_for(
+                PathBuf::from("/opt/kache"),
+                store.to_path_buf(),
+                bytes.map(StoreLimit::from_config),
+                &root,
+            )
+            .expect("candidate")
+            .runtime
+        };
+        let unset = runtime(None);
+        let big = runtime(Some(300 * GIB));
+        assert_ne!(unset, big, "setting a size leaves the old runtime alone");
+        assert_ne!(runtime(Some(200 * GIB)), big);
+        assert_ne!(runtime(Some(300_000_000_000)), big);
+        assert_eq!(runtime(Some(300 * GIB)), big, "one size, one runtime");
+        assert_eq!(runtime(None), unset, "removing it returns to the old one");
+    }
+
+    #[test]
+    fn a_limit_renders_as_one_exact_text() {
+        for (bytes, text) in [
+            (5 * GIB, "5GiB"),
+            (300 * GIB, "300GiB"),
+            (16 << 40, "16384GiB"),
+            (300_000_000_000, "300000000000"),
+            (5 * GIB + 1, "5368709121"),
+        ] {
+            assert_eq!(StoreLimit::from_config(bytes).arg(), text);
+        }
+        assert_eq!(StoreLimit::barge().arg(), BARGE_KACHE_MAX_SIZE);
+    }
+
+    #[test]
+    fn a_configured_limit_reaches_every_path_that_starts_or_uses_kache() {
+        let root = Fixture::new("limit-paths");
+        let mut candidate = kache_fixture(root.path());
+        candidate.max_size = Some(StoreLimit::from_config(300 * GIB));
+        candidate.prepare().expect("prepare");
+        let config = std::fs::read_to_string(&candidate.config).expect("config");
+        assert!(config.contains("local_max_size = \"300GiB\"\n"), "{config}");
+        let shim = std::fs::read_to_string(&candidate.shim).expect("shim");
+        assert!(shim.contains("KACHE_MAX_SIZE=300GiB; export KACHE_MAX_SIZE"));
+        assert!(shim.contains(" KACHE_MAX_SIZE=300GiB "));
+        let env_of = |command: &Command| {
+            command
+                .get_envs()
+                .find(|(name, _)| *name == OsStr::new("KACHE_MAX_SIZE"))
+                .and_then(|(_, value)| value.map(OsStr::to_os_string))
+        };
+        assert_eq!(
+            env_of(&candidate.daemon_start_command()),
+            Some("300GiB".into())
+        );
+        let mut child = Command::new("true");
+        candidate.apply(&mut child);
+        assert_eq!(env_of(&child), Some("300GiB".into()));
+        // Without a limit Oxide passes none, so Kache applies its own.
+        let unset = kache_fixture(root.path());
+        let mut child = Command::new("true");
+        unset.apply(&mut child);
+        assert_eq!(env_of(&child), None);
+        assert!(!unset
+            .config_text()
+            .expect("text")
+            .contains("local_max_size"));
+        // `status` says where each limit comes from.
+        let file = Path::new("/cfg/config.toml");
+        assert_eq!(
+            candidate.limit_text(file),
+            "300GiB (from [compiler_cache] max_size in /cfg/config.toml)"
+        );
+        assert!(unset.limit_text(file).starts_with("Kache's default of 5%"));
+        let mut barge = kache_fixture(root.path());
+        barge.max_size = Some(StoreLimit::barge());
+        assert_eq!(barge.limit_text(file), "12GiB (fixed for Barge runs)");
+    }
+
+    /// The change-over the contract describes: a new size starts a second
+    /// daemon over the same store while the first keeps running. Uses a
+    /// private store; nothing here touches a live one.
+    #[test]
+    fn real_kache_a_changed_size_runs_beside_the_old_daemon_over_one_store() {
+        let Some(program) = executable_on_path("kache") else {
+            eprintln!("skipping real Kache test: kache not on PATH");
+            return;
+        };
+        let rustc = executable_on_path("rustc").expect("rustc on PATH");
+        let root = Fixture(short_fixture("l"));
+        let store = root.path().join("c");
+        // About 0.6 MB of static data per crate, so the store passes the
+        // small limit's trigger (110%) and stays far below the large one.
+        let source = |name: &str, fill: u8| {
+            let path = root.path().join(name);
+            std::fs::write(
+                &path,
+                format!("pub static DATA: [u8; 600000] = [{fill}; 600000];\n"),
+            )
+            .expect("source");
+            path
+        };
+        let one = source("one.rs", 1);
+        let two = source("two.rs", 2);
+        let old_limit = 1 << 20;
+        let new_limit = GIB;
+        let launch = |name: &str, limit: u64| {
+            let scratch = root.path().join(name);
+            owner_only_dir(&scratch, 0o700);
+            let runtime = scratch.join("k");
+            if runtime.join(SOCKET_NAME).as_os_str().len() >= KACHE_SOCKET_PATH_LIMIT {
+                return None;
+            }
+            Some(Run::launch(
+                &program,
+                &store,
+                scratch,
+                StoreLimit::from_config(limit),
+                runtime,
+            ))
+        };
+        let (Some(old), Some(new)) = (launch("o", old_limit), launch("n", new_limit)) else {
+            eprintln!("skipping real Kache test: socket path too long");
+            return;
+        };
+
+        // Two daemons, one store, each with its own limit.
+        assert_ne!(old.daemon_pid(), new.daemon_pid());
+        assert_eq!(old.reported_limit(), old_limit);
+        assert_eq!(new.reported_limit(), new_limit);
+
+        // The store is reused, not rebuilt: what the old daemon's builds
+        // stored, the new one restores, and the other way round, with the
+        // same output either way.
+        let built = old.compile(&rustc, &one, "a");
+        assert_eq!(new.compile(&rustc, &one, "a"), built);
+        assert_eq!(new.local_hits(), 1, "restored from the old daemon's entry");
+        let other = new.compile(&rustc, &two, "b");
+        assert_ne!(other, built);
+        assert_eq!(old.compile(&rustc, &two, "b"), other);
+        assert_eq!(old.local_hits(), 1, "restored from the new daemon's entry");
+
+        // Starting the new daemon did not disturb the old one.
+        let survivor = old.daemon_pid();
+        assert!(old.signal_daemon(0), "the old daemon is alive");
+        assert_eq!(old.compile(&rustc, &one, "c"), built);
+        assert_eq!(old.daemon_pid(), survivor, "and was not restarted");
+
+        // The store is now over the old limit's trigger and far below the
+        // new one. A superseded daemon does not trim on its own: only its
+        // builds storing entries ask it to. Builds through the new daemon
+        // never do. `auto-gc-backoff.json` is what an automatic sweep that
+        // could not finish leaves behind (Kache 2.5.0), so its absence shows
+        // no sweep ran; the check stamp is cleared so a check is due.
+        let marker = store.join("auto-gc-backoff.json");
+        let stamp = store.join("auto-gc-check.stamp");
+        // Storing the first crate through the old daemon already asked it to
+        // sweep; start the observation from a clean slate.
+        std::thread::sleep(Duration::from_secs(1));
+        let _ = std::fs::remove_file(&marker);
+        let _ = std::fs::remove_file(&stamp);
+        new.compile(&rustc, &source("three.rs", 3), "d");
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(
+            !marker.exists(),
+            "builds through the new daemon never trim to the old limit"
+        );
+
+        // The control: a build still running on the old daemon does ask it
+        // to sweep, to the old limit. This is the window the contract bounds
+        // (builds started before the change, then 30 minutes idle).
+        let _ = std::fs::remove_file(&stamp);
+        let _ = old.compile(&rustc, &source("four.rs", 4), "e");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !marker.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "a superseded daemon sweeps for its own builds"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        // Ending the old daemon leaves the new one serving the same store.
+        let new_pid = new.daemon_pid();
+        drop(old);
+        assert!(new.signal_daemon(0));
+        assert_eq!(new.compile(&rustc, &one, "f"), built);
+        assert_eq!(new.daemon_pid(), new_pid);
     }
 
     #[test]

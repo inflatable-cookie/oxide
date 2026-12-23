@@ -23,6 +23,7 @@ max_active = 3          # integer from 1 to 32
 
 [compiler_cache]
 mode = "auto"           # or "off"
+max_size = "300GiB"     # optional: size limit of the compiler cache store, 5 GiB to 16 TiB
 
 [outputs]
 idle_ttl_days = 7       # positive whole days since last use
@@ -68,7 +69,17 @@ Commands beyond the limit wait in first-in, first-out order. `oxide status` list
 
 In `auto` mode, Oxide uses Kache on `PATH` for leased Cargo commands when it can establish an isolated store and daemon. Set `[compiler_cache] mode = "off"` or `OXIDE_COMPILER_CACHE=off` to disable it. `OXIDE_COMPILER_CACHE=auto` overrides the file. [Barge in-slot commands](knowledge/contracts/workflow.md#barge-in-slot-execution) also use isolated Kache when `kache` is on `PATH` and `BARGE_SHARED_CACHE_DIR` names an existing directory; inherited wrapper or Kache settings can disable setup.
 
-For local leases, Oxide keeps its private Kache store beside the selected pool's payload, on the same volume, and uses a private runtime and local-only config. An owner-only wrapper restores the isolated settings after Cargo applies its configuration and disables Kache target-directory maintenance. Existing Kache settings are not imported. If a Kache config, host config, socket, runtime or store environment variable is set, a host config exists, or private setup cannot be verified, Oxide bypasses Kache and reports why. `oxide status` shows the cache decision and the store's size limit. Oxide sets no size for this store, so Kache's default applies: 5% of the volume, between 5 GiB and 100 GiB. Disk use can stay above it, because a file shared with a slot frees nothing when Kache evicts it. Status states the limit without scanning the store. `OXIDE_ALLOW_RUSTC_WRAPPER=1` instead keeps the inherited wrapper as an unqualified opt-in.
+For local leases, Oxide keeps its private Kache store beside the selected pool's payload, on the same volume, and uses a private runtime and local-only config. An owner-only wrapper restores the isolated settings after Cargo applies its configuration and disables Kache target-directory maintenance. Existing Kache settings are not imported. If a Kache config, host config, socket, runtime or store environment variable is set, a host config exists, or private setup cannot be verified, Oxide bypasses Kache and reports why. `oxide status` shows the cache decision and the store's size limit, and `oxide status --json` has the same facts under `compiler_cache`. Status states the limit without scanning the store.
+
+### Compiler cache size limit
+
+With no `max_size`, Oxide sets no size for the store and Kache's default applies: 5% of the volume, between 5 GiB and 100 GiB. Set `[compiler_cache] max_size` to choose another limit. It takes whole bytes or whole decimal or binary units, from 5 GiB to 16 TiB; zero, an unreadable value or one outside that range makes Oxide refuse to run and name the line. The existing store is reused. Barge in-slot runs keep their own fixed 12 GiB limit.
+
+- The limit is separate from `[pool] budget`. Neither counts the other, and the [host reserve](#size-budget) (no pool below 20 GiB free, running builds stopped at 22 GiB) still applies to the whole volume. Choose a limit the volume can hold beside the pool.
+- Disk use can stay above the limit, because a file shared with a slot frees nothing when Kache evicts it.
+- Changing the value starts a second Kache daemon beside the old one, over the same store. The old daemon exits after 30 minutes idle. Until then, builds that started before the change can still trim the store to the old limit, so change it while no build is running. Lowering the limit makes the new daemon trim the store down in the background soon after it starts. The [contract](knowledge/contracts/workflow.md#compiler-cache-size-limit) has the details.
+- A larger store makes Kache's index and clean-ups bigger and slower. Kache documents no maximum size.
+- **Rolling back:** an Oxide version without this setting refuses to run while the key is in the file (`unknown field`). Remove the line first. `OXIDE_ALLOW_RUSTC_WRAPPER=1` instead keeps the inherited wrapper as an unqualified opt-in.
 
 ## Environment variables
 

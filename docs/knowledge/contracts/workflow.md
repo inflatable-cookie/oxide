@@ -1520,6 +1520,99 @@ Otherwise Oxide sets `RUSTC_WRAPPER=""`, bypassing inherited wrappers such as sc
 
 When the Kache daemon drops a compiler execution response (its client reports `incomplete compiler execution response` and the unit fails), the build fails the way the two exit-101 cases in oxide#494 did: a retry with no change usually passes. Oxide does not retry automatically. When a leased child exits non-zero and its compiler output carried that message, Oxide prints one line after the post-build summary saying the compiler cache daemon dropped a response, that retrying usually passes, and that `OXIDE_COMPILER_CACHE=off` bypasses Kache for one run.
 
+### Compiler cache size limit
+
+`[compiler_cache] max_size` in the user config sets the size limit of the local
+Kache store. It is a config-file setting only; there is no environment variable.
+
+- **Value.** Whole bytes, or a whole number of decimal or binary units, from
+  5 GiB (Kache's own default floor) to 16 TiB. Zero, a value Oxide cannot parse
+  and a value outside the range refuse every command that reads the config,
+  naming the file and `[compiler_cache] max_size`. Oxide checks nothing about
+  the volume.
+- **Unset.** Oxide passes no size, so Kache applies its default (5% of the
+  volume holding the store, between 5 GiB and 100 GiB), the runtime key is the
+  one it has always been, and the existing daemon is reused. Status says so.
+- **Set.** Oxide passes one text, `<n>GiB` for whole GiB or exact bytes
+  otherwise, as `KACHE_MAX_SIZE` to the Cargo child, the compiler shim, and both
+  `kache daemon start` paths, and as `[cache] local_max_size` in the private
+  config. Equal sizes have one spelling, so they share one runtime however the
+  user wrote them. The existing store is reused: the setting changes no store
+  path, marker or layout.
+- **Barge in-slot runs** keep their fixed `12GiB` limit over their own store and
+  never read this setting.
+- **Ambient settings.** An inherited `KACHE_MAX_SIZE`, like any other `KACHE_*`
+  variable outside the verified Oxide-managed environment, still makes Oxide
+  bypass Kache and say why.
+- **Status.** `oxide status` names the limit and its source: the value and the
+  config file it came from, or Kache's default when Oxide sets none.
+  `oxide status --json` keeps `schema`, `internal` and `removable` as they were
+  and adds `compiler_cache`: `mode` (`auto` or `off`), `state` (`kache`, or why
+  the cache is not in use), `store` and `limit`. `limit` is `null` unless Kache
+  is in use; otherwise `{"bytes": <n>, "source": "config"}` or
+  `{"bytes": null, "source": "kache-default"}`.
+- **Relation to the pool and the host reserve.** The limit bounds Kache's
+  registered store bytes only. It is not part of `[pool] budget`, which governs
+  slots, and neither limit counts the other. Files the store shares with a slot
+  free nothing when evicted, so disk use can stay above the limit. The host
+  reserve still applies to the volume as a whole: no pool is created below
+  20 GiB free and a running build is stopped at 22 GiB free, whatever the cache
+  limit. Kache's own free-space recovery (below 10 GiB free) sits under that
+  reserve. Oxide does not add the limit, the pool budget and the reserve up, so
+  choose a limit the volume can hold beside both.
+- **Rollback.** An Oxide without this setting refuses every command that reads
+  the config when the key is present: it reports `invalid config`, `unknown
+  field` and the name `max_size`, and `--version` and `--help` still work
+  (observed with 0.9.11). Remove the line, or point `OXIDE_CONFIG` at another
+  file, before rolling back.
+
+**Changing the size.** The size is part of the runtime key, so a new value
+starts a second daemon over the same store, and the previous daemon, config,
+shim and socket are left untouched for builds still using them. Kache supports
+several daemons on one store; Oxide's tests run two with different limits, one
+store and the same compiler output (Kache 2.5.0). What the old daemon does is
+bounded, from Kache's source and a real two-daemon run:
+
+- A daemon applies the limit it started with. A daemon sweeps the store (to 90%
+  of its limit, once the store passes 110%) only when a build running against
+  it stores an entry, or on its six-hour timer, which also fires once when it
+  starts. Between those events it trims nothing, and builds through the new
+  daemon send it nothing.
+- So after the change, the old limit can trim the store only through builds that
+  started before the change and are still running, plus the six-hour timer,
+  until the old daemon has been idle for 30 minutes
+  (`daemon_idle_timeout_secs`), when it exits. It never restarts without a
+  build of the old size. That window equals what the old limit does today.
+- One sweep runs at a time per store (`gc.lock`), and a sweep rechecks recent
+  use before it removes an entry, so a build either keeps the entry it is
+  restoring or misses and recompiles. Its output is the same whichever daemon
+  serves it.
+- Raising the limit only ever shrinks what the old daemon may keep, and only
+  for that bounded time. Lowering it makes the new daemon sweep down to 90% of
+  the new limit soon after it starts, in the background.
+- Oxide stops no daemon at a change-over. Stopping one gives its running
+  requests 12 seconds to finish, which could cut a compile short, and an old
+  shim restarts it before its next compile, so it would not end the window. To
+  avoid the window, change the setting while no build is running.
+- Two Oxide invocations that keep disagreeing about the size (for example two
+  `OXIDE_CONFIG` files over one pool) keep two daemons alive, and each
+  trims the shared store to its own limit when its builds store entries, so the
+  smaller wins. Keep one value per pool.
+
+**Large stores.** Kache's documentation states no maximum store size and no
+timings. What it documents is the daemon's index upkeep: it checks the index
+60 seconds after starting and then every 5 minutes, and compacts it with a
+`VACUUM` only when its free pages reach 64 MiB and a quarter of the file; that
+runs on a quiet machine only while the live index is at most 8 GiB (1 GiB at
+shutdown or on a machine that is never quiet) and needs free disk of about
+twice the live index. A live index above 8 GiB is never compacted
+automatically; Kache says to run `kache doctor --repair` with no build running.
+Oxide has one timing from the live default store on 2026-12-23, which held
+about 150 GB against its 100 GiB limit with a 10.8 GB index: the last clean-up
+took 24 s. A 300 GiB store may hold about three times as many entries as a full
+100 GiB one; that is an inference, not a measurement. No load test was run on
+the live store.
+
 ### Apple launcher SDK variables (macOS)
 
 On macOS, Apple's `xcode-select` stub launchers (such as `/usr/bin/python3` and `/usr/bin/git`) inject a four-variable signature into child processes whenever `SDKROOT` was unset or empty:
@@ -1622,6 +1715,7 @@ slot scratch. An inherited temp directory continues to be used as-is.
 
   [compiler_cache]
   mode = "auto"
+  max_size = "300GiB"    # optional; 5 GiB to 16 TiB; unset leaves Kache's default
   ```
 
 - **Environment:** `OXIDE_POOL` selects the pool path. `OXIDE_POOL_CREATE=1`
@@ -2259,10 +2353,12 @@ input, so the expected cross-slot hit remains unverified.
   budget is labelled as the internal pool's; a selected removable pool shows
   the admission cap recorded at registration, and the internal pool as the
   fallback shows the budget. When the compiler cache is active it also shows
-  the Kache store's size limit and its source: `12GiB` set by Oxide for a
-  Barge in-slot store, otherwise Kache's default (5% of the volume, between
-  5 GiB and 100 GiB), because Oxide passes no size to its local store. That
+  the Kache store's size limit and its source: `[compiler_cache] max_size` from
+  the config file when set (see [compiler cache size
+  limit](#compiler-cache-size-limit)), `12GiB` for a Barge in-slot store,
+  otherwise Kache's default (5% of the volume, between 5 GiB and 100 GiB). That
   line reads no store, runs no `kache` command and scans nothing.
+  `status --json` adds a `compiler_cache` object with the same facts.
 - `oxide status --measure` runs the bounded walks (the whole payload, each slot,
   the checkout's stray-output scan and the Cargo home) under one 60-second budget.
   It still writes nothing. A pending deletion makes coverage unknown.
