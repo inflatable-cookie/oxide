@@ -3443,6 +3443,203 @@ mod tests {
         assert_eq!(run.compile(&rustc, &one, "c"), built, "still restored");
     }
 
+    /// A compiler stand-in that, for the compile itself (not Kache's
+    /// dependency-info prepass), announces itself and then waits for
+    /// `release`, for a minute at most, before running `rustc`: a build held
+    /// in flight for as long as the test wants.
+    fn held_compiler(dir: &Path, name: &str, rustc: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        // Kache takes a program named `rustc` for the compiler.
+        let own = dir.join(name);
+        std::fs::create_dir(&own).expect("held compiler directory");
+        let started = own.join("started");
+        let release = own.join("release");
+        let script = own.join("rustc");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *--emit=dep-info,metadata,link*)\n  : > '{}'\n  \
+                 n=0\n  while [ ! -e '{}' ] && [ $n -lt 1200 ]; do n=$((n + 1)); sleep 0.05; done;;\n\
+                 esac\nexec '{}' \"$@\"\n",
+                started.display(),
+                release.display(),
+                rustc.display()
+            ),
+        )
+        .expect("held compiler");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("held compiler is executable");
+        (script, started, release)
+    }
+
+    /// The change-over under load, with real Kache on a private store:
+    /// compiles that are running when the size changes, and ones that start
+    /// after it, all finish with the right output; the daemon that was
+    /// started with the old size never trims to it once the file says
+    /// otherwise, however long the builds keep it busy; and once they end
+    /// the daemon reloads and reports the new size.
+    #[test]
+    fn real_kache_builds_held_across_a_changed_size_finish_and_the_old_size_stops_trimming() {
+        let Some(program) = executable_on_path("kache") else {
+            eprintln!("skipping real Kache test: kache not on PATH");
+            return;
+        };
+        let rustc = executable_on_path("rustc").expect("rustc on PATH");
+        let root = Fixture(short_fixture("h"));
+        let store = root.path().join("c");
+        let source = |name: &str, fill: u8, len: usize| {
+            let path = root.path().join(name);
+            std::fs::write(
+                &path,
+                format!("pub static DATA: [u8; {len}] = [{fill}; {len}];\n"),
+            )
+            .expect("source");
+            path
+        };
+        // Two crates of about 0.6 MB pass the old limit's trigger (110% of
+        // 1 MiB) and stay far under the new one.
+        let one = source("one.rs", 1, 600_000);
+        let two = source("two.rs", 2, 600_000);
+        let held_one = source("held1.rs", 3, 1_000);
+        let held_two = source("held2.rs", 4, 1_000);
+        let (slow_one, started_one, release_one) = held_compiler(root.path(), "slow1", &rustc);
+        let (slow_two, started_two, release_two) = held_compiler(root.path(), "slow2", &rustc);
+        let old_limit = 1 << 20;
+        let new_limit = GIB;
+
+        let scratch = root.path().join("o");
+        owner_only_dir(&scratch, 0o700);
+        let runtime = scratch.join("k");
+        if runtime.join(SOCKET_NAME).as_os_str().len() >= KACHE_SOCKET_PATH_LIMIT {
+            eprintln!("skipping real Kache test: socket path too long");
+            return;
+        }
+        let run = Run::launch(
+            &program,
+            &store,
+            scratch,
+            StoreLimit::from_config(old_limit),
+            runtime.clone(),
+        );
+        let first_daemon = run.daemon_pid();
+        let marker = store.join("auto-gc-backoff.json");
+        let stamp = store.join("auto-gc-check.stamp");
+        let clear = || {
+            let _ = std::fs::remove_file(&marker);
+            let _ = std::fs::remove_file(&stamp);
+        };
+        let wait_for = |what: &dyn Fn() -> bool, wait: Duration| {
+            let deadline = Instant::now() + wait;
+            while !what() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            what()
+        };
+
+        // Control: the old limit makes its daemon sweep once the store is
+        // past 110% of it.
+        let built = run.compile(&rustc, &one, "a");
+        assert!(
+            wait_for(&|| marker.exists(), Duration::from_secs(20)),
+            "the old limit makes its daemon sweep"
+        );
+        clear();
+
+        let (first, second) = std::thread::scope(|scope| {
+            // A build is running when the user changes the size.
+            let first = scope.spawn(|| run.compile(&slow_one, &held_one, "h1"));
+            assert!(
+                wait_for(&|| started_one.exists(), Duration::from_secs(20)),
+                "the first build is in flight"
+            );
+            let changed = candidate_at(
+                program.clone(),
+                store.clone(),
+                Some(StoreLimit::from_config(new_limit)),
+                runtime.clone(),
+            );
+            changed.prepare().expect("the changed limit is written");
+
+            // Builds keep arriving, each starting before the one before it
+            // ends, so the daemon is never without work for the whole of
+            // Kache's reload check (every 15 s, which this outlasts). Their
+            // wrappers read the new size: none asks the old daemon to
+            // sweep, and the store stays over the old trigger.
+            let second = scope.spawn(|| run.compile(&slow_two, &held_two, "h2"));
+            assert!(
+                wait_for(&|| started_two.exists(), Duration::from_secs(20)),
+                "the second build is in flight"
+            );
+            std::fs::write(&release_one, b"").expect("release the first build");
+            let first = first.join().expect("first build thread");
+            assert!(!first.is_empty(), "the build held across the change builds");
+
+            // The one thing still pointing at the old size is that build's
+            // own wrapper, which read the file before the change: it asks
+            // for a sweep when it stores, and the daemon, still the old one,
+            // makes it. That is the whole of it, so it is cleared here.
+            assert!(
+                wait_for(&|| marker.exists(), Duration::from_secs(20)),
+                "the build that began under the old size asks for its sweep"
+            );
+            clear();
+
+            let overlap = Instant::now() + Duration::from_secs(20);
+            let mut grown = 0;
+            while Instant::now() < overlap {
+                grown += 1;
+                assert_eq!(
+                    run.compile(&rustc, &one, &format!("r1-{grown}")),
+                    built,
+                    "restored"
+                );
+                assert_ne!(run.compile(&rustc, &two, &format!("r2-{grown}")), built);
+                assert!(
+                    !marker.exists(),
+                    "the old size trimmed the store again (pass {grown})"
+                );
+                assert!(!second.is_finished(), "the second build is still held");
+            }
+            assert_eq!(
+                run.daemon_pid(),
+                first_daemon,
+                "the busy daemon is the one that started with the old size"
+            );
+
+            std::fs::write(&release_two, b"").expect("release the second build");
+            let second = second.join().expect("second build thread");
+            assert!(
+                !second.is_empty(),
+                "the build held through the change builds"
+            );
+            assert_ne!(first, second);
+            (first, second)
+        });
+
+        // With the builds over, the daemon reloads and reports the new size,
+        // and what the held builds stored is served back.
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let mut settled = 0;
+        loop {
+            assert!(Instant::now() < deadline, "the daemon never reloaded");
+            settled += 1;
+            run.compile(&rustc, &one, &format!("z{settled}"));
+            if run.daemon_pid() != first_daemon && run.signal_daemon(0) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        assert_eq!(run.reported_limit(), new_limit);
+        clear();
+        assert_eq!(run.compile(&rustc, &one, "y"), built);
+        assert!(
+            !wait_for(&|| marker.exists(), Duration::from_secs(3)),
+            "no sweep to the old limit after the reload"
+        );
+        assert_eq!(run.compile(&rustc, &held_one, "x1"), first, "kept");
+        assert_eq!(run.compile(&rustc, &held_two, "x2"), second, "kept");
+    }
+
     #[test]
     fn real_kache_python3_child_helper() {
         let Some(shim) = std::env::var_os("OXIDE_TEST_PY3_KACHE_SHIM") else {

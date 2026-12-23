@@ -1586,24 +1586,46 @@ documented under "Updates and config changes"):
   shim, which pins no size either, so they follow the file too. No build keeps a
   daemon with the old limit alive, and nothing restarts one with it.
 - Until the daemon next finds itself with no request running, it still holds the
-  old limit. That is the whole window: a few seconds on an idle host, and on a
-  host that is never quiet, until the first gap between requests. A daemon that
-  is busy at every check keeps the old limit until then; Oxide does not force a
-  restart, because a forced restart gives running requests 12 seconds and could
-  cut a compile short.
+  old limit, and Oxide does not force a restart: a forced one gives running
+  requests 12 seconds and could cut a compile short. What can still make that
+  daemon sweep to the old limit is bounded, and nothing else can:
+  - **Compiles that began before the change.** Each compiler invocation reads
+    the config when it starts. One that started under the old size judges the
+    store by it when it finishes and may ask the daemon for one sweep (at most
+    one every five minutes for the whole store, only past 110% of the old
+    size). The daemon, still the old one, makes it. Every invocation that starts
+    after the change asks nothing of the kind, so this ends when the longest
+    compile that was running at the change ends.
+  - **The daemon's six-hour timer.** It is the only other starter of a sweep a
+    local daemon has, and it fires at most once every six hours, only while the
+    store is over 110% of the old size, and only until the daemon next has no
+    request running. A sweep ends at 90% of the old size and nothing sweeps
+    again until the store has grown past 110% of it once more.
+
+  So a host that is busy without a gap sees, after the change, a sweep from the
+  compiles that began earlier (and once it has left the store under 110% of the
+  old size, no more of those) and then at most one every six hours; never a
+  sustained fight. No compile is interrupted by any of it. When the builds do
+  pause, the daemon reloads and every later sweep is to the new size.
 - A sweep removes entries only once the store passes 110% of the limit (down
   to 90%), and only when a build stores an entry or on the daemon's six-hour
   timer, which also fires once at start. `gc.lock` allows one sweep at a time
   and a sweep rechecks recent use before it removes an entry, so a build
-  either keeps the entry it is restoring or misses and recompiles. Raising the
-  limit therefore shrinks the old limit's reach only for that short window;
-  lowering it makes the restarted daemon sweep down to 90% of the new limit
-  soon after it starts, in the background.
-- Tested with real Kache on a private store: a daemon at 1 MiB sweeps once the
-  store passes 110% of it; after the config is changed to 1 GiB the same daemon
-  reloads while builds through the shim keep succeeding with the same output,
-  and a build through the pre-change shim that then stores another entry
-  triggers no sweep.
+  either keeps the entry it is restoring or misses and recompiles. Lowering the
+  limit makes the restarted daemon sweep down to 90% of the new size soon after
+  it starts, in the background; until it restarts, the old, larger limit trims
+  less than the new one will.
+- Tested with real Kache on a private store (two tests). In one, a daemon at
+  1 MiB sweeps once the store passes 110% of it; after the config is changed to
+  1 GiB the same daemon reloads while builds through the shim keep succeeding
+  with the same output, and a build through the pre-change shim that then stores
+  another entry triggers no sweep. In the other, a compile is held in flight
+  across the change, a second one starts after it, and the daemon is kept busy
+  for 20 seconds with more builds: the held builds finish with the right output
+  and keep their entries, the one sweep from the compile that began under the
+  old size is the only sweep to the old limit while the daemon stays busy and
+  unrestarted, and after the held builds end the daemon reloads and reports the
+  new size.
 
 Two Oxide invocations that keep disagreeing about the size over one pool (for
 example two `OXIDE_CONFIG` files) take turns rewriting the one config at every
