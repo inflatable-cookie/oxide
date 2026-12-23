@@ -1030,8 +1030,12 @@ fn prepare_invocation(
     } else {
         &store.pool
     };
-    let cache_mode = store::settings()?.compiler_cache;
-    let (kache, kache_outcome) = match wrapper::kache_candidate(cache_mode, cache_pool) {
+    let cache_settings = store::settings()?;
+    let (kache, kache_outcome) = match wrapper::kache_candidate(
+        cache_settings.compiler_cache,
+        cache_settings.compiler_cache_max_size,
+        cache_pool,
+    ) {
         Ok(candidate) => match candidate.prepare() {
             Ok(()) => (Some(candidate), None),
             Err(reason) => (

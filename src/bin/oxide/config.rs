@@ -550,6 +550,7 @@ struct OutputsSection {
 #[serde(deny_unknown_fields)]
 struct CompilerCacheSection {
     mode: Option<CompilerCacheMode>,
+    max_size: Option<Budget>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
@@ -592,6 +593,8 @@ enum Budget {
 pub struct Settings {
     pub pool: PathBuf,
     pub compiler_cache: CompilerCacheMode,
+    /// `[compiler_cache] max_size` in bytes; `None` leaves the limit to Kache.
+    pub compiler_cache_max_size: Option<u64>,
     pub output_ttl_days: u32,
     pub pool_source: Source,
     pub budget: u64,
@@ -652,16 +655,22 @@ pub fn settings(facts: &Facts) -> Result<Settings, String> {
     } else {
         FileConfig::default()
     };
-    let compiler_cache = compiler_cache_mode_from_env(facts.oxide_compiler_cache.as_deref())?
-        .unwrap_or_else(|| {
-            parsed
-                .compiler_cache
-                .unwrap_or_default()
-                .mode
-                .unwrap_or_default()
-        });
-    let section = parsed.pool.unwrap_or_default();
+    let cache_section = parsed.compiler_cache.unwrap_or_default();
     let named = |error: String| format!("{}: {error}", file.path.display());
+    let compiler_cache = compiler_cache_mode_from_env(facts.oxide_compiler_cache.as_deref())?
+        .unwrap_or_else(|| cache_section.mode.unwrap_or_default());
+    let compiler_cache_max_size = cache_section
+        .max_size
+        .as_ref()
+        .map(|size| {
+            match size {
+                Budget::Bytes(bytes) => check_cache_size(*bytes),
+                Budget::Text(text) => parse_size_in(text, check_cache_size),
+            }
+            .map_err(|error| named(format!("[compiler_cache] max_size {error}")))
+        })
+        .transpose()?;
+    let section = parsed.pool.unwrap_or_default();
     let (pool, pool_source) = match &facts.oxide_pool {
         Some(path) => {
             let path = PathBuf::from(path);
@@ -705,6 +714,7 @@ pub fn settings(facts: &Facts) -> Result<Settings, String> {
     Ok(Settings {
         pool,
         compiler_cache,
+        compiler_cache_max_size,
         output_ttl_days: parsed
             .outputs
             .and_then(|section| section.idle_ttl_days)
@@ -1011,6 +1021,11 @@ fn expand_path(text: &str, facts: &Facts) -> Result<PathBuf, String> {
 /// `GB`, `TB`) or binary (`KiB`, `MiB`, `GiB`, `TiB`) units. 1 MiB to
 /// 16 TiB.
 pub fn parse_size(value: &str) -> Result<u64, String> {
+    parse_size_in(value, check_size)
+}
+
+/// [`parse_size`] with the range of the setting that asks.
+fn parse_size_in(value: &str, check: fn(u64) -> Result<u64, String>) -> Result<u64, String> {
     let digits = value.bytes().take_while(u8::is_ascii_digit).count();
     let (number, unit) = value.split_at(digits);
     let scale: u64 = match unit {
@@ -1031,16 +1046,27 @@ pub fn parse_size(value: &str) -> Result<u64, String> {
         .filter(|_| scale > 0)
         .and_then(|number| number.checked_mul(scale))
         .ok_or("is not a byte count or a whole number of KB, MB, GB, TB, KiB, MiB, GiB or TiB")?;
-    check_size(bytes)
+    check(bytes)
 }
 
 fn check_size(bytes: u64) -> Result<u64, String> {
-    const MIN: u64 = 1 << 20;
+    check_range(bytes, 1 << 20, "1 MiB")
+}
+
+/// The smallest `[compiler_cache] max_size`: Kache's own default floor, so
+/// Oxide never asks for a store Kache would not pick itself.
+pub(crate) const MIN_COMPILER_CACHE_BYTES: u64 = 5 << 30;
+
+fn check_cache_size(bytes: u64) -> Result<u64, String> {
+    check_range(bytes, MIN_COMPILER_CACHE_BYTES, "5 GiB")
+}
+
+fn check_range(bytes: u64, min: u64, min_text: &str) -> Result<u64, String> {
     const MAX: u64 = 16 << 40;
-    if (MIN..=MAX).contains(&bytes) {
+    if (min..=MAX).contains(&bytes) {
         Ok(bytes)
     } else {
-        Err("must be from 1 MiB to 16 TiB".to_owned())
+        Err(format!("must be from {min_text} to 16 TiB"))
     }
 }
 
@@ -2208,6 +2234,73 @@ mod tests {
             fs::write(&path, format!("[outputs]\n{invalid}\n")).unwrap();
             assert!(settings(&chosen).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn compiler_cache_max_size_is_unset_by_default_and_checked_when_given() {
+        let scratch = Scratch::new("cache-max-size");
+        let path = scratch.0.join("config.toml");
+        let mut chosen = facts(true);
+        chosen.oxide_config = Some(path.clone().into());
+        let max_size = |chosen: &Facts| settings(chosen).map(|s| s.compiler_cache_max_size);
+
+        assert_eq!(max_size(&chosen), Ok(None), "no file");
+        fs::write(&path, "[compiler_cache]\nmode = 'auto'\n").unwrap();
+        assert_eq!(max_size(&chosen), Ok(None), "no setting");
+
+        for (text, bytes) in [
+            ("\"300GiB\"", 300_u64 << 30),
+            ("\"300GB\"", 300_000_000_000),
+            ("\"5GiB\"", MIN_COMPILER_CACHE_BYTES),
+            ("\"16TiB\"", 16 << 40),
+            ("322122547200", 300 << 30),
+        ] {
+            fs::write(&path, format!("[compiler_cache]\nmax_size = {text}\n")).unwrap();
+            assert_eq!(max_size(&chosen), Ok(Some(bytes)), "{text}");
+        }
+
+        let file = path.display().to_string();
+        for (text, message) in [
+            ("0", "must be from 5 GiB to 16 TiB"),
+            ("\"0GiB\"", "must be from 5 GiB to 16 TiB"),
+            ("\"4GiB\"", "must be from 5 GiB to 16 TiB"),
+            ("5368709119", "must be from 5 GiB to 16 TiB"),
+            ("\"17TiB\"", "must be from 5 GiB to 16 TiB"),
+            ("\"lots\"", "is not a byte count"),
+            ("\"300 GiB\"", "is not a byte count"),
+            ("\"1.5TiB\"", "is not a byte count"),
+            ("\"\"", "is not a byte count"),
+        ] {
+            fs::write(&path, format!("[compiler_cache]\nmax_size = {text}\n")).unwrap();
+            let error = max_size(&chosen).unwrap_err();
+            assert!(
+                error.starts_with(&file)
+                    && error.contains("[compiler_cache] max_size")
+                    && error.contains(message),
+                "{text}: {error}"
+            );
+        }
+        for wrong_type in ["-5", "true", "[1]"] {
+            fs::write(
+                &path,
+                format!("[compiler_cache]\nmax_size = {wrong_type}\n"),
+            )
+            .unwrap();
+            assert!(max_size(&chosen).is_err(), "{wrong_type}");
+        }
+    }
+
+    #[test]
+    fn compiler_cache_max_size_does_not_depend_on_the_environment_mode() {
+        let scratch = Scratch::new("cache-max-size-env");
+        let path = scratch.0.join("config.toml");
+        fs::write(&path, "[compiler_cache]\nmax_size = \"300GiB\"\n").unwrap();
+        let mut chosen = facts(true);
+        chosen.oxide_config = Some(path.into());
+        chosen.oxide_compiler_cache = Some("off".into());
+        let settings = settings(&chosen).unwrap();
+        assert_eq!(settings.compiler_cache, CompilerCacheMode::Off);
+        assert_eq!(settings.compiler_cache_max_size, Some(300 << 30));
     }
 
     #[test]

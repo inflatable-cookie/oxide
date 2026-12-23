@@ -269,6 +269,235 @@ fn config_precedence_and_inherited_kache_settings_fail_closed() {
     }
 }
 
+/// A fake Kache that records the environment `daemon start` receives.
+fn recording_kache(root: &Path) -> std::path::PathBuf {
+    let daemon_record = root.join("daemon-record");
+    fs::write(
+        root.join("bin/kache"),
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = daemon ] && [ \"$2\" = start ]; then env > '{}'; fi\nexit 0\n",
+            daemon_record.display()
+        ),
+    )
+    .unwrap();
+    daemon_record
+}
+
+fn set_max_size(root: &Path, text: &str) {
+    fs::write(
+        root.join("config.toml"),
+        format!("[compiler_cache]\nmax_size = {text}\n"),
+    )
+    .unwrap();
+}
+
+/// What one `oxide check` hands Kache: the child's environment, the private
+/// config text, the shim text and the environment of the daemon start.
+struct Handed {
+    env: std::collections::HashMap<String, String>,
+    config: String,
+    shim: String,
+    daemon: std::collections::HashMap<String, String>,
+}
+
+fn handed(root: &Path, daemon_record: &Path) -> Handed {
+    let _ = fs::remove_file(daemon_record);
+    run(command(root).arg("check"));
+    let env = super::environment_file(&root.join("record"));
+    Handed {
+        config: fs::read_to_string(logged_path(root, &env["KACHE_CONFIG"])).unwrap(),
+        shim: fs::read_to_string(logged_path(root, &env["RUSTC_WRAPPER"])).unwrap(),
+        daemon: super::environment_file(daemon_record),
+        env,
+    }
+}
+
+#[test]
+fn a_configured_cache_size_reaches_every_daemon_and_shim_through_the_config() {
+    let scratch = Scratch::new("cli-papercuts");
+    let root = scratch.path();
+    fixture(root);
+    let daemon_record = recording_kache(root);
+
+    let unset = handed(root, &daemon_record);
+    assert!(!unset.env.contains_key("KACHE_MAX_SIZE"));
+    assert!(!unset.daemon.contains_key("KACHE_MAX_SIZE"));
+    assert!(!unset.config.contains("local_max_size"), "{}", unset.config);
+
+    set_max_size(root, "\"300GiB\"");
+    let set = handed(root, &daemon_record);
+    assert!(
+        set.config.contains("local_max_size = \"300GiB\"\n"),
+        "{}",
+        set.config
+    );
+    // Nothing pins the size in an environment: a daemon or build that started
+    // under an earlier value follows the file when it changes. The shim, the
+    // daemon start and the Cargo child all read that one file.
+    assert!(!set.env.contains_key("KACHE_MAX_SIZE"));
+    assert!(!set.daemon.contains_key("KACHE_MAX_SIZE"));
+    assert!(!set.shim.contains("KACHE_MAX_SIZE"), "{}", set.shim);
+    assert_eq!(set.daemon["KACHE_CONFIG"], set.env["KACHE_CONFIG"]);
+    assert_eq!(set.shim, unset.shim, "one shim, with or without a size");
+    // Same private runtime and config path: one daemon per store, and the
+    // config is replaced in place when the size changes.
+    assert_eq!(set.env["KACHE_RUNTIME_DIR"], unset.env["KACHE_RUNTIME_DIR"]);
+    assert_eq!(set.env["KACHE_CONFIG"], unset.env["KACHE_CONFIG"]);
+    assert_eq!(set.env["KACHE_CACHE_DIR"], unset.env["KACHE_CACHE_DIR"]);
+
+    // One size has one spelling in the config.
+    set_max_size(root, "322122547200");
+    assert!(handed(root, &daemon_record)
+        .config
+        .contains("local_max_size = \"300GiB\"\n"));
+    set_max_size(root, "\"300GB\"");
+    let decimal = handed(root, &daemon_record);
+    assert!(
+        decimal
+            .config
+            .contains("local_max_size = \"300000000000\"\n"),
+        "{}",
+        decimal.config
+    );
+    assert_eq!(
+        decimal.env["KACHE_RUNTIME_DIR"],
+        unset.env["KACHE_RUNTIME_DIR"]
+    );
+
+    // Removing the setting removes the line; nothing of an earlier size lingers.
+    fs::remove_file(root.join("config.toml")).unwrap();
+    let again = handed(root, &daemon_record);
+    assert!(!again.config.contains("local_max_size"), "{}", again.config);
+    assert_eq!(
+        again.env["KACHE_RUNTIME_DIR"],
+        unset.env["KACHE_RUNTIME_DIR"]
+    );
+}
+
+#[test]
+fn an_invalid_cache_size_is_refused_with_a_clear_message() {
+    let scratch = Scratch::new("cli-papercuts");
+    let root = scratch.path();
+    fixture(root);
+    for (text, message) in [
+        ("0", "must be from 5 GiB to 16 TiB"),
+        ("\"4GiB\"", "must be from 5 GiB to 16 TiB"),
+        ("\"plenty\"", "is not a byte count"),
+    ] {
+        set_max_size(root, text);
+        let _ = fs::remove_file(root.join("record"));
+        let output = command(root).arg("check").output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{text}: {stderr}");
+        assert!(
+            stderr.contains("[compiler_cache] max_size") && stderr.contains(message),
+            "{text}: {stderr}"
+        );
+        assert!(!root.join("record").exists(), "{text}: cargo must not run");
+    }
+}
+
+#[test]
+fn ambient_kache_size_still_bypasses_kache_when_a_size_is_configured() {
+    let scratch = Scratch::new("cli-papercuts");
+    let root = scratch.path();
+    fixture(root);
+    set_max_size(root, "\"300GiB\"");
+    let output = run(command(root)
+        .arg("check")
+        .env("KACHE_MAX_SIZE", "1GiB")
+        .env("RUSTC_WRAPPER", "sccache"));
+    let log = super::environment_file(&root.join("record"));
+    assert_eq!(log["RUSTC_WRAPPER"], "");
+    assert_ne!(
+        log["KACHE_MAX_SIZE"], "300GiB",
+        "Oxide's size is not applied"
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("KACHE_MAX_SIZE"));
+}
+
+#[test]
+fn status_names_the_cache_size_limit_and_where_it_comes_from() {
+    let scratch = Scratch::new("cli-papercuts");
+    let root = scratch.path();
+    fixture(root);
+    let config = root.join("config.toml");
+    let json = |root: &Path| -> serde_json::Value {
+        let output = run(command(root).args(["status", "--json"]));
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let text = |root: &Path| {
+        String::from_utf8_lossy(&run(command(root).arg("status")).stdout).into_owned()
+    };
+
+    let unset_text = text(root);
+    assert!(
+        unset_text.contains("store size limit: Kache's default of 5% of the volume"),
+        "{unset_text}"
+    );
+    let unset = json(root);
+    assert_eq!(unset["schema"], "oxide.status/1");
+    assert!(unset.get("internal").is_some() && unset.get("removable").is_some());
+    assert_eq!(unset["compiler_cache"]["mode"], "auto");
+    assert_eq!(unset["compiler_cache"]["state"], "kache");
+    assert_eq!(
+        unset["compiler_cache"]["limit"]["bytes"],
+        serde_json::Value::Null
+    );
+    assert_eq!(unset["compiler_cache"]["limit"]["source"], "kache-default");
+
+    set_max_size(root, "\"300GiB\"");
+    let set_text = text(root);
+    assert!(
+        set_text.contains(&format!(
+            "store size limit: 300GiB (from [compiler_cache] max_size in {})",
+            config.display()
+        )),
+        "{set_text}"
+    );
+    let set = json(root);
+    assert_eq!(set["compiler_cache"]["limit"]["bytes"], 300_u64 << 30);
+    assert_eq!(set["compiler_cache"]["limit"]["source"], "config");
+    assert_eq!(
+        set["compiler_cache"]["store"],
+        root.join("oxide-kache-cache-v1").to_str().unwrap()
+    );
+    // The documents differ only by the new member.
+    for key in ["schema", "internal", "removable"] {
+        assert_eq!(unset[key], set[key], "{key}");
+    }
+
+    // Off means no limit applies, whatever the file says.
+    let off = run(command(root)
+        .args(["status", "--json"])
+        .env("OXIDE_COMPILER_CACHE", "off"));
+    let off: serde_json::Value = serde_json::from_slice(&off.stdout).unwrap();
+    assert_eq!(off["compiler_cache"]["mode"], "off");
+    assert_eq!(off["compiler_cache"]["limit"], serde_json::Value::Null);
+    assert_eq!(off["compiler_cache"]["state"], "disabled (config/env)");
+}
+
+#[test]
+fn barge_runs_keep_their_limit_whatever_the_user_config_says() {
+    let scratch = Scratch::new("cli-papercuts");
+    let root = scratch.path();
+    fixture(root);
+    set_max_size(root, "\"300GiB\"");
+    let shared = root.join("shared");
+    let cache = root.join("cache-1");
+    let run_scratch = root.join("1");
+    for dir in [&shared, &cache, &run_scratch] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let record = root.join("record-1");
+    run_in_slot(root, &shared, &cache, &run_scratch, &record);
+    let env = super::environment_file(&record);
+    assert_eq!(env["KACHE_MAX_SIZE"], "12GiB");
+    let config = fs::read_to_string(logged_path(root, &env["KACHE_CONFIG"])).unwrap();
+    assert!(config.contains("local_max_size = \"12GiB\""), "{config}");
+    assert!(!config.contains("300GiB"), "{config}");
+}
+
 #[test]
 fn unsafe_private_state_falls_back_without_failing_the_build() {
     let scratch = Scratch::new("cli-papercuts");
