@@ -1408,6 +1408,9 @@ copy-on-write clone and publication of the receiver's private copy. The import
 does not update the donor's age record. This is distinct from seeding Cargo
 target files, which Oxide disables with `KACHE_SEED_NEW_TARGETS=0`.
 [Kache worktree seed importer](https://github.com/kunobi-ninja/kache/blob/5a78a0c58fe395f2baed1a1aab9601f745b1bd1c/src/incremental_policy/worktree_seed.rs#L360-L449).
+The regression test keeps a donor graph during a concurrent import, then starts
+a fresh bounded sweep for post-build trimming before checking that an edit
+rebuilds the graph.
 
 Oxide trims recognized graphs after a clean, closed Cargo build in a reused
 slot whose exclusive Barge hold it still owns. It checks the managed wrapper's

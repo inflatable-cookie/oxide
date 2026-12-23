@@ -449,6 +449,7 @@ fn real_seed_survives_concurrent_closeout_and_an_edit_rebuilds_after_trimming() 
         "Kache did not record the donor import: {attempts:?}"
     );
     if graph.join("rustc").exists() {
+        let (version, mut sweep) = sweep_for(&donor_version);
         assert!(sweep.trim(&version, &name, key).is_some());
     }
     assert!(!graph.join("rustc").exists());
