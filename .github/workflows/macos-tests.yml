@@ -1,0 +1,239 @@
+name: macOS Tests
+
+on:
+  schedule:
+    # Run nightly at 04:17 UTC (off the hour, quiet window).
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check if macOS run is needed
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - name: Check last completed macOS run on main
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          BRANCH: ${{ github.ref_name }}
+          MACOS_WORKFLOW: macos-tests.yml
+          MACOS_JOB_NAME: Test (macOS)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import sys
+          import urllib.parse
+
+          ALLOWED_EVENTS = ("schedule", "workflow_dispatch")
+          MAX_PAGES = 10
+
+          event_name = os.environ["EVENT_NAME"]
+          repo = os.environ["REPO"]
+          sha = os.environ["SHA"]
+          branch = os.environ["BRANCH"]
+          workflow_file = os.environ["MACOS_WORKFLOW"]
+          job_name = os.environ["MACOS_JOB_NAME"]
+          github_output = os.environ["GITHUB_OUTPUT"]
+          step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+
+          def write_output(should_run: bool) -> None:
+              value = "true" if should_run else "false"
+              with pathlib.Path(github_output).open("a", encoding="utf-8") as fh:
+                  fh.write(f"run={value}\n")
+
+          def write_summary(line: str) -> None:
+              if step_summary:
+                  with pathlib.Path(step_summary).open("a", encoding="utf-8") as fh:
+                      fh.write(line + "\n")
+
+          def gh_api_json(endpoint: str) -> dict:
+              proc = subprocess.run(
+                  ["gh", "api", endpoint],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if proc.returncode != 0:
+                  raise RuntimeError(
+                      f"gh api {endpoint} failed ({proc.returncode}): {proc.stderr.strip()}"
+                  )
+              try:
+                  data = json.loads(proc.stdout)
+              except json.JSONDecodeError as exc:
+                  raise RuntimeError(f"gh api {endpoint} returned invalid JSON: {exc}") from exc
+              if not isinstance(data, dict):
+                  raise RuntimeError(
+                      f"gh api {endpoint} returned unexpected JSON type: {type(data).__name__}"
+                  )
+              return data
+
+          def fetch_paginated(base_endpoint: str, list_key: str) -> list[dict]:
+              items: list[dict] = []
+              sep = "&" if "?" in base_endpoint else "?"
+              for page in range(1, MAX_PAGES + 1):
+                  data = gh_api_json(f"{base_endpoint}{sep}per_page=100&page={page}")
+                  total = data.get("total_count")
+                  page_items = data.get(list_key)
+                  if not isinstance(total, int) or isinstance(total, bool) or total < 0:
+                      raise RuntimeError(f"{base_endpoint}: invalid total_count {total!r}")
+                  if not isinstance(page_items, list):
+                      raise RuntimeError(f"{base_endpoint}: invalid {list_key} field")
+                  for item in page_items:
+                      if not isinstance(item, dict):
+                          raise RuntimeError(f"{base_endpoint}: non-object item in {list_key}")
+                  items.extend(page_items)
+                  if len(items) >= total:
+                      return items
+                  if not page_items:
+                      raise RuntimeError(
+                          f"{base_endpoint}: pagination stopped early ({len(items)} of {total} items)"
+                      )
+              raise RuntimeError(
+                  f"{base_endpoint}: exceeded {MAX_PAGES} pages without finishing pagination"
+              )
+
+          if event_name == "workflow_dispatch":
+              print(f"Running {job_name}: triggered by workflow_dispatch for {sha}.")
+              write_output(True)
+              sys.exit(0)
+
+          if event_name != "schedule":
+              raise RuntimeError(f"unexpected event_name: {event_name!r}")
+
+          if not re.fullmatch(r"[0-9a-f]{40}", sha):
+              raise RuntimeError(f"invalid commit SHA: {sha!r}")
+
+          encoded_branch = urllib.parse.quote(branch, safe="")
+          runs = fetch_paginated(
+              f"repos/{repo}/actions/workflows/{workflow_file}/runs"
+              f"?branch={encoded_branch}&head_sha={sha}&status=completed",
+              "workflow_runs",
+          )
+
+          matching_runs = []
+          for run in runs:
+              if run.get("head_sha") != sha:
+                  continue
+              if run.get("head_branch") != branch:
+                  continue
+              if run.get("status") != "completed":
+                  continue
+              if run.get("event") not in ALLOWED_EVENTS:
+                  continue
+              run_id = run.get("id")
+              created_at = run.get("created_at")
+              if not isinstance(run_id, int) or isinstance(run_id, bool):
+                  raise RuntimeError(f"workflow run missing integer id: {run!r}")
+              if not isinstance(created_at, str) or not created_at:
+                  raise RuntimeError(f"workflow run {run_id} missing created_at")
+              matching_runs.append(run)
+
+          matching_runs.sort(key=lambda r: (r["created_at"], r["id"]), reverse=True)
+
+          for run in matching_runs:
+              run_id = run["id"]
+              jobs = fetch_paginated(f"repos/{repo}/actions/runs/{run_id}/jobs", "jobs")
+              target_jobs = [job for job in jobs if job.get("name") == job_name]
+              if not target_jobs:
+                  continue
+              if len(target_jobs) > 1:
+                  raise RuntimeError(f"run {run_id} has multiple jobs named {job_name!r}")
+              job = target_jobs[0]
+              if job.get("head_sha") != sha:
+                  raise RuntimeError(
+                      f"run {run_id} job {job_name!r} head_sha "
+                      f"{job.get('head_sha')!r} does not match {sha}"
+                  )
+              status = job.get("status")
+              conclusion = job.get("conclusion")
+              if status != "completed" or not isinstance(conclusion, str) or not conclusion:
+                  raise RuntimeError(
+                      f"run {run_id} job {job_name!r} has incomplete/unreadable state: "
+                      f"status={status!r}, conclusion={conclusion!r}"
+                  )
+              if conclusion == "skipped":
+                  continue
+              if conclusion == "success":
+                  url = job.get("html_url") or run.get("html_url") or ""
+                  msg = (
+                      f"Skipping nightly {job_name}: {branch} is unchanged at {sha} "
+                      f"since passing run {run_id} ({url})."
+                  )
+                  print(msg)
+                  write_summary(msg)
+                  write_output(False)
+                  sys.exit(0)
+              print(
+                  f"Running {job_name}: latest executed run {run_id} for {sha} "
+                  f"concluded {conclusion!r}."
+              )
+              write_output(True)
+              sys.exit(0)
+
+          print(f"Running {job_name}: no completed non-skipped run found for {branch} at {sha}.")
+          write_output(True)
+          PY
+
+  test-macos:
+    name: Test (macOS)
+    needs: check
+    if: ${{ needs.check.outputs.run == 'true' }}
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Read pinned Rust toolchain
+        id: toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          channel=$(python3 -c 'import pathlib, re; text = pathlib.Path("rust-toolchain.toml").read_text(encoding="utf-8"); m = re.search(r"^channel\s*=\s*\"([^\"]+)\"", text, re.M); assert m, "channel missing in rust-toolchain.toml"; print(m.group(1))')
+          echo "channel=${channel}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+
+      - name: Install Cargo 1.97.1 for compatibility tests
+        shell: bash
+        run: rustup toolchain install 1.97.1 --profile minimal --no-self-update
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace test suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d "${RUNNER_TEMP}/oxide-test.XXXXXX")
+          chmod 700 "$scratch"
+          scratch=$(cd "$scratch" && pwd -P)
+          trap 'rm -rf -- "$scratch"' EXIT
+          export TMPDIR="$scratch"
+          export TMP="$scratch"
+          export TEMP="$scratch"
+          export OXIDE_TASK_SCRATCH_ROOT="$scratch"
+          export OXIDE_TEST_INTERNAL_ROOT="$scratch"
+          cargo test --workspace --locked -- --test-threads=1

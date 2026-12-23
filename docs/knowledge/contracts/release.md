@@ -13,22 +13,23 @@ Supported toolchains are stated in the README: Rust 1.100.0 builds Oxide, and co
 
 Creating a tag, bumping the version in `Cargo.toml` and changing release workflows still need explicit scoped authority. An approved implementation brief does not grant that authority.
 
-## GitHub Actions workflows (2026-11-21)
+## GitHub Actions workflows (2026-11-21; updated 2026-12-23)
 
 Tom authorized adding `.github/workflows/ci.yml` and `.github/workflows/release-binaries.yml` on 2026-11-21.
 
-Both workflows pin `dtolnay/rust-toolchain` to a full commit SHA. The action
+On 2026-12-23, Tom ruled that `Test (macOS)` no longer runs on `pull_request` or `push` because GitHub macOS arm64 runner waits and acquisition cancellations stalled approved PRs and `main` pushes. Authors already run the full suite locally on macOS (`effigy rust:barge-adoption`). The GitHub macOS suite moved to a separate workflow (`.github/workflows/macos-tests.yml`) that runs nightly on `main` and on `workflow_dispatch`, and `release-binaries.yml` refuses to release unless that suite succeeded for the exact commit being released.
+
+The workflows pin `dtolnay/rust-toolchain` to a full commit SHA. The action
 installs the Rust channel declared in `rust-toolchain.toml`.
 
 ### Continuous integration (`.github/workflows/ci.yml`)
 
-- Triggers on `pull_request` (`opened`, `synchronize`, `reopened`), `push` to `main`, and `workflow_dispatch`, cancelling superseded runs per PR or ref.
-- Runs three jobs:
+- Triggers on `pull_request` (`opened`, `synchronize`, `reopened`), `push` to `main`, and `workflow_dispatch`, with `permissions: contents: read`, cancelling superseded runs per PR or ref.
+- Runs two jobs:
   - `lint` (`ubuntu-24.04`) installs `clippy` and `rustfmt`, checks formatting
     and runs `cargo clippy --workspace --all-targets --all-features -- -D warnings`.
     It also checks all workspace targets, builds the release binary with warnings
     denied, validates changelog fragments and runs the changelog and dogfood script tests.
-  - `test-macos` (`macos-15`): installs Cargo `1.97.1` alongside the pinned toolchain and runs `cargo test --workspace --locked -- --test-threads=1` with a clean canonical `0700` scratch root (`TMPDIR`, `TMP`, `TEMP`, `OXIDE_TASK_SCRATCH_ROOT`, `OXIDE_TEST_INTERNAL_ROOT`).
   - `check-linux` (`ubuntu-24.04`): runs `cargo check --workspace --all-targets --locked`,
     `RUSTFLAGS='-D warnings' cargo build --release --locked --bin oxide`, and
     targeted session tests in an owner-only scratch directory (`TMPDIR`, `TMP`,
@@ -43,10 +44,21 @@ dependency gates are `effigy rust:machete` and `effigy rust:deny`.
 See [Rust toolchain and quality](../rust-toolchain-and-quality.md) for the
 workspace lint and dependency policies.
 
+### Nightly macOS suite (`.github/workflows/macos-tests.yml`)
+
+- Separate workflow so pull requests never wait on or show a pending or skipped macOS check, and pushes to `main` cannot cancel a nightly or dispatched run.
+- Triggers solely on nightly `schedule` (`17 4 * * *`, 04:17 UTC) on `main` and on `workflow_dispatch`.
+- Concurrency group `${{ github.workflow }}-${{ github.ref }}` with `cancel-in-progress: false`.
+- Minimal read-only permissions: `contents: read` at workflow level; `check` sets `actions: read` only, so `test-macos` receives only `contents: read`.
+- Runs two jobs:
+  - `check` (`ubuntu-24.04`): always enables `test-macos` on `workflow_dispatch`. On `schedule`, it checks completed `schedule`/`workflow_dispatch` runs of `macos-tests.yml` for `main` at the exact `github.sha`, skipping `test-macos` only when the latest executed (non-skipped) `Test (macOS)` job concluded `success` (noting the prior passing run in `$GITHUB_STEP_SUMMARY`). API or parsing failures fail `check` so a missed or unreadable run never appears as a pass.
+  - `test-macos` (`macos-15`, job name `Test (macOS)`): installs Cargo `1.97.1` alongside the pinned toolchain and runs `cargo test --workspace --locked -- --test-threads=1` with a clean canonical `0700` scratch root (`TMPDIR`, `TMP`, `TEMP`, `OXIDE_TASK_SCRATCH_ROOT`, `OXIDE_TEST_INTERNAL_ROOT`).
+- If GitHub never starts a nightly run or cancels it while acquiring a runner, no passing `Test (macOS)` job is recorded for that night; it stays visible as not run or cancelled, never as a pass.
+
 ### Binary releases (`.github/workflows/release-binaries.yml`)
 
-- **Explicit dispatch only:** triggered solely by `workflow_dispatch` with required input `tag` (an existing annotated `vX.Y.Z` semver tag). Tag pushes and branch pushes never auto-publish releases. Requires `contents: write`.
-- **`gates` job:** checks out the requested tag, verifies it is an annotated `tag` object matching `Cargo.toml`'s `[package]` `version` for `oxide-storage`, exports the commit the tag resolves to as the `commit` output, refuses if a GitHub Release for that tag already exists, and runs `cargo fmt --all -- --check`, `python3 scripts/changelog.py check`, and `RUSTFLAGS='-D warnings' cargo build --release --locked --bin oxide`.
+- **Explicit dispatch only:** triggered solely by `workflow_dispatch` with required input `tag` (an existing annotated `vX.Y.Z` semver tag). Tag pushes and branch pushes never auto-publish releases. Workflow-level permissions are `contents: read`; `gates` adds `actions: read`, `build` inherits `contents: read`, and `release` declares `contents: write`.
+- **`gates` job:** checks out the requested tag, verifies it is an annotated `tag` object matching `Cargo.toml`'s `[package]` `version` for `oxide-storage`, exports the commit the tag resolves to as the `commit` output, refuses if a GitHub Release for that tag already exists, verifies that `.github/workflows/macos-tests.yml` has a latest completed non-skipped `Test (macOS)` job with `conclusion: success` (from `schedule` or `workflow_dispatch`) for that exact `commit`, and runs `cargo fmt --all -- --check`, `python3 scripts/changelog.py check`, and `RUSTFLAGS='-D warnings' cargo build --release --locked --bin oxide`. Any missing, skipped-only, failed, cancelled, mismatched-commit, ambiguous, incomplete, or unreadable macOS check refuses the release; the planner dispatches `macos-tests.yml` for the target commit first when no passing run exists for it.
 - **`build` matrix** (fail-fast, pinned toolchain from `rust-toolchain.toml`):
   - `aarch64-apple-darwin` on `macos-15` (native)
   - `x86_64-apple-darwin` on `macos-15-intel` (native)

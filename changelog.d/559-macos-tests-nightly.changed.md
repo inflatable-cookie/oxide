@@ -1,0 +1,1 @@
+Move the GitHub `Test (macOS)` suite out of `ci.yml` into a separate nightly and manually dispatched workflow (`.github/workflows/macos-tests.yml`), and require a passing `Test (macOS)` run for the exact release commit before `release-binaries.yml` builds or publishes.

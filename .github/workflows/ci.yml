@@ -68,48 +68,6 @@ jobs:
           OXIDE_TASK_SCRATCH_ROOT: ${{ runner.temp }}
         run: python3 -m unittest discover -s scripts -p 'test_dogfood_scripts.py'
 
-  test-macos:
-    name: Test (macOS)
-    runs-on: macos-15
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Read pinned Rust toolchain
-        id: toolchain
-        shell: bash
-        run: |
-          set -euo pipefail
-          channel=$(python3 -c 'import pathlib, re; text = pathlib.Path("rust-toolchain.toml").read_text(encoding="utf-8"); m = re.search(r"^channel\s*=\s*\"([^\"]+)\"", text, re.M); assert m, "channel missing in rust-toolchain.toml"; print(m.group(1))')
-          echo "channel=${channel}" >> "$GITHUB_OUTPUT"
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
-        with:
-          toolchain: ${{ steps.toolchain.outputs.channel }}
-
-      - name: Install Cargo 1.97.1 for compatibility tests
-        shell: bash
-        run: rustup toolchain install 1.97.1 --profile minimal --no-self-update
-
-      - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Run workspace test suite
-        shell: bash
-        run: |
-          set -euo pipefail
-          scratch=$(mktemp -d "${RUNNER_TEMP}/oxide-test.XXXXXX")
-          chmod 700 "$scratch"
-          scratch=$(cd "$scratch" && pwd -P)
-          trap 'rm -rf -- "$scratch"' EXIT
-          export TMPDIR="$scratch"
-          export TMP="$scratch"
-          export TEMP="$scratch"
-          export OXIDE_TASK_SCRATCH_ROOT="$scratch"
-          export OXIDE_TEST_INTERNAL_ROOT="$scratch"
-          cargo test --workspace --locked -- --test-threads=1
-
   # Linux runs `cargo check` for every target, a release build, and the targeted
   # session-broker unit tests plus the nested-session CLI tests (Q-020). The
   # rest of the lib, bin and integration suites stay macOS-only for now;
