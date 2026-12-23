@@ -340,8 +340,9 @@ the holder report, emits the `admission_deadline` budget outcome and exits 124
 without leasing a slot; an unbudgeted expiry fails with exit 1 and the holder
 report. An admission budget that expires during preparation, before this wait
 is reached, ends with the generic admission stop instead: no holder report is
-printed because the wait never began. The freshness probe and an in-slot `Watch` cover the race where Cargo
-acquires the lock after the pre-lease check (see
+printed because the wait never began. The freshness probe and an in-slot
+`Watch` cover the race where Cargo acquires the lock after the pre-lease check
+(see
 [Cargo's package-cache lock](#cargos-package-cache-lock)).
 
 When ticket registration or slot preparation keeps racing pool or queue changes
