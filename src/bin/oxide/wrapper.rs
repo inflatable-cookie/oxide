@@ -66,7 +66,9 @@ pub fn apply(command: &mut Command) {
 /// The private runtime directory, config and socket are keyed by the store and
 /// the effective uid, never by `TMPDIR` or the working directory: every build
 /// that uses one store reaches the same daemon, so the daemon count stays
-/// bounded however many scratch directories the host runs builds in.
+/// bounded however many scratch directories the host runs builds in. The
+/// exception is a Barge run on Linux, which cannot reach another run's daemon
+/// and keeps its own runtime over the same store (see [`run_runtime_dir`]).
 #[derive(Clone, Debug)]
 pub struct Kache {
     pub program: PathBuf,
@@ -85,6 +87,7 @@ const BARGE_KACHE_MAX_SIZE: &str = "12GiB";
 const KACHE_DEFAULT_LIMIT: &str = "Kache's default of 5% of the volume holding the store, between 5 GiB and 100 GiB (Oxide sets no size)";
 /// Keep Unix-domain socket paths below the supported 100-byte limit.
 const KACHE_SOCKET_PATH_LIMIT: usize = 100;
+const SOCKET_NAME: &str = "k.sock";
 /// Included in the runtime directory key so an upgrade moves off a pre-fix
 /// daemon that inherited a deleted per-command temporary directory
 /// (oxide#531), a per-task working directory (oxide#532) or the caller's
@@ -212,18 +215,40 @@ pub fn kache_barge_candidate(mode: crate::config::CompilerCacheMode) -> Result<K
     }
     let shared = std::fs::canonicalize(&shared)
         .map_err(|error| format!("disabled (cannot resolve BARGE_SHARED_CACHE_DIR: {error})"))?;
-    // The shared store, not the slot's work directory, keys the runtime: every
-    // in-slot command that uses this store shares one daemon too.
-    let root = kache_runtime_root()?;
     let program = kache_program()?;
-    let candidate = candidate_for(
-        program,
-        shared.join("kache"),
-        Some(BARGE_KACHE_MAX_SIZE),
-        &root,
-    )?;
+    let store = shared.join("kache");
+    let max_size = Some(BARGE_KACHE_MAX_SIZE);
+    let scratch = std::env::var_os("BARGE_SCRATCH_DIR");
+    let candidate = match run_runtime_dir(cfg!(target_os = "linux"), scratch.as_deref()) {
+        Some(runtime) => candidate_at(program, store, max_size, runtime),
+        // One runtime per store, never one per slot work directory.
+        None => candidate_for(program, store, max_size, &kache_runtime_root()?)?,
+    };
     candidate.check_inherited()?;
     Ok(candidate)
+}
+
+/// The runtime directory a Barge run on Linux keeps to itself (oxide#552).
+///
+/// Barge's `unit` isolation stops a run from connecting to a daemon started
+/// outside it, so with one shared runtime every run that overlaps the daemon's
+/// owner fails with `daemon endpoint permission denied`. `BARGE_SCRATCH_DIR`
+/// is the key because Barge creates it fresh for each run and removes it when
+/// the run ends. Keeping the runtime inside it also leaves its cleanup, even
+/// after a crash, to the directory's owner: Oxide never has to judge whether
+/// another run's runtime is still in use. A daemon that outlives its run
+/// (`isolation: "none"`) exits once its config file has gone.
+///
+/// `None` selects the runtime shared by the whole store: off Linux, where Barge
+/// does not isolate runs, without a usable scratch directory, or when the
+/// socket path would be too long.
+fn run_runtime_dir(isolates_runs: bool, scratch: Option<&OsStr>) -> Option<PathBuf> {
+    let scratch = scratch.filter(|_| isolates_runs).map(Path::new)?;
+    if !scratch.is_absolute() {
+        return None;
+    }
+    let runtime = std::fs::canonicalize(scratch).ok()?.join("kache");
+    (scratch.is_dir() && socket_path_fits(&runtime.join(SOCKET_NAME))).then_some(runtime)
 }
 
 fn kache_program() -> Result<PathBuf, String> {
@@ -271,25 +296,39 @@ fn candidate_for(
     max_size: Option<&'static str>,
     root: &RuntimeRoot,
 ) -> Result<Kache, String> {
-    use std::os::unix::ffi::OsStrExt;
     let runtime = root.path.join(runtime_dir_name(
         crate::process::effective_uid(),
         &cache,
         max_size,
     ));
+    let candidate = candidate_at(program, cache, max_size, runtime);
+    if (!candidate.runtime.is_absolute() && !root.relative) || !socket_path_fits(&candidate.socket)
+    {
+        return Err("disabled (private runtime socket path is too long)".into());
+    }
+    Ok(candidate)
+}
+
+fn socket_path_fits(socket: &Path) -> bool {
+    socket.as_os_str().len() < KACHE_SOCKET_PATH_LIMIT
+}
+
+/// Derive every private path from one runtime directory. Creates nothing.
+fn candidate_at(
+    program: PathBuf,
+    cache: PathBuf,
+    max_size: Option<&'static str>,
+    runtime: PathBuf,
+) -> Kache {
+    use std::os::unix::ffi::OsStrExt;
     let daemon_tmp = runtime.join("tmp");
     let config = runtime.join("kache.toml");
-    let socket = runtime.join("k.sock");
+    let socket = runtime.join(SOCKET_NAME);
     let shim = runtime.join(format!(
         "shim-v{SHIM_VERSION}-{}",
         short_tag(program.as_os_str().as_bytes())
     ));
-    if (!runtime.is_absolute() && !root.relative)
-        || socket.as_os_str().as_bytes().len() >= KACHE_SOCKET_PATH_LIMIT
-    {
-        return Err("disabled (private runtime socket path is too long)".into());
-    }
-    Ok(Kache {
+    Kache {
         program,
         cache,
         runtime,
@@ -298,7 +337,7 @@ fn candidate_for(
         socket,
         shim,
         max_size,
-    })
+    }
 }
 
 /// The first 8 bytes of a SHA-256 digest as 16 lower-case hex digits.
@@ -549,7 +588,7 @@ impl Kache {
         previous.runtime.clone_from(&runtime);
         previous.daemon_tmp = runtime.join("tmp");
         previous.config = runtime.join("kache.toml");
-        previous.socket = runtime.join("k.sock");
+        previous.socket = runtime.join(SOCKET_NAME);
         previous.shim = runtime.join(self.shim.file_name().ok_or_else(fail)?);
         let mut expected = vec![
             ("KACHE_CONFIG", previous.config.as_os_str()),
@@ -1591,6 +1630,38 @@ mod tests {
                 None
             )))
         );
+    }
+
+    #[test]
+    fn a_barge_run_keeps_its_runtime_in_its_own_scratch_directory() {
+        let root = Fixture(short_fixture("s"));
+        let first = root.path().join("1");
+        let second = root.path().join("2");
+        for dir in [&first, &second] {
+            owner_only_dir(dir, 0o700);
+        }
+        let pick = |scratch: &Path| run_runtime_dir(true, Some(scratch.as_os_str()));
+        let runtime = pick(&first).expect("run runtime");
+        assert_eq!(
+            runtime.parent(),
+            Some(std::fs::canonicalize(&first).expect("scratch").as_path())
+        );
+        assert_eq!(pick(&first), Some(runtime.clone()), "stable within a run");
+        assert_ne!(pick(&second), Some(runtime.clone()), "separate across runs");
+        assert!(!runtime.exists(), "selecting a path creates no state");
+
+        // Everything else keeps the runtime shared by the store.
+        assert_eq!(run_runtime_dir(false, Some(first.as_os_str())), None);
+        assert_eq!(run_runtime_dir(true, None), None);
+        assert_eq!(pick(Path::new("")), None);
+        assert_eq!(pick(Path::new("relative")), None);
+        assert_eq!(pick(&root.path().join("missing")), None);
+        let file = root.path().join("file");
+        std::fs::write(&file, "").expect("file");
+        assert_eq!(pick(&file), None);
+        let long = root.path().join("x".repeat(KACHE_SOCKET_PATH_LIMIT));
+        owner_only_dir(&long, 0o700);
+        assert_eq!(pick(&long), None, "the socket path must fit");
     }
 
     #[test]
@@ -2742,6 +2813,156 @@ mod tests {
         }
     }
 
+    /// One isolated run's private Kache over a store it shares. Dropping it
+    /// ends the run the way Barge does: the daemon stops and scratch goes.
+    struct Run {
+        kache: Kache,
+        scratch: PathBuf,
+    }
+
+    impl Run {
+        fn start(program: &Path, store: &Path, scratch: PathBuf) -> Option<Self> {
+            owner_only_dir(&scratch, 0o700);
+            let runtime = run_runtime_dir(true, Some(scratch.as_os_str()))?;
+            let kache = candidate_at(
+                program.to_path_buf(),
+                store.to_path_buf(),
+                Some(BARGE_KACHE_MAX_SIZE),
+                runtime,
+            );
+            let run = Self { kache, scratch };
+            run.kache.prepare().expect("prepare");
+            run.kache.ensure_daemon().expect("daemon starts");
+            Some(run)
+        }
+
+        fn daemon_pid(&self) -> i32 {
+            let state = std::fs::read(self.kache.runtime.join("k.state.json")).expect("state");
+            let state: serde_json::Value = serde_json::from_slice(&state).expect("state JSON");
+            i32::try_from(state["pid"].as_u64().expect("daemon pid")).expect("pid fits")
+        }
+
+        fn signal_daemon(&self, signal: i32) -> bool {
+            #[allow(unsafe_code, reason = "Signals a test-owned Kache daemon")]
+            let sent = unsafe { libc::kill(self.daemon_pid(), signal) };
+            sent == 0
+        }
+
+        fn crash_daemon(&self) {
+            let pid = self.daemon_pid();
+            assert!(self.signal_daemon(libc::SIGKILL), "kill daemon {pid}");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while self.signal_daemon(0) {
+                assert!(Instant::now() < deadline, "daemon {pid} survived SIGKILL");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        /// Compile `source` through the shim and return the library's bytes.
+        fn compile(&self, rustc: &Path, source: &Path, label: &str) -> Vec<u8> {
+            let out = self.scratch.join(label);
+            owner_only_dir(&out, 0o700);
+            let output = Command::new(&self.kache.shim)
+                .arg(rustc)
+                .args(["--crate-name", "demo", "--crate-type", "lib"])
+                .arg("--emit=dep-info,metadata,link")
+                .arg(source)
+                .arg("--out-dir")
+                .arg(&out)
+                .current_dir(&self.scratch)
+                .env("TMPDIR", &self.scratch)
+                .env_remove(KACHE_HINT_ENV)
+                .output()
+                .expect("compile through shim");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            std::fs::read(out.join("libdemo.rlib")).expect("compiled library")
+        }
+
+        fn local_hits(&self) -> u64 {
+            let mut stats = Command::new(&self.kache.program);
+            self.kache.apply(&mut stats);
+            let output = stats
+                .args(["stats", "--last-build", "--json"])
+                .output()
+                .expect("kache stats");
+            let stats: serde_json::Value =
+                serde_json::from_slice(&output.stdout).expect("stats JSON");
+            stats["report"]["summary"]["local_hits"]
+                .as_u64()
+                .unwrap_or(0)
+        }
+    }
+
+    impl Drop for Run {
+        fn drop(&mut self) {
+            let mut stop = Command::new(&self.kache.program);
+            self.kache.apply(&mut stop);
+            let _ = stop.args(["daemon", "stop"]).output();
+            let _ = std::fs::remove_dir_all(&self.scratch);
+        }
+    }
+
+    #[test]
+    fn real_kache_overlapping_runs_share_a_store_but_not_a_daemon() {
+        let Some(program) = executable_on_path("kache") else {
+            eprintln!("skipping real Kache test: kache not on PATH");
+            return;
+        };
+        let rustc = executable_on_path("rustc").expect("rustc on PATH");
+        let root = Fixture(short_fixture("o"));
+        let store = root.path().join("c");
+        let source = |name: &str, answer: u32| {
+            let path = root.path().join(name);
+            std::fs::write(&path, format!("pub fn answer() -> u32 {{ {answer} }}\n"))
+                .expect("source");
+            path
+        };
+        let one = source("one.rs", 1);
+        let two = source("two.rs", 2);
+        let start = |name: &str| Run::start(&program, &store, root.path().join(name));
+
+        // A crashed run leaves a dead daemon's socket and locks behind.
+        let Some(crashed) = start("0") else {
+            eprintln!("skipping real Kache test: socket path too long");
+            return;
+        };
+        crashed.crash_daemon();
+        assert!(crashed.kache.socket.exists(), "a crash leaves the socket");
+
+        let first = start("1").expect("first run");
+        let second = start("2").expect("second run");
+        assert_ne!(first.daemon_pid(), second.daemon_pid());
+
+        // Both use the cache: what one run stores, the other restores.
+        let built = first.compile(&rustc, &one, "a");
+        assert_eq!(second.compile(&rustc, &one, "a"), built);
+        assert_eq!(second.local_hits(), 1, "second run restored from the store");
+        let other = second.compile(&rustc, &two, "b");
+        assert_ne!(other, built);
+        assert_eq!(first.compile(&rustc, &two, "b"), other);
+        assert_eq!(first.local_hits(), 1, "first run restored from the store");
+
+        // Ending one run leaves the other's daemon and files alone.
+        let survivor = second.daemon_pid();
+        let ended = first.scratch.clone();
+        drop(first);
+        assert!(!ended.exists());
+        assert!(second.signal_daemon(0), "the other run's daemon is alive");
+        assert_eq!(second.compile(&rustc, &one, "c"), built);
+        assert_eq!(second.daemon_pid(), survivor, "and was not restarted");
+
+        // Nor did either run touch the crashed run's leftovers. That run can
+        // still recover its own runtime.
+        assert!(crashed.kache.socket.exists());
+        assert!(!crashed.signal_daemon(0));
+        assert_eq!(crashed.compile(&rustc, &one, "a"), built);
+        assert!(crashed.signal_daemon(0), "its daemon restarted");
+    }
+
     #[test]
     fn real_kache_python3_child_helper() {
         let Some(shim) = std::env::var_os("OXIDE_TEST_PY3_KACHE_SHIM") else {
@@ -3140,6 +3361,25 @@ mod tests {
             runtime,
             max_size: None,
         }
+    }
+
+    /// A fixture directory short enough to hold a Unix socket under `TMPDIR`.
+    fn short_fixture(prefix: &str) -> PathBuf {
+        let path = crate::test_fixture::task_scratch_dir()
+            .join(format!("{prefix}{}", std::process::id() % 997));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir(&path).expect("short fixture directory");
+        path
+    }
+
+    fn executable_on_path(name: &str) -> Option<PathBuf> {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::env::split_paths(&std::env::var_os("PATH")?)
+            .map(|dir| dir.join(name))
+            .find(|path| {
+                std::fs::metadata(path)
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            })
     }
 
     fn owner_only_dir(path: &Path, mode: u32) {
