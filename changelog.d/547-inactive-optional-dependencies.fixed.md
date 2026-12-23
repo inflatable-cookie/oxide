@@ -1,1 +1,0 @@
-Reuse another worktree's warm slot when it also holds registry or Git packages the command's features leave inactive, and keep a refused slot's recorded workspace so deleted worktrees stay first in line for eviction.

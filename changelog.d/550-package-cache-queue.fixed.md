@@ -1,1 +1,0 @@
-Keep waiting for Cargo's package-cache lock while other Cargo commands take turns with it, up to 10 minutes, and take a turn in the same queue. A command still fails after 120 seconds behind one holder, now marked in the message, and gives its slot back if that holder arrives during the freshness check.

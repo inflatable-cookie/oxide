@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+## [0.9.12] - 2026-12-23
+
+### Changed
+- `oxide status` labels the config budget as the internal pool's, names the limit that applies to the selected pool and shows the Kache store's size limit. Stale-unit records now go with their slot, and leftovers are swept in bounded batches.
+- Prefer evicting deleted checkouts whose projects have no surviving checkout on record, preserving reusable slots longer when the pool is full.
+- One-way output receipt change (oxide#548): new profile-layout output receipts, and older ones that a link commit upgrades, are written as `oxide.outputs.transition/4`. Once this version writes a checkout's receipt, v0.9.11 and earlier refuse that checkout as an unsupported receipt version, so keep a v0.9.12 or newer binary for it. Whole-target and not-yet-upgraded receipts stay readable by v0.9.11.
+
+### Fixed
+- Changelog fragments that start with a bullet are now rejected, so folding no longer writes a doubled `- - ` bullet.
+- Trim superseded Cargo executables and other build units from warm slots while keeping units used by the current build. Bounded scans resume on later releases.
+- Reclaim idle Kache 2.5.0 incremental graphs in warm slots while preserving graphs in use by compilers or cross-worktree seed readers.
+- Reuse another worktree's warm slot when it also holds registry or Git packages the command's features leave inactive, and keep a refused slot's recorded workspace so deleted worktrees stay first in line for eviction.
+- Give recreated checkouts fresh owned output roots so a failed build cannot expose the previous checkout's executables.
+- Warn when the freshness gate is off and a checkout's build relies on Cargo's timestamps, including when unignored `target` files exceed the Git snapshot limits.
+- Keep waiting for Cargo's package-cache lock while other Cargo commands take turns with it, up to 10 minutes, and take a turn in the same queue. A command still fails after 120 seconds behind one holder, now marked in the message, and gives its slot back if that holder arrives during the freshness check.
+- Retry a quick non-zero `kache daemon start` exit once within the existing 15-second total limit, stop any helper left in the failed attempt's process group, report the retry in `OXIDE_VERBOSE=1` output without warning, and include a bounded, escaped line from stderr (falling back to stdout) when the start still fails.
+- Give each Barge run on Linux its own Kache daemon over the shared store, so runs that overlap all keep the compiler cache.
+- Keep commands running when macOS briefly refuses access to the same mounted build volume, and give time-stamped diagnostics and privacy guidance.
+- Reuse a successful Cargo metadata probe when retrying shared slots within one command and its inputs are unchanged.
+- Give the Kache seed regression test a fresh bounded sweep for post-build trimming.
+- Stop the pre-lease package-cache lock budget test failing on slow machines: create the pool outside the budgeted command and prove the wait began before the deadline ends it.
+
 ## [0.9.11] - 2026-12-19
 
 ### Added

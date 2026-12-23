@@ -1,1 +1,0 @@
-`oxide status` labels the config budget as the internal pool's, names the limit that applies to the selected pool and shows the Kache store's size limit. Stale-unit records now go with their slot, and leftovers are swept in bounded batches.
