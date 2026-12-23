@@ -164,7 +164,7 @@ fn pre_lease_wait_leases_no_slot_until_package_cache_lock_releases() {
 #[test]
 #[allow(
     unsafe_code,
-    reason = "Opens a nonblocking pipe for --budget-events across exec"
+    reason = "Opens a nonblocking pipe for --budget-events across exec and signals the oxide process this test started"
 )]
 fn pre_lease_wait_budget_timeout_fails_with_holder_report_without_leasing() {
     use std::io::Read;
@@ -180,6 +180,33 @@ fn pre_lease_wait_budget_timeout_fails_with_holder_report_without_leasing() {
 
     let (_holder, lock, holder_pid) = hold_package_cache_exclusively(&cargo_home);
 
+    // Create the pool outside the budgeted command (oxide#557): pool
+    // creation and first-run preparation count against the admission budget,
+    // and on a slow or loaded machine they can consume it before the
+    // pre-lease wait starts, which ends with the generic budget stop instead
+    // of the holder report under test. The warm-up command waits on the held
+    // lock like the budgeted one; signalling it there stops it before it can
+    // lease, so the pool exists with no slot.
+    let warm_log = root.join("warm.stderr");
+    let mut warm = private_env(root, &bin, &pool)
+        .current_dir(&app)
+        .env("OXIDE_TASK_SCRATCH_ROOT", root)
+        .env("OXIDE_POOL_CREATE", "1")
+        .arg("check")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(fs::File::create(&warm_log).unwrap()))
+        .spawn()
+        .unwrap();
+    wait_for_text(&mut warm, &warm_log, "waiting before leasing a slot");
+    // SAFETY: the child is running and has not been reaped.
+    assert_eq!(
+        unsafe { libc::kill(i32::try_from(warm.id()).unwrap(), libc::SIGTERM) },
+        0
+    );
+    assert_eq!(warm.wait().unwrap().code(), Some(128 + libc::SIGTERM));
+    assert_eq!(pool_slot_count(root, &bin, &pool, &app), 0);
+
     let (mut reader, writer) = std::io::pipe().unwrap();
     let fd = writer.as_raw_fd();
     // SAFETY: the pipe is new and this test owns the write descriptor.
@@ -188,14 +215,22 @@ fn pre_lease_wait_budget_timeout_fails_with_holder_report_without_leasing() {
         0
     );
 
+    // Measured spawn-to-announcement: about 0.5s warm locally, 1.7s with a
+    // cold pool, and 6.2s once on a loaded host with no warm-up, against the
+    // 2s budget that failed on loaded runners. 5s would not have covered
+    // that outlier; 10s does, and the poll for the wait announcement proves
+    // the wait began before the deadline ends it.
+    let wait_log = root.join("budget-wait.stderr");
     let mut command = private_env(root, &bin, &pool);
     command
         .current_dir(&app)
         .env("OXIDE_TASK_SCRATCH_ROOT", root)
         .env("OXIDE_POOL_CREATE", "1")
-        .args(["check", "--admission-budget", "2s", "--budget-events"])
+        .args(["check", "--admission-budget", "10s", "--budget-events"])
         .arg(fd.to_string())
-        .stdin(Stdio::null());
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(fs::File::create(&wait_log).unwrap()));
     // SAFETY: only fcntl is called in the child and `writer` stays alive until spawn.
     unsafe {
         command.pre_exec(move || {
@@ -205,12 +240,16 @@ fn pre_lease_wait_budget_timeout_fails_with_holder_report_without_leasing() {
             Ok(())
         });
     }
-    let output = command.output().unwrap();
+    let mut child = command.spawn().unwrap();
     drop(command);
+
+    wait_for_text(&mut child, &wait_log, "waiting before leasing a slot");
+
+    let output = child.wait_with_output().unwrap();
 
     let mut events = String::new();
     reader.read_to_string(&mut events).unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = fs::read_to_string(&wait_log).unwrap();
     assert_eq!(output.status.code(), Some(124), "{stderr}");
     assert!(stderr.contains(&lock.display().to_string()), "{stderr}");
     assert!(stderr.contains("stayed held exclusively"), "{stderr}");
@@ -469,7 +508,10 @@ fn a_deadline_or_signal_ends_a_wait_that_began_in_the_slot() {
         let mut command = oxide_command(root, &second);
         command.arg("check");
         if budgeted {
-            command.args(["--admission-budget", "6s"]);
+            // The fixture is already warm; 10s leaves preparation and the
+            // probe's start a wide margin (oxide#557). The poll below proves
+            // the wait began before the deadline ends it.
+            command.args(["--admission-budget", "10s"]);
         }
         command.arg("--offline");
         let started = Instant::now();
@@ -480,6 +522,7 @@ fn a_deadline_or_signal_ends_a_wait_that_began_in_the_slot() {
             .spawn()
             .unwrap();
         let expected = if budgeted {
+            wait_for_text(&mut child, &log, "the freshness check is waiting");
             124
         } else {
             wait_for_text(&mut child, &log, "the freshness check is waiting");
