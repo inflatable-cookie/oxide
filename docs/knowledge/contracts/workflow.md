@@ -1169,8 +1169,10 @@ recorded origin differs from the current checkout:
    reaches the probe. Before probing, Oxide observes the workspace manifests
    and path dependencies, lockfile, effective Cargo config, toolchain,
    arguments, environment, and target discovery paths, including ignored
-   targets. Before reusing the response it checks those inputs again. A
-   changed, unreadable, or unsupported input takes the usual Cargo probe path.
+   targets. The config observation covers both filenames, including absent
+   candidates, in each ancestor's `.cargo` directory and Cargo home. Before
+   reusing the response Oxide checks those inputs again. A changed, unreadable,
+   or unsupported input takes the usual Cargo probe path.
    Each slot still gets its own freshness comparison. The response lives
    only in memory for that command.
 

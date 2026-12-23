@@ -84,39 +84,9 @@ impl Inputs {
             return None;
         }
         let cwd = std::env::current_dir().ok()?;
-        let mut scan = Scan {
-            inputs: Self {
-                cwd: cwd.clone(),
-                cargo_version: version.to_owned(),
-                args: request.args.clone(),
-                environment,
-                paths: BTreeMap::new(),
-                documents: BTreeMap::new(),
-                manifests: BTreeSet::new(),
-            },
-            deadline: Instant::now() + budget::clamp(OBSERVE_TIME),
-            bytes: 0,
-        };
-
+        let mut scan = Scan::new(&cwd, request, version, environment);
         let home = cargo_home::resolve().ok()?;
-        for file in wrapper::config_files(&cwd, &home).ok()? {
-            let config = scan.toml(&file)?;
-            if ["include", "paths", "patch", "source", "unstable", "env"]
-                .iter()
-                .any(|key| config.get(key).is_some())
-                || ["rustc", "rustc-workspace-wrapper", "target"]
-                    .iter()
-                    .any(|key| {
-                        config
-                            .get("build")
-                            .and_then(|build| build.get(key))
-                            .is_some()
-                    })
-            {
-                return None;
-            }
-        }
-
+        scan.config(&cwd, &home)?;
         scan.program("cargo")?;
         scan.program("rustc")?;
         scan.document(&checkout.join("Cargo.lock"), 16 * MIB)?;
@@ -161,6 +131,61 @@ struct Scan {
 }
 
 impl Scan {
+    fn new(
+        cwd: &Path,
+        request: &Resolution,
+        version: &str,
+        environment: BTreeMap<OsString, OsString>,
+    ) -> Self {
+        Self {
+            inputs: Inputs {
+                cwd: cwd.to_path_buf(),
+                cargo_version: version.to_owned(),
+                args: request.args.clone(),
+                environment,
+                paths: BTreeMap::new(),
+                documents: BTreeMap::new(),
+                manifests: BTreeSet::new(),
+            },
+            deadline: Instant::now() + budget::clamp(OBSERVE_TIME),
+            bytes: 0,
+        }
+    }
+
+    fn config(&mut self, cwd: &Path, home: &Path) -> Option<()> {
+        for dir in wrapper::config_directories(cwd, home) {
+            // Record absent candidates too, including the higher-priority
+            // legacy name beside an existing config.toml. A directory stamp
+            // also catches creation and removal within the probe window.
+            self.mark(&dir).ok()?;
+            let mut effective = None;
+            for path in wrapper::config_candidates(&dir) {
+                if self.mark(&path).ok()?.is_some() && effective.is_none() {
+                    effective = Some(path);
+                }
+            }
+            if let Some(path) = effective {
+                let config = self.toml(&path)?;
+                if ["include", "paths", "patch", "source", "unstable", "env"]
+                    .iter()
+                    .any(|key| config.get(key).is_some())
+                    || ["rustc", "rustc-workspace-wrapper", "target"]
+                        .iter()
+                        .any(|key| {
+                            config
+                                .get("build")
+                                .and_then(|build| build.get(key))
+                                .is_some()
+                        })
+                {
+                    return None;
+                }
+            }
+            self.mark(&dir).ok()?;
+        }
+        Some(())
+    }
+
     fn within_limits(&self) -> bool {
         self.inputs.paths.len() < MAX_PATHS
             && Instant::now() < self.deadline
@@ -374,4 +399,106 @@ fn path_dependencies(table: &Value) -> Option<impl Iterator<Item = &str>> {
             .values()
             .filter_map(|dependency| dependency.get("path")?.as_str()),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_fixture::TempDir;
+    use std::time::UNIX_EPOCH;
+
+    fn scan(cwd: &Path) -> Scan {
+        Scan::new(cwd, &Resolution::default(), "fixture", BTreeMap::new())
+    }
+
+    #[test]
+    fn config_candidates_include_absent_names_and_notice_transient_creation() {
+        let fixture = TempDir::new("metadata-config-candidates").unwrap();
+        let ancestor = fixture.path().join(".cargo");
+        let home = fixture.path().join("cargo-home");
+        let cwd = fixture.path().join("workspace/member");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir(&ancestor).unwrap();
+        fs::create_dir(&home).unwrap();
+        let modern = ancestor.join("config.toml");
+        fs::write(&modern, "build.jobs = 1").unwrap();
+        fs::File::open(&ancestor)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(60))
+            .unwrap();
+
+        let mut before = scan(&cwd);
+        before.config(&cwd, &home).unwrap();
+        for path in [
+            ancestor.join("config"),
+            cwd.join(".cargo/config"),
+            cwd.join(".cargo/config.toml"),
+            home.join("config"),
+            home.join("config.toml"),
+        ] {
+            assert!(
+                matches!(before.inputs.paths.get(&path), Some(None)),
+                "{path:?}"
+            );
+        }
+
+        let legacy = ancestor.join("config");
+        fs::write(&legacy, "build.jobs = 2").unwrap();
+        let mut created = scan(&cwd);
+        created.config(&cwd, &home).unwrap();
+        assert!(created.inputs.documents.contains_key(&legacy));
+        assert!(!created.inputs.documents.contains_key(&modern));
+        assert!(before.inputs != created.inputs);
+
+        fs::remove_file(legacy).unwrap();
+        let mut removed = scan(&cwd);
+        removed.config(&cwd, &home).unwrap();
+        assert_eq!(before.inputs.documents, removed.inputs.documents);
+        assert!(before.inputs != removed.inputs);
+    }
+
+    #[test]
+    fn config_path_patches_disable_reuse() {
+        let fixture = TempDir::new("metadata-config-patch").unwrap();
+        let home = fixture.path().join("cargo-home");
+        fs::create_dir(&home).unwrap();
+        fs::write(
+            home.join("config.toml"),
+            "[patch.crates-io]\ndep = { path = 'dep' }\n",
+        )
+        .unwrap();
+        assert!(scan(fixture.path()).config(fixture.path(), &home).is_none());
+    }
+
+    #[test]
+    fn glob_workspace_members_disable_reuse() {
+        let fixture = TempDir::new("metadata-workspace-glob").unwrap();
+        let workspace = fixture.path();
+        fs::write(
+            workspace.join("Cargo.toml"),
+            "[workspace]\nmembers = ['crates/*']\n",
+        )
+        .unwrap();
+        assert!(scan(workspace).workspace(workspace).is_none());
+    }
+
+    #[test]
+    fn path_dependencies_outside_the_workspace_disable_reuse() {
+        let fixture = TempDir::new("metadata-workspace-external").unwrap();
+        let workspace = fixture.path().join("workspace");
+        let dependency = fixture.path().join("dep");
+        fs::create_dir(&workspace).unwrap();
+        fs::create_dir(&dependency).unwrap();
+        fs::write(
+            workspace.join("Cargo.toml"),
+            "[package]\nname = 'fixture'\nversion = '0.1.0'\n[dependencies]\ndep = { path = '../dep' }\n",
+        )
+        .unwrap();
+        fs::write(
+            dependency.join("Cargo.toml"),
+            "[package]\nname = 'dep'\nversion = '0.1.0'\n",
+        )
+        .unwrap();
+        assert!(scan(&workspace).workspace(&workspace).is_none());
+    }
 }

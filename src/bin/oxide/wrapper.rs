@@ -1115,17 +1115,27 @@ pub fn inherited(config_args: &[OsString]) -> Inherited {
 /// ignores the `.toml`. The clean safety gate's own helper deliberately reads
 /// both; this one mirrors Cargo for an accurate name.
 pub(crate) fn config_files(cwd: &Path, home: &Path) -> Result<Vec<PathBuf>, String> {
+    config_directories(cwd, home)
+        .iter()
+        .filter_map(|dir| effective_file(dir).transpose())
+        .collect()
+}
+
+pub(crate) fn config_directories(cwd: &Path, home: &Path) -> Vec<PathBuf> {
     let canonical = |dir: &Path| std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let mut files = Vec::new();
-    let mut seen = Vec::new();
-    for dir in cwd.ancestors().map(|dir| dir.join(".cargo")) {
-        files.extend(effective_file(&dir)?);
-        seen.push(canonical(&dir));
+    let mut directories: Vec<_> = cwd.ancestors().map(|dir| dir.join(".cargo")).collect();
+    let canonical_home = canonical(home);
+    if !directories
+        .iter()
+        .any(|dir| dir == home || canonical(dir) == canonical_home)
+    {
+        directories.push(home.to_path_buf());
     }
-    if !seen.contains(&canonical(home)) && !seen.iter().any(|dir| dir == home) {
-        files.extend(effective_file(home)?);
-    }
-    Ok(files)
+    directories
+}
+
+pub(crate) fn config_candidates(dir: &Path) -> [PathBuf; 2] {
+    [dir.join("config"), dir.join("config.toml")]
 }
 
 /// Cargo's choice in one directory: `config` when it exists (a symlink is
@@ -1133,8 +1143,7 @@ pub(crate) fn config_files(cwd: &Path, home: &Path) -> Result<Vec<PathBuf>, Stri
 /// could not read as a regular file is an error here: the layer is unknown,
 /// not absent, and a later key could hide behind it.
 fn effective_file(dir: &Path) -> Result<Option<PathBuf>, String> {
-    for name in ["config", "config.toml"] {
-        let path = dir.join(name);
+    for path in config_candidates(dir) {
         match std::fs::metadata(&path) {
             Ok(metadata) if metadata.is_file() => return Ok(Some(path)),
             Ok(_) => {

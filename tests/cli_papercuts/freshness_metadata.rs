@@ -251,6 +251,17 @@ fn effective_config_change_invalidates_metadata() {
 }
 
 #[test]
+fn creating_a_cargo_home_config_invalidates_metadata() {
+    probe_case(
+        "metadata-home-config",
+        "test ! -e ../cargo-home/config.toml",
+        "echo 'build.jobs=1' > \"$CARGO_HOME/config.toml\"",
+        false,
+    )
+    .assert_slots(&[BAD_FINGERPRINT, BAD_FINGERPRINT], 2, true);
+}
+
+#[test]
 fn added_ignored_target_invalidates_metadata() {
     probe_case(
         "metadata-target-added",
