@@ -9,7 +9,7 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ inputs.tag }}
@@ -19,6 +19,9 @@ jobs:
   gates:
     name: Release gates
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
     outputs:
       tag: ${{ steps.verify.outputs.tag }}
       version: ${{ steps.verify.outputs.version }}
@@ -81,6 +84,155 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${cargo_version}" >> "$GITHUB_OUTPUT"
           echo "commit=${tag_commit}" >> "$GITHUB_OUTPUT"
+
+      - name: Verify macOS test suite passed for release commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          COMMIT: ${{ steps.verify.outputs.commit }}
+          MACOS_WORKFLOW: macos-tests.yml
+          MACOS_JOB_NAME: Test (macOS)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          ALLOWED_EVENTS = ("schedule", "workflow_dispatch")
+          MAX_PAGES = 10
+
+          repo = os.environ["REPO"]
+          commit = os.environ["COMMIT"]
+          workflow_file = os.environ["MACOS_WORKFLOW"]
+          job_name = os.environ["MACOS_JOB_NAME"]
+
+          def fail(message: str) -> None:
+              print(f"error: {message}", file=sys.stderr)
+              sys.exit(1)
+
+          def gh_api_json(endpoint: str) -> dict:
+              proc = subprocess.run(
+                  ["gh", "api", endpoint],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if proc.returncode != 0:
+                  fail(
+                      f"cannot read GitHub Actions data from {endpoint} "
+                      f"(exit {proc.returncode}): {proc.stderr.strip()}"
+                  )
+              try:
+                  data = json.loads(proc.stdout)
+              except json.JSONDecodeError as exc:
+                  fail(f"invalid JSON from {endpoint}: {exc}")
+              if not isinstance(data, dict):
+                  fail(f"unexpected JSON type from {endpoint}: {type(data).__name__}")
+              return data
+
+          def fetch_paginated(base_endpoint: str, list_key: str) -> list[dict]:
+              items: list[dict] = []
+              sep = "&" if "?" in base_endpoint else "?"
+              for page in range(1, MAX_PAGES + 1):
+                  data = gh_api_json(f"{base_endpoint}{sep}per_page=100&page={page}")
+                  total = data.get("total_count")
+                  page_items = data.get(list_key)
+                  if not isinstance(total, int) or isinstance(total, bool) or total < 0:
+                      fail(f"{base_endpoint}: invalid total_count {total!r}")
+                  if not isinstance(page_items, list):
+                      fail(f"{base_endpoint}: missing or invalid {list_key} field")
+                  for item in page_items:
+                      if not isinstance(item, dict):
+                          fail(f"{base_endpoint}: non-object item in {list_key}")
+                  items.extend(page_items)
+                  if len(items) >= total:
+                      return items
+                  if not page_items:
+                      fail(
+                          f"{base_endpoint}: pagination stopped early "
+                          f"({len(items)} of {total} items)"
+                      )
+              fail(f"{base_endpoint}: exceeded {MAX_PAGES} pages without finishing pagination")
+
+          if not re.fullmatch(r"[0-9a-f]{40}", commit):
+              fail(f"invalid release commit SHA: {commit!r}")
+
+          runs = fetch_paginated(
+              f"repos/{repo}/actions/workflows/{workflow_file}/runs?head_sha={commit}&status=completed",
+              "workflow_runs",
+          )
+
+          other_commit_count = 0
+          matching_runs = []
+          for run in runs:
+              if run.get("head_sha") != commit:
+                  other_commit_count += 1
+                  continue
+              if run.get("status") != "completed":
+                  continue
+              if run.get("event") not in ALLOWED_EVENTS:
+                  continue
+              run_id = run.get("id")
+              created_at = run.get("created_at")
+              if not isinstance(run_id, int) or isinstance(run_id, bool):
+                  fail(f"workflow run for {commit} is missing integer id: {run!r}")
+              if not isinstance(created_at, str) or not created_at:
+                  fail(f"workflow run {run_id} for {commit} is missing created_at")
+              matching_runs.append(run)
+
+          matching_runs.sort(key=lambda r: (r["created_at"], r["id"]), reverse=True)
+
+          for run in matching_runs:
+              run_id = run["id"]
+              jobs = fetch_paginated(f"repos/{repo}/actions/runs/{run_id}/jobs", "jobs")
+              target_jobs = [job for job in jobs if job.get("name") == job_name]
+              if not target_jobs:
+                  continue
+              if len(target_jobs) > 1:
+                  fail(f"workflow run {run_id} has multiple jobs named {job_name!r}")
+              job = target_jobs[0]
+              if job.get("head_sha") != commit:
+                  fail(
+                      f"workflow run {run_id} job {job_name!r} head_sha "
+                      f"{job.get('head_sha')!r} does not match release commit {commit}"
+                  )
+              status = job.get("status")
+              conclusion = job.get("conclusion")
+              if status != "completed" or not isinstance(conclusion, str) or not conclusion:
+                  fail(
+                      f"workflow run {run_id} job {job_name!r} has incomplete or unreadable state: "
+                      f"status={status!r}, conclusion={conclusion!r}"
+                  )
+              if conclusion == "skipped":
+                  continue
+              url = job.get("html_url") or run.get("html_url") or ""
+              if conclusion == "success":
+                  print(
+                      f"Verified {job_name} passed for commit {commit} "
+                      f"(workflow {workflow_file}, event={run.get('event')}, run={run_id}, "
+                      f"completed_at={job.get('completed_at')}, url={url})."
+                  )
+                  sys.exit(0)
+              fail(
+                  f"latest executed {job_name} job for commit {commit} concluded "
+                  f"{conclusion!r} (run={run_id}, event={run.get('event')}, url={url}); "
+                  f"refusing release"
+              )
+
+          extra = (
+              f" (ignored {other_commit_count} run(s) for different commits)"
+              if other_commit_count
+              else ""
+          )
+          fail(
+              f"no completed non-skipped {job_name} run found for commit {commit} "
+              f"in workflow {workflow_file}{extra}; dispatch {workflow_file} for {commit} first"
+          )
+          PY
 
       - name: Read pinned Rust toolchain
         id: toolchain
@@ -232,6 +384,8 @@ jobs:
     name: Publish GitHub Release
     needs: [gates, build]
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - name: Checkout tagged commit
         uses: actions/checkout@v7
