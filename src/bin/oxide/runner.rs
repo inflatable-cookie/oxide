@@ -1491,6 +1491,7 @@ fn execute_primary_group<'session>(
             ));
         }
     };
+    let mut watchdog = Some(prepared.store.watchdog());
     let started_group = prepared
         .store
         .mark_spawning(&held)
@@ -1575,7 +1576,6 @@ fn execute_primary_group<'session>(
     } else {
         arm_broker(broker.as_mut())
     };
-    let mut watchdog = prepared.store.watchdog();
     // The binding mutex is released only once this command is recorded as
     // running, so no peer can repoint the link between the check and Cargo.
     let marked = prepared.store.mark_running(&held, group.id).and(armed);
@@ -2240,6 +2240,11 @@ fn run_owned_program(
     if let Err(error) = custody.store.mark_spawning(&custody.held) {
         return fail_unstarted(custody, error);
     }
+    // A program on the internal disk is never stopped for host free space.
+    let mut watchdog = match custody.store.backend {
+        Backend::ApfsVolume => Some(custody.store.watchdog()),
+        Backend::DirectoryBudget => None,
+    };
     let (mut group, foreground) = match process::start_foreground_group(&mut command) {
         Ok(started) => started,
         Err(error) => {
@@ -2250,12 +2255,6 @@ fn run_owned_program(
         }
     };
     budget::program_started();
-    // Only a removable slot is watched, and only for removal: a program on
-    // the internal disk is never stopped for host free space.
-    let mut watchdog = match custody.store.backend {
-        Backend::ApfsVolume => custody.store.watchdog(),
-        Backend::DirectoryBudget => None,
-    };
     if let Err(error) = custody.store.mark_running(&custody.held, group.id) {
         // The group never recorded as running. It is stopped with a bounded
         // escalation; the lease is released only once the group is confirmed

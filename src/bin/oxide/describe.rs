@@ -152,7 +152,7 @@ fn describe_with(
     configured: &Path,
     probe: impl FnOnce(&Registration, &Path) -> Result<(usize, Vec<String>), Unavailable>,
 ) -> Result<Description, String> {
-    let observed_at = rfc3339(process::now_ms() / 1000);
+    let observed_at = process::rfc3339(process::now_ms() / 1000);
     let internal = Internal {
         pool: configured.to_string_lossy().into_owned(),
     };
@@ -576,33 +576,6 @@ fn lossy(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-/// RFC 3339 in UTC, whole seconds, for a Unix time (proleptic Gregorian).
-fn rfc3339(unix_seconds: u64) -> String {
-    let days = i64::try_from(unix_seconds / 86_400).unwrap_or(i64::MAX);
-    let seconds = unix_seconds % 86_400;
-    // Days since 0000-03-01, split into 400-year eras (Hinnant's algorithm).
-    let shifted = days + 719_468;
-    let era = shifted.div_euclid(146_097);
-    let day_of_era = shifted - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let march_based_month = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * march_based_month + 2) / 5 + 1;
-    let month = if march_based_month < 10 {
-        march_based_month + 3
-    } else {
-        march_based_month - 9
-    };
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        seconds / 3600,
-        seconds % 3600 / 60,
-        seconds % 60
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -710,16 +683,16 @@ mod tests {
 
     #[test]
     fn timestamps_are_utc_rfc3339() {
-        assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
-        assert_eq!(rfc3339(951_782_400), "2000-02-29T00:00:00Z");
-        assert_eq!(rfc3339(1_000_000_000), "2001-09-09T01:46:40Z");
+        assert_eq!(process::rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(process::rfc3339(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(process::rfc3339(1_000_000_000), "2001-09-09T01:46:40Z");
     }
 
     #[test]
     fn unregistered_description_is_null_removable_and_internal() {
         let description = Description {
             schema: SCHEMA,
-            observed_at: rfc3339(0),
+            observed_at: process::rfc3339(0),
             internal: Internal {
                 pool: "/pool".to_owned(),
             },

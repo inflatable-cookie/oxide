@@ -12,6 +12,85 @@ use std::time::Duration;
 /// The only parent a registered mount root may have.
 pub const VOLUMES: &str = "/Volumes";
 
+/// The macOS privacy hint for an `EPERM` on a removable volume. It names a
+/// possibility, not a proven cause.
+pub const MACOS_ACCESS_HINT: &str = "macOS may be blocking the app that started this command. The refusal can clear by itself. Check that app under System Settings > Privacy & Security (Full Disk Access or Files and Folders > Removable Volumes). To capture evidence now: log show --info --last 5m --predicate 'process == \"tccd\"'";
+
+/// The OS failure kind behind a volume observation, kept as a value so callers
+/// do not classify errors by parsing their message text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FailureKind {
+    /// The path or an ancestor does not exist (`ENOENT`).
+    NotFound,
+    /// `EPERM`: the OS refused the operation, for example macOS privacy control.
+    OperationNotPermitted,
+    /// `EACCES`: ordinary file permissions refused the operation.
+    PermissionDenied,
+    /// Any other failure; the message carries the reason.
+    Other,
+}
+
+/// A failed volume observation: its kind as a value and a human reason.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Error {
+    kind: FailureKind,
+    message: String,
+}
+
+impl Error {
+    /// Build an error from an OS failure, classifying its raw error number.
+    pub fn io(context: impl FnOnce(&std::io::Error) -> String, error: &std::io::Error) -> Self {
+        let kind = match error.raw_os_error() {
+            Some(libc::ENOENT) => FailureKind::NotFound,
+            Some(libc::EPERM) => FailureKind::OperationNotPermitted,
+            Some(libc::EACCES) => FailureKind::PermissionDenied,
+            _ => FailureKind::Other,
+        };
+        Self {
+            kind,
+            message: context(error),
+        }
+    }
+
+    fn descriptor_io(
+        context: impl FnOnce(&std::io::Error) -> String,
+        error: &std::io::Error,
+    ) -> Self {
+        let mut failure = Self::io(context, error);
+        // A failed query on an open descriptor does not show that the mount
+        // path is absent.
+        if failure.kind == FailureKind::NotFound {
+            failure.kind = FailureKind::Other;
+        }
+        failure
+    }
+
+    /// A non-I/O failure with its reason.
+    pub fn other(message: impl Into<String>) -> Self {
+        Self {
+            kind: FailureKind::Other,
+            message: message.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn kind(&self) -> FailureKind {
+        self.kind
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl From<Error> for String {
+    fn from(error: Error) -> Self {
+        error.message
+    }
+}
+
 /// What the kernel reports about one opened directory.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Facts {
@@ -19,6 +98,8 @@ pub struct Facts {
     pub mounted_on: PathBuf,
     /// `f_mntfromname`: the device node, for example `/dev/disk12s1`.
     pub device: String,
+    /// `f_fsid`: the kernel filesystem ID for this mount.
+    pub filesystem_id: [i32; 2],
     pub fstype: String,
     pub read_only: bool,
     pub root_fs: bool,
@@ -370,7 +451,7 @@ pub fn writable(path: &Path) -> Result<bool, String> {
 }
 
 /// Facts about the directory `path` names, read through a descriptor.
-pub fn observe_path(path: &Path) -> Result<Facts, String> {
+pub fn observe_path(path: &Path) -> Result<Facts, Error> {
     let fd = open_dir(None, path)?;
     observe(fd.as_fd())
 }
@@ -380,7 +461,7 @@ pub fn observe_path(path: &Path) -> Result<Facts, String> {
 /// to: it never reopens a path, so an ancestor is never resolved a second time
 /// and cannot be swapped between the open and the volume reading. Non-macOS
 /// builds stay conservative and report no facts.
-pub fn observe_held(fd: BorrowedFd<'_>) -> Result<Facts, String> {
+pub fn observe_held(fd: BorrowedFd<'_>) -> Result<Facts, Error> {
     observe(fd)
 }
 
@@ -464,8 +545,8 @@ fn c_path(path: &Path) -> Result<std::ffi::CString, String> {
 }
 
 #[allow(unsafe_code, reason = "Calls libc openat")]
-fn open_dir(dir: Option<BorrowedFd<'_>>, path: &Path) -> Result<OwnedFd, String> {
-    let text = c_path(path)?;
+fn open_dir(dir: Option<BorrowedFd<'_>>, path: &Path) -> Result<OwnedFd, Error> {
+    let text = c_path(path).map_err(Error::other)?;
     let at = dir.map_or(libc::AT_FDCWD, |dir| dir.as_raw_fd());
     // SAFETY: NUL-terminated path; the flags open a directory read-only
     // without following a final symlink.
@@ -477,10 +558,10 @@ fn open_dir(dir: Option<BorrowedFd<'_>>, path: &Path) -> Result<OwnedFd, String>
         )
     };
     if raw < 0 {
-        return Err(format!(
-            "cannot open {}: {}",
-            path.display(),
-            std::io::Error::last_os_error()
+        let error = std::io::Error::last_os_error();
+        return Err(Error::io(
+            |error| format!("cannot open {}: {error}", path.display()),
+            &error,
         ));
     }
     // SAFETY: openat returned a new descriptor this function owns.
@@ -488,61 +569,163 @@ fn open_dir(dir: Option<BorrowedFd<'_>>, path: &Path) -> Result<OwnedFd, String>
 }
 
 #[allow(unsafe_code, reason = "Calls libc fstat")]
-fn fstat(fd: BorrowedFd<'_>) -> Result<libc::stat, String> {
+fn fstat(fd: BorrowedFd<'_>) -> Result<libc::stat, Error> {
     // SAFETY: zeroed stat is valid output storage; the descriptor is open.
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(fd.as_raw_fd(), &raw mut stat) } != 0 {
-        return Err(format!("fstat failed: {}", std::io::Error::last_os_error()));
+        return Err(Error::descriptor_io(
+            |error| format!("fstat failed: {error}"),
+            &std::io::Error::last_os_error(),
+        ));
     }
     Ok(stat)
 }
 
 #[cfg(target_os = "macos")]
-fn c_text(field: &[libc::c_char]) -> String {
-    let bytes: Vec<u8> = field
+fn c_bytes(field: &[libc::c_char]) -> Vec<u8> {
+    field
         .iter()
         .take_while(|byte| **byte != 0)
         .map(|byte| byte.cast_unsigned())
-        .collect();
-    String::from_utf8_lossy(&bytes).into_owned()
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn c_text(field: &[libc::c_char]) -> String {
+    String::from_utf8_lossy(&c_bytes(field)).into_owned()
+}
+
+/// The device and filesystem ID reported at an exact mount point.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MountIdentity {
+    pub device: String,
+    pub filesystem_id: [i32; 2],
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code, reason = "Reads macOS fsid_t's two C integers")]
+fn filesystem_id(sample: &libc::statfs) -> [i32; 2] {
+    // SAFETY: Darwin's fsid_t is a C struct containing only two int32_t values.
+    unsafe { std::mem::transmute::<libc::fsid_t, [i32; 2]>(sample.f_fsid) }
+}
+
+/// Read the kernel's cached mount table without opening the mount's path or
+/// waiting for the mounted filesystems to refresh their statistics.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code, reason = "Calls libc getfsstat into an owned buffer")]
+pub fn mounted_identity(mount: &Path) -> Result<Option<MountIdentity>, String> {
+    let read_error = || format!("getfsstat failed: {}", std::io::Error::last_os_error());
+    // SAFETY: a null buffer asks the kernel for the required entry count.
+    let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+    let count = usize::try_from(count).map_err(|_| read_error())?;
+    // Allow for new mounts between calls. A full buffer cannot prove absence
+    // or uniqueness, so fail closed if the table outgrows it.
+    let capacity = count + 8;
+    let bytes = i32::try_from(capacity * std::mem::size_of::<libc::statfs>())
+        .map_err(|_| "the mount table is too large".to_owned())?;
+    let mut entries = Vec::<libc::statfs>::with_capacity(capacity);
+    // SAFETY: the buffer can hold `capacity` statfs entries and is writable.
+    let filled = unsafe { libc::getfsstat(entries.as_mut_ptr(), bytes, libc::MNT_NOWAIT) };
+    let filled = usize::try_from(filled).map_err(|_| read_error())?;
+    if filled == 0 || filled >= capacity {
+        return Err("getfsstat returned an empty or incomplete mount table".to_owned());
+    }
+    // SAFETY: getfsstat wrote the returned number of complete entries.
+    unsafe { entries.set_len(filled) };
+    let mut matches = entries
+        .iter()
+        .filter(|sample| c_bytes(&sample.f_mntonname) == mount.as_os_str().as_bytes());
+    let Some(sample) = matches.next() else {
+        return Ok(None);
+    };
+    let device = String::from_utf8(c_bytes(&sample.f_mntfromname))
+        .map_err(|_| "the mount table returned an invalid device name".to_owned())?;
+    let filesystem_id = filesystem_id(sample);
+    if matches.next().is_some() || device.is_empty() || filesystem_id == [0; 2] {
+        return Err(
+            "the mount table did not identify a unique filesystem at the mount point".to_owned(),
+        );
+    }
+    Ok(Some(MountIdentity {
+        device,
+        filesystem_id,
+    }))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn mounted_identity(_mount: &Path) -> Result<Option<MountIdentity>, String> {
+    Err("the apfs-volume-v1 backend is macOS-only".to_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn observe(fd: BorrowedFd<'_>) -> Result<Facts, Error> {
+    observe_with_uuid_query(fd, query_volume_uuid)
 }
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code, reason = "Calls libc fstatfs")]
-fn observe(fd: BorrowedFd<'_>) -> Result<Facts, String> {
+fn observe_with_uuid_query(
+    fd: BorrowedFd<'_>,
+    query_uuid: impl FnOnce(BorrowedFd<'_>) -> std::io::Result<VolumeUuidReply>,
+) -> Result<Facts, Error> {
     // SAFETY: zeroed statfs is valid output storage; the descriptor is open.
     let mut sample: libc::statfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstatfs(fd.as_raw_fd(), &raw mut sample) } != 0 {
-        return Err(format!(
-            "fstatfs failed: {}",
-            std::io::Error::last_os_error()
+        return Err(Error::descriptor_io(
+            |error| format!("fstatfs failed: {error}"),
+            &std::io::Error::last_os_error(),
         ));
     }
     let block = u64::from(sample.f_bsize);
     let stat = fstat(fd)?;
+    let uuid = query_uuid(fd)
+        .map_err(|error| {
+            Error::descriptor_io(|error| format!("cannot read volume UUID: {error}"), &error)
+        })?
+        .uuid();
     Ok(Facts {
         mounted_on: PathBuf::from(c_text(&sample.f_mntonname)),
         device: c_text(&sample.f_mntfromname),
+        filesystem_id: filesystem_id(&sample),
         fstype: c_text(&sample.f_fstypename),
         read_only: sample.f_flags & libc::MNT_RDONLY as u32 != 0,
         root_fs: sample.f_flags & libc::MNT_ROOTFS as u32 != 0,
-        uuid: volume_uuid(fd),
+        uuid,
         dev: metadata_device_number(stat.st_dev),
         capacity_bytes: sample.f_blocks.checked_mul(block),
         available_bytes: sample.f_bavail.checked_mul(block),
     })
 }
 
-/// `ATTR_VOL_UUID` of the volume holding `fd`'s directory, if reported. Not
-/// a mount-root proof: see the module notes.
+#[cfg(target_os = "macos")]
+#[repr(C, align(4))]
+struct VolumeUuidReply {
+    length: u32,
+    uuid: [u8; 16],
+}
+
+#[cfg(target_os = "macos")]
+impl VolumeUuidReply {
+    fn uuid(&self) -> Option<String> {
+        if self.length as usize != std::mem::size_of::<Self>() || self.uuid == [0; 16] {
+            return None;
+        }
+        let hex = format!("{:032X}", u128::from_be_bytes(self.uuid));
+        Some(format!(
+            "{}-{}-{}-{}-{}",
+            &hex[0..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..32]
+        ))
+    }
+}
+
+/// Query `ATTR_VOL_UUID` of the volume holding the open directory.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code, reason = "Calls libc fgetattrlist")]
-fn volume_uuid(fd: BorrowedFd<'_>) -> Option<String> {
-    #[repr(C, align(4))]
-    struct Reply {
-        length: u32,
-        uuid: [u8; 16],
-    }
+fn query_volume_uuid(fd: BorrowedFd<'_>) -> std::io::Result<VolumeUuidReply> {
     let mut request = libc::attrlist {
         bitmapcount: libc::ATTR_BIT_MAP_COUNT,
         reserved: 0,
@@ -552,7 +735,7 @@ fn volume_uuid(fd: BorrowedFd<'_>) -> Option<String> {
         fileattr: 0,
         forkattr: 0,
     };
-    let mut reply = Reply {
+    let mut reply = VolumeUuidReply {
         length: 0,
         uuid: [0; 16],
     };
@@ -562,23 +745,14 @@ fn volume_uuid(fd: BorrowedFd<'_>) -> Option<String> {
             fd.as_raw_fd(),
             std::ptr::addr_of_mut!(request).cast(),
             std::ptr::addr_of_mut!(reply).cast(),
-            std::mem::size_of::<Reply>(),
+            std::mem::size_of::<VolumeUuidReply>(),
             0,
         )
     };
-    if status != 0 || reply.length as usize != std::mem::size_of::<Reply>() || reply.uuid == [0; 16]
-    {
-        return None;
+    if status != 0 {
+        return Err(std::io::Error::last_os_error());
     }
-    let hex = format!("{:032X}", u128::from_be_bytes(reply.uuid));
-    Some(format!(
-        "{}-{}-{}-{}-{}",
-        &hex[0..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..32]
-    ))
+    Ok(reply)
 }
 
 #[cfg(target_os = "macos")]
@@ -607,8 +781,8 @@ fn flush_volume(fd: &OwnedFd) -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn observe(_fd: BorrowedFd<'_>) -> Result<Facts, String> {
-    Err("the apfs-volume-v1 backend is macOS-only".to_owned())
+fn observe(_fd: BorrowedFd<'_>) -> Result<Facts, Error> {
+    Err(Error::other("the apfs-volume-v1 backend is macOS-only"))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -625,6 +799,7 @@ mod tests {
         Facts {
             mounted_on: PathBuf::from(mounted_on),
             device: "/dev/disk12s1".to_owned(),
+            filesystem_id: [7, 1],
             fstype: "apfs".to_owned(),
             read_only: false,
             root_fs: false,
@@ -636,6 +811,50 @@ mod tests {
     }
 
     const UUID: &str = "11111111-2222-3333-4444-555555555555";
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn uuid_query_failures_survive_descriptor_observation() {
+        let fixture = crate::test_fixture::TempDir::new("uuid-query").unwrap();
+        let fd = open_dir(None, fixture.path()).unwrap();
+        for (errno, kind) in [
+            (libc::EIO, FailureKind::Other),
+            (libc::ENOENT, FailureKind::Other),
+            (libc::EPERM, FailureKind::OperationNotPermitted),
+            (libc::EACCES, FailureKind::PermissionDenied),
+        ] {
+            let error = observe_with_uuid_query(fd.as_fd(), |_| {
+                Err(std::io::Error::from_raw_os_error(errno))
+            })
+            .unwrap_err();
+            assert_eq!(error.kind(), kind);
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "cannot read volume UUID: {}",
+                    std::io::Error::from_raw_os_error(errno)
+                ),
+            );
+        }
+
+        let no_uuid = observe_with_uuid_query(fd.as_fd(), |_| {
+            Ok(VolumeUuidReply {
+                length: u32::try_from(std::mem::size_of::<VolumeUuidReply>()).unwrap(),
+                uuid: [0; 16],
+            })
+        })
+        .unwrap();
+        assert_eq!(no_uuid.uuid, None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_kernel_table_and_descriptor_agree_on_the_root_filesystem() {
+        let facts = observe_path(Path::new("/")).unwrap();
+        let identity = mounted_identity(&facts.mounted_on).unwrap().unwrap();
+        assert_eq!(identity.device, facts.device);
+        assert_eq!(identity.filesystem_id, facts.filesystem_id);
+    }
 
     #[test]
     fn mount_name_accepts_only_direct_children_of_volumes() {
