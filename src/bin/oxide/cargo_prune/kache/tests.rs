@@ -26,7 +26,16 @@ fn unit(root: &Path, digit: char) -> PathBuf {
     let unit = root.join(digit.to_string().repeat(64));
     let session = unit.join("rustc/probe-12/s-123-456-789");
     fs::create_dir_all(&session).unwrap();
-    fs::write(session.join("dep-graph.bin"), b"graph").unwrap();
+    // Everything rustc 1.100.0 leaves in a library's finished session.
+    for file in [
+        "dep-graph.bin",
+        "metadata.rmeta",
+        "query-cache.bin",
+        "work-products.bin",
+        "6nnrcjesyduqm1g10tm8e31pd.o",
+    ] {
+        fs::write(session.join(file), b"graph").unwrap();
+    }
     fs::write(unit.join("unit.lock"), "").unwrap();
     fs::write(unit.join("worktree-seed-v1"), "a".repeat(64)).unwrap();
     age(&unit);

@@ -1365,10 +1365,13 @@ taking the pool or admission lock for release:
   activity time must precede the start of two later observed generations.
   This also lets older records and units first reached after a bounded walk
   become eligible, even if an earlier read could not be assigned to a build.
-  Reads from skipped, failed or partially observed builds extend protection
-  without creating new generations. Legacy writes that predate tracking can
-  also supply generations by write time if they show no later read. Every
-  unit used in the current build stays. Ambiguous output shapes and
+  A bounded walk reaches only some of the units its build used. When a later
+  walk finds activity inside a recorded build's start and end, Oxide credits it
+  to that build, because the exclusive hold keeps builds apart. Reads outside
+  every recorded build, such as those from skipped or failed builds, extend
+  protection without creating new generations. Legacy writes that predate
+  tracking can also supply generations by write time if they show no later
+  read. Every unit used in the current build stays. Ambiguous output shapes and
   build-script run units are ineligible for superseded pruning.
 - **Conservative shape & boundary checks:** layout v1 members (those holding
   `deps/` or `.fingerprint/`), units missing `fingerprint/` or holding entries
@@ -1385,6 +1388,17 @@ taking the pool or admission lock for release:
   order and the next warm release resumes there before wrapping to the
   beginning. A directory exceeding its listing cap is skipped. Partial scans
   can trim against two newer known generations whose identities still match.
+- **Backlog in large slots:** when one pass cannot walk the whole slot, the
+  closeout also goes straight to units the record already shows as superseded.
+  While there are any, the resumed walk gets at most half of the closeout's
+  time and entries. Oxide checks the units that supersede them first, then
+  deletes only units that are still armed from an earlier release, so any read
+  since then keeps them. The same deletion cap and whole-unit checks apply.
+  Each release starts one group further on, so a unit that cannot be removed
+  does not block the others. A 2,880-unit fixture with 960 surplus units
+  reaches two generations per identity within five releases when each release
+  reaches 300 units before Cargo and 600 after it. Slow disks and units with
+  many files take longer. Slots that fit in one pass skip this step.
 - **Activity:** the version 4 record
   `<pool>/oxide-managed/units/<slot_id>.json` is bound to the current store,
   slot and incarnation. It records when tracking began before the first
@@ -1466,6 +1480,8 @@ interrupted unlink. Kache gets up to
 closeout's existing time, entry and deletion budgets. Filesystem calls reach
 their normal completion before the next deadline check. The slot keeps a
 cursor in sorted profile and unit order and wraps after the last profile.
+A recognized session holds `dep-graph.bin`, `query-cache.bin`,
+`work-products.bin`, object files and, for a library, `metadata.rmeta`.
 
 ## Crash recovery
 

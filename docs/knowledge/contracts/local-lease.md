@@ -370,6 +370,8 @@ Pruning never runs without the exclusive hold, never alters `mtime`, never
 follows symlinks or crosses mount boundaries, skips `noatime` filesystems, leaves
 layout v1 slots and unrecognized entries untouched, and caps each pass at 500 ms,
 16,384 units, 50,000 entries, depth 32 and 256 deletions per release.
+In a slot too large for one pass, units already known to be superseded get at
+least half of the time and entries.
 The slot generation's activity record in `oxide-managed/units/<slot_id>.json`
 tracks recent use and where bounded walks resume. See
 [workflow](workflow.md#stale-unit-pruning-layout-v2).
