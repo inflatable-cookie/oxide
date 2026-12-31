@@ -305,11 +305,17 @@ pub(in crate::lease) fn check_ample_reserve(pool: &Path, account: &Path) -> Resu
     opened.evict_for_reserve(None)
 }
 
-/// Real observed bytes and soft-budget unmeasured reserves for one admission.
 struct AdmissionCharges {
-    observed: BTreeMap<u64, u64>,
-    unmeasured_reserve: BTreeMap<u64, u64>,
+    by_slot: BTreeMap<u64, SlotCharge>,
     unmeasured: Vec<UnmeasuredSlot>,
+}
+
+struct SlotCharge {
+    /// Bytes from a complete measurement or a fenced partial walk. A reused
+    /// held slot contributes its own last complete measurement.
+    recorded: u64,
+    /// Admission headroom for bytes with no measurement.
+    estimated: u64,
 }
 
 /// Result of probing idle compatible owned slots for a `(project, profile)` pair.
@@ -676,13 +682,17 @@ impl Pool {
     }
 
     fn attach_eviction_notes(&mut self, leased: &mut Leased) {
-        if !self.eviction_notes.is_empty() {
-            let note = self.eviction_notes.join("; ");
+        if let Some(note) = self.take_eviction_note() {
             leased.admission_note = Some(match leased.admission_note.take() {
                 Some(existing) => format!("{existing}; {note}"),
                 None => note,
             });
         }
+    }
+
+    pub(super) fn take_eviction_note(&mut self) -> Option<String> {
+        (!self.eviction_notes.is_empty())
+            .then(|| std::mem::take(&mut self.eviction_notes).join("; "))
     }
 
     fn lease_inner(&mut self, request: &LeaseRequest) -> Result<Leased, LeaseError> {
@@ -841,9 +851,8 @@ impl Pool {
             slot.holder.clone_from(&request.holder);
             slot.lease_id = Some(lease_id.clone());
             slot.last_lease_id = lease_id;
-            // A held slot never borrows or keeps an idle observation, and it
-            // never keeps a rename intent from its idle generation.
-            slot.recorded = None;
+            // The original `for_lease` leaves the size available as history.
+            // The rename intent belongs to the previous lease.
             slot.hold_intent = None;
             previous_workspace
         };
@@ -1164,138 +1173,107 @@ impl Pool {
         Ok(())
     }
 
-    /// Charge the ledger after count evictions.
-    ///
-    /// Accounting separates real observed bytes from soft-budget reserves:
-    /// - `observed`: recorded logical bytes for measured slots, real bytes
-    ///   already counted by a partial resumable walk for partially-walked idle
-    ///   slots, and `0` for unwalked slots. Only `observed` bytes can trigger
-    ///   byte-pressure eviction of measured idle slots; no slot is ever evicted
-    ///   on a guessed size.
-    /// - `unmeasured_reserve`: a soft-budget admission reserve added on top of
-    ///   `observed` during the post-eviction headroom check. It is a soft
-    ///   admission policy (not a physical upper bound on unreadable directories;
-    ///   real free-space safety comes from the host-reserve watchdog and the
-    ///   filesystem). Unmeasured idle slots reserve `max(max_measured, budget /
-    ///   12, 1)` on top of their real partial bytes; held in-progress slots
-    ///   reserve `max(max_measured, 1)`.
+    /// Charge the surviving ledger rows after count evictions. Estimates can
+    /// limit new admissions. Eviction requires bytes observed by a measurement.
     fn admission_charges(
         &self,
         partial_bytes: &BTreeMap<u64, prelock::PreparedPartial>,
     ) -> AdmissionCharges {
         const UNMEASURED_IDLE_RESERVE_DIVISOR: u64 = 12;
-        let mut observed = BTreeMap::new();
-        let mut missing = Vec::new();
-        let mut max_measured = 0_u64;
+        const COLD_SLOT_ESTIMATE_CAP: u64 = 1 << 30;
+        let max_measured = self
+            .ledger
+            .slots
+            .iter()
+            .filter_map(SlotRecord::recorded_size)
+            .map(|fact| fact.logical_bytes)
+            .max()
+            .unwrap_or(0);
+        let idle_reserve = max_measured
+            .max(self.budget / UNMEASURED_IDLE_RESERVE_DIVISOR)
+            .max(1);
+        // A cold slot reserves one share of the slot ceiling, capped at 1 GiB
+        // so a generous pool budget still leaves a modest starting charge.
+        let cold_estimate = (self.budget / MAX_SLOTS as u64).clamp(1, COLD_SLOT_ESTIMATE_CAP);
+        let mut by_slot = BTreeMap::new();
+        let mut unmeasured = Vec::new();
         for slot in &self.ledger.slots {
-            if let Some(record) = slot.recorded_size() {
-                observed.insert(slot.id, record.logical_bytes);
-                max_measured = max_measured.max(record.logical_bytes);
+            let (recorded, estimated) = if let Some(fact) = slot.recorded_size() {
+                (fact.logical_bytes, 0)
             } else {
-                let partial = if slot.is_idle() {
-                    partial_bytes
+                unmeasured.push(UnmeasuredSlot {
+                    slot_id: slot.id.to_string(),
+                    incarnation: slot.incarnation.to_string(),
+                    dir: slot.dir.clone(),
+                });
+                if slot.is_idle() {
+                    let partial = partial_bytes
                         .get(&slot.id)
                         .filter(|obs| obs.still_current(slot, self.backing.payload_root()))
-                        .map_or(0, |obs| obs.observed_bytes)
+                        .map_or(0, |obs| obs.observed_bytes);
+                    (partial, idle_reserve)
+                } else if slot.state == SlotPersistState::Held && slot.owned {
+                    slot.last_complete_size()
+                        .map_or((0, cold_estimate), |fact| (fact.logical_bytes, 0))
                 } else {
-                    0
-                };
-                observed.insert(slot.id, partial);
-                missing.push((
-                    slot.id,
-                    slot.is_idle(),
-                    UnmeasuredSlot {
-                        slot_id: slot.id.to_string(),
-                        incarnation: slot.incarnation.to_string(),
-                        dir: slot.dir.clone(),
-                    },
-                ));
-            }
-        }
-        let idle_share = self.budget / UNMEASURED_IDLE_RESERVE_DIVISOR;
-        let idle_reserve = max_measured.max(idle_share).max(1);
-        let held_estimate = max_measured.max(1);
-        let mut unmeasured_reserve = BTreeMap::new();
-        let unmeasured = missing
-            .into_iter()
-            .map(|(id, is_idle, slot)| {
-                if is_idle {
-                    unmeasured_reserve.insert(id, idle_reserve);
-                } else {
-                    // Held builds in progress keep the oxide#186 estimate in
-                    // the eviction charge so idle slots can still make room
-                    // for active builds.
-                    observed.insert(id, held_estimate);
+                    (0, cold_estimate)
                 }
-                slot
-            })
-            .collect();
+            };
+            by_slot.insert(
+                slot.id,
+                SlotCharge {
+                    recorded,
+                    estimated,
+                },
+            );
+        }
         AdmissionCharges {
-            observed,
-            unmeasured_reserve,
+            by_slot,
             unmeasured,
         }
     }
 
-    /// Evict measured idle slots only when real observed bytes reach the pool
-    /// budget, then verify soft-budget headroom including unmeasured-slot
-    /// reserves without evicting any slot on a guessed size.
+    /// Evict measured idle slots when recorded bytes reach the budget, then
+    /// check soft-budget headroom including estimates.
     fn evict_for_budget(&mut self, charges: &AdmissionCharges) -> Result<(), LeaseError> {
         loop {
-            let observed_total = self
-                .ledger
-                .slots
-                .iter()
-                .map(|slot| charges.observed[&slot.id])
-                .fold(0_u64, u64::saturating_add);
-            if observed_total < self.budget {
-                break;
+            let mut recorded = 0_u64;
+            let mut estimated = 0_u64;
+            for slot in &self.ledger.slots {
+                let charge = &charges.by_slot[&slot.id];
+                recorded = recorded.saturating_add(charge.recorded);
+                estimated = estimated.saturating_add(charge.estimated);
             }
-            match self.evict_one_idle_listed(Phase::Eviction, |id| {
-                !charges
-                    .unmeasured
-                    .iter()
-                    .any(|slot| slot.slot_id == id.to_string())
-            })? {
-                Evicted::None => {
-                    return Err(if charges.unmeasured.is_empty() {
-                        LeaseError::Full
-                    } else {
-                        LeaseError::CapacityCharged {
-                            measured: Some(observed_total),
-                            limit: Some(self.budget),
-                            unmeasured: charges.unmeasured.clone(),
-                        }
-                    });
+            let total = recorded.saturating_add(estimated);
+            if total < self.budget {
+                return Ok(());
+            }
+            if recorded >= self.budget {
+                // Candidate selection already requires idle. An idle slot has
+                // a complete observation exactly when it carries no estimate.
+                if let Evicted::Retired { id, kept_trash } = self
+                    .evict_one_idle_listed(Phase::Eviction, |id| {
+                        charges.by_slot[&id].estimated == 0
+                    })?
+                {
+                    self.note_eviction(Some(format!(
+                        "evicted idle slot {id} for the pool byte budget (recorded {recorded} bytes, estimated {estimated} bytes, budget {} bytes)",
+                        self.budget
+                    )));
+                    self.note_eviction(kept_trash);
+                    continue;
                 }
-                Evicted::Retired => {}
-                Evicted::KeptTrash(kept) => self.note_eviction(Some(kept)),
             }
-        }
-        if !charges.unmeasured.is_empty() {
-            let total = self
-                .ledger
-                .slots
-                .iter()
-                .map(|slot| {
-                    charges.observed[&slot.id].saturating_add(
-                        charges
-                            .unmeasured_reserve
-                            .get(&slot.id)
-                            .copied()
-                            .unwrap_or(0),
-                    )
-                })
-                .fold(0_u64, u64::saturating_add);
-            if total >= self.budget {
-                return Err(LeaseError::CapacityCharged {
+            return Err(if charges.unmeasured.is_empty() {
+                LeaseError::Full
+            } else {
+                LeaseError::CapacityCharged {
                     measured: Some(total),
                     limit: Some(self.budget),
                     unmeasured: charges.unmeasured.clone(),
-                });
-            }
+                }
+            });
         }
-        Ok(())
     }
 
     /// Passive status reads recorded sizes. Explicit measurement supplies the

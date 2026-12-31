@@ -308,7 +308,7 @@ pub(super) fn prepare_open(root: &Path, releasing: Option<&str>) -> Option<PreOp
         }) {
             slot.state = SlotPersistState::Idle;
             slot.lease_id = None;
-            slot.recorded = None;
+            slot.retain_historical_size();
             slot.hold_intent = None;
         }
     }

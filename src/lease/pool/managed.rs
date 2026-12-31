@@ -412,6 +412,16 @@ impl PreparedGrant<'_> {
         retries: usize,
         claimed: impl IntoIterator<Item = PathBuf>,
     ) -> Result<Option<Leased>, LeaseError> {
+        self.commit_with_eviction_note(retries, claimed).0
+    }
+
+    /// Also return the eviction note for an attempt that retired a slot before
+    /// refusing the grant or asking the caller to retry.
+    pub fn commit_with_eviction_note(
+        self,
+        retries: usize,
+        claimed: impl IntoIterator<Item = PathBuf>,
+    ) -> (Result<Option<Leased>, LeaseError>, Option<String>) {
         let allow_retry = retries < super::prelock::MAX_CONCURRENT_RETRIES;
         for directory in claimed {
             self.pool.sync_before_ledger(directory);
@@ -419,17 +429,16 @@ impl PreparedGrant<'_> {
         let outcome = self
             .pool
             .lease_with_prelock(self.request, self.prepared, allow_retry);
-        match outcome {
+        let outcome = match outcome {
             Ok(super::prelock::LockedOutcome::Done(leased)) => {
-                self.pool.finish()?;
-                Ok(Some(leased))
+                self.pool.finish().map(|()| Some(leased))
             }
             Ok(super::prelock::LockedOutcome::Retry) | Err(LeaseError::LedgerMoved) => {
-                self.pool.finish()?;
-                Ok(None)
+                self.pool.finish().map(|()| None)
             }
             Err(error) => Err(error),
-        }
+        };
+        (outcome, self.pool.take_eviction_note())
     }
 }
 

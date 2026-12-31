@@ -331,8 +331,9 @@ struct SlotRecord {
     /// A permanently refused legacy path is retained outside Barge custody.
     #[serde(default, skip_serializing_if = "is_false")]
     adoption_refused: bool,
-    /// A logical-byte observation bound to the lease generation. The former
-    /// allocated-byte field can still be present in an older ledger.
+    /// The last complete logical-byte observation for this root. Its original
+    /// lease ID distinguishes a current observation from admission history.
+    /// Older ledgers may also include the former allocated-byte field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     recorded: Option<serde_json::Value>,
     // Read-tolerant retired deletion journal fields.
@@ -355,18 +356,24 @@ impl SlotRecord {
     }
 
     fn recorded_size(&self) -> Option<RecordedFact> {
+        self.last_complete_size()
+            .filter(|fact| fact.current && self.state != SlotPersistState::Evicting)
+    }
+
+    fn last_complete_size(&self) -> Option<RecordedFact> {
         let record = self.recorded.as_ref()?;
-        if self.state == SlotPersistState::Evicting
-            || record.get("for_lease")?.as_str()? != self.last_lease_id
-        {
-            return None;
-        }
         Some(RecordedFact {
             logical_bytes: record.get("logical_bytes")?.as_u64()?,
             entries: record.get("entries")?.as_u64()?,
             at_ms: record.get("at_ms")?.as_u64()?,
-            current: true,
+            current: record.get("for_lease")?.as_str()? == self.last_lease_id,
         })
+    }
+
+    fn retain_historical_size(&mut self) {
+        if self.last_complete_size().is_none_or(|fact| fact.current) {
+            self.recorded = None;
+        }
     }
 }
 
@@ -419,13 +426,9 @@ impl Payload {
 enum Evicted {
     /// No idle candidate was eligible.
     None,
-    /// One row is retired and its root is gone, or its deletion is handed to a
-    /// settle pass that runs with the pool lock released.
-    Retired,
-    /// One row is retired and Barge's committed rename left the trash copy in
-    /// place. This is progress, not a refusal: free space is re-read and the
-    /// kept tree is reported.
-    KeptTrash(String),
+    /// One row is retired. Its root is gone, its trash is kept, or its deletion
+    /// is handed to a settle pass that runs with the pool lock released.
+    Retired { id: u64, kept_trash: Option<String> },
 }
 
 pub(super) struct Pool {

@@ -137,8 +137,9 @@ can retain legacy `oxide-managed/seeds/` sidecars. Oxide ignores them.
 
 ## Capacity and eviction
 
-Budgets are soft admission figures. New-slot admission uses recorded logical bytes
-against the pool budget. Both new-slot and warm admission read removable free space
+Budgets are soft admission figures. New-slot admission uses
+[recorded per-slot accounting](#recorded-per-slot-accounting) against the pool
+budget. Both new-slot and warm admission read removable free space
 against Barge's reserve and floor. Below the reserve they evict idle ledger
 candidates by ID and reread free space after each eviction. The warm root being
 granted is excluded from that candidate set. Low space never silently selects
@@ -290,19 +291,8 @@ under one aggregate sizing deadline (capped at 2 minutes across the entire
 admission, or 60 s when no escalated slot is present) until one fenced walk
 completes. Partial byte counts observed within the current fenced pass stay
 held under their exclusive Barge hold and are revalidated under the pool lock
-(retrying on concurrent generation changes). If a surviving idle slot still has
-an unknown size, byte-pressure eviction runs only on real observed bytes
-(recorded sizes plus validated current-pass partial walk bytes, and held-slot
-estimates) and never evicts any slot — measured or unmeasured — on an unknown
-idle slot's guessed size. Admission then checks soft-budget headroom by adding
-a soft admission reserve (`max(max_measured, budget / 12, 1)` for unmeasured
-idle slots) on top of real observed bytes — a soft admission policy, not a
-physical upper bound on unreadable directories, while real free-space safety
-remains with the host-reserve watchdog and filesystem. When real observed bytes
-or the soft-budget reserve reach the budget, admission refuses with
-`CapacityCharged` naming the unmeasured slot(s), bytes charged, budget limit
-and remedy. Count and free-space eviction use their own checks and do not
-depend on per-slot recorded sizes.
+(retrying on concurrent generation changes). Those bytes feed the
+[recorded per-slot accounting](#recorded-per-slot-accounting) for that admission.
 
 A front-door acquisition prepares the slot and its Barge work outside admission.
 The pool lock then protects the comparison with the selected ledger view and
@@ -395,27 +385,37 @@ reports a capacity refusal.
 
 ### Recorded per-slot accounting
 
-A size belongs to the lease generation that observed it. A new grant clears the
-old observation. Release samples only the closing root while the command still
-holds it, before taking the pool or admission lock. The locked return checks the
-store, lease generation and root identity before publishing the observation. The same
-walk supplies the [size Barge records](barge-adoption.md#holds-pins-and-prune). A
-stale, incomplete or unfenced sample leaves the size unknown, as does automatic
-crash recovery. New-slot admission
-samples only idle rows without a current record (under one continuous exclusive
-Barge hold per walk, with timeout escalation in
-`oxide-managed/sizing/<slot_id>.json` and zero byte counts carried across
-separate holds). A complete observation is persisted once per generation,
-removes its escalation state, and is refreshed at release. An incomplete walk
-contributes its real observed current-pass bytes (fenced by its Barge hold
-through the locked check) to byte-pressure eviction, never triggers eviction on
-a guessed size, stays out of byte-pressure eviction itself, and carries a
-soft-budget admission reserve (`max(max_measured, budget / 12, 1)` for
-unmeasured idle slots) during the post-eviction headroom check. When real
-observed bytes or the soft-budget reserve reach the budget, admission refuses
-with `CapacityCharged`, naming the unmeasured slot(s), charged and limit bytes,
-and remedy. Status reads ledger observations without walking. Explicit
-measurement makes a fresh bounded observation.
+A size belongs to the lease that observed it. A warm grant retains the root's
+last complete observation under its original lease ID. Admission charges a
+reused held slot that many bytes. Passive status still shows its current size as
+unknown. This uses the existing ledger format, and older binaries ignore an
+observation from a previous lease.
+
+Release samples only the closing root while the command still holds it, before
+taking the pool or admission lock. The locked return checks the store, lease
+generation and root identity before publishing the observation. The same walk
+supplies the [size Barge records](barge-adoption.md#holds-pins-and-prune). A stale,
+incomplete or unfenced sample leaves the current size unknown, as does automatic
+crash recovery. Earlier complete measurements remain available as history for
+held reuse. New-slot admission samples idle rows without a current record under
+one continuous exclusive Barge hold per walk, with the timeout escalation
+described above. A complete observation removes its escalation state and is
+refreshed at release. Explicit status measurement makes a fresh bounded walk.
+
+The byte budget can retire a measured idle slot when the sum of current complete
+measurements, held slots' last complete measurements and validated current-pass
+partial bytes reaches the budget. Each retirement reports the slot ID and the
+recorded, estimated and budget bytes used in the decision. Count and free-space
+evictions have their own checks.
+
+After any byte-budget evictions, admission checks headroom including estimates.
+A held slot without measurement history reserves `budget / MAX_SLOTS`, clamped
+between 1 byte and 1 GiB. An idle slot with no complete current measurement
+reserves `max(max_measured, budget / 12, 1)` in addition to any validated partial
+bytes. Estimates can refuse admission and leave idle slots in the pool. When
+headroom runs out with unmeasured slots present, admission returns
+`CapacityCharged` with the charged bytes, limit, unmeasured slots and remedy.
+The host-reserve watchdog and filesystem provide physical free-space safety.
 
 ## Limits
 

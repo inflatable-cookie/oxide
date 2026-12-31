@@ -115,7 +115,7 @@ impl Pool {
             }) {
                 slot.state = SlotPersistState::Idle;
                 slot.lease_id = None;
-                slot.recorded = None;
+                slot.retain_historical_size();
                 slot.hold_intent = None;
                 slot.owned = true;
                 changed = true;
@@ -174,7 +174,7 @@ impl Pool {
                     if let Some(slot) = self.slot_mut(slot_id) {
                         slot.state = SlotPersistState::Idle;
                         slot.lease_id = None;
-                        slot.recorded = None;
+                        slot.retain_historical_size();
                         slot.hold_intent = None;
                         changed = true;
                     }
@@ -237,7 +237,7 @@ impl Pool {
                 if let Some(slot) = self.slot_mut(slot_id) {
                     slot.state = SlotPersistState::Idle;
                     slot.lease_id = None;
-                    slot.recorded = None;
+                    slot.retain_historical_size();
                     slot.hold_intent = None;
                     slot.owned = true;
                     changed = true;
@@ -566,13 +566,18 @@ impl Pool {
                 self.backing.payload_root(),
             )
         });
-        self.ledger.slots[index].state = SlotPersistState::Idle;
-        self.ledger.slots[index].lease_id = None;
-        self.ledger.slots[index].recorded = recorded;
-        if let Some(workspace) = restore_workspace {
-            self.ledger.slots[index].workspace = workspace.to_path_buf();
+        let slot = &mut self.ledger.slots[index];
+        slot.state = SlotPersistState::Idle;
+        slot.lease_id = None;
+        if let Some(recorded) = recorded {
+            slot.recorded = Some(recorded);
+        } else {
+            slot.retain_historical_size();
         }
-        let released = self.ledger.slots[index].id;
+        if let Some(workspace) = restore_workspace {
+            slot.workspace = workspace.to_path_buf();
+        }
+        let released = slot.id;
         self.stamp_rank(released)?;
         crate::release_trace::phase("ledger write", || self.persist_revised())?;
         Ok(ReleaseReceipt {
@@ -772,8 +777,7 @@ impl Pool {
         while space.free_bytes < space.reserve_bytes {
             match self.evict_one_idle_with(Phase::Reserve, |id| Some(id) != reuse)? {
                 Evicted::None => break,
-                Evicted::Retired => {}
-                Evicted::KeptTrash(kept) => self.note_eviction(Some(kept)),
+                Evicted::Retired { kept_trash, .. } => self.note_eviction(kept_trash),
             }
             space = self.volume_space()?;
         }
@@ -783,11 +787,10 @@ impl Pool {
         Ok(())
     }
 
-    /// Keep a report from a committed eviction that left its trash copy. It is
-    /// attached to the grant's admission note, never printed as a refusal.
-    pub(super) fn note_eviction(&mut self, kept: Option<String>) {
-        if let Some(kept) = kept {
-            self.eviction_notes.push(kept);
+    /// Keep a diagnostic from a committed eviction for the admission to report.
+    pub(super) fn note_eviction(&mut self, note: Option<String>) {
+        if let Some(note) = note {
+            self.eviction_notes.push(note);
         }
     }
 
@@ -890,8 +893,7 @@ impl Pool {
         let defer = phase != Phase::Reserve;
         for (_, id) in candidates {
             match admission_cost::in_phase(phase, || self.retire_idle_slot_known(id, None, defer)) {
-                Ok(None) => return Ok(Evicted::Retired),
-                Ok(Some(kept)) => return Ok(Evicted::KeptTrash(kept)),
+                Ok(kept_trash) => return Ok(Evicted::Retired { id, kept_trash }),
                 Err(LeaseError::Busy) => {}
                 Err(error) => return Err(error),
             }
