@@ -22,6 +22,7 @@
 //! - Bounds both elapsed time and walked/deleted entry counts so slot release
 //!   never stalls.
 
+mod backlog;
 mod kache;
 mod retention;
 
@@ -544,6 +545,19 @@ pub(crate) fn finish_with(
         .as_ref()
         .map_or(0, |doc| doc.closeout_sequence)
         .saturating_add(1);
+    let mut activity = prior.as_ref().map_or_default(|doc| doc.units.clone());
+    let builds = BuildWindows::new(
+        &activity,
+        SeenBuild {
+            sequence: closeout_sequence,
+            started_ms: system_time_ms(session.build_started),
+            // The closeout seals this when its walk ends.
+            through_ms: u64::MAX,
+        },
+    );
+    for entry in activity.values_mut() {
+        builds.attribute(entry);
+    }
     let mut closeout = Closeout {
         dev: build_dev,
         euid,
@@ -559,20 +573,34 @@ pub(crate) fn finish_with(
         max_deletions: limits.max_deletions,
         reused: lease.reused,
         session,
-        activity: prior.as_ref().map_or_default(|doc| doc.units.clone()),
+        activity,
+        builds,
         observed_keys: BTreeSet::new(),
         report: PruneReport::default(),
     };
-    let progress = walk_packages(
-        &lease.build_dir,
-        &build_fd,
-        build_dev,
-        euid,
-        after,
-        &mut budget,
-        |package, budget, progress| closeout.visit_package(package, budget, progress),
-    );
+    let has_backlog = after.is_some() && !closeout.recorded_surplus().is_empty();
+    let mut walk = |budget: &mut WalkBudget| {
+        walk_packages(
+            &lease.build_dir,
+            &build_fd,
+            build_dev,
+            euid,
+            after,
+            budget,
+            |package, budget, progress| closeout.visit_package(package, budget, progress),
+        )
+    };
+    let progress = if has_backlog {
+        budget.with_half(walk)
+    } else {
+        walk(&mut budget)
+    };
     closeout.report.stopped_by_bound |= progress.bounded || progress.listing_truncated;
+    // A walk that covered the whole slot already trimmed what it found. Only a
+    // slot too large for one pass has a backlog, so small slots do no more work.
+    if lease.reused && (after.is_some() || progress.bounded) {
+        closeout.trim_backlog(&build_fd, &mut budget);
+    }
 
     // Only a single walk from the beginning can drop all unobserved keys and
     // allow the warm check shortcut. A resumed walk only owns its own interval.
@@ -631,6 +659,7 @@ struct Closeout {
     reused: bool,
     session: Session,
     activity: BTreeMap<String, UnitActivityEntry>,
+    builds: BuildWindows,
     observed_keys: BTreeSet<String>,
     report: PruneReport,
 }
@@ -726,7 +755,7 @@ impl Closeout {
         } else {
             None
         };
-        let entry = UnitActivityEntry {
+        let mut entry = UnitActivityEntry {
             last_active_ms: active,
             observed_mtime_ms: mtime,
             identity,
@@ -740,6 +769,7 @@ impl Closeout {
                 previous_build
             },
         };
+        self.builds.attribute(&mut entry);
         if let (true, Some(identity)) = (armed, &entry.identity) {
             eligible.push(Generation {
                 key: key.clone(),
@@ -771,27 +801,43 @@ impl Closeout {
             let newest = witnesses
                 .entry(&candidate.identity)
                 .or_insert_with(|| self.newest_generations(package, &candidate.identity, budget));
-            if newest.len() < GENERATIONS_TO_KEEP
-                || newest
-                    .iter()
-                    .any(|cohort| cohort.started_ms() <= candidate.last_active_ms)
-            {
-                continue;
-            }
-            if self.report.pruned_units >= self.max_deletions {
-                self.report.stopped_by_bound = true;
+            pruned |= self.trim_superseded(package, candidate, newest, budget);
+            if self.report.stopped_by_bound {
                 break;
-            }
-            let Some(unit) = self.inspect(package, &candidate.name, budget) else {
-                continue;
-            };
-            if !unit.touched_since_cutoff && self.delete(package, &candidate.name, &unit, budget) {
-                self.activity.remove(&candidate.key);
-                self.observed_keys.remove(&candidate.key);
-                pruned = true;
             }
         }
         pruned
+    }
+
+    /// Delete one candidate if two confirmed generations started after its last
+    /// activity.
+    fn trim_superseded(
+        &mut self,
+        package: &Package,
+        candidate: &Generation,
+        newest: &[Cohort],
+        budget: &mut WalkBudget,
+    ) -> bool {
+        if newest.len() < GENERATIONS_TO_KEEP
+            || newest
+                .iter()
+                .any(|cohort| cohort.started_ms() <= candidate.last_active_ms)
+        {
+            return false;
+        }
+        if self.report.pruned_units >= self.max_deletions {
+            self.report.stopped_by_bound = true;
+            return false;
+        }
+        let Some(unit) = self.inspect(package, &candidate.name, budget) else {
+            return false;
+        };
+        if unit.touched_since_cutoff || !self.delete(package, &candidate.name, &unit, budget) {
+            return false;
+        }
+        self.activity.remove(&candidate.key);
+        self.observed_keys.remove(&candidate.key);
+        true
     }
 
     fn newest_generations(
@@ -975,6 +1021,19 @@ impl WalkBudget {
         self.exhausted
     }
 
+    /// Lend `work` at most half of the time and entries left, so what follows
+    /// always gets a share.
+    fn with_half<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> T {
+        let (max_elapsed, max_entries) = (self.max_elapsed, self.max_entries);
+        self.max_elapsed -= max_elapsed.saturating_sub(self.started.elapsed()) / 2;
+        self.max_entries -= max_entries.saturating_sub(self.entries) / 2;
+        let result = work(self);
+        self.max_elapsed = max_elapsed;
+        self.max_entries = max_entries;
+        self.exhausted = false;
+        result
+    }
+
     fn take_entry(&mut self) -> bool {
         if self.exhausted() || self.entries >= self.max_entries {
             self.exhausted = true;
@@ -1058,16 +1117,7 @@ fn walk_packages(
         if budget.exhausted() {
             break;
         }
-        let Some(member_fd) = open_relative_verified_dir(build_fd, Path::new(relative), dev, euid)
-        else {
-            continue;
-        };
-        // Layout v1 and mixed members must stay untouched. The package/unit
-        // walk recognizes v2 only when it finds an owned unit fingerprint.
-        if has_layout_v1_dirs(&member_fd) {
-            continue;
-        }
-        let Some(parent) = open_child_verified_dir(&member_fd, c"build", dev, euid) else {
+        let Some(parent) = open_v2_build_dir(build_fd, relative, dev, euid) else {
             continue;
         };
         if profiles == budget.max_profiles {
@@ -1147,6 +1197,16 @@ fn walk_packages(
     }
     progress.bounded |= budget.exhausted();
     progress
+}
+
+/// Open a profile member's `build/`. Layout v1 and mixed members must stay
+/// untouched. Callers recognize v2 only by an owned unit fingerprint.
+fn open_v2_build_dir(build_fd: &SafeDir, member: &str, dev: u64, euid: u32) -> Option<SafeDir> {
+    let member_fd = open_relative_verified_dir(build_fd, Path::new(member), dev, euid)?;
+    if has_layout_v1_dirs(&member_fd) {
+        return None;
+    }
+    open_child_verified_dir(&member_fd, c"build", dev, euid)
 }
 
 /// Whether a profile member directory holds any `deps` or `.fingerprint` entry
@@ -1643,6 +1703,47 @@ impl UnitActivityEntry {
         (self.last_active_ms <= self.observed_mtime_ms
             && tracking_since_ms.is_some_and(|since| self.observed_mtime_ms < since))
         .then_some(Cohort::LegacyWrite(self.observed_mtime_ms))
+    }
+}
+
+/// When this build and each recorded one ran, taken from the units stamped in it.
+///
+/// A bounded walk reaches only part of a large slot, so most units a build used
+/// are first seen releases later. The exclusive hold keeps builds apart, so an
+/// access time inside a recorded build belongs to that build.
+struct BuildWindows(BTreeMap<u64, SeenBuild>);
+
+impl BuildWindows {
+    fn new(units: &BTreeMap<String, UnitActivityEntry>, current: SeenBuild) -> Self {
+        Self(
+            units
+                .values()
+                .filter_map(|entry| entry.seen_build)
+                .chain([current])
+                .filter(|build| build.started_ms > 0)
+                .map(|build| (build.started_ms, build))
+                .collect(),
+        )
+    }
+
+    /// Stamp an entry whose last activity its own build does not explain.
+    /// Activity outside every recorded build stays unattributed.
+    fn attribute(&self, entry: &mut UnitActivityEntry) {
+        let active = entry.last_active_ms;
+        if entry
+            .seen_build
+            .is_some_and(|build| active <= build.through_ms)
+        {
+            return;
+        }
+        if let Some((_, build)) = self
+            .0
+            .range(..=active)
+            .next_back()
+            .filter(|(_, build)| active <= build.through_ms)
+        {
+            entry.seen_build = Some(*build);
+        }
     }
 }
 
@@ -2273,6 +2374,8 @@ fn c_string(name: &OsStr) -> io::Result<CString> {
 
 #[cfg(test)]
 mod tests {
+    mod backlog;
+
     use super::*;
     use crate::cargo_layout::support::Fixture;
     use crate::cli::Profile;

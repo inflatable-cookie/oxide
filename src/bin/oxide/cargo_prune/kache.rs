@@ -422,7 +422,10 @@ fn recognized_graph(dirs: &[super::VerifiedDir], cutoff: SystemTime, retired: bo
                                 file.name.to_str().is_ok_and(|name| {
                                     matches!(
                                         name,
-                                        "dep-graph.bin" | "query-cache.bin" | "work-products.bin"
+                                        "dep-graph.bin"
+                                            | "metadata.rmeta"
+                                            | "query-cache.bin"
+                                            | "work-products.bin"
                                     ) || Path::new(name)
                                         .extension()
                                         .and_then(std::ffi::OsStr::to_str)
