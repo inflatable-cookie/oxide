@@ -1761,6 +1761,10 @@ impl MetadataProbe {
         cargo_version: &str,
     ) -> Result<&serde_json::Value, Refusal> {
         let inputs = metadata_inputs::Inputs::observe(checkout, request, cargo_version);
+        #[cfg(test)]
+        let cargo_home = self.cargo_home.as_deref();
+        #[cfg(not(test))]
+        let cargo_home = None;
         let result = if let Some(previous) = self
             .previous
             .take()
@@ -1768,22 +1772,11 @@ impl MetadataProbe {
         {
             previous
         } else {
-            let value = cargo_metadata(checkout, request, wait, self.cargo_home())?;
+            let value = cargo_metadata(checkout, request, wait, cargo_home)?;
             let inputs = inputs.filter(|inputs| inputs.covers(checkout, &value));
             MetadataRead { inputs, value }
         };
         Ok(&self.previous.insert(result).value)
-    }
-
-    fn cargo_home(&self) -> Option<&Path> {
-        #[cfg(test)]
-        {
-            self.cargo_home.as_deref()
-        }
-        #[cfg(not(test))]
-        {
-            None
-        }
     }
 
     #[cfg(test)]
