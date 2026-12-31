@@ -1743,6 +1743,8 @@ fn probe_args(request: &Resolution) -> Vec<OsString> {
 #[derive(Default)]
 pub struct MetadataProbe {
     previous: Option<MetadataRead>,
+    #[cfg(test)]
+    cargo_home: Option<PathBuf>,
 }
 
 struct MetadataRead {
@@ -1766,11 +1768,30 @@ impl MetadataProbe {
         {
             previous
         } else {
-            let value = cargo_metadata(checkout, request, wait)?;
+            let value = cargo_metadata(checkout, request, wait, self.cargo_home())?;
             let inputs = inputs.filter(|inputs| inputs.covers(checkout, &value));
             MetadataRead { inputs, value }
         };
         Ok(&self.previous.insert(result).value)
+    }
+
+    fn cargo_home(&self) -> Option<&Path> {
+        #[cfg(test)]
+        {
+            self.cargo_home.as_deref()
+        }
+        #[cfg(not(test))]
+        {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    fn with_cargo_home(cargo_home: &Path) -> Self {
+        Self {
+            previous: None,
+            cargo_home: Some(cargo_home.to_owned()),
+        }
     }
 }
 
@@ -1794,8 +1815,9 @@ fn cargo_metadata(
     checkout: &Path,
     request: &Resolution,
     wait: &mut CacheWait,
+    cargo_home: Option<&Path>,
 ) -> Result<serde_json::Value, Refusal> {
-    let refused = match probe(checkout, request, wait)? {
+    let refused = match probe(checkout, request, wait, cargo_home)? {
         Ok(metadata) => return Ok(metadata),
         Err(refused) => refused,
     };
@@ -1811,6 +1833,9 @@ fn cargo_metadata(
     let mut parse = Command::new(crate::CARGO);
     parse.args(check);
     crate::wrapper::apply(&mut parse);
+    if let Some(cargo_home) = cargo_home {
+        parse.env("CARGO_HOME", cargo_home);
+    }
     if !cargo_accepts(parse)? {
         return Err(Refusal::Unvouched(
             "Cargo rejects this command's arguments, so it never resolves the lock file".to_owned(),
@@ -1822,10 +1847,11 @@ fn cargo_metadata(
             message: refused.message,
         });
     }
-    let generated = run_cargo(
-        cargo_command(checkout, &["generate-lockfile"], &request.args),
-        MAX_METADATA_ERROR_BYTES,
-    )?;
+    let mut command = cargo_command(checkout, &["generate-lockfile"], &request.args);
+    if let Some(cargo_home) = cargo_home {
+        command.env("CARGO_HOME", cargo_home);
+    }
+    let generated = run_cargo(command, MAX_METADATA_ERROR_BYTES)?;
     if !generated.status.success() {
         return Err(format!(
             "cargo generate-lockfile failed: {}",
@@ -1833,7 +1859,7 @@ fn cargo_metadata(
         )
         .into());
     }
-    probe(checkout, request, wait)?.map_err(|refused| reason(&refused.message))
+    probe(checkout, request, wait, cargo_home)?.map_err(|refused| reason(&refused.message))
 }
 
 /// What the gate does about Cargo's lock refusal, before the parse check.
@@ -1904,12 +1930,16 @@ fn probe(
     checkout: &Path,
     request: &Resolution,
     wait: &mut CacheWait,
+    cargo_home: Option<&Path>,
 ) -> Result<Result<serde_json::Value, LockRefused>, Refusal> {
-    let command = cargo_command(
+    let mut command = cargo_command(
         checkout,
         &["metadata", "--format-version", "1"],
         &probe_args(request),
     );
+    if let Some(cargo_home) = cargo_home {
+        command.env("CARGO_HOME", cargo_home);
+    }
     let lock = cargo_lock::home_of(&command).map(|home| cargo_lock::package_cache(&home));
     let timeout = crate::budget::clamp(METADATA_TIME);
     let output = run_cargo_bounded(
@@ -2396,6 +2426,23 @@ mod tests {
             request,
             &mut CacheWait::new(None),
             &mut MetadataProbe::default(),
+        )
+    }
+
+    fn prepare_with_cargo_home(
+        checkout: &Path,
+        build_dir: &Path,
+        prior: &Prior,
+        request: &Resolution,
+        cargo_home: &Path,
+    ) -> Result<Gate, Refusal> {
+        super::prepare(
+            checkout,
+            build_dir,
+            prior,
+            request,
+            &mut CacheWait::new(None),
+            &mut MetadataProbe::with_cargo_home(cargo_home),
         )
     }
 
@@ -4142,7 +4189,7 @@ mod tests {
     /// and `inactive`, a path dependency outside any workspace (feature
     /// `path`). Cargo records the first with a source in `Cargo.lock` and the
     /// second without one.
-    fn inactive_dependency_checkouts(root: &Path) -> (PathBuf, PathBuf) {
+    fn inactive_dependency_checkouts(root: &Path, cargo_home: &Path) -> (PathBuf, PathBuf) {
         let ext = root.join("extdep");
         fs::create_dir_all(ext.join("src")).expect("extdep src");
         fs::write(
@@ -4189,6 +4236,7 @@ mod tests {
         let lock = Command::new(crate::CARGO)
             .arg("generate-lockfile")
             .current_dir(&origin)
+            .env("CARGO_HOME", cargo_home)
             .status()
             .expect("cargo generate-lockfile");
         assert!(lock.success());
@@ -4214,12 +4262,13 @@ mod tests {
         (first, second)
     }
 
-    fn run_cargo_with(checkout: &Path, slot: &Path, args: &[&str]) -> String {
+    fn run_cargo_with(checkout: &Path, slot: &Path, args: &[&str], cargo_home: &Path) -> String {
         let mut cmd = crate::cargo_layout::support::cargo_1_100(checkout);
         cmd.args(["run", "-q"])
             .args(args)
             .env("CARGO_BUILD_BUILD_DIR", slot)
-            .env("CARGO_TARGET_DIR", checkout.join("target"));
+            .env("CARGO_TARGET_DIR", checkout.join("target"))
+            .env("CARGO_HOME", cargo_home);
         let output = cmd.output().expect("cargo run");
         assert!(
             output.status.success(),
@@ -4240,11 +4289,15 @@ mod tests {
             return;
         }
         let root = Fixture::new("inactive-dependencies");
-        let (first, second) = inactive_dependency_checkouts(&root.0);
+        // Cargo keeps file:// Git sources in git/db; dropping this fixture
+        // must also drop the source it populated.
+        let cargo_home = root.0.join("cargo-home");
+        fs::create_dir_all(&cargo_home).expect("fixture Cargo home");
+        let (first, second) = inactive_dependency_checkouts(&root.0, &cargo_home);
 
         let git_slot = root.0.join("git-slot");
         assert_eq!(
-            run_cargo_with(&first, &git_slot, &["--features", "git"]),
+            run_cargo_with(&first, &git_slot, &["--features", "git"], &cargo_home),
             "v1"
         );
         let origin = record(&first);
@@ -4256,30 +4309,32 @@ mod tests {
         set_old_mtime(&second.join("src/lib.rs"));
         set_old_mtime(&second.join("src/main.rs"));
 
-        let gate = prepare(
+        let gate = prepare_with_cargo_home(
             &second,
             &git_slot,
             &Prior::Known(Built::Content(origin.clone())),
             &Resolution::default(),
+            &cargo_home,
         )
         .expect("an inactive Git package does not refuse the slot");
         assert!(gate.cross);
         assert_eq!(
-            run_cargo_with(&second, &git_slot, &[]),
+            run_cargo_with(&second, &git_slot, &[], &cargo_home),
             "v2",
             "the changed source file rebuilds after reuse"
         );
 
         let path_slot = root.0.join("path-slot");
         assert_eq!(
-            run_cargo_with(&first, &path_slot, &["--features", "path"]),
+            run_cargo_with(&first, &path_slot, &["--features", "path"], &cargo_home),
             "v1"
         );
-        let refusal = prepare(
+        let refusal = prepare_with_cargo_home(
             &second,
             &path_slot,
             &Prior::Known(Built::Content(origin)),
             &Resolution::default(),
+            &cargo_home,
         )
         .err()
         .expect("an inactive path package still refuses");
