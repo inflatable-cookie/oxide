@@ -459,8 +459,8 @@ pub(super) struct Pool {
     /// A bounded note the caller prints when admission had to report a policy
     /// decision (for example a fallback or a warning).
     admission_note: Option<String>,
-    /// Trash a committed eviction could not delete. It is progress, not a
-    /// refusal, so it is reported rather than failing the command.
+    /// Diagnostics from committed evictions, including the byte-budget
+    /// decision figures and any trash that remains after the rename.
     eviction_notes: Vec<String>,
     /// This open could not resolve a recorded deletion or a legacy adoption,
     /// so it kept that object out of service instead of refusing every

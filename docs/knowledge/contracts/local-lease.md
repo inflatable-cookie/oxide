@@ -335,8 +335,11 @@ A trash sweep likewise reports bytes during deletion.
 Above the reserve, the reserve check enumerates no roots. A committed rename whose
 trash copy stayed is progress, not a refusal: the caller re-reads free space and
 reports the kept tree. Held rows are never walked under the pool lock — their tree
-is still being written — so admission charges them the largest current observation
-instead of publishing a mid-build figure.
+is still being written. Admission charges each reused held slot its own last
+complete observation. A held slot without history gets a cold-slot estimate.
+An idle slot without a complete current observation gets a separate reserve
+on top of its validated partial bytes. The formulas and eviction threshold are
+defined in [recorded per-slot accounting](#recorded-per-slot-accounting).
 
 At the slot ceiling, an out-of-lock LRU scan selects the oldest unprotected
 candidate (or diagnoses a full-ceiling refusal without holding the pool lock),
