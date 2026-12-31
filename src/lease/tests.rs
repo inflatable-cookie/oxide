@@ -322,13 +322,6 @@ fn flush_refuses_a_pool_that_is_not_on_a_removable_volume() {
     assert!(managed::flush_volume(&fixture.dir("no-pool-here")).is_err());
 }
 
-fn entity(name: &str) -> PathBuf {
-    let base = crate::test_fixture::task_scratch_dir();
-    let path = base.join(format!("lease-entity-{name}-{}", std::process::id()));
-    fs::create_dir_all(&path).unwrap();
-    fs::canonicalize(path).unwrap()
-}
-
 /// Write one file into a slot's build directory, as a build would.
 fn fill(leased: &super::Leased, bytes: usize) {
     let grant = &leased.grant;
@@ -588,41 +581,86 @@ fn release_marks_the_slot_idle_and_a_replay_is_idempotent() {
 }
 
 #[test]
+fn a_large_idle_slot_does_not_inflate_the_charges_for_running_builds() {
+    let fixture = Fixture::new("held-slot-outlier");
+    let pool = fixture.pool();
+    let workspace = fixture.dir("workspace");
+    let mut reusable = Vec::new();
+    let mut idle_ids = Vec::new();
+    for (name, bytes) in [
+        ("small-idle", 512 << 10),
+        ("large-idle", 4 << 20),
+        ("small-warm-a", 256 << 10),
+        ("small-warm-b", 256 << 10),
+    ] {
+        let project = fixture.dir(name);
+        let leased = managed::lease(request(&pool, &project, &workspace, name)).unwrap();
+        fill(&leased, bytes);
+        release_lease(&pool, &leased).unwrap();
+        if name.starts_with("small-warm") {
+            reusable.push(project);
+        } else {
+            idle_ids.push(leased.grant.slot_id.clone());
+        }
+    }
+    let cold = managed::lease(request(&pool, &fixture.dir("cold"), &workspace, "cold")).unwrap();
+    fill(&cold, 256 << 10);
+    let _held: Vec<_> = reusable
+        .iter()
+        .enumerate()
+        .map(|(index, project)| {
+            let holder = format!("warm-{index}");
+            let leased = managed::lease(request(&pool, project, &workspace, &holder)).unwrap();
+            assert!(leased.grant.reused_slot);
+            leased
+        })
+        .collect();
+
+    let outcome = managed::lease(request(&pool, &fixture.dir("next"), &workspace, "next"));
+    let after = managed::snapshot(&pool).unwrap();
+    for id in idle_ids {
+        assert!(
+            after.slots.iter().any(|slot| slot.slot_id == id),
+            "idle slot {id} was retired under budget: {outcome:?}"
+        );
+    }
+    outcome.unwrap();
+}
+
+#[test]
 fn byte_pressure_evicts_one_idle_slot_whole_and_keeps_a_held_one() {
     let fixture = Fixture::new("pressure");
     let pool = fixture.pool();
-    let store = managed::status(&pool).unwrap().store_id;
-    let held = managed::lease_measured(request(
-        &pool,
-        &entity("project-a"),
-        &entity("workspace-a"),
-        "held",
-    ))
-    .expect("lease");
-    fill(&held, 5 << 20);
-    // Release a second slot with its own bytes, then overfill the budget.
-    let idle = managed::lease_measured(request(
-        &pool,
-        &entity("project-b"),
-        &entity("workspace-b"),
-        "idle",
-    ))
-    .expect("lease");
+    let workspace = fixture.dir("workspace");
+    let warm_project = fixture.dir("warm");
+    let cold = managed::lease(request(&pool, &fixture.dir("cold"), &workspace, "cold")).unwrap();
+    let warm = managed::lease(request(&pool, &warm_project, &workspace, "warm")).unwrap();
+    fill(&warm, 5 << 20);
+    release_lease(&pool, &warm).unwrap();
+    drop(warm);
+    let idle = managed::lease(request(&pool, &fixture.dir("idle"), &workspace, "idle")).unwrap();
     fill(&idle, 5 << 20);
     let idle_id = idle.grant.slot_id.clone();
-    let idle_lease = idle.grant.lease_id.clone();
+    release_lease(&pool, &idle).unwrap();
     drop(idle);
-    managed::release(&pool, &idle_lease).expect("release");
-    let _ = store;
-    // The next admission is over the 8 MiB budget and evicts the idle slot.
-    let admitted = managed::lease_measured(request(
-        &pool,
-        &entity("project-c"),
-        &entity("workspace-c"),
-        "next",
-    ))
-    .expect("admit");
+    let recorded = managed::snapshot(&pool).unwrap().recorded_total.unwrap();
+    let held = managed::lease(request(&pool, &warm_project, &workspace, "held")).unwrap();
+    assert!(held.grant.reused_slot);
+
+    // Together the two completed measurements reach the 8 MiB budget.
+    let admitted =
+        managed::lease(request(&pool, &fixture.dir("next"), &workspace, "next")).unwrap();
     assert!(!admitted.grant.reused_slot);
+    let estimated = (8 << 20) / super::MAX_SLOTS;
+    assert_eq!(
+        admitted.admission_note.as_deref(),
+        Some(
+            format!(
+                "evicted idle slot {idle_id} for the pool byte budget (recorded {recorded} bytes, estimated {estimated} bytes, budget 8388608 bytes)"
+            )
+            .as_str()
+        )
+    );
     let status = managed::status(&pool).unwrap();
     assert!(
         !status.slots.iter().any(|slot| slot.slot_id == idle_id),
@@ -635,6 +673,127 @@ fn byte_pressure_evicts_one_idle_slot_whole_and_keeps_a_held_one() {
             .any(|slot| slot.slot_id == held.grant.slot_id),
         "the held slot is kept"
     );
+    assert!(status
+        .slots
+        .iter()
+        .any(|slot| slot.slot_id == cold.grant.slot_id));
+}
+
+#[test]
+fn a_reused_held_slot_keeps_its_own_measurement_for_admission() {
+    let fixture = Fixture::new("held-size-history");
+    let pool = fixture.pool();
+    let project = fixture.dir("project");
+    let warm = managed::lease(request(&pool, &project, &project, "first")).unwrap();
+    fill(&warm, 256 << 10);
+    release_lease(&pool, &warm).unwrap();
+    drop(warm);
+    let size = managed::snapshot(&pool).unwrap().recorded_total.unwrap();
+    let held = managed::lease(request(&pool, &project, &project, "second")).unwrap();
+    assert!(held.grant.reused_slot);
+
+    // Without a closing sample, the previous observation remains historical.
+    managed::release_prepared(&pool, &held.grant.lease_id, None).unwrap();
+    drop(held);
+    assert!(managed::snapshot(&pool).unwrap().slots[0]
+        .recorded
+        .is_none());
+    let held = managed::lease(request(&pool, &project, &project, "third")).unwrap();
+    assert!(held.grant.reused_slot);
+    assert!(managed::snapshot(&pool).unwrap().slots[0]
+        .recorded
+        .is_none());
+
+    let mut next = request(&pool, &fixture.dir("next"), &project, "next");
+    next.budget_bytes = Some(size);
+    assert!(matches!(
+        managed::lease(next),
+        Err(LeaseError::CapacityCharged { measured: Some(charged), limit: Some(limit), ref unmeasured })
+            if charged == size && limit == size && unmeasured[0].slot_id == held.grant.slot_id
+    ));
+    assert_eq!(managed::snapshot(&pool).unwrap().slots.len(), 1);
+}
+
+#[test]
+fn a_cold_slot_estimate_can_refuse_admission_without_evicting() {
+    let fixture = Fixture::new("cold-slot-headroom");
+    let pool = fixture.pool();
+    let workspace = fixture.dir("workspace");
+    let idle = managed::lease(request(&pool, &fixture.dir("idle"), &workspace, "idle")).unwrap();
+    fill(&idle, 256 << 10);
+    let idle_id = idle.grant.slot_id.clone();
+    release_lease(&pool, &idle).unwrap();
+    drop(idle);
+    let cold = managed::lease(request(&pool, &fixture.dir("cold"), &workspace, "cold")).unwrap();
+    let size = managed::snapshot(&pool).unwrap().recorded_total.unwrap();
+
+    let mut next = request(&pool, &fixture.dir("next"), &workspace, "next");
+    let budget = size + 1;
+    next.budget_bytes = Some(budget);
+    let estimate = budget / super::MAX_SLOTS as u64;
+    assert!(matches!(
+        managed::lease(next),
+        Err(LeaseError::CapacityCharged { measured: Some(charged), limit: Some(limit), ref unmeasured })
+            if charged == size + estimate && limit == budget && unmeasured[0].slot_id == cold.grant.slot_id
+    ));
+    let after = managed::snapshot(&pool).unwrap();
+    assert_eq!(after.slots.len(), 2);
+    assert!(after.slots.iter().any(|slot| slot.slot_id == idle_id));
+}
+
+#[test]
+fn a_byte_budget_eviction_keeps_its_notice_when_admission_is_refused() {
+    let fixture = Fixture::new("budget-eviction-before-refusal");
+    let pool = fixture.pool();
+    let workspace = fixture.dir("workspace");
+    let cold = managed::lease(request(&pool, &fixture.dir("cold"), &workspace, "cold")).unwrap();
+    let victim =
+        managed::lease(request(&pool, &fixture.dir("first"), &workspace, "first")).unwrap();
+    fill(&victim, 256 << 10);
+    release_lease(&pool, &victim).unwrap();
+    let victim_id = victim.grant.slot_id.clone();
+    drop(victim);
+    let idle =
+        managed::lease(request(&pool, &fixture.dir("second"), &workspace, "second")).unwrap();
+    fill(&idle, 256 << 10);
+    release_lease(&pool, &idle).unwrap();
+    let kept_id = idle.grant.slot_id.clone();
+    drop(idle);
+    let view = managed::ledger_view(&pool).unwrap();
+    let kept_size = view
+        .slots
+        .iter()
+        .find(|slot| slot.slot_id == kept_id)
+        .unwrap()
+        .recorded
+        .unwrap()
+        .logical_bytes;
+    let mut next = request(&pool, &fixture.dir("next"), &workspace, "next");
+    next.budget_bytes = Some(kept_size + 1);
+
+    let (outcome, note) = managed::with_current_lease(
+        &pool,
+        &view,
+        Some(&next),
+        || (),
+        |(), grant| grant.unwrap().commit_with_eviction_note(0, []),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        matches!(outcome, Err(LeaseError::CapacityCharged { .. })),
+        "{outcome:?}"
+    );
+    assert!(note.unwrap().starts_with(&format!(
+        "evicted idle slot {victim_id} for the pool byte budget"
+    )));
+    let after = managed::snapshot(&pool).unwrap();
+    assert_eq!(after.slots.len(), 2);
+    assert!(after.slots.iter().any(|slot| slot.slot_id == kept_id));
+    assert!(after
+        .slots
+        .iter()
+        .any(|slot| slot.slot_id == cold.grant.slot_id));
 }
 
 #[test]
@@ -1837,7 +1996,8 @@ fn an_unmeasurable_idle_slot_admits_under_cap_and_refuses_with_detail_when_tight
         .filter_map(|slot| slot.recorded.as_ref().map(|fact| fact.logical_bytes))
         .sum::<u64>()
         .max(1);
-    tight.budget_bytes = Some(measured_bytes * 3);
+    // Leave room for the real partial walk of the unreadable slot.
+    tight.budget_bytes = Some(measured_bytes * 2);
     let refusal = managed::lease(tight);
     fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
     match refusal {

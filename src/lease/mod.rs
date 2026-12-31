@@ -246,21 +246,23 @@ pub enum LeaseError {
     /// A bounded accounting walk that admission, reuse or eviction needed
     /// did not complete. Same reason and exit code as `UnknownAccounting`.
     AccountingIncomplete(Box<AccountingScan>, Option<AccountingContext>),
-    /// Capacity could not admit this admission because slots without a current
-    /// observation are charged the largest current observation instead of being
-    /// walked, and are never evicted on that charge (oxide#186). A bounded
-    /// capacity refusal: exit code 3, the same capacity class as
-    /// [`LeaseError::Full`], and never `unknown_accounting`, because no shared
-    /// authority is unknown. It names at most [`MAX_REFUSAL_SLOTS`] slots and
-    /// counts the rest, so one refusal line stays bounded at the slot ceiling.
+    /// A capacity refusal with slots that lack a complete current observation.
+    /// A reused held slot contributes its own last complete observation. A held
+    /// slot without history reserves `budget / MAX_SLOTS`, clamped to 1 byte
+    /// through 1 GiB. An unmeasured idle slot contributes its validated partial
+    /// bytes and reserves the largest of the current measurements, `budget / 12`,
+    /// and 1 byte. Estimates count toward admission headroom. Byte-budget
+    /// eviction requires recorded bytes alone to reach the budget.
+    ///
+    /// This has the same capacity class and exit code 3 as [`LeaseError::Full`].
+    /// The message names at most [`MAX_REFUSAL_SLOTS`] slots and counts the rest.
     CapacityCharged {
-        /// The conservative pool figure and its budget for a byte-pressure
-        /// refusal, or `None` when the refusal is that a requested idle-slot
-        /// count replacement could not be honoured — a count decision, never a
-        /// byte one, which has no honest byte figure to print.
+        /// Total bytes charged, including estimates. A count-only refusal has
+        /// no byte figure.
         measured: Option<u64>,
+        /// The budget in bytes when the refusal includes a byte figure.
         limit: Option<u64>,
-        /// Every slot this admission charged conservatively, in slot order.
+        /// Slots without a complete current observation, in slot order.
         unmeasured: Vec<UnmeasuredSlot>,
     },
     UnsafePath(&'static str),

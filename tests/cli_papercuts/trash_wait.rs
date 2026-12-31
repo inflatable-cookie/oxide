@@ -209,6 +209,15 @@ fn command_exit_never_waits_for_an_evicted_slots_trash_and_detached_worker_finis
     fixture.build_the_victim();
 
     let (elapsed, stderr) = fixture.run_held_evictor();
+    let eviction = stderr
+        .lines()
+        .find(|line| line.contains("evicted idle slot 1 for the pool byte budget"))
+        .unwrap_or_else(|| panic!("missing byte-budget eviction notice: {stderr}"));
+    assert!(eviction.contains("recorded "), "{eviction}");
+    assert!(
+        eviction.contains("estimated 0 bytes, budget 2097152 bytes"),
+        "{eviction}"
+    );
     assert!(
         elapsed < Duration::from_secs(10),
         "evicting command waited {elapsed:?} for trash deletion: {stderr}"
@@ -294,7 +303,8 @@ fn a_nested_build_returns_its_borrowed_permit_and_does_not_wait_for_trash() {
     let ready = fixture.scratch.path().join("ready");
     let mut child = fixture
         .command(&outer)
-        .env("OXIDE_POOL_CAP", "6MiB")
+        // The victim's completed 4 MiB artifact reaches the recorded cap.
+        .env("OXIDE_POOL_CAP", "4MiB")
         .env("OXIDE", OXIDE.as_os_str())
         .env("HOLD", &fixture.hold)
         .env("PID_FILE", &fixture.worker_pid)

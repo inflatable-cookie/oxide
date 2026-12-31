@@ -685,6 +685,7 @@ struct GrantedAttempt {
     inherited_permit: Option<File>,
     choice: SlotChoice,
     outcome: Result<Option<Leased>, LeaseError>,
+    eviction_note: Option<String>,
     _victim: Option<File>,
 }
 
@@ -2214,17 +2215,20 @@ impl Store {
         drop(locks);
         // The pool syncs the claim before it publishes the grant, with its own
         // lock released for the wait.
-        let outcome = grant.expect("a claim has a prepared lease request").commit(
-            attempt.lease_retries,
-            claimed_in
-                .into_iter()
-                .map(control_io::Published::into_directory),
-        );
+        let (outcome, eviction_note) = grant
+            .expect("a claim has a prepared lease request")
+            .commit_with_eviction_note(
+                attempt.lease_retries,
+                claimed_in
+                    .into_iter()
+                    .map(control_io::Published::into_directory),
+            );
         Ok(Some(DecidedAttempt::Granted(GrantedAttempt {
             claimed,
             inherited_permit,
             choice,
             outcome,
+            eviction_note,
             _victim: victim,
         })))
     }
@@ -2258,6 +2262,7 @@ impl Store {
             inherited_permit,
             mut choice,
             outcome,
+            eviction_note,
             _victim,
         } = attempt;
         if matches!(permit, Permit::Reserved) {
@@ -2278,6 +2283,9 @@ impl Store {
             None
         };
 
+        if let Some(note) = eviction_note {
+            crate::summary::eprint_warning(&note);
+        }
         if let Ok(Some(leased)) = &outcome {
             if let Some(note) = &leased.admission_note {
                 crate::summary::eprint_warning(note);
