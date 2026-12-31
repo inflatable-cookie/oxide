@@ -11,12 +11,14 @@ use super::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString};
 
-/// One identity's superseded units, preceded by the units that supersede them.
+/// One identity's superseded units, and a unit from each generation that
+/// supersedes them.
 pub(super) struct Surplus {
     member: String,
     package: String,
-    units: Vec<CString>,
-    keepers: usize,
+    identity: String,
+    keepers: Vec<CString>,
+    superseded: Vec<CString>,
 }
 
 impl Closeout {
@@ -25,14 +27,16 @@ impl Closeout {
         if groups.is_empty() {
             return;
         }
-        // Start one group further on each release, so units that cannot be
-        // removed never keep the pass from the rest.
-        let offset = usize::try_from(self.sequence).unwrap_or(0) % groups.len();
+        // Start one group further on each release, and one unit further within
+        // the groups after each full turn, so units that cannot be removed
+        // never block the rest.
+        let release = usize::try_from(self.sequence).unwrap_or(0);
+        let (turn, offset) = (release / groups.len(), release % groups.len());
         for group in groups[offset..].iter().chain(&groups[..offset]) {
             if budget.exhausted() || self.report.pruned_units >= self.max_deletions {
                 break;
             }
-            self.trim_surplus(build_fd, group, budget);
+            self.trim_surplus(build_fd, group, turn, budget);
         }
     }
 
@@ -51,7 +55,7 @@ impl Closeout {
         }
         identities
             .into_iter()
-            .filter_map(|((path, _), units)| {
+            .filter_map(|((path, identity), units)| {
                 let (member, package) = path.rsplit_once('/')?;
                 if !is_valid_package_name(package) {
                     return None;
@@ -69,35 +73,41 @@ impl Closeout {
                     return None;
                 }
                 let cutoff = newest.iter().map(|cohort| cohort.started_ms()).min()?;
-                let names = |wanted: &dyn Fn(&super::UnitActivityEntry) -> bool| {
-                    units
-                        .iter()
-                        .filter(|(_, entry)| wanted(entry))
-                        .filter_map(|(hash, _)| CString::new(*hash).ok())
-                        .collect::<Vec<_>>()
-                };
-                let superseded = names(&|entry| entry.last_active_ms < cutoff);
+                let superseded: Vec<_> = units
+                    .iter()
+                    .filter(|(_, entry)| entry.last_active_ms < cutoff)
+                    .filter_map(|(hash, _)| CString::new(*hash).ok())
+                    .collect();
                 if superseded.is_empty() {
                     return None;
                 }
-                let mut units = names(&|entry| {
-                    entry
-                        .cohort(self.tracking_since_ms)
-                        .is_some_and(|cohort| newest.contains(&cohort))
-                });
-                let keepers = units.len();
-                units.extend(superseded);
+                let keepers = newest
+                    .iter()
+                    .filter_map(|cohort| {
+                        units.iter().find(|(_, entry)| {
+                            entry.cohort(self.tracking_since_ms) == Some(*cohort)
+                        })
+                    })
+                    .filter_map(|(hash, _)| CString::new(*hash).ok())
+                    .collect();
                 Some(Surplus {
                     member: member.to_owned(),
                     package: package.to_owned(),
-                    units,
+                    identity: identity.clone(),
                     keepers,
+                    superseded,
                 })
             })
             .collect()
     }
 
-    fn trim_surplus(&mut self, build_fd: &SafeDir, group: &Surplus, budget: &mut WalkBudget) {
+    fn trim_surplus(
+        &mut self,
+        build_fd: &SafeDir,
+        group: &Surplus,
+        turn: usize,
+        budget: &mut WalkBudget,
+    ) {
         let Some(parent) = open_v2_build_dir(build_fd, &group.member, self.dev, self.euid) else {
             return;
         };
@@ -115,22 +125,35 @@ impl Closeout {
             fd,
             units: Vec::new(),
         };
-        let mut eligible = Vec::new();
+        // Observe the keepers first: one used in this build moves to the
+        // current generation, which can bring an older unit back into the
+        // newest two.
         let mut pruned = false;
-        for (index, name) in group.units.iter().enumerate() {
-            if !budget.take_unit() {
-                break;
-            }
-            // Keepers are observed first: one used in this build moves to the
-            // current generation, which can bring an older unit back into the
-            // newest two.
-            if index >= group.keepers {
-                self.confirm_unread(&package, name, budget);
-            }
+        for name in &group.keepers {
             let position = package.position(name);
-            pruned |= self.observe(&package, name, &position, budget, &mut eligible);
+            pruned |= self.observe(&package, name, &position, budget, &mut Vec::new());
         }
-        pruned |= self.trim_generations(&package, &eligible, budget);
+        let newest = self.newest_generations(&package, &group.identity, budget);
+        if newest.len() == GENERATIONS_TO_KEEP {
+            let (later, first) = group.superseded.split_at(turn % group.superseded.len());
+            // Finish each unit before inspecting the next, so an identity too
+            // large for the budget still shrinks on every release.
+            for name in first.iter().chain(later) {
+                if self.report.pruned_units >= self.max_deletions || !budget.take_unit() {
+                    break;
+                }
+                self.confirm_unread(&package, name, budget);
+                let position = package.position(name);
+                let mut eligible = Vec::new();
+                pruned |= self.observe(&package, name, &position, budget, &mut eligible);
+                for candidate in eligible
+                    .iter()
+                    .filter(|unit| unit.identity == group.identity)
+                {
+                    pruned |= self.trim_superseded(&package, candidate, &newest, budget);
+                }
+            }
+        }
         if pruned {
             let _ = package.parent.unlink(&package.name, true);
         }

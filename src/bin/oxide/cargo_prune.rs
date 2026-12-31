@@ -801,27 +801,43 @@ impl Closeout {
             let newest = witnesses
                 .entry(&candidate.identity)
                 .or_insert_with(|| self.newest_generations(package, &candidate.identity, budget));
-            if newest.len() < GENERATIONS_TO_KEEP
-                || newest
-                    .iter()
-                    .any(|cohort| cohort.started_ms() <= candidate.last_active_ms)
-            {
-                continue;
-            }
-            if self.report.pruned_units >= self.max_deletions {
-                self.report.stopped_by_bound = true;
+            pruned |= self.trim_superseded(package, candidate, newest, budget);
+            if self.report.stopped_by_bound {
                 break;
-            }
-            let Some(unit) = self.inspect(package, &candidate.name, budget) else {
-                continue;
-            };
-            if !unit.touched_since_cutoff && self.delete(package, &candidate.name, &unit, budget) {
-                self.activity.remove(&candidate.key);
-                self.observed_keys.remove(&candidate.key);
-                pruned = true;
             }
         }
         pruned
+    }
+
+    /// Delete one candidate if two confirmed generations started after its last
+    /// activity.
+    fn trim_superseded(
+        &mut self,
+        package: &Package,
+        candidate: &Generation,
+        newest: &[Cohort],
+        budget: &mut WalkBudget,
+    ) -> bool {
+        if newest.len() < GENERATIONS_TO_KEEP
+            || newest
+                .iter()
+                .any(|cohort| cohort.started_ms() <= candidate.last_active_ms)
+        {
+            return false;
+        }
+        if self.report.pruned_units >= self.max_deletions {
+            self.report.stopped_by_bound = true;
+            return false;
+        }
+        let Some(unit) = self.inspect(package, &candidate.name, budget) else {
+            return false;
+        };
+        if unit.touched_since_cutoff || !self.delete(package, &candidate.name, &unit, budget) {
+            return false;
+        }
+        self.activity.remove(&candidate.key);
+        self.observed_keys.remove(&candidate.key);
+        true
     }
 
     fn newest_generations(

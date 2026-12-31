@@ -1394,11 +1394,13 @@ taking the pool or admission lock for release:
   time and entries. Oxide checks the units that supersede them first, then
   deletes only units that are still armed from an earlier release, so any read
   since then keeps them. The same deletion cap and whole-unit checks apply.
-  Each release starts one group further on, so a unit that cannot be removed
-  does not block the others. A 2,880-unit fixture with 960 surplus units
-  reaches two generations per identity within five releases when each release
-  reaches 300 units before Cargo and 600 after it. Slow disks and units with
-  many files take longer. Slots that fit in one pass skip this step.
+  Each unit is finished before the next, so an identity too large for one
+  release still shrinks on every release. The starting identity and unit rotate
+  between releases, so a unit that cannot be removed does not block the others.
+  A 2,880-unit fixture with 960 surplus units reaches two generations per
+  identity within five releases when each release reaches 300 units before
+  Cargo and 600 after it. Slow disks and units with many files take longer.
+  Slots that fit in one pass skip this step.
 - **Activity:** the version 4 record
   `<pool>/oxide-managed/units/<slot_id>.json` is bound to the current store,
   slot and incarnation. It records when tracking began before the first

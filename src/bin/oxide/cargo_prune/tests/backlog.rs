@@ -169,10 +169,20 @@ fn release_once(store: &Store, key: &SlotKey, build: impl FnOnce()) {
         max_units,
         ..unbounded_walk_limits()
     };
+    release_within(store, key, limits(300), limits(600), build);
+}
+
+fn release_within(
+    store: &Store,
+    key: &SlotKey,
+    before: Limits,
+    after: Limits,
+    build: impl FnOnce(),
+) {
     let held = acquire_slot(store, key);
-    let session = prepare_inner(&held.build_dir, Some((&held, store.control())), limits(300));
+    let session = prepare_inner(&held.build_dir, Some((&held, store.control())), before);
     build();
-    let _ = finish_with(&held, store.control(), session, limits(600));
+    let _ = finish_with(&held, store.control(), session, after);
     store.release(held, None).unwrap();
 }
 
@@ -198,6 +208,44 @@ fn a_large_slot_reaches_two_generations_within_five_releases() {
 
     assert_eq!(slot.surplus(), 2, "only the two protected units remain");
     assert!(in_use.exists(), "read by every build");
+    assert!(unsafe_unit.exists(), "holds a symlink");
+    for group in &slot.groups {
+        assert!(group[group.len() - 2..].iter().all(|unit| unit.exists()));
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn an_identity_too_large_for_one_release_shrinks_on_every_release() {
+    let _seam = seam::scope();
+    let (root, store, key) = private_lease_fixture();
+    let held = warm_lease(&store, &key);
+    let slot = LargeSlot::write(&store, &held, 1, 40);
+    store.release(held, None).unwrap();
+    // The walk covers two units a release, so it never wraps round to the busy
+    // package here. The entries left cannot inspect one whole identity.
+    let before = Limits {
+        max_units: 2,
+        ..unbounded_walk_limits()
+    };
+    let after = Limits {
+        max_entries: 200,
+        ..unbounded_walk_limits()
+    };
+    // One candidate that always fails must not hold back those behind it.
+    let unsafe_unit = &slot.groups[0][0];
+    symlink(root.as_path(), unsafe_unit.join("out/link")).unwrap();
+
+    let mut releases = 0;
+    while slot.surplus() > 1 {
+        let left = slot.surplus();
+        release_within(&store, &key, before, after, || {
+            slot.read_newest(SystemTime::now());
+        });
+        assert!(slot.surplus() < left, "no progress with {left} left");
+        releases += 1;
+    }
+    assert!(releases > 2, "the budget must not fit an identity");
     assert!(unsafe_unit.exists(), "holds a symlink");
     for group in &slot.groups {
         assert!(group[group.len() - 2..].iter().all(|unit| unit.exists()));
