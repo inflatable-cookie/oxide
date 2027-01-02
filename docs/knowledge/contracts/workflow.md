@@ -1359,20 +1359,20 @@ taking the pool or admission lock for release:
   executable outputs may have plain or unit-hashed names, with a matching
   macOS `.dSYM` bundle. This includes build-script compile executables.
   Oxide keeps the two newest evidenced generations in each group. Units
-  observed in use during the same build share a closeout sequence number and
-  a build start. The end of the walk under the exclusive hold bounds access
-  timestamps attributed to that generation. A candidate's full last
-  activity time must precede the start of two later observed generations.
-  This also lets older records and units first reached after a bounded walk
-  become eligible, even if an earlier read could not be assigned to a build.
-  A bounded walk reaches only some of the units its build used. When a later
-  walk finds activity inside a recorded build's start and end, Oxide credits it
-  to that build, because the exclusive hold keeps builds apart. Reads outside
-  every recorded build, such as those from skipped or failed builds, extend
-  protection without creating new generations. Legacy writes that predate
-  tracking can also supply generations by write time if they show no later
-  read. Every unit used in the current build stays. Ambiguous output shapes and
-  build-script run units are ineligible for superseded pruning.
+  written or observed in use during the same build share its sequence number
+  and start. A candidate's full last activity must precede the start of two
+  later generations. Oxide records the launch and positive group closure
+  independently of which units the walk reaches. A later observation can
+  credit a write inside that window even if the walk missed it or Cargo failed.
+  Reads can advance a generation within a recorded, successful build with an
+  observation pass. A directly observed, armed unit can also report an access
+  timestamp first published by the filesystem during that closeout. Other
+  reads extend protection through their access time.
+  A unit first attributed by its write keeps that evidence if a later read
+  only extends its protection. Legacy writes that predate tracking supply
+  generations by write time when they show no later read. Every unit used in
+  the current build stays. Ambiguous output shapes and build-script run units
+  are ineligible for superseded pruning.
 - **Conservative shape & boundary checks:** layout v1 members (those holding
   `deps/` or `.fingerprint/`), units missing `fingerprint/` or holding entries
   outside `{fingerprint, out, run}`, symlinks, foreign-owned entries and
@@ -1389,28 +1389,40 @@ taking the pool or admission lock for release:
   beginning. A directory exceeding its listing cap is skipped. Partial scans
   can trim against two newer known generations whose identities still match.
 - **Backlog in large slots:** when one pass cannot walk the whole slot, the
-  closeout also goes straight to units the record already shows as superseded.
-  While there are any, the resumed walk gets at most half of the closeout's
-  time and entries. Oxide checks the units that supersede them first, then
-  deletes only units that are still armed from an earlier release, so any read
-  since then keeps them. The same deletion cap and whole-unit checks apply.
+  closeout gives part of its budget to active packages before resuming the
+  cursor. A package directory's mtime identifies additions and removals of
+  unit directories. For reuse without directory changes, Oxide probes the
+  access times of fingerprints reached during preparation. These hints order
+  observation, with new unit directories first. The next preparation can
+  arm the same packages before resuming the cursor. Priority work gets at
+  most half the walk's time, entries and units.
+  Closeout also goes straight to units the record already shows as superseded.
+  With a saved cursor and recorded surplus, the cursor walk gets at most half
+  the remaining time, entries and units. Oxide checks the units that supersede
+  the candidates first. It deletes only armed candidates that pass the
+  whole-unit checks, within the same deletion cap.
   Each unit is finished before the next, so an identity too large for one
   release still shrinks on every release. The starting identity and unit rotate
   between releases, so a unit that cannot be removed does not block the others.
-  A 2,880-unit fixture with 960 surplus units reaches two generations per
+  A 4,680-unit fixture with 960 surplus units reaches two generations per
   identity within five releases when each release reaches 300 units before
   Cargo and 600 after it. Slow disks and units with many files take longer.
   Slots that fit in one pass skip this step.
-- **Activity:** the version 4 record
+- **Activity:** the version 5 record
   `<pool>/oxide-managed/units/<slot_id>.json` is bound to the current store,
   slot and incarnation. It records when tracking began before the first
-  build it tracks. Before resetting access times, Oxide persists newer
+  build it tracks and retains up to 128 recent build windows. A failed build
+  whose group closed can record its window without walking or deleting units.
+  Before resetting access times, Oxide persists newer
   pre-arm observations so failed or interrupted builds preserve earlier
   reads. Check-only commands (`check` and `clippy`) can skip the walks for
   one hour after an uninterrupted full scan with a matching
   `<slot_id>.complete` stamp, while all recorded units are younger than seven
-  days. Versions 1 through 3 still supply age observations. A complete
-  version 4 scan rebuilds the retention index and enables the check shortcut.
+  days. Versions 1 through 3 still supply age observations. Version 4 also
+  supplies existing identities and windows still attached to units, which
+  can attribute writes on later walks.
+  A complete version 5 scan rebuilds the retention index and enables the
+  check shortcut.
 - **Unit-record cleanup.** Slot IDs are allocated in order from the ledger's
   `next_slot` and are never reused, so `units/<slot_id>.json` and
   `units/<slot_id>.complete` belong to one slot for ever. Oxide removes both
@@ -2642,9 +2654,10 @@ the installed binary, instead of refusing:
   the older format cannot preserve checkout identity and its root namespace.
 - **Unit activity downgrade to version 1.** Include owner-only backups of
   the unit activity records in the paused downgrade. In each affected pool,
-  convert version 2, 3 or 4 records in `oxide-managed/units/` by setting
-  `version` to 1 and removing the top-level `cursor`, `tracking_since_ms` and
-  `closeout_sequence` and each unit's `identity` and `seen_build`. Preserve the
+  convert version 2 through 5 records in `oxide-managed/units/` by setting
+  `version` to 1 and removing the top-level `cursor`, `tracking_since_ms`,
+  `closeout_sequence`, `build_windows` and `priority_packages` and each unit's
+  `identity` and `seen_build` (including its write evidence). Preserve the
   slot identifiers and the age timestamps `updated_ms`, `last_active_ms`
   and `observed_mtime_ms`. After
   atomically replacing each record, remove its matching `.complete` stamp

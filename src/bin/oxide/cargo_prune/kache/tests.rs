@@ -196,18 +196,18 @@ fn closeout_requires_a_clean_build_and_the_exclusive_slot_hold() {
     let input = Some(SystemTime::now());
 
     assert!(crate::cargo_prune::prepare_kache(&first, &program).is_none());
-    crate::cargo_prune::finish(&first, store.control(), None, true, input);
+    crate::cargo_prune::finish(&first, store.control(), None, true, input, None);
     assert!(graph.join("rustc").exists(), "cold closeout");
 
     store.release(first, None).unwrap();
     let mut warm = crate::store::tests::acquire_fixture_lease(&store, &key);
     assert!(warm.reused);
-    crate::cargo_prune::finish(&warm, store.control(), None, false, input);
+    crate::cargo_prune::finish(&warm, store.control(), None, false, input, None);
     assert!(graph.join("rustc").exists(), "failed build");
 
     for _ in 0..8 {
         let build_started = crate::cargo_prune::prepare_kache(&warm, &program);
-        crate::cargo_prune::finish(&warm, store.control(), None, true, build_started);
+        crate::cargo_prune::finish(&warm, store.control(), None, true, build_started, None);
         if !graph.join("rustc").exists() {
             break;
         }
@@ -221,7 +221,7 @@ fn closeout_requires_a_clean_build_and_the_exclusive_slot_hold() {
         other.slot_id, warm.slot_id,
         "the live lease record stays busy"
     );
-    crate::cargo_prune::finish(&warm, store.control(), None, true, input);
+    crate::cargo_prune::finish(&warm, store.control(), None, true, input, None);
     assert!(graph.join("rustc").exists(), "no exclusive hold");
 
     drop(other);
