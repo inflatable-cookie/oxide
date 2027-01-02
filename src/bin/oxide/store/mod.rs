@@ -62,8 +62,8 @@ mod unit_records_tests;
 pub(crate) use oxide_storage::lease::control::*;
 
 pub(crate) use admission::{
-    Acquired, Admission, ExecPermit, HostPermit, Lease, PlacementCapacity, WaitAccounting,
-    PROJECT_SLOT_CAP,
+    Acquired, Admission, ExecPermit, HostPermit, Lease, PlacementCapacity, RetryTicket,
+    WaitAccounting, PROJECT_SLOT_CAP,
 };
 pub(crate) use barrier::{
     fence_output_writer, paired_publication_guards, publication_guard, CheckoutCustody, CleanGuard,

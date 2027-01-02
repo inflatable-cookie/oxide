@@ -2533,16 +2533,30 @@ fn lease_with_gate(
     // another compatible idle slot (excluding refused records) or allocates a
     // new or evicted slot. At most one grant per project slot plus one cold
     // fallback (oxide#118, oxide#177).
+    let mut retry = None;
     while grants.remaining > 0 {
         // Wait outside admission and without holding a slot while another
         // process holds Cargo's package-cache lock exclusively (oxide#521).
         if let Ok(home) = crate::cargo_home::resolve() {
             let lock = cargo_lock::package_cache(&home);
-            match cargo_lock::wait_before_lease(
+            let cache = cargo_lock::wait_before_lease(
                 &lock,
                 &mut grants.cache_wait,
                 process::received_signal,
-            ) {
+                || {
+                    retry.as_ref().map_or(Ok(()), |ticket| {
+                        request.store.set_retry_blocked(ticket, true)
+                    })
+                },
+            );
+            let cache = match cache {
+                Err(_) if budget::admission_expired() => return Ok(Err(Stop::Admission)),
+                Err(_) if let Some(signal) = process::received_signal() => {
+                    return Ok(Err(Stop::Signal(signal)));
+                }
+                other => other?,
+            };
+            match cache {
                 cargo_lock::PreLeaseOutcome::Clear => {}
                 cargo_lock::PreLeaseOutcome::Interrupted(signal) => {
                     return Ok(Err(Stop::Signal(signal)));
@@ -2556,7 +2570,7 @@ fn lease_with_gate(
         let admission = match (request.joined, reserved.as_deref()) {
             (_, Some(permit)) => Admission::Reserved(permit),
             (Some(joined), None) => Admission::Joined(joined),
-            (None, None) => Admission::Independent,
+            (None, None) => Admission::Independent(retry.take()),
         };
         let acquired = request.store.acquire_excluding(
             request.key,
@@ -2621,6 +2635,7 @@ fn lease_with_gate(
             // The probe waits behind a long holder: let other commands use
             // the slot, and wait for the lock before the next lease.
             Err(Refusal::ReturnSlot) => {
+                retry = held.retry_ticket.take();
                 give_back(request.store, held, foreign)?;
                 grants.returned();
                 continue;
@@ -2647,15 +2662,19 @@ fn lease_with_gate(
             if held.shared_from.is_none() {
                 held.shared_from = foreign;
             }
-            request.store.unshare(held)?;
         } else {
             grants.share = false;
             summary::eprint_warning(&format!(
                 "freshness gate cannot vouch for slot {} ({reason}); evicting it and building cold",
                 held.slot_id
             ));
-            request.store.discard(held)?;
         }
+        retry = request.store.refuse_for_retry(
+            held,
+            grants.remaining > 0
+                && !budget::admission_expired()
+                && process::received_signal().is_none(),
+        )?;
     }
     Err("the freshness gate kept refusing slots".to_owned())
 }

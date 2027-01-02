@@ -352,8 +352,14 @@ pub(crate) fn wait_before_lease(
     lock: &Path,
     wait: &mut CacheWait,
     received_signal: impl FnMut() -> Option<i32>,
-) -> PreLeaseOutcome {
-    wait_before_lease_with(
+    on_wait: impl FnOnce() -> Result<(), String>,
+) -> Result<PreLeaseOutcome, String> {
+    if !exclusively_held(lock) {
+        wait.clear(Instant::now());
+        return Ok(PreLeaseOutcome::Clear);
+    }
+    on_wait()?;
+    Ok(wait_for_lease_turn(
         lock,
         wait,
         Pace {
@@ -363,20 +369,31 @@ pub(crate) fn wait_before_lease(
         },
         received_signal,
         |line| eprintln!("{line}"),
-    )
+    ))
 }
 
+#[cfg(test)]
 fn wait_before_lease_with(
+    lock: &Path,
+    wait: &mut CacheWait,
+    pace: Pace,
+    received_signal: impl FnMut() -> Option<i32>,
+    emit: impl FnMut(String),
+) -> PreLeaseOutcome {
+    if !exclusively_held(lock) {
+        wait.clear(Instant::now());
+        return PreLeaseOutcome::Clear;
+    }
+    wait_for_lease_turn(lock, wait, pace, received_signal, emit)
+}
+
+fn wait_for_lease_turn(
     lock: &Path,
     wait: &mut CacheWait,
     pace: Pace,
     mut received_signal: impl FnMut() -> Option<i32>,
     mut emit: impl FnMut(String),
 ) -> PreLeaseOutcome {
-    if !exclusively_held(lock) {
-        wait.clear(Instant::now());
-        return PreLeaseOutcome::Clear;
-    }
     let mut notices = Wait::after(wait.waited(Instant::now()));
     let mut last_sample: Option<Instant> = None;
     let mut last_openers = Vec::new();

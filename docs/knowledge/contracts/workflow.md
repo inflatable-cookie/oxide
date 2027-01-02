@@ -478,15 +478,22 @@ whether Oxide can use a slot that matches the selection.
 - **Slot preparation:** selection, sizing, speculative Barge roots and holds,
   and the census of waiters and active records use snapshots outside admission.
   An uncontended command with no live unblocked wait tickets attempts a direct
-  claim without writing a ticket to control state, falling back to FIFO ticket
-  registration on any live unblocked ticket, wait condition or churn; when a
-  registered ticket is granted, it is removed in the same control write that
-  publishes the lease. The claim checks the control file identities, FIFO position and
+  claim, falling back to FIFO ticket registration on a live unblocked ticket,
+  wait condition or churn. A fresh slot grant clears its ticket if it has one.
+  The claim checks the control file identities, FIFO position and
   selected record locks before publishing. Paired pools verify both control
   files. A concurrent control or ledger change restarts preparation. The pool
   lock protects the selection and ledger grant across the claim. If admission
   is busy or a return has announced priority, the claim drops the pool lock
   before retrying. See the [local lease contract](local-lease.md#admission-observations-oxide317).
+- **Freshness retries:** an independent command checks a reused slot with its
+  ticket parked. A direct claim of an existing slot parks a new ticket in the
+  claim itself. If the gate refuses, the ticket becomes eligible at its
+  original position before Oxide gives up the slot and its host permit. A
+  retry waiting for [Cargo's package-cache lock](#cargos-package-cache-lock)
+  parks its ticket until it is ready to compete again. Other waiters can take
+  the freed capacity during that wait. Cargo startup clears the ticket, and
+  cancellation, expiry or process death lets admission reap it.
 - **Returning a slot:** after writer closure, Oxide samples the slot under
   its own hold before taking admission (running the read-only release walk
   concurrently with the removable volume flush when on a removable pool, and
