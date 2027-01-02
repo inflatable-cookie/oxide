@@ -115,7 +115,7 @@ fn a_failed_attempt_leaves_no_dead_wait_ticket() {
         &std::collections::BTreeSet::new(),
         None,
         &mut waits,
-        Admission::Independent,
+        Admission::Independent(None),
     );
     let Err(error) = refused else {
         panic!("the paired control has no admission lock to take")
@@ -3866,7 +3866,7 @@ fn registration_churn_yields_then_grants_and_shares_the_retry_cap() {
             &std::collections::BTreeSet::new(),
             None,
             &mut waits,
-            Admission::Independent,
+            Admission::Independent(None),
         )
         .unwrap();
     let Acquired::Lease(lease) = acquired else {
@@ -3885,7 +3885,7 @@ fn registration_churn_yields_then_grants_and_shares_the_retry_cap() {
         &std::collections::BTreeSet::new(),
         None,
         &mut WaitAccounting::default(),
-        Admission::Independent,
+        Admission::Independent(None),
     );
     assert!(result
         .err()
@@ -3913,7 +3913,7 @@ fn budgeted_churn_keeps_the_original_preparation_bound() {
         &std::collections::BTreeSet::new(),
         None,
         &mut WaitAccounting::default(),
-        Admission::Independent,
+        Admission::Independent(None),
     );
     assert!(result
         .err()
@@ -3961,7 +3961,7 @@ fn churn_requeues_the_existing_ticket_and_eventually_grants() {
             &std::collections::BTreeSet::new(),
             None,
             &mut waits,
-            Admission::Independent,
+            Admission::Independent(None),
         )
         .unwrap();
     let Acquired::Lease(lease) = acquired else {
@@ -3990,7 +3990,7 @@ fn persistent_churn_hits_the_requeue_cap_and_removes_the_ticket() {
         &std::collections::BTreeSet::new(),
         None,
         &mut waits,
-        Admission::Independent,
+        Admission::Independent(None),
     );
     let Err(error) = result else {
         panic!("persistent churn must hit its cap")
@@ -4022,7 +4022,7 @@ fn churn_does_not_extend_the_admission_budget() {
             &std::collections::BTreeSet::new(),
             None,
             &mut waits,
-            Admission::Independent,
+            Admission::Independent(None),
         )
         .unwrap();
     assert!(matches!(acquired, Acquired::AdmissionExpired));
@@ -5200,7 +5200,7 @@ fn acquire_does_not_hol_block_unrelated_checkout_behind_barge_held_waiter() {
             &std::collections::BTreeSet::new(),
             None,
             &mut waits_b,
-            Admission::Independent,
+            Admission::Independent(None),
         )
         .expect("acquire for checkout B");
     let lease_b = match acquired_b {
@@ -5994,7 +5994,7 @@ fn direct_uncontended_acquire_respects_fifo_when_waiter_is_queued() {
             &std::collections::BTreeSet::new(),
             None,
             &mut waits,
-            Admission::Independent,
+            Admission::Independent(None),
         )
         .expect("uncontended acquire")
     else {

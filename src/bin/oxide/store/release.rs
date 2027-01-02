@@ -15,7 +15,7 @@
 //! slot, which nothing would recover. No lock is held across a disk sync:
 //! admission covers only the renames of step 3 (oxide#538).
 
-use super::{Gate, Lease, Phase, Record, State, Store};
+use super::{Gate, Lease, Phase, Record, RetryTicket, State, Store};
 use crate::freshness::Built;
 use oxide_storage::lease::admission_cost::front;
 use oxide_storage::lease::managed::{
@@ -24,7 +24,7 @@ use oxide_storage::lease::managed::{
 use oxide_storage::lease::LeaseError;
 use oxide_storage::timing;
 
-use super::control_io::lease_error;
+use super::control_io::{lease_error, lock_release_admission};
 
 /// What one release call did with the slot.
 ///
@@ -63,6 +63,30 @@ fn can_defer_release(
 }
 
 impl Store {
+    /// Reactivate the original queue place while the lease still counts
+    /// against the host limit. Return the slot even if the reactivation fails.
+    pub(crate) fn refuse_for_retry(
+        &self,
+        mut held: Lease,
+        retrying: bool,
+    ) -> Result<Option<RetryTicket>, String> {
+        let retry = held.retry_ticket.take().filter(|_| retrying);
+        let ready = retry.as_ref().map_or(Ok(()), |ticket| {
+            let _admission = lock_release_admission(
+                &self.control,
+                &self.pool,
+                Some(crate::budget::UNBUDGETED_LOCK_BOUND),
+            )?;
+            self.set_ticket_blocked(ticket.id, false)
+        });
+        if held.shared_from.is_some() {
+            self.unshare(held)?;
+        } else {
+            self.discard(held)?;
+        }
+        ready.map(|()| retry)
+    }
+
     /// Release after every writer in the group has exited, recording the
     /// slot's compile origin (`None`: untrusted from now on).
     #[allow(

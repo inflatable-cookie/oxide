@@ -767,7 +767,7 @@ fn a_full_matching_machine_yields_when_a_host_permit_frees() {
     let platform = host_platform();
     fixture.machine(&platform);
     let remote = fixture.occupy();
-    let lease = fixture_lease(&store, &key, Admission::Independent);
+    let lease = fixture_lease(&store, &key, Admission::Independent(None));
     let slot = lease.record_id();
     let held = Mutex::new(Some(lease));
     let fake = Fake::exits(0);
@@ -829,7 +829,7 @@ fn a_remote_slot_freeing_first_ends_the_host_wait() {
     let platform = host_platform();
     fixture.machine(&platform);
     let remote = Mutex::new(Some(fixture.occupy()));
-    let held = fixture_lease(&store, &key, Admission::Independent);
+    let held = fixture_lease(&store, &key, Admission::Independent(None));
     let fake = Fake::exits(0);
     let open = || removable::select(store.clone());
     let free_remote = || {
@@ -864,7 +864,7 @@ fn deadline_and_signal_release_placement_state() {
     let command = invocation("check", &["--platform", "host"]);
     let fake = Fake::exits(0);
     let open = || removable::select(store.clone());
-    let held = fixture_lease(&store, &key, Admission::Independent);
+    let held = fixture_lease(&store, &key, Admission::Independent(None));
     let start = Instant::now();
     let deadline = start + Duration::from_secs(1);
     // Advance only after the real wait ticket exists. Git setup and host

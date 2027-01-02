@@ -2685,7 +2685,7 @@ mod tests {
                 &std::collections::BTreeSet::new(),
                 None,
                 &mut waits,
-                Admission::Independent,
+                Admission::Independent(None),
             )
             .expect("acquire")
         {
