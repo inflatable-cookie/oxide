@@ -72,6 +72,7 @@ impl LargeSlot {
                                 sequence: build + 1,
                                 started_ms: system_time_ms(started(build)),
                                 through_ms: written + 1_000,
+                                wrote_unit: false,
                             }),
                         },
                     );
@@ -81,7 +82,7 @@ impl LargeSlot {
             }
         }
         let doc = UnitActivityFile {
-            version: UNIT_RECORD_VERSION,
+            version: 4,
             store_id: held.store_id.clone(),
             slot_id: held.slot_id.clone(),
             incarnation: held.incarnation.clone(),
@@ -93,6 +94,8 @@ impl LargeSlot {
                 package: format!("pkg{:04}", busy + small / 2),
                 unit: "0000000000000000".to_owned(),
             }),
+            build_windows: Vec::new(),
+            priority_packages: Vec::new(),
             units,
         };
         write_activity_file(&store.control().join(UNITS_DIR), held, &doc).unwrap();
@@ -191,7 +194,7 @@ fn a_large_slot_reaches_two_generations_within_five_releases() {
     let _seam = seam::scope();
     let (root, store, key) = private_lease_fixture();
     let held = warm_lease(&store, &key);
-    // 2,880 units, 960 of them surplus.
+    // 4,680 units, 960 of them surplus.
     let slot = LargeSlot::write(&store, &held, 30, 900);
     store.release(held, None).unwrap();
     assert_eq!(slot.surplus(), 960);
@@ -283,11 +286,217 @@ fn backlog_trimming_counts_reads_the_walk_did_not_reach() {
 }
 
 #[test]
+fn a_late_package_trims_large_new_generations_while_the_cursor_is_elsewhere() {
+    let _seam = seam::scope();
+    let (root, store, key) = private_lease_fixture();
+    let held = warm_lease(&store, &key);
+    let old = SystemTime::now() - BUILD_GAP * 12;
+    for index in 0..96 {
+        for hash in 0..4 {
+            write_armed(&held.build_dir, index, &format!("{hash:016x}"), 0, old);
+        }
+    }
+    store.release(held, None).unwrap();
+
+    let before = Limits {
+        max_units: 16,
+        ..unbounded_walk_limits()
+    };
+    let after = Limits {
+        max_units: 64,
+        ..unbounded_walk_limits()
+    };
+    let mut units = Vec::new();
+    for n in 0..6 {
+        let held = acquire_slot(&store, &key);
+        let session = prepare_inner(&held.build_dir, Some((&held, store.control())), before);
+        let started = old + BUILD_GAP * (n + 1);
+        let written = started + WRITTEN_AFTER;
+        let hash = format!("{n:016x}");
+        let unit = write_unit(&held.build_dir, "debug", "pkg9999", &hash, b"rmeta");
+        replace_with_executable(&unit, "pkg9999", &hash);
+        let exe = unit.join("out").join(format!("pkg9999-{hash}"));
+        fs::write(&exe, vec![0_u8; 4 * 1024 * 1024]).unwrap();
+        backdate_tree(&unit, written, written);
+        set_times(unit.parent().unwrap(), written, written);
+        units.push(unit);
+        let report = finish_inner(
+            &held,
+            store.control(),
+            session,
+            after,
+            Some(ClosedBuild {
+                started,
+                ended: written + WRITTEN_AFTER,
+            }),
+        );
+        let doc = activity_record(&store, &held);
+        assert!(doc.cursor.unwrap().package.as_str() < "pkg9999");
+        assert!(doc.units[&format!("debug/pkg9999/{hash}")]
+            .seen_build
+            .is_some());
+        assert!(report.stopped_by_bound);
+        assert_eq!(
+            units.iter().filter(|unit| unit.exists()).count(),
+            units.len().min(2)
+        );
+        assert!(units.iter().rev().take(2).all(|unit| unit.exists()));
+        store.release(held, None).unwrap();
+    }
+    // A fresh read in that late package does not change its directory. The
+    // next pre-arm pass supplies the fingerprint probe for this release.
+    let held = acquire_slot(&store, &key);
+    let session = prepare_inner(&held.build_dir, Some((&held, store.control())), before);
+    let started = old + BUILD_GAP * 7;
+    let read = started + WRITTEN_AFTER;
+    seam::simulate_read(&units.last().unwrap().join("fingerprint/bin-pkg9999"), read);
+    let _ = finish_inner(
+        &held,
+        store.control(),
+        session,
+        after,
+        Some(ClosedBuild {
+            started,
+            ended: read + WRITTEN_AFTER,
+        }),
+    );
+    let record = activity_record(&store, &held);
+    assert!(record.cursor.unwrap().package.as_str() < "pkg9999");
+    let current = &record.units["debug/pkg9999/0000000000000005"];
+    assert_eq!(
+        current.seen_build.unwrap().sequence,
+        record.closeout_sequence
+    );
+    store.release(held, None).unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn writes_from_failed_and_unobserved_builds_supply_generations_later() {
+    let _seam = seam::scope();
+    let (root, store, key) = private_lease_fixture();
+    let held = warm_lease(&store, &key);
+    let old = SystemTime::now() - BUILD_GAP * 8;
+    let units_dir = store.control().join(UNITS_DIR);
+    persist_pre_arm_activity(
+        &held,
+        store.control(),
+        &[],
+        process::effective_uid(),
+        system_time_ms(old + WRITTEN_AFTER),
+    )
+    .unwrap();
+    let first = write_unit(
+        &held.build_dir,
+        "debug",
+        "shared",
+        "0000000000000000",
+        b"old",
+    );
+    backdate_tree(&first, old, old);
+    let limits = unbounded_walk_limits();
+
+    let mut keepers = Vec::new();
+    for n in 1..=2 {
+        let session = prepare_inner(&held.build_dir, Some((&held, store.control())), limits);
+        let started = old + BUILD_GAP * n;
+        let written = started + WRITTEN_AFTER;
+        let build = ClosedBuild {
+            started,
+            ended: written + WRITTEN_AFTER,
+        };
+        let unit = write_unit(
+            &held.build_dir,
+            "debug",
+            "shared",
+            &format!("{n:016x}"),
+            b"new",
+        );
+        backdate_tree(&unit, written, written);
+        if n == 1 {
+            let failed = finish(&held, store.control(), session, false, None, Some(build));
+            assert_eq!(failed.pruned_units, 0);
+            read_unit(&unit, build.ended + Duration::from_secs(10));
+        } else {
+            let exhausted = Limits {
+                max_units: 0,
+                ..limits
+            };
+            assert!(
+                finish_inner(&held, store.control(), session, exhausted, Some(build))
+                    .stopped_by_bound
+            );
+        }
+        let record = read_activity_file(&units_dir, &held, process::effective_uid()).unwrap();
+        assert_eq!(record.build_windows.len(), n as usize);
+        assert!(!record.units.contains_key(&format!("debug/shared/{n:016x}")));
+        keepers.push(unit);
+    }
+    let session = prepare_inner(&held.build_dir, Some((&held, store.control())), limits);
+    let report = finish_with(&held, store.control(), session, limits);
+    assert_eq!(report.pruned_units, 1);
+    assert!(!first.exists());
+    assert!(keepers.iter().all(|unit| unit.exists()));
+    let doc = activity_record(&store, &held);
+    let keeper = &doc.units["debug/shared/0000000000000001"];
+    assert_eq!(keeper.seen_build.unwrap().sequence, 1);
+    assert!(keeper.last_active_ms > keeper.seen_build.unwrap().through_ms);
+    store.release(held, None).unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn alternating_worktrees_keep_their_old_units_warm() {
+    let _seam = seam::scope();
+    let (root, store, key) = private_lease_fixture();
+    let held = warm_lease(&store, &key);
+    let slot = LargeSlot::write(&store, &held, 1, 40);
+    store.release(held, None).unwrap();
+    let active = [&slot.groups[0][16], &slot.groups[0][0]];
+    // The second worktree has just used the oldest unit. Its recent read
+    // stays protective even if it was outside a recorded build.
+    read_unit(active[1], SystemTime::now());
+    let started = SystemTime::now() + Duration::from_secs(10);
+    for n in 0..7 {
+        let held = acquire_slot(&store, &key);
+        let session = prepare_inner(
+            &held.build_dir,
+            Some((&held, store.control())),
+            Limits {
+                max_units: 16,
+                ..unbounded_walk_limits()
+            },
+        );
+        let started = started + BUILD_GAP * n;
+        let read = started + WRITTEN_AFTER;
+        read_unit(active[(n % 2) as usize], read);
+        let _ = finish_inner(
+            &held,
+            store.control(),
+            session,
+            unbounded_walk_limits(),
+            Some(ClosedBuild {
+                started,
+                ended: read + WRITTEN_AFTER,
+            }),
+        );
+        assert!(active.iter().all(|unit| unit.exists()), "release {n}");
+        store.release(held, None).unwrap();
+    }
+    assert_eq!(
+        slot.groups[0].iter().filter(|unit| unit.exists()).count(),
+        2
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn only_activity_inside_a_recorded_build_is_attributed_to_it() {
     let build = |sequence, started_ms, through_ms| SeenBuild {
         sequence,
         started_ms,
         through_ms,
+        wrote_unit: false,
     };
     let entry = |last_active_ms, seen_build| UnitActivityEntry {
         last_active_ms,
@@ -295,11 +504,20 @@ fn only_activity_inside_a_recorded_build_is_attributed_to_it() {
         identity: None,
         seen_build,
     };
-    let recorded = BTreeMap::from([
-        ("a".to_owned(), entry(150, Some(build(1, 100, 200)))),
-        ("b".to_owned(), entry(350, Some(build(2, 300, 400)))),
+    let builds = BuildWindows::new(&[
+        BuildWindow {
+            stamp: build(1, 100, 200),
+            reads: true,
+        },
+        BuildWindow {
+            stamp: build(2, 300, 400),
+            reads: true,
+        },
+        BuildWindow {
+            stamp: build(3, 500, 700),
+            reads: false,
+        },
     ]);
-    let builds = BuildWindows::new(&recorded, build(3, 500, u64::MAX));
     let sequence = |active, seen| {
         let mut entry = entry(active, seen);
         builds.attribute(&mut entry);
@@ -308,10 +526,10 @@ fn only_activity_inside_a_recorded_build_is_attributed_to_it() {
             Cohort::LegacyWrite(_) => panic!("no legacy writes here"),
         })
     };
-    assert_eq!(sequence(200, None), Some(1));
-    assert_eq!(sequence(300, Some(build(1, 100, 200))), Some(2));
-    assert_eq!(sequence(600, None), Some(3));
-    // A failed or skipped build leaves no window.
+    assert_eq!(sequence(199, None), Some(1));
+    assert_eq!(sequence(301, Some(build(1, 100, 200))), Some(2));
+    assert_eq!(sequence(600, None), None);
+    // Reads in failed or unrecorded builds do not supply evidence.
     assert_eq!(sequence(250, None), None);
     assert_eq!(sequence(450, Some(build(1, 100, 200))), None);
     assert_eq!(sequence(50, None), None);

@@ -1169,9 +1169,11 @@ class PersistedFormatTests(unittest.TestCase):
             ("removable registration", "src/bin/oxide/removable.rs", "REGISTRATION_VERSION", "3",
              "src/bin/oxide/removable.rs", ("Registration",),
              "5419b1f81c9a1d875921543dce341a10fe2d90b39912ff6e988c9e91f0b691c0"),
-            ("unit activity", "src/bin/oxide/cargo_prune.rs", "UNIT_RECORD_VERSION", "4",
-             "src/bin/oxide/cargo_prune.rs", ("UnitActivityFile", "UnitActivityEntry", "Position", "SeenBuild"),
-             "d82be27b69a69dabe75f9cb90229e801a92585645764163e1fc92c3b907e3472"),
+            ("unit activity", "src/bin/oxide/cargo_prune.rs", "UNIT_RECORD_VERSION", "5",
+             "src/bin/oxide/cargo_prune.rs",
+             ("UnitActivityFile", "UnitActivityEntry", "Position", "SeenBuild", "BuildWindow",
+              ("src/bin/oxide/cargo_prune/priority.rs", "PackagePath")),
+             "3dfb1faa70ed14ce2c9ab5fee3d1fa78e098ee275a9c367ed42847a75ef05af1"),
         )
         for label, version_path, constant, version, path, names, digest in cases:
             with self.subTest(format=label):
@@ -1181,11 +1183,17 @@ class PersistedFormatTests(unittest.TestCase):
                 self.assertEqual(declared[1], version, "Record the new format's compatibility path.")
                 source = (SCRIPTS.parent / path).read_text()
                 declarations = []
-                for name in names:
+                for declaration in names:
+                    if isinstance(declaration, tuple):
+                        declaration_path, name = declaration
+                        declaration_source = (SCRIPTS.parent / declaration_path).read_text()
+                    else:
+                        name = declaration
+                        declaration_source = source
                     matches = list(re.finditer(
-                        rf"^( *)(?:#\[[^\n]+\]\n\1)*(?:pub(?:\((?:crate|in crate::[a-zA-Z0-9_:]+)\))? )?"
+                        rf"^( *)(?:#\[[^\n]+\]\n\1)*(?:pub(?:\((?:crate|super|in crate::[a-zA-Z0-9_:]+)\))? )?"
                         rf"(?:struct|enum) {name}\b[^{{]*\{{.*?^\1\}}",
-                        source, re.S | re.M,
+                        declaration_source, re.S | re.M,
                     ))
                     self.assertEqual(len(matches), 2 if name in ("Doc", "PlacementDoc") else 1, name)
                     declarations.extend(match[0] for match in matches)

@@ -537,6 +537,7 @@ struct PreparedPrimary {
 struct PrimaryExecution<'session> {
     outcome: Result<(Option<ExitStatus>, Option<RunTarget>, bool), String>,
     execution_started: Option<Instant>,
+    closed_build: Option<cargo_prune::ClosedBuild>,
     budget_stop: process::Stop<'session>,
     watchdog: Option<Watchdog>,
     target_entries_before: Option<Vec<String>>,
@@ -571,6 +572,7 @@ struct ProgramCustody<'a> {
     child_temp: &'a child_temp::Chosen,
     prune_session: Option<cargo_prune::Session>,
     kache_build: Option<SystemTime>,
+    closed_build: Option<cargo_prune::ClosedBuild>,
 }
 
 impl ProgramCustody<'_> {
@@ -588,6 +590,7 @@ impl ProgramCustody<'_> {
                 self.prune_session,
                 prune_successful,
                 self.kache_build,
+                self.closed_build,
             );
             // Records of slots the pool's own capacity eviction removed.
             let _ =
@@ -860,6 +863,7 @@ fn run_invocation_inner(
         child_temp: &primary.chosen_temp,
         prune_session: primary.prune_session,
         kache_build: primary.kache_build,
+        closed_build: execution.closed_build,
     };
     let mut snapshot = None;
     if let Some(target) = successful_run_target(&execution) {
@@ -1501,11 +1505,13 @@ fn execute_primary_group<'session>(
         .mark_spawning(&held)
         .map_err(Unstarted::Record)
         .and_then(|()| {
+            let started = SystemTime::now();
             timing::timed(Phase::Spawn, || process::start_group(&mut primary.cargo))
+                .map(|group| (group, started))
                 .map_err(Unstarted::Spawn)
         });
-    let mut group = match started_group {
-        Ok(group) => group,
+    let (mut group, build_started) = match started_group {
+        Ok(started) => started,
         Err(error) => {
             let slot = held.slot_id.clone();
             // A shell's convention for a tool Oxide could not start: 127 not
@@ -1630,6 +1636,11 @@ fn execute_primary_group<'session>(
             }
         }),
     };
+    let closed_build =
+        (closed.is_some() && unrecorded_closed.is_none()).then(|| cargo_prune::ClosedBuild {
+            started: build_started,
+            ended: SystemTime::now(),
+        });
     drop(closing);
     // oxide#494: read the shim's incomplete-response sentinel now that the
     // whole group is observed closed, so every compiler invocation had its
@@ -1678,6 +1689,7 @@ fn execute_primary_group<'session>(
         PrimaryExecution {
             outcome,
             execution_started,
+            closed_build,
             budget_stop,
             watchdog,
             target_entries_before,
@@ -2187,12 +2199,13 @@ fn release_failed(reason: String) -> String {
 
 fn fail_unstarted(custody: ProgramCustody<'_>, error: String) -> Result<u8, String> {
     let slot = custody.held.slot_id.clone();
+    let execution_started = custody.execution_started;
     let released = release_and_emit(
-        custody.store.release(custody.held, custody.origin),
+        custody.finish_and_release(false, None),
         Terminal {
             outcome: budget::Outcome::SpawnFailure,
             child: None,
-            execution_started: custody.execution_started,
+            execution_started,
             drain: budget::Drain::NotReached,
             exit_code: 1,
             lease: None,
@@ -2281,7 +2294,11 @@ fn run_owned_program(
         }
         let slot = custody.held.slot_id.clone();
         let released = release_and_emit(
-            custody.store.release(custody.held, None),
+            ProgramCustody {
+                origin: None,
+                ..custody
+            }
+            .finish_and_release(false, None),
             Terminal {
                 outcome: budget::Outcome::InternalError,
                 child: None,
@@ -3322,6 +3339,7 @@ mod tests {
             child_temp: &chosen,
             prune_session: None,
             kache_build: None,
+            closed_build: None,
         };
         // A control directory the caller cannot write makes the release's
         // final state write fail after the child never started.
@@ -3406,6 +3424,7 @@ mod tests {
             child_temp: &chosen,
             prune_session: None,
             kache_build: None,
+            closed_build: None,
         };
         let error = fail_unstarted(custody, "could not start the program".to_owned())
             .expect_err("the spawn failure is still an error");
@@ -3433,6 +3452,7 @@ mod tests {
             child_temp: &chosen,
             prune_session: None,
             kache_build: None,
+            closed_build: None,
         };
         let error = fail_unstarted(custody, "could not start the program".to_owned())
             .expect_err("the spawn failure is still an error");
@@ -3794,6 +3814,7 @@ mod tests {
                 child_temp: &chosen,
                 prune_session: None,
                 kache_build: None,
+                closed_build: None,
             };
             let status = Command::new("/bin/sh")
                 .args(["-c", "exit 0"])
@@ -3802,6 +3823,7 @@ mod tests {
             let execution = PrimaryExecution {
                 outcome: Ok((Some(status), None, true)),
                 execution_started: None,
+                closed_build: None,
                 budget_stop: process::Stop::new(),
                 watchdog: None,
                 target_entries_before: None,
@@ -3882,10 +3904,12 @@ mod tests {
                 child_temp: &chosen,
                 prune_session: None,
                 kache_build: None,
+                closed_build: None,
             };
             let execution = PrimaryExecution {
                 outcome: Ok((Some(status), None, true)),
                 execution_started: None,
+                closed_build: None,
                 budget_stop: process::Stop::new(),
                 watchdog: None,
                 target_entries_before: None,
@@ -3944,6 +3968,7 @@ mod tests {
                 child_temp: &chosen,
                 prune_session: None,
                 kache_build: None,
+                closed_build: None,
             };
             let manifest = root.join("Cargo.toml");
             let args = [OsString::from("-c"), OsString::from("exit 0")];

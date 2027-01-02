@@ -162,7 +162,12 @@ impl Closeout {
     /// Accept a unit armed by an earlier release. Any read since then,
     /// including one by this build, would have moved an access time past its
     /// file's mtime. Other units wait for the walk to arm them again.
-    fn confirm_unread(&mut self, package: &Package, name: &CStr, budget: &mut WalkBudget) {
+    pub(super) fn confirm_unread(
+        &mut self,
+        package: &Package,
+        name: &CStr,
+        budget: &mut WalkBudget,
+    ) {
         let position = package.position(name);
         let key = position.key();
         let Some(mut unit) = self.inspect(package, name, budget) else {
